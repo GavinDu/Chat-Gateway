@@ -56,7 +56,7 @@ Disconnect attempts remote revocation and clears local tokens. If remote revocat
 
 The upstream request always uses `store: false`, `stream: true` and the complete bounded, owner-scoped gateway transcript. Existing remote browser-thread URLs are not reused. This flow does not import ChatGPT website conversation history. Both gateway JSON and streaming outputs require `response.completed`; partial text, premature EOF, failed/incomplete events and timeouts never commit a conversation turn.
 
-An upstream HTTP 401 can renew authorization once before accepted inference. Accepted or partially streamed generation is never automatically replayed. Concurrent refreshes are serialized. Transient refresh failures retain credentials; unusable refresh tokens require reconnecting with the retained registration. Policy denial is HTTP 403; usage limits are HTTP 429 without an invented reset time. A streaming error after headers is an error event, not a successful stop.
+An upstream HTTP 401 can renew authorization once before accepted inference. Accepted or partially streamed generation is never automatically replayed. Concurrent refreshes are serialized. Once renewal begins, its bounded credential transaction finishes even if the requesting client disconnects or times out. Transient refresh failures retain credentials; unusable refresh tokens require reconnecting with the retained registration. Policy denial is HTTP 403; usage limits are HTTP 429 without an invented reset time. A streaming error after headers is an error event, not a successful stop.
 
 ## Acceptance before calling this reliable
 

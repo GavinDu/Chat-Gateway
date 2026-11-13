@@ -485,7 +485,20 @@ pub(super) async fn access_token(
     let guard = storage::lock().await?;
     let key = crate::session::vault_key_from_env()
         .map_err(|_| failure("ChatGPT vault key unavailable"))?;
-    access_token_locked(client, force, guard, &key, TOKEN_ENDPOINT).await
+    owned_token_transaction(client.clone(), force, guard, key, TOKEN_ENDPOINT.into()).await
+}
+/// Once renewal can consume a rotating refresh token, finish the bounded
+/// transaction even if its caller disconnects or reaches its request deadline.
+async fn owned_token_transaction(
+    client: reqwest::Client,
+    force: bool,
+    guard: storage::Guard,
+    key: zeroize::Zeroizing<[u8; 32]>,
+    endpoint: String,
+) -> Result<zeroize::Zeroizing<String>, GatewayError> {
+    tokio::spawn(async move { access_token_locked(&client, force, guard, &key, &endpoint).await })
+        .await
+        .map_err(|_| failure("ChatGPT credential transaction interrupted"))?
 }
 async fn access_token_locked(
     client: &reqwest::Client,
@@ -651,7 +664,7 @@ mod tests {
     async fn rotating_refresh_is_serialized_and_failures_preserve_registration() {
         use axum::{routing::post, Json};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        for mode in [0u8, 1, 2, 3] {
+        for mode in [0u8, 1, 2, 3, 4] {
             let root = std::env::temp_dir().join(format!("cg-refresh-{}", uuid::Uuid::new_v4()));
             let key = [31u8; 32];
             let guard = storage::try_lock_at(&root).unwrap();
@@ -679,8 +692,11 @@ mod tests {
             drop(guard);
             let calls = Arc::new(AtomicUsize::new(0));
             let recorded = calls.clone();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let released = release.clone();
             let router = Router::new().route("/token", post(move |axum::Form(form): axum::Form<HashMap<String,String>>| {
                 let calls = recorded.clone();
+                let released = released.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(form.len(), 4);
@@ -688,7 +704,7 @@ mod tests {
                     assert_eq!(form["refresh_token"], "fixture-old-refresh");
                     assert_eq!(form["client_id"], "fixture-client");
                     assert_eq!(form["resource"], RESOURCE);
-                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if mode == 4 { released.notified().await; } else { tokio::time::sleep(Duration::from_millis(60)).await; }
                     match mode {
                         1 => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"temporary"}))),
                         2 => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant"}))),
@@ -703,7 +719,14 @@ mod tests {
             let client = reqwest::Client::new();
             let attempt = || async {
                 let guard = storage::lock_at(&root).await.unwrap();
-                access_token_locked(&client, false, guard, &key, &endpoint).await
+                owned_token_transaction(
+                    client.clone(),
+                    false,
+                    guard,
+                    zeroize::Zeroizing::new(key),
+                    endpoint.clone(),
+                )
+                .await
             };
             if mode == 0 {
                 let (a, b) = tokio::join!(attempt(), attempt());
@@ -714,6 +737,34 @@ mod tests {
                     1,
                     "only one rotating token may be consumed"
                 );
+            } else if mode == 4 {
+                let guard = storage::lock_at(&root).await.unwrap();
+                let client = client.clone();
+                let endpoint = endpoint.clone();
+                let caller = tokio::spawn(async move {
+                    owned_token_transaction(
+                        client,
+                        false,
+                        guard,
+                        zeroize::Zeroizing::new(key),
+                        endpoint,
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while calls.load(Ordering::SeqCst) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                caller.abort();
+                assert!(caller.await.unwrap_err().is_cancelled());
+                release.notify_one();
+                // Acquiring the same lock waits for the detached transaction
+                // to persist its replacement before inspection below.
+                drop(storage::lock_at(&root).await.unwrap());
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
             } else {
                 assert!(attempt().await.is_err());
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -730,7 +781,7 @@ mod tests {
                 let credential = registration.credential.as_ref().unwrap();
                 assert_eq!(
                     credential.refresh_token,
-                    if mode == 0 {
+                    if mode == 0 || mode == 4 {
                         "fixture-new-refresh"
                     } else {
                         "fixture-old-refresh"
