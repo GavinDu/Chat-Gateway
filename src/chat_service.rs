@@ -33,6 +33,7 @@ enum ObservedTerminal {
     Error(crate::chat_backend::GatewayErrorKind),
     ChannelClosed,
     FirstOutputTimeout,
+    CompletionDeadline,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -344,6 +345,45 @@ mod attempt_diagnostics_tests {
         assert_eq!(next.terminal, ObservedTerminal::Pending);
     }
 
+    #[tokio::test]
+    async fn completion_deadline_is_distinct_from_backend_timeout() {
+        let mut local = diagnostics();
+        local.observe_chunk(&chunk("partial", false));
+        let (_tx, mut rx) = mpsc::channel(1);
+        let local_error = recv_with_deadline(
+            &mut rx,
+            tokio::time::Instant::now(),
+            Some(&mut local),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        local.reducer_finished();
+        assert_eq!(local.terminal, ObservedTerminal::CompletionDeadline);
+        assert_eq!(local.content_events, 1);
+        assert_eq!(local_error.kind, crate::chat_backend::GatewayErrorKind::Timeout);
+
+        let mut backend = diagnostics();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Err(GatewayError::timeout("provider completion timed out")))
+            .await
+            .unwrap();
+        let backend_error = recv_with_deadline(
+            &mut rx,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            Some(&mut backend),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        backend.reducer_finished();
+        assert_eq!(backend_error, local_error);
+        assert_eq!(
+            backend.terminal,
+            ObservedTerminal::Error(crate::chat_backend::GatewayErrorKind::Timeout)
+        );
+    }
+
     #[test]
     fn attempt_correlation_is_canonical_and_unique_per_dispatch() {
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -493,13 +533,26 @@ pub fn completion_deadline(started: Instant, max_wait: Duration) -> tokio::time:
 /// A fixed end-to-end completion deadline: an already-started stream must not
 /// indefinitely hold a provider permit after its first delta. Both SSE and
 /// JSON consumers use this helper, and the caller drops the receiver on error.
-pub async fn recv_with_deadline(
+pub(crate) async fn recv_with_deadline(
     events: &mut mpsc::Receiver<Result<ChatEvent, GatewayError>>,
     deadline: tokio::time::Instant,
+    diagnostics: Option<&mut AttemptDiagnostics>,
 ) -> Option<Result<ChatEvent, GatewayError>> {
     match tokio::time::timeout_at(deadline, events.recv()).await {
-        Ok(item) => item,
-        Err(_) => Some(Err(GatewayError::timeout("provider completion timed out"))),
+        Ok(item) => {
+            if let (Some(observed), Some(event)) = (diagnostics, item.as_ref()) {
+                observed.observe(event);
+            }
+            item
+        }
+        Err(_) => {
+            // The local consumer deadline is not evidence that the backend
+            // itself reported a timeout. Preserve the existing public error.
+            if let Some(observed) = diagnostics {
+                observed.terminal = ObservedTerminal::CompletionDeadline;
+            }
+            Some(Err(GatewayError::timeout("provider completion timed out")))
+        }
     }
 }
 
@@ -1446,16 +1499,17 @@ impl ChatService {
         let deadline = max_wait.map(|budget| completion_deadline(attempt_started, budget));
         loop {
             let next = if let Some(deadline) = deadline {
-                recv_with_deadline(&mut events, deadline).await
+                recv_with_deadline(&mut events, deadline, diagnostics.as_deref_mut()).await
             } else {
-                events.recv().await
+                let next = events.recv().await;
+                if let (Some(observed), Some(event)) = (diagnostics.as_deref_mut(), next.as_ref()) {
+                    observed.observe(event);
+                }
+                next
             };
             let Some(item) = next else {
                 break;
             };
-            if let Some(observed) = diagnostics.as_deref_mut() {
-                observed.observe(&item);
-            }
             if !matches!(accumulator.push(item), StreamUpdate::Delta(_)) {
                 break;
             }
