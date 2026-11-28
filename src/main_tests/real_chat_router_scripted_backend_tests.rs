@@ -793,6 +793,75 @@ async fn real_router_json_failure_retains_typed_request_diagnostic() {
 }
 
 #[tokio::test]
+async fn real_router_old_json_failure_cannot_publish_into_replacement_epoch() {
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (app, state) = fixture(
+        &["chatgpt"],
+        vec![ScriptedSend::PartialThenRelease(
+            ChatEvent {
+                content: "discarded-old-answer".to_owned(),
+                done: false,
+            },
+            release_rx,
+            Some(started_tx),
+        )],
+        None,
+    );
+    let request_id = "5f855e0d-5b22-4a93-b925-98db841a1ee1";
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-request-id", request_id)
+        .body(Body::from(
+            serde_json::json!({
+                "model": "chatgpt/fake-model",
+                "stream": false,
+                "messages": [{"role":"user","content":"synthetic prompt"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let pending = tokio::spawn(app.oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+        .await
+        .expect("scripted response must start")
+        .unwrap();
+
+    // Simulate the registry boundary, not an actual Obscura process restart.
+    state.provider_sessions.invalidate_all_credentials();
+    let new_epoch = state.provider_sessions.request_diagnostic_epoch();
+    state
+        .provider_sessions
+        .begin_request_attempt_in_epoch(new_epoch, "chatgpt", request_id);
+    assert!(state.provider_sessions.record_request_failure_in_epoch(
+        new_epoch,
+        "chatgpt",
+        request_id,
+        "backend_admission",
+        "timeout",
+        10,
+    ));
+
+    // Closing the release sender terminates the old stream without Done.
+    drop(release_tx);
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+        .await
+        .expect("old response must finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let current = state
+        .provider_sessions
+        .last_failed_request("chatgpt")
+        .expect("new epoch diagnostic remains");
+    assert_eq!(current.stage, "backend_admission");
+    assert_eq!(current.reason, "timeout");
+    assert_eq!(current.duration_ms, 10);
+}
+
+#[tokio::test]
 async fn real_router_partial_json_error_never_commits_transcript() {
     let (app, state) = fixture(
         &["chatgpt"],
