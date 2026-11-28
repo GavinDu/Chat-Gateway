@@ -314,7 +314,10 @@ fn classify(e: &Evidence, now: u64) -> Diagnosis {
         // SSE completion is only reached after a nonempty first event.
         // It cannot corroborate a claimed failure before any response.
         if failure.stage == "sse_completion"
-            && matches!(attempt.stage, Stage::Bootstrap | Stage::Composer | Stage::Send)
+            && matches!(
+                attempt.stage,
+                Stage::Bootstrap | Stage::Composer | Stage::Send
+            )
         {
             return inconclusive(provider, "conflicting_gateway_failure_stage");
         }
@@ -771,10 +774,7 @@ mod tests {
         }
         evidence["attempt"]["stage"] = json!("stream");
         evidence["gateway_failure"]["request_id"] = json!(OTHER_ID);
-        assert_eq!(
-            checked(evidence).reason,
-            "gateway_request_id_mismatch"
-        );
+        assert_eq!(checked(evidence).reason, "gateway_request_id_mismatch");
     }
 
     #[test]
