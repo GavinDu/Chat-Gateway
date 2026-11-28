@@ -368,6 +368,7 @@ enum Command {
         chunks: mpsc::Sender<Result<ProviderChunk>>,
         thread_observation: oneshot::Sender<crate::chat_backend::RemoteThreadObservation>,
         correlation: Option<crate::chat_backend::AttemptCorrelation>,
+        worker_receipts: mpsc::Sender<crate::chat_backend::WorkerReceipt>,
     },
     CurrentUrl {
         provider: Provider,
@@ -815,7 +816,7 @@ impl ObscuraPool {
     ) -> Result<mpsc::Receiver<Result<ProviderChunk>>> {
         self.send_stream_correlated(name, prompt, model, has_history, thread_url, None)
             .await
-            .map(|(events, _)| events)
+            .map(|(events, _, _)| events)
     }
 
     pub(crate) async fn send_stream_correlated(
@@ -829,6 +830,7 @@ impl ObscuraPool {
     ) -> Result<(
         mpsc::Receiver<Result<ProviderChunk>>,
         oneshot::Receiver<crate::chat_backend::RemoteThreadObservation>,
+        mpsc::Receiver<crate::chat_backend::WorkerReceipt>,
     )> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
@@ -846,6 +848,7 @@ impl ObscuraPool {
         );
         let (tx, rx) = mpsc::channel(32);
         let (observation_tx, observation_rx) = oneshot::channel();
+        let (receipt_tx, receipt_rx) = mpsc::channel(2);
         self.cmd_tx
             .read()
             .await
@@ -862,10 +865,11 @@ impl ObscuraPool {
                 chunks: tx,
                 thread_observation: observation_tx,
                 correlation,
+                worker_receipts: receipt_tx,
             })
             .await
             .map_err(|_| browser_worker_unavailable())?;
-        Ok((rx, observation_rx))
+        Ok((rx, observation_rx, receipt_rx))
     }
 
     /// Diagnostic only: never use a separate active-page read as send evidence.
