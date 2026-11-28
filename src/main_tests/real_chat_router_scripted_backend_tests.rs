@@ -1153,6 +1153,45 @@ async fn real_router_client_drop_cancels_sse_and_releases_provider_permit() {
 }
 
 #[tokio::test]
+async fn real_router_sse_error_closes_backend_before_client_drains_body() {
+    use futures_util::StreamExt;
+
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (app, state) = fixture(
+        &["chatgpt"],
+        vec![ScriptedSend::PartialErrorThenHold(closed_tx)],
+        None,
+    );
+    let conversation = "router_error_slow_client_001";
+    let response = send(app, true, "chatgpt/fake-model", conversation).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut received = Vec::new();
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+            if String::from_utf8_lossy(&received).contains("stream_failed") {
+                return;
+            }
+        }
+        panic!("missing error event");
+    })
+    .await
+    .expect("error frame must arrive");
+    // Keep the body alive and intentionally do not poll the final DONE.
+    tokio::time::timeout(std::time::Duration::from_secs(2), closed_rx)
+        .await
+        .expect("backend receiver must close before client drains body")
+        .unwrap();
+    assert!(state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap()
+        .is_empty());
+    drop(body);
+}
+
+#[tokio::test]
 async fn real_router_drop_after_content_cancels_before_independent_retry() {
     use futures_util::StreamExt;
 
