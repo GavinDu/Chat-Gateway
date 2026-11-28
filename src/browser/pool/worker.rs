@@ -16,6 +16,15 @@ struct WorkerAttemptTrace {
 
 impl WorkerAttemptTrace {
     fn record(self, boundary: &'static str, page_id: Option<uuid::Uuid>) {
+        self.record_with_owner(boundary, page_id, None);
+    }
+
+    fn record_with_owner(
+        self,
+        boundary: &'static str,
+        page_id: Option<uuid::Uuid>,
+        browser_owner_id: Option<uuid::Uuid>,
+    ) {
         if !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
             return;
         }
@@ -25,6 +34,7 @@ impl WorkerAttemptTrace {
                 attempt_id = %ids.attempt_id,
                 worker_id = %self.worker_id,
                 page_id = ?page_id,
+                browser_owner_id = ?browser_owner_id,
                 provider = self.provider.name(),
                 boundary,
                 "browser worker attempt observation"
@@ -1814,7 +1824,8 @@ pub(super) fn browser_thread(
                                     Err(error) => { let _ = chunks.send(Err(error)).await; return; }
                                 };
                                 let page_id = Some(page.observation_id());
-                                trace.record("page_acquired", page_id);
+                                let browser_owner_id = page.browser_observation_id(&browser_for_save);
+                                trace.record_with_owner("page_acquired", page_id, Some(browser_owner_id));
                                 // Reopen only a validated provider-owned thread. Otherwise return
                                 // to the provider landing page to avoid cross-conversation reuse.
                                 // Navigating the current page avoids leaking one tab per conversation.
