@@ -2029,6 +2029,7 @@ pub(super) fn browser_thread(
                                         Ok(session::SessionSaveOutcome::DeferredRateLimited)
                                             if matches!(provider_name.as_str(), "chatgpt" | "metaai") =>
                                         {
+                                            trace.record("snapshot_save_deferred", page_id);
                                             // The reply completed, but a rotated
                                             // credential snapshot is not durable.
                                             // Never log the cookie or fingerprint.
@@ -2039,13 +2040,20 @@ pub(super) fn browser_thread(
                                             );
                                         }
                                         Err(error) => {
+                                            trace.record("snapshot_save_failed", page_id);
                                             tracing::warn!(
                                                 provider = %provider_name,
                                                 category = session_worker_failure_category(&error),
                                                 "rotated session snapshot failed"
                                             );
                                         }
-                                        _ => {}
+                                        Ok(session::SessionSaveOutcome::Unchanged) => {
+                                            trace.record("snapshot_save_unchanged", page_id);
+                                        }
+                                        Ok(session::SessionSaveOutcome::Persisted) => {
+                                            trace.record("snapshot_save_persisted", page_id);
+                                        }
+                                        Ok(session::SessionSaveOutcome::DeferredRateLimited) => {}
                                     }
                                 } else {
                                     trace.record("no_terminal_observed", page_id);
