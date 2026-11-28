@@ -88,6 +88,12 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             .first_event_elapsed
             .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64);
         let provider_gateway_error = collected.error;
+        // A failed reducer will never consume another provider event. Close
+        // its receiver before finalization or yielding an error to a slow
+        // client. Retain the provider permit until the existing body boundary.
+        if provider_gateway_error.is_some() {
+            rx.close();
+        }
         // Publish the observed reducer failure before awaiting finalization.
         // Dropped bodies without a reducer failure are not provider errors.
         if let Some(error) = provider_gateway_error.as_ref() {
