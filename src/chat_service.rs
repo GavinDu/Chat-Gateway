@@ -365,11 +365,9 @@ mod attempt_diagnostics_tests {
             uuid::Uuid::new_v4(),
         )
         .is_none());
-        assert!(crate::chat_backend::AttemptCorrelation::new(
-            &request_id,
-            uuid::Uuid::nil(),
-        )
-        .is_none());
+        assert!(
+            crate::chat_backend::AttemptCorrelation::new(&request_id, uuid::Uuid::nil(),).is_none()
+        );
     }
 
     #[test]
