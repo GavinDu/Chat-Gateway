@@ -339,6 +339,7 @@ pub(super) async fn run(
                     thread_url,
                 },
                 provider_timeout,
+                diagnostics.correlation(),
             )
             .await;
         state.metrics.record_chat_phase(
