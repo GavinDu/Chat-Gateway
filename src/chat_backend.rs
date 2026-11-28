@@ -519,17 +519,18 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         request: ChatRequest,
         correlation: Option<AttemptCorrelation>,
     ) -> std::result::Result<ObservedChatStream, GatewayError> {
-        let (source, observation, worker_receipts) = crate::browser::pool::ObscuraPool::send_stream_correlated(
-            self,
-            request.provider.as_str(),
-            request.prompt,
-            request.model,
-            request.has_history,
-            request.thread_url,
-            correlation,
-        )
-        .await
-        .map_err(map_backend_error)?;
+        let (source, observation, worker_receipts) =
+            crate::browser::pool::ObscuraPool::send_stream_correlated(
+                self,
+                request.provider.as_str(),
+                request.prompt,
+                request.model,
+                request.has_history,
+                request.thread_url,
+                correlation,
+            )
+            .await
+            .map_err(map_backend_error)?;
         let (tx, rx) = mpsc::channel(32);
         forward_provider_stream(source, tx);
         Ok(ObservedChatStream {
