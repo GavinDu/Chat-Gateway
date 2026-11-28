@@ -922,6 +922,42 @@ async fn send_unless_disconnected<T>(
     }
 }
 
+/// Forward only this attempt's events, withholding the terminal event until
+/// the provider operation has returned. Closure wins over buffered output.
+async fn forward_send_chunks(
+    chunks: &mpsc::Sender<Result<ProviderChunk>>,
+    mut source: mpsc::Receiver<Result<ProviderChunk>>,
+) -> Option<ProviderChunk> {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = chunks.closed() => return None,
+            chunk = source.recv() => chunk?,
+        };
+        if matches!(&chunk, Ok(chunk) if chunk.done) {
+            return chunk.ok();
+        }
+        if chunks.send(chunk).await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Keep the send and forwarder in the same task. Dropping the parent drops
+/// both futures; normal return cannot leave a detached forwarding task.
+/// Observe receiver closure directly even after the forwarder sees Done.
+async fn run_send_and_forward(
+    chunks: &mpsc::Sender<Result<ProviderChunk>>,
+    source: mpsc::Receiver<Result<ProviderChunk>>,
+    operation: impl std::future::Future<Output = ()>,
+) -> (bool, Option<ProviderChunk>) {
+    let (terminal, completed) = tokio::join!(
+        forward_send_chunks(chunks, source),
+        send_unless_disconnected(chunks, operation),
+    );
+    (completed.is_none(), terminal)
+}
+
 /// A page lock may also be held by a status probe or login operation that
 /// does not use the global operation gate. Bound this second queue separately:
 /// one stuck provider must not leave an admitted send waiting forever.
@@ -1908,44 +1944,17 @@ pub(super) fn browser_thread(
                                 // expired/failed sends must never persist stale state.
                                 let initial_url = page.url();
                                 let terminal_chunks = chunks.clone();
-                                let (save_tx, mut save_rx) = mpsc::channel::<Result<ProviderChunk>>(32);
-                                let (completion_tx, completion_rx) = oneshot::channel();
-                                // Keep cancellation separate from the provider result channel: a
-                                // dropped HTTP consumer must interrupt the browser send itself.
-                                let cancel_send = Arc::new(Notify::new());
-                                let cancel_forwarder = cancel_send.clone();
-                                tokio::task::spawn_local(async move {
-                                    let mut terminal = None;
-                                    loop {
-                                        tokio::select! {
-                                            // Detect disconnect immediately, even if the provider
-                                            // is currently waiting on a browser operation and has
-                                            // not produced another chunk yet.
-                                            _ = chunks.closed() => {
-                                                cancel_forwarder.notify_one();
-                                                break;
-                                            }
-                                            chunk = save_rx.recv() => {
-                                                let Some(chunk) = chunk else { break };
-                                                if matches!(&chunk, Ok(chunk) if chunk.done) {
-                                                    terminal = chunk.ok();
-                                                    break;
-                                                }
-                                                if chunks.send(chunk).await.is_err() {
-                                                    cancel_forwarder.notify_one();
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let _ = completion_tx.send(terminal);
-                                });
+                                let (save_tx, save_rx) = mpsc::channel::<Result<ProviderChunk>>(32);
+                                // Forward and send within the same worker task.
+                                // Receiver closure cancels the operation even if
+                                // the forwarder already consumed its terminal.
                                 let cancel_adapter = adapter.clone();
                                 let mut terminal_url = None;
                                 trace.record("send_started", page_id);
-                                let cancelled = tokio::select! {
-                                    _ = cancel_send.notified() => true,
-                                    _ = providers::run_send_with_terminal_url(
+                                let (cancelled, terminal) = run_send_and_forward(
+                                    &terminal_chunks,
+                                    save_rx,
+                                    providers::run_send_with_terminal_url(
                                         adapter,
                                         &mut page,
                                         prompt,
@@ -1958,8 +1967,9 @@ pub(super) fn browser_thread(
                                         },
                                         save_tx,
                                         &mut terminal_url,
-                                    ) => false
-                                };
+                                    ),
+                                ).await;
+                                trace.record("forwarder_returned", page_id);
                                 if cancelled {
                                     observation::consumer_cancelled();
                                     trace.record("backend_receiver_closed", page_id);
@@ -1973,7 +1983,7 @@ pub(super) fn browser_thread(
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.
-                                if let Ok(Some(terminal)) = completion_rx.await {
+                                if let Some(terminal) = terminal {
                                     // Capture before the terminal event is visible to HTTP, while
                                     // the original attempt still owns the worker page lock.
                                     let current_url = page.url();
@@ -2750,6 +2760,65 @@ mod queued_send_cancellation_tests {
             .expect("disconnection must cancel a blocked provider operation")
             .unwrap();
         assert_eq!(output, None);
+    }
+
+    #[tokio::test]
+    async fn terminal_buffered_then_disconnect_cancels_pending_send() {
+        let (chunks, receiver) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (source_tx, source_rx) = mpsc::channel(1);
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            run_send_and_forward(&chunks, source_rx, async move {
+                source_tx
+                    .send(Ok(ProviderChunk {
+                        content: "terminal".to_owned(),
+                        done: true,
+                    }))
+                    .await
+                    .unwrap();
+                let _ = sent_tx.send(());
+                std::future::pending::<()>().await;
+            })
+            .await
+        });
+        sent_rx.await.unwrap();
+        drop(receiver);
+        let (cancelled, _) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("terminal must not detach cancellation from the send")
+            .unwrap();
+        assert!(cancelled);
+    }
+
+    #[tokio::test]
+    async fn joined_forwarder_exits_when_consumer_closes_under_backpressure() {
+        let (chunks, mut receiver) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (source_tx, source_rx) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            run_send_and_forward(&chunks, source_rx, async move {
+                for _ in 0..8 {
+                    if source_tx
+                        .send(Ok(ProviderChunk {
+                            content: "partial".to_owned(),
+                            done: false,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+        });
+        assert!(receiver.recv().await.unwrap().is_ok());
+        drop(receiver);
+        let (cancelled, terminal) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("backpressured send and forwarder must both return")
+            .unwrap();
+        assert!(cancelled);
+        assert!(terminal.is_none());
     }
 
     #[tokio::test]
