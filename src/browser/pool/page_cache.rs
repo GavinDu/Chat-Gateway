@@ -23,6 +23,7 @@ pub(super) type SharedPages = Rc<RefCell<ProviderPageCache>>;
 pub(super) struct CachedProviderPage {
     page: Rc<Page>,
     browser_owner: Option<Rc<Browser>>,
+    observation_id: uuid::Uuid,
 }
 
 impl std::ops::Deref for CachedProviderPage {
@@ -74,6 +75,7 @@ impl ProviderPageCache {
             CachedProviderPage {
                 page,
                 browser_owner: None,
+                observation_id: uuid::Uuid::new_v4(),
             },
             script_403,
         );
@@ -98,6 +100,7 @@ impl ProviderPageCache {
             CachedProviderPage {
                 page: Rc::new(page),
                 browser_owner: Some(browser_owner),
+                observation_id: uuid::Uuid::new_v4(),
             },
             script_403,
         );
@@ -195,6 +198,7 @@ pub(super) struct PageLease {
     provider: Provider,
     bootstrap_403: Option<Arc<AtomicBool>>,
     epoch: u64,
+    observation_id: uuid::Uuid,
 }
 impl PageLease {
     pub(super) fn take(pages: &SharedPages, provider: Provider) -> Result<Self> {
@@ -217,6 +221,7 @@ impl PageLease {
         let CachedProviderPage {
             page,
             browser_owner,
+            observation_id,
         } = cached;
         match Rc::try_unwrap(page) {
             Ok(page) => Ok(Self {
@@ -226,6 +231,7 @@ impl PageLease {
                 provider,
                 bootstrap_403: observed,
                 epoch,
+                observation_id,
             }),
             Err(page) => {
                 pages.borrow_mut().insert_entry(
@@ -233,6 +239,7 @@ impl PageLease {
                     CachedProviderPage {
                         page,
                         browser_owner,
+                        observation_id,
                     },
                     observed,
                 );
@@ -240,6 +247,12 @@ impl PageLease {
             }
         }
     }
+    /// Stable for this cached page across ordinary lease return. Distinct from
+    /// the lease fencing epoch, which is intentionally advanced on reinsertion.
+    pub(super) fn observation_id(&self) -> uuid::Uuid {
+        self.observation_id
+    }
+
     /// Match session persistence to the Browser whose cookie jar backs this
     /// exact leased Page. Existing unowned pages still use the unchanged
     /// shared worker Browser. A future isolated Page must never save cookies
@@ -287,6 +300,7 @@ impl Drop for PageLease {
                     CachedProviderPage {
                         page: Rc::new(page),
                         browser_owner: self.browser_owner.take(),
+                        observation_id: self.observation_id,
                     },
                     self.bootstrap_403.take(),
                 );
