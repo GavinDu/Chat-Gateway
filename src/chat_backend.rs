@@ -145,6 +145,7 @@ pub(crate) struct WorkerReceipt {
     pub(crate) worker_id: uuid::Uuid,
     pub(crate) provider: &'static str,
     pub(crate) stage: WorkerReceiptStage,
+    pub(crate) execution_epoch: Option<crate::provider_state::ExecutionEpoch>,
 }
 
 /// Internal evidence from the same backend attempt, not an active-page lookup.
