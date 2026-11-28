@@ -10,6 +10,8 @@ use super::*;
 #[derive(Clone, Copy)]
 struct WorkerAttemptTrace {
     worker_id: uuid::Uuid,
+    worker_started: Instant,
+    command_received: Instant,
     provider: Provider,
     correlation: Option<crate::chat_backend::AttemptCorrelation>,
 }
@@ -67,6 +69,8 @@ impl WorkerAttemptTrace {
                 browser_owner_id = ?browser_owner_id,
                 provider = self.provider.name(),
                 boundary,
+                worker_uptime_ms = self.worker_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                command_elapsed_ms = self.command_received.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 "browser worker attempt observation"
             );
         }
@@ -1537,6 +1541,7 @@ pub(super) fn browser_thread(
                 // A restarted worker must never reuse a previous page/account proof.
                 provider_sessions.invalidate_all_credentials();
                 let worker_id = uuid::Uuid::new_v4();
+                let worker_started = Instant::now();
                 let gateway_poll_tick = Duration::from_millis(cfg.server.gateway_poll_tick_ms);
                 let browser = match build_browser(&cfg) {
                     Ok(b) => b,
@@ -1773,7 +1778,7 @@ pub(super) fn browser_thread(
                             });
                         }
                         Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation } => {
-                            let trace = WorkerAttemptTrace { worker_id, provider, correlation };
+                            let trace = WorkerAttemptTrace { worker_id, worker_started, command_received: Instant::now(), provider, correlation };
                             trace.record("command_received", None);
                             // A request can be cancelled while waiting in the
                             // worker command queue. Never navigate a page for
@@ -1785,8 +1790,12 @@ pub(super) fn browser_thread(
                             let pages = pages.clone();
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
-                            let Some(lock) = locks.borrow().get(&provider).cloned() else { continue };
+                            let Some(lock) = locks.borrow().get(&provider).cloned() else {
+                                trace.record("page_lock_missing", None);
+                                continue;
+                            };
                             let Some(adapter) = registry.get(&provider).cloned() else {
+                                trace.record("adapter_missing", None);
                                 let _ = chunks.send(Err(anyhow::anyhow!("provider not enabled"))).await;
                                 continue;
                             };
@@ -1813,17 +1822,22 @@ pub(super) fn browser_thread(
                                     tokio::time::Instant::now() + operation_queue_timeout;
                                 let operation_timer = Timer::start(Step::OperationGate);
                                 let Some(operation) = send_unless_disconnected(&chunks,
-                                    tokio::time::timeout_at(queue_deadline, operation_gate.lock())).await else { return; };
+                                    tokio::time::timeout_at(queue_deadline, operation_gate.lock())).await else {
+                                    trace.record("operation_gate_consumer_closed", None);
+                                    return;
+                                };
                                 drop(operation_timer);
                                 let _operation = match operation {
                                     Ok(guard) => guard,
-                                    Err(_) => { let _ = chunks.send(Err(anyhow::Error::new(ProviderBusyError))).await; return; }
+                                    Err(_) => { trace.record("operation_gate_deadline", None); let _ = chunks.send(Err(anyhow::Error::new(ProviderBusyError))).await; return; }
                                 };
+                                trace.record("operation_gate_acquired", None);
                                 let page_lock_started = Instant::now();
                                 let Some(page_lock) = send_unless_disconnected(
                                     &chunks,
                                     acquire_page_lock(&lock, queue_deadline),
                                 ).await else {
+                                    trace.record("page_lock_consumer_closed", None);
                                     return;
                                 };
                                 request_metrics.record_provider_page_lock_wait(
@@ -1833,22 +1847,31 @@ pub(super) fn browser_thread(
                                 let _guard = match page_lock {
                                     Ok(guard) => guard,
                                     Err(error) => {
+                                        trace.record("page_lock_deadline", None);
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
                                 };
+                                trace.record("page_lock_acquired", None);
                                 // A queued request may have been cancelled
                                 // while another send owned the page lock.
-                                if chunks.is_closed() { return; }
+                                if chunks.is_closed() {
+                                    trace.record("consumer_closed_before_page_ensure", None);
+                                    return;
+                                }
                                 observation::stage(Stage::PageRestore);
                                 let ensure_timer = Timer::start(Step::PageEnsure);
                                 let Some(opened) = send_unless_disconnected(&chunks,
-                                    ensure_provider_page(&browser_for_save, &pages, provider)).await else { return; };
+                                    ensure_provider_page(&browser_for_save, &pages, provider)).await else {
+                                    trace.record("page_ensure_consumer_closed", None);
+                                    return;
+                                };
                                 drop(ensure_timer);
                                 let just_opened = match opened {
                                     Ok(opened) => opened,
-                                    Err(error) => { let _ = chunks.send(Err(error)).await; return; }
+                                    Err(error) => { trace.record("page_ensure_failed", None); let _ = chunks.send(Err(error)).await; return; }
                                 };
+                                trace.record(if just_opened { "page_opened" } else { "page_reused" }, None);
                                 // Do not lose the last applied digest when a ChatGPT
                                 // or Meta AI request reuses its original page/jar.
                                 // A newly created page must never inherit that claim.
@@ -1998,7 +2021,7 @@ pub(super) fn browser_thread(
                                 // the forwarder already consumed its terminal.
                                 let cancel_adapter = adapter.clone();
                                 let mut terminal_url = None;
-                                trace.record("send_started", page_id);
+                                trace.record("send_select_entered", page_id);
                                 let (cancelled, terminal) = run_send_and_forward(
                                     &terminal_chunks,
                                     save_rx,
