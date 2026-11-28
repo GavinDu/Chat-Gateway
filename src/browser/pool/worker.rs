@@ -19,6 +19,32 @@ impl WorkerAttemptTrace {
         self.record_with_owner(boundary, page_id, None);
     }
 
+    fn record_snapshot_replay(
+        self,
+        page_id: uuid::Uuid,
+        receipt: Option<super::page_cache::SnapshotReplayObservation>,
+    ) {
+        if !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(ids) = self.correlation {
+            let replay_id = receipt.map(|value| value.id);
+            let replay_age_ms = receipt.map(|value| {
+                value.observed_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+            });
+            tracing::info!(
+                request_id = %ids.request_id,
+                attempt_id = %ids.attempt_id,
+                worker_id = %self.worker_id,
+                provider = self.provider.name(),
+                page_id = %page_id,
+                replay_id = ?replay_id,
+                replay_age_ms = ?replay_age_ms,
+                "historical snapshot replay observation; live generation unknown"
+            );
+        }
+    }
+
     fn record_with_owner(
         self,
         boundary: &'static str,
@@ -1474,6 +1500,9 @@ pub(super) async fn ensure_provider_page(
     pages
         .borrow_mut()
         .insert_with_bootstrap_status(provider, Rc::new(page), network_bootstrap_403);
+    if snapshot.is_some() {
+        pages.borrow_mut().record_snapshot_replay(provider);
+    }
     Ok(true)
 }
 
@@ -1697,6 +1726,9 @@ pub(super) fn browser_thread(
                                 }
                             }
                             pages.borrow_mut().insert_with_bootstrap_status(provider, Rc::new(page), network_bootstrap_403);
+                            if session_file.is_some() {
+                                pages.borrow_mut().record_snapshot_replay(provider);
+                            }
                             locks.borrow_mut().insert(provider, Rc::new(tokio::sync::Mutex::new(())));
                             tracing::info!(provider = %pcfg.name, url = provider.login_url(), "page warmed");
                         }
@@ -1826,6 +1858,7 @@ pub(super) fn browser_thread(
                                 let page_id = Some(page.observation_id());
                                 let browser_owner_id = page.browser_observation_id(&browser_for_save);
                                 trace.record_with_owner("page_acquired", page_id, Some(browser_owner_id));
+                                trace.record_snapshot_replay(page.observation_id(), page.snapshot_replay());
                                 // Reopen only a validated provider-owned thread. Otherwise return
                                 // to the provider landing page to avoid cross-conversation reuse.
                                 // Navigating the current page avoids leaking one tab per conversation.
@@ -2407,6 +2440,7 @@ pub(super) fn browser_thread(
                                             replacement,
                                             network_bootstrap_403,
                                         );
+                                        pages.borrow_mut().record_snapshot_replay(provider);
                                     },
                                     ).await
                                     }).await?;
