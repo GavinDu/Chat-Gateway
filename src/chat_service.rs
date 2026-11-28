@@ -361,7 +361,10 @@ mod attempt_diagnostics_tests {
         local.reducer_finished();
         assert_eq!(local.terminal, ObservedTerminal::CompletionDeadline);
         assert_eq!(local.content_events, 1);
-        assert_eq!(local_error.kind, crate::chat_backend::GatewayErrorKind::Timeout);
+        assert_eq!(
+            local_error.kind,
+            crate::chat_backend::GatewayErrorKind::Timeout
+        );
 
         let mut backend = diagnostics();
         let (tx, mut rx) = mpsc::channel(1);
