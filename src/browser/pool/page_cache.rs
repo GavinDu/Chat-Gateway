@@ -779,6 +779,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn page_observation_id_survives_lease_return_but_not_replacement() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        pages.borrow_mut().insert(
+            Provider::ChatGPT,
+            Rc::new(browser.new_page().await.unwrap()),
+        );
+        let first = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let original_id = first.observation_id();
+        drop(first);
+        let next = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_eq!(next.observation_id(), original_id);
+        drop(next);
+        pages.borrow_mut().insert(
+            Provider::ChatGPT,
+            Rc::new(browser.new_page().await.unwrap()),
+        );
+        let replacement = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_ne!(replacement.observation_id(), original_id);
+    }
+
+    #[tokio::test]
     async fn eviction_releases_old_pages_and_lease_returns_after_cancellation() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
