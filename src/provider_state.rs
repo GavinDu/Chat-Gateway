@@ -87,6 +87,7 @@ fn safe_failure_stage(stage: &str) -> &'static str {
         "backend_admission" => "backend_admission",
         "first_stream_event" => "first_stream_event",
         "json_completion" => "json_completion",
+        "sse_completion" => "sse_completion",
         _ => "unknown",
     }
 }
