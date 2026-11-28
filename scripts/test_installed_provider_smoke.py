@@ -823,6 +823,84 @@ class OpenCodeCohortTests(unittest.TestCase):
         self.assertEqual(validate_opencode_cohorts(manifest)["rows"][0]["recurrence_status"],
                          "not_applicable")
 
+    def runtime_manifest(self):
+        manifest = self.manifest()
+        builds = {role: str(uuid.uuid4()) for role in ("client", "gateway", "helper")}
+        for row in manifest["rows"]:
+            row["runtime_before"] = {
+                role: {"build_id": build, "uptime_ms": 5000}
+                for role, build in builds.items()
+            }
+            row["runtime_after"] = {
+                role: {"build_id": build, "uptime_ms": (
+                    100 if row["before"][role] != row["after"][role] else 6000
+                )}
+                for role, build in builds.items()
+            }
+        return manifest
+
+    def test_runtime_evidence_is_bounded_and_not_attested(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        legacy = validate_opencode_cohorts(self.manifest())
+        self.assertTrue(all(row["runtime_evidence"] == "not_supplied"
+                            for row in legacy["rows"]))
+        manifest = self.runtime_manifest()
+        report = validate_opencode_cohorts(manifest)
+        self.assertTrue(report["matched_delay_within_250ms"])
+        self.assertTrue(all(row["runtime_evidence"] == "consistent"
+                            for row in report["rows"]))
+        self.assertEqual(report["rows"][2]["runtime_uptime_ms"]["client"],
+                         {"before": 5000, "after": 100})
+        self.assertNotIn(manifest["rows"][0]["runtime_before"]["client"]["build_id"],
+                         json.dumps(report))
+        self.assertFalse(report["live_verified"])
+
+    def test_runtime_alias_contradictions_and_unpaired_evidence_rejected(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        for mutation in (
+            lambda m: m["rows"][0].pop("runtime_after"),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(uptime_ms=1),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(uptime_ms=True),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(uptime_ms=10**15),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(
+                build_id=str(uuid.uuid4())),
+            lambda m: m["rows"][0]["runtime_before"]["helper"].update(
+                build_id="private-sentinel"),
+            lambda m: m["rows"][0]["runtime_before"]["helper"].update(
+                raw_version="private-sentinel"),
+            lambda m: m["rows"][0]["before"].update(
+                helper=m["rows"][0]["before"]["gateway"]),
+        ):
+            manifest = self.runtime_manifest()
+            mutation(manifest)
+            with self.assertRaises(SmokeFailure):
+                validate_opencode_cohorts(manifest)
+
+    def test_runtime_build_change_confounds_restart_and_delay_match(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        manifest = self.runtime_manifest()
+        restart = manifest["rows"][2]
+        restart["runtime_after"]["client"]["build_id"] = str(uuid.uuid4())
+        report = validate_opencode_cohorts(manifest)
+        self.assertFalse(report["rows"][2]["isolated"])
+        self.assertEqual(report["rows"][2]["runtime_evidence"], "confounded")
+        self.assertEqual(report["rows"][2]["changed_build_roles"], ["client"])
+        self.assertFalse(report["matched_delay_within_250ms"])
+
+        manifest = self.runtime_manifest()
+        delay = manifest["rows"][1]
+        build = str(uuid.uuid4())
+        for key in ("runtime_before", "runtime_after"):
+            delay[key]["helper"]["build_id"] = build
+        report = validate_opencode_cohorts(manifest)
+        self.assertTrue(report["rows"][1]["isolated"])
+        self.assertFalse(report["matched_delay_within_250ms"])
+
+        manifest = self.runtime_manifest()
+        manifest["rows"][1].pop("runtime_before")
+        manifest["rows"][1].pop("runtime_after")
+        self.assertFalse(validate_opencode_cohorts(manifest)["matched_delay_within_250ms"])
+
     def test_cli_offline_mode_never_executes_even_with_conflicting_flag(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path
