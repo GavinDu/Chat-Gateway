@@ -1870,7 +1870,7 @@ pub(super) fn browser_thread(
                                 // A cold shared-context restore can mutate the live jar
                                 // before it succeeds. Conservatively rotate at admission
                                 // only when that path is eligible, even if it later fails.
-                                let cold_replay_eligible = {
+                                let cold_replay_eligible = matches!(provider, Provider::ChatGPT | Provider::MetaAI) && {
                                     let cache = pages.borrow();
                                     !cache.contains_key(&provider)
                                         && cache.require_cached_context_safe(provider).is_ok()
