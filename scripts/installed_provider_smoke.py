@@ -409,7 +409,9 @@ COHORT_STATES = ("client", "gateway", "helper", "transport", "workload",
 COHORT_SKIP_REASONS = ("not_authorized", "not_supported", "not_reproduced",
                        "ambiguous_submission", "rate_limited", "challenge",
                        "budget_exhausted", "confounded")
-COHORT_OUTCOMES = ("recovered", "failed", "not_observed")
+COHORT_OUTCOMES = ("recovered", "failed")
+COHORT_STOP_REASONS = ("ambiguous_submission", "rate_limited", "challenge",
+                       "budget_exhausted")
 
 
 def _cohort_uuid(value):
@@ -457,11 +459,12 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
     controls = set()
     restart_delays = []
     matched_delays = []
+    stopped = False
     for entry in manifest["rows"]:
         _cohort_keys(entry, ("cohort_id", "control", "status"),
                      ("skip_reason", "baseline_request_id", "result_request_id",
                       "before", "after", "delay_ms", "successes",
-                      "recurrence_ms", "outcome"))
+                      "recurrence_ms", "outcome", "observation_window_ms"))
         cohort_id = _cohort_uuid(entry["cohort_id"])
         control = entry["control"]
         status = entry["status"]
@@ -478,12 +481,15 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
             if entry["skip_reason"] not in COHORT_SKIP_REASONS:
                 raise SmokeFailure("invalid_cohort")
             row["skip_reason"] = entry["skip_reason"]
+            stopped = stopped or entry["skip_reason"] in COHORT_STOP_REASONS
             rows.append(row)
             continue
+        if stopped:
+            raise SmokeFailure("invalid_cohort")
         _cohort_keys(entry, ("cohort_id", "control", "status",
                             "baseline_request_id", "result_request_id",
                             "before", "after", "delay_ms", "successes",
-                            "recurrence_ms", "outcome"))
+                            "recurrence_ms", "outcome"), ("observation_window_ms",))
         baseline = _cohort_uuid(entry["baseline_request_id"])
         result = _cohort_uuid(entry["result_request_id"])
         if baseline == result or baseline in seen or result in seen:
@@ -504,11 +510,19 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
         if recurrence is not None:
             recurrence = _cohort_int(recurrence)
         outcome = entry["outcome"]
+        window = entry.get("observation_window_ms")
+        if "observation_window_ms" in entry:
+            window = _cohort_int(window)
         if (outcome not in COHORT_OUTCOMES
                 or (outcome == "recovered" and successes == 0)
-                or (outcome == "not_observed" and (successes or recurrence is not None))
-                or (recurrence is not None and successes == 0)):
+                or (outcome == "failed" and (successes != 0 or recurrence is not None))
+                or (recurrence is not None and window is not None and recurrence > window)):
             raise SmokeFailure("invalid_cohort")
+        recurrence_status = (
+            "observed" if recurrence is not None else
+            "right_censored" if outcome == "recovered" and window is not None else
+            "window_unknown" if outcome == "recovered" else "not_applicable"
+        )
         isolated = changed == expected
         comparable = tuple(before[key] for key in ("workload", "history", "model", "config"))
         if isolated and control == "client_restart":
@@ -518,7 +532,8 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
         row.update(baseline_request_id=baseline, result_request_id=result,
                    changed_dimensions=sorted(changed), isolated=isolated,
                    delay_ms=delay, successes=successes, recurrence_ms=recurrence,
-                   outcome=outcome)
+                   outcome=outcome, observation_window_ms=window,
+                   recurrence_status=recurrence_status)
         rows.append(row)
     # Require baseline and all controls to be explicitly observed or skipped.
     # Missing controls must not silently become successful evidence.
