@@ -41,6 +41,7 @@ struct StreamingAttempt {
         Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
     first_chunk: chat_backend::ChatEvent,
     diagnostics: chat_service::AttemptDiagnostics,
+    diagnostic_epoch: Option<uuid::Uuid>,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -451,6 +452,7 @@ pub(super) async fn run(
                 thread_observation,
                 first_chunk: first_stream_chunk.expect("streaming path prefetches its first chunk"),
                 diagnostics,
+                diagnostic_epoch,
             });
         }
 
