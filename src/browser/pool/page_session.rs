@@ -854,15 +854,11 @@ mod chatgpt_stream_preload_tests {
         with_preload.add_preload_script(include_str!("chatgpt_streams.js"));
         with_preload.goto(&html).await.unwrap();
         assert_eq!(
-            with_preload
-                .evaluate("globalThis.__gatewayPatched")
-                .as_bool(),
+            with_preload.evaluate("globalThis.__gatewayPatched").as_bool(),
             Some(false)
         );
         assert_eq!(
-            with_preload
-                .evaluate("globalThis.__nativePatched")
-                .as_bool(),
+            with_preload.evaluate("globalThis.__nativePatched").as_bool(),
             Some(true)
         );
     }
