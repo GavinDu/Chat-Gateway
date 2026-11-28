@@ -11,9 +11,18 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 pub(super) type SharedPages = Rc<RefCell<ProviderPageCache>>;
+
+/// Historical receipt of a completed snapshot replay on this cached page.
+/// This is not a fingerprint, live cookie generation, or account verdict.
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotReplayObservation {
+    pub(super) id: uuid::Uuid,
+    pub(super) observed_at: Instant,
+}
 
 /// Keep the entire source BrowserContext alive with a staged provider Page.
 /// In the pinned engine Page alone is not an owned credential context: its
@@ -24,6 +33,7 @@ pub(super) struct CachedProviderPage {
     page: Rc<Page>,
     browser_owner: Option<Rc<Browser>>,
     observation_id: uuid::Uuid,
+    snapshot_replay: Option<SnapshotReplayObservation>,
 }
 
 impl std::ops::Deref for CachedProviderPage {
@@ -95,9 +105,23 @@ impl ProviderPageCache {
                 page,
                 browser_owner: None,
                 observation_id: uuid::Uuid::new_v4(),
+                snapshot_replay: None,
             },
             script_403,
         );
+    }
+
+    /// Call only after the exact replacement page has completed snapshot replay.
+    /// No receipt is created for a cold page, failed replay or manual login.
+    pub(super) fn record_snapshot_replay(&mut self, provider: Provider) {
+        if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+            if let Some(entry) = self.pages.get_mut(&provider) {
+                entry.snapshot_replay = Some(SnapshotReplayObservation {
+                    id: uuid::Uuid::new_v4(),
+                    observed_at: Instant::now(),
+                });
+            }
+        }
     }
 
     /// Ownership-only entry point for a previously verified staged context.
@@ -120,6 +144,7 @@ impl ProviderPageCache {
                 page: Rc::new(page),
                 browser_owner: Some(browser_owner),
                 observation_id: uuid::Uuid::new_v4(),
+                snapshot_replay: None,
             },
             script_403,
         );
@@ -218,6 +243,7 @@ pub(super) struct PageLease {
     bootstrap_403: Option<Arc<AtomicBool>>,
     epoch: u64,
     observation_id: uuid::Uuid,
+    snapshot_replay: Option<SnapshotReplayObservation>,
 }
 impl PageLease {
     pub(super) fn take(pages: &SharedPages, provider: Provider) -> Result<Self> {
@@ -241,6 +267,7 @@ impl PageLease {
             page,
             browser_owner,
             observation_id,
+            snapshot_replay,
         } = cached;
         match Rc::try_unwrap(page) {
             Ok(page) => Ok(Self {
@@ -251,6 +278,7 @@ impl PageLease {
                 bootstrap_403: observed,
                 epoch,
                 observation_id,
+                snapshot_replay,
             }),
             Err(page) => {
                 pages.borrow_mut().insert_entry(
@@ -259,6 +287,7 @@ impl PageLease {
                         page,
                         browser_owner,
                         observation_id,
+                        snapshot_replay,
                     },
                     observed,
                 );
@@ -270,6 +299,10 @@ impl PageLease {
     /// the lease fencing epoch, which is intentionally advanced on reinsertion.
     pub(super) fn observation_id(&self) -> uuid::Uuid {
         self.observation_id
+    }
+
+    pub(super) fn snapshot_replay(&self) -> Option<SnapshotReplayObservation> {
+        self.snapshot_replay
     }
 
     /// Alias the actual Browser owner selected for this lease. This identifies
@@ -328,6 +361,7 @@ impl Drop for PageLease {
                         page: Rc::new(page),
                         browser_owner: self.browser_owner.take(),
                         observation_id: self.observation_id,
+                        snapshot_replay: self.snapshot_replay,
                     },
                     self.bootstrap_403.take(),
                 );
@@ -826,6 +860,32 @@ mod tests {
             .insert(Provider::ChatGPT, replacement_page);
         let replacement = PageLease::take(&pages, Provider::ChatGPT).unwrap();
         assert_ne!(replacement.observation_id(), original_id);
+    }
+
+    #[tokio::test]
+    async fn snapshot_replay_receipt_follows_only_its_original_page() {
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let first = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, first);
+        let cold = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert!(cold.snapshot_replay().is_none());
+        drop(cold);
+        pages.borrow_mut().record_snapshot_replay(Provider::ChatGPT);
+        let replayed = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let receipt = replayed.snapshot_replay().unwrap();
+        drop(replayed);
+        let reused = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_eq!(reused.snapshot_replay().unwrap().id, receipt.id);
+        assert_eq!(
+            reused.snapshot_replay().unwrap().observed_at,
+            receipt.observed_at
+        );
+        drop(reused);
+        let replacement = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, replacement);
+        let cold = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert!(cold.snapshot_replay().is_none());
     }
 
     #[test]
