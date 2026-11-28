@@ -141,13 +141,13 @@ pub struct ProviderSessionRegistry {
 }
 
 impl ProviderSessionRegistry {
-    /// Begin one owner-attributable request attempt before any candidate awaits.
-    /// Generated request IDs are UUIDs; malformed or external strings cannot
-    /// become diagnostic labels. Newer attempts hide stale prior failures.
+    /// Snapshot the diagnostic invalidation epoch before the first request await.
+    /// This is not an assertion of the worker that ultimately executes the request.
     pub(crate) fn request_diagnostic_epoch(&self) -> Option<uuid::Uuid> {
         self.last_request_attempts.lock().ok().map(|store| store.epoch)
     }
 
+    /// Begin a bounded request slot only in its original diagnostic epoch.
     pub(crate) fn begin_request_attempt_in_epoch(
         &self,
         epoch: Option<uuid::Uuid>,
@@ -1135,6 +1135,7 @@ mod bounded_request_diagnostic_tests {
     fn worker_restart_revokes_prior_failure_slots_and_late_callbacks() {
         let registry = ProviderSessionRegistry::default();
         let old_worker = registry.clone();
+        let old_epoch = old_worker.request_diagnostic_epoch();
         let post_restart = "4b66c0ab-cf23-4cea-8fcf-4bf73a4c1b80";
 
         // A failed request ID is valid only for the browser worker that
@@ -1169,15 +1170,20 @@ mod bounded_request_diagnostic_tests {
         assert_eq!(registry.status("metaai"), meta_state_before);
 
         // A late old-worker callback cannot resurrect an old failure.
-        old_worker.record_request_failure("chatgpt", FIRST, "json_completion", "timeout", 120_000);
-        old_worker.record_request_failure("metaai", SECOND, "json_completion", "timeout", 120_000);
+        old_worker.record_request_failure_in_epoch(
+            old_epoch, "chatgpt", FIRST, "json_completion", "timeout", 120_000,
+        );
+        old_worker.record_request_failure_in_epoch(
+            old_epoch, "metaai", SECOND, "json_completion", "timeout", 120_000,
+        );
         assert!(registry.last_failed_request("chatgpt").is_none());
         assert!(registry.last_failed_request("metaai").is_none());
 
         // A post-restart request gets its own slot and can publish only its
         // own typed, redacted failure. A late old callback cannot replace it.
         registry.begin_request_attempt("chatgpt", post_restart);
-        old_worker.record_request_failure(
+        old_worker.record_request_failure_in_epoch(
+            old_epoch,
             "chatgpt",
             FIRST,
             "first_stream_event",
@@ -1224,7 +1230,10 @@ mod bounded_request_diagnostic_tests {
         assert!(!registry.record_request_failure_in_epoch(
             old, "metaai", SECOND, "json_completion", "timeout", 20,
         ));
-        assert_eq!(registry.last_failed_request("chatgpt").unwrap().reason, "timeout");
+        assert_eq!(
+            registry.last_failed_request("chatgpt").unwrap().reason,
+            "timeout"
+        );
         assert!(registry.last_failed_request("metaai").is_none());
         assert_eq!(registry.last_request_attempts.lock().unwrap().slots.len(), 1);
     }
