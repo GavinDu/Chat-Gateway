@@ -17,7 +17,7 @@ For each independently reproduced failure, record one named intervention and its
 
 ## Input schema v1
 
-Top-level keys: `schema_version` (1), `provider` (chatgpt or metaai), `source_sha` (40 lowercase hex from running build health, not merely a checkout), `rows` (1–100 entries). Every control must appear at least once, observed or skipped; first appearances follow the listed order, and subsequent independent repetitions may appear later. The manifest has no permission or execution fields.
+Top-level keys: `schema_version` (1), `provider` (chatgpt or metaai), `source_sha` (40 lowercase hex from running build health, not merely a checkout), `rows` (1–100 entries). Every control must appear at least once, observed or skipped; first appearances follow the listed order, and subsequent independent repetitions may appear later. The manifest has no permission or execution fields. Treat a manifest as one bounded authorized collection: after a skipped ambiguity, rate limit, challenge or exhausted budget, all remaining rows must be skipped. A separately authorized collection must use a separate manifest.
 
 Each row has a unique random canonical UUID `cohort_id`, one `control` from the ordered names below, and `status` (observed or skipped). A skipped row has only these and `skip_reason` from: not_authorized, not_supported, not_reproduced, ambiguous_submission, rate_limited, challenge, budget_exhausted, confounded.
 
@@ -26,7 +26,8 @@ Observed rows additionally contain:
 - `baseline_request_id` and `result_request_id`: distinct canonical non-nil UUIDs from actual gateway response headers, unique across the manifest. If unavailable, record an unobserved/skipped variant rather than invent a request ID.
 - `before` and `after`: dictionaries with exactly client, gateway, helper, transport, workload, history, model, config; locally generated random UUID aliases for observed state identities, stable only within the evidence collection. Reuse an alias only for an observed equivalent state. Never hash account secrets, URLs or conversation handles into aliases.
 - `delay_ms`: elapsed gap before intervention observation; `successes`: number of successful subsequent synthetic requests; `recurrence_ms`: time to renewed failure from intervention, or null when not observed. Null is not evidence of durable recovery.
-- `outcome`: recovered, failed, or not_observed. A recovered observation requires at least one successful request. Record actual successes/time to recurrence, not speculative values.
+- `outcome`: recovered or failed. A recovered observation requires at least one successful request; a failed intervention has zero successes and no recurrence time. If no result was observed, use a skipped row rather than supplying a fictitious response UUID. A recovery followed by another failure remains recovered with a measured recurrence.
+- Optional `observation_window_ms`: elapsed follow-up from the intervention, bounded like recurrence time. If provided, recurrence cannot exceed the window. The report distinguishes observed recurrence, right-censored recovery, unknown follow-up window and non-applicable recurrence. A censored observation never means durable recovery.
 
 | Control | Expected changed dimensions |
 | --- | --- |
