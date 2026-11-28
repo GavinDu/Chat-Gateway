@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     ops::{Deref, DerefMut},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -43,6 +43,8 @@ pub(super) struct ProviderPageCache {
     // exact entry generation it took may be restored on Drop.
     epochs: HashMap<Provider, u64>,
     next_epoch: u64,
+    // Weak ownership only: aliases cannot extend a browser's lifetime.
+    browser_observations: Vec<(Weak<Browser>, uuid::Uuid)>,
     // Non-secret worker-local tombstones: an evicted isolated Page must never
     // fall back into the shared Browser when a provider is requested again.
     // Full same-generation private rehydration is the separate #1471 gate.
@@ -58,9 +60,26 @@ impl ProviderPageCache {
             capacity: capacity.max(1),
             epochs: HashMap::new(),
             next_epoch: 0,
+            browser_observations: Vec::new(),
             isolated_once: HashSet::new(),
         }
     }
+    fn browser_observation_id(&mut self, browser: &Rc<Browser>) -> uuid::Uuid {
+        self.browser_observations
+            .retain(|(owner, _)| owner.strong_count() != 0);
+        let weak = Rc::downgrade(browser);
+        if let Some((_, id)) = self
+            .browser_observations
+            .iter()
+            .find(|(owner, _)| Weak::ptr_eq(owner, &weak))
+        {
+            return *id;
+        }
+        let id = uuid::Uuid::new_v4();
+        self.browser_observations.push((weak, id));
+        id
+    }
+
     pub(super) fn insert(&mut self, provider: Provider, page: Rc<Page>) {
         self.insert_with_bootstrap_status(provider, page, None);
     }
@@ -251,6 +270,14 @@ impl PageLease {
     /// the lease fencing epoch, which is intentionally advanced on reinsertion.
     pub(super) fn observation_id(&self) -> uuid::Uuid {
         self.observation_id
+    }
+
+    /// Alias the actual Browser owner selected for this lease. This identifies
+    /// the owner object, not a provider account or a credential snapshot.
+    pub(super) fn browser_observation_id(&self, shared: &Rc<Browser>) -> uuid::Uuid {
+        self.pages
+            .borrow_mut()
+            .browser_observation_id(self.browser_owner.as_ref().unwrap_or(shared))
     }
 
     /// Match session persistence to the Browser whose cookie jar backs this
@@ -799,6 +826,22 @@ mod tests {
             .insert(Provider::ChatGPT, replacement_page);
         let replacement = PageLease::take(&pages, Provider::ChatGPT).unwrap();
         assert_ne!(replacement.observation_id(), original_id);
+    }
+
+    #[test]
+    fn browser_observation_aliases_do_not_extend_owner_lifetime() {
+        let mut cache = ProviderPageCache::new(1);
+        let shared = Rc::new(Browser::builder().stealth(false).build().unwrap());
+        let private = Rc::new(Browser::builder().stealth(false).build().unwrap());
+        let shared_id = cache.browser_observation_id(&shared);
+        let private_id = cache.browser_observation_id(&private);
+        assert_ne!(shared_id, private_id);
+        assert_eq!(shared_id, cache.browser_observation_id(&shared));
+        assert_eq!(private_id, cache.browser_observation_id(&private));
+        assert_eq!(Rc::strong_count(&private), 1);
+        drop(private);
+        assert_eq!(shared_id, cache.browser_observation_id(&shared));
+        assert_eq!(cache.browser_observations.len(), 1);
     }
 
     #[tokio::test]
