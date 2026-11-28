@@ -52,6 +52,7 @@ pub(crate) struct AttemptDiagnostics {
     transport: AttemptTransport,
     phase: AttemptPhase,
     attempt_id: uuid::Uuid,
+    diagnostic_epoch: Option<uuid::Uuid>,
     request_id: String,
     provider: String,
     started: Instant,
@@ -75,6 +76,7 @@ impl AttemptDiagnostics {
             transport,
             phase: AttemptPhase::BackendAdmission,
             attempt_id: uuid::Uuid::new_v4(),
+            diagnostic_epoch: None,
             request_id,
             provider,
             started,
@@ -86,6 +88,12 @@ impl AttemptDiagnostics {
             reducer_finished: false,
             pre_consumer_failure: false,
         }
+    }
+
+    /// Epoch sampled at HTTP request entry, not attested execution generation.
+    pub(crate) fn with_diagnostic_epoch(mut self, epoch: Option<uuid::Uuid>) -> Self {
+        self.diagnostic_epoch = epoch;
+        self
     }
 
     pub(crate) fn backend_admitted(&mut self) {
@@ -154,6 +162,7 @@ impl AttemptDiagnostics {
         tracing::info!(
             request_id = %self.request_id,
             attempt_id = %self.attempt_id,
+            diagnostic_epoch = ?self.diagnostic_epoch,
             transport = ?self.transport,
             phase = ?self.phase,
             provider = %self.provider,
