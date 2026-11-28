@@ -897,6 +897,14 @@ class OpenCodeCohortTests(unittest.TestCase):
         self.assertFalse(report["matched_delay_within_250ms"])
 
         manifest = self.runtime_manifest()
+        direct = manifest["rows"][4]
+        direct["runtime_after"]["client"]["build_id"] = str(uuid.uuid4())
+        report = validate_opencode_cohorts(manifest)
+        self.assertTrue(report["rows"][4]["isolated"])
+        self.assertEqual(report["rows"][4]["changed_build_roles"], ["client"])
+        self.assertEqual(report["rows"][4]["runtime_evidence"], "consistent")
+
+        manifest = self.runtime_manifest()
         manifest["rows"][1].pop("runtime_before")
         manifest["rows"][1].pop("runtime_after")
         self.assertFalse(validate_opencode_cohorts(manifest)["matched_delay_within_250ms"])
