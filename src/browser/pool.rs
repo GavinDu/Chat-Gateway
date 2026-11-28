@@ -367,6 +367,7 @@ enum Command {
         provider_guard: ProviderGuard,
         chunks: mpsc::Sender<Result<ProviderChunk>>,
         thread_observation: oneshot::Sender<crate::chat_backend::RemoteThreadObservation>,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
     },
     CurrentUrl {
         provider: Provider,
@@ -812,18 +813,19 @@ impl ObscuraPool {
         has_history: bool,
         thread_url: Option<String>,
     ) -> Result<mpsc::Receiver<Result<ProviderChunk>>> {
-        self.send_stream_with_thread_observation(name, prompt, model, has_history, thread_url)
+        self.send_stream_correlated(name, prompt, model, has_history, thread_url, None)
             .await
             .map(|(events, _)| events)
     }
 
-    pub(crate) async fn send_stream_with_thread_observation(
+    pub(crate) async fn send_stream_correlated(
         &self,
         name: &str,
         prompt: String,
         model: String,
         has_history: bool,
         thread_url: Option<String>,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
     ) -> Result<(
         mpsc::Receiver<Result<ProviderChunk>>,
         oneshot::Receiver<crate::chat_backend::RemoteThreadObservation>,
@@ -859,6 +861,7 @@ impl ObscuraPool {
                 provider_guard: self.provider_guard.clone(),
                 chunks: tx,
                 thread_observation: observation_tx,
+                correlation,
             })
             .await
             .map_err(|_| browser_worker_unavailable())?;
