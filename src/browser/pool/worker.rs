@@ -17,6 +17,27 @@ struct WorkerAttemptTrace {
 }
 
 impl WorkerAttemptTrace {
+    fn emit_receipt(
+        self,
+        chunks: &mpsc::Sender<Result<ProviderChunk>>,
+        receipts: &mpsc::Sender<crate::chat_backend::WorkerReceipt>,
+        stage: crate::chat_backend::WorkerReceiptStage,
+        execution_epoch: Option<crate::provider_state::ExecutionEpoch>,
+    ) {
+        if chunks.is_closed() || !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(correlation) = self.correlation {
+            let _ = receipts.try_send(crate::chat_backend::WorkerReceipt {
+                correlation,
+                worker_id: self.worker_id,
+                provider: self.provider.name(),
+                stage,
+                execution_epoch,
+            });
+        }
+    }
+
     fn record(self, boundary: &'static str, page_id: Option<uuid::Uuid>) {
         self.record_with_owner(boundary, page_id, None);
     }
@@ -1787,13 +1808,8 @@ pub(super) fn browser_thread(
                                 trace.record("abandoned_before_dispatch", None);
                                 continue;
                             }
-                            if let Some(correlation) = correlation.filter(|_| matches!(provider, Provider::ChatGPT | Provider::MetaAI)) {
-                                let _ = worker_receipts.try_send(crate::chat_backend::WorkerReceipt {
-                                    correlation, worker_id, provider: provider.name(),
-                                    stage: crate::chat_backend::WorkerReceiptStage::CommandReceived,
-                                    execution_epoch: None,
-                                });
-                            }
+                            trace.emit_receipt(&chunks, &worker_receipts,
+                                crate::chat_backend::WorkerReceiptStage::CommandReceived, None);
                             let pages = pages.clone();
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
@@ -1815,6 +1831,7 @@ pub(super) fn browser_thread(
                             let send_session_write_tracker = session_write_tracker.clone();
                             let timing_metrics = request_metrics.clone();
                             let execution_sessions = provider_sessions.clone();
+                            let execution_login_pages = login_pages.clone();
                             tokio::task::spawn_local(async move {
                                 let work = async move {
                                 use crate::metaai_timing::{Step, Timer};
@@ -1879,13 +1896,17 @@ pub(super) fn browser_thread(
                                 if cold_replay_eligible {
                                     execution_sessions.rotate_execution_epoch(provider.name());
                                 }
-                                if let Some(correlation) = correlation.filter(|_| matches!(provider, Provider::ChatGPT | Provider::MetaAI)) {
-                                    let _ = worker_receipts.try_send(crate::chat_backend::WorkerReceipt {
-                                        correlation, worker_id, provider: provider.name(),
-                                        stage: crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted,
-                                        execution_epoch: execution_sessions.execution_epoch(provider.name()),
-                                    });
-                                }
+                                // A live interactive login page may change shared cookies
+                                // between explicit actions. Do not attest an execution
+                                // epoch while any such page remains in the shared Browser.
+                                let execution_epoch = if execution_login_pages.borrow().is_empty() {
+                                    execution_sessions.execution_epoch(provider.name())
+                                } else {
+                                    None
+                                };
+                                trace.emit_receipt(&chunks, &worker_receipts,
+                                    crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted,
+                                    execution_epoch);
                                 observation::stage(Stage::PageRestore);
                                 let ensure_timer = Timer::start(Step::PageEnsure);
                                 let Some(opened) = send_unless_disconnected(&chunks,
@@ -2616,14 +2637,21 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::LoginStart { provider, reply } => {
+                        Command::LoginStart { provider, mut reply } => {
                             let browser = browser.clone();
                             let pages = pages.clone();
                             let login_pages = login_pages.clone();
                             let login_meta = login_meta.clone();
                             let operation_gate = operation_gate.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
-                                let _operation = operation_gate.lock().await;
+                                let _operation = if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                    let Some(guard) = session_mutation_permit(&mut reply, &operation_gate).await else { return; };
+                                    if reply.is_closed() { return; }
+                                    guard
+                                } else {
+                                    operation_gate.lock().await
+                                };
                                 // Check before any legacy global page navigation or cookie mutation.
                                 if let Err(error) = require_global_login_safe(&pages, provider) {
                                     let _ = reply.send(Err(error));
@@ -2640,6 +2668,9 @@ pub(super) fn browser_thread(
                                 login_pages.borrow_mut().remove(&provider);
                                 login_meta.borrow_mut().remove(&provider);
                                 let res: Result<String> = async {
+                                    // Navigation itself may change the shared jar, before
+                                    // LoginComplete can promote a page.
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     page.goto(provider.login_url()).await?;
                                     let url = page.url();
@@ -2771,13 +2802,32 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::LoginAct { provider, action, reply } => {
+                        Command::LoginAct { provider, action, mut reply } => {
                             let browser = browser.clone();
                             let login_pages = login_pages.clone();
                             let login_meta = login_meta.clone();
+                            let operation_gate = operation_gate.clone();
+                            let pages = pages.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
+                                // Active login actions drive the same Browser as sends.
+                                // Serialize them without changing deferred-provider behavior.
+                                let _operation = if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                    let Some(guard) = session_mutation_permit(&mut reply, &operation_gate).await else { return; };
+                                    if reply.is_closed() { return; }
+                                    if let Err(error) = require_global_login_safe(&pages, provider) {
+                                        let _ = reply.send(Err(error));
+                                        return;
+                                    }
+                                    Some(guard)
+                                } else {
+                                    None
+                                };
                                 sweep_login_pages(&login_pages, &login_meta);
                                 touch_login_meta(&login_meta, provider);
+                                // A click/type/navigation can mutate the shared jar even
+                                // if the action subsequently reports an error.
+                                provider_sessions.rotate_execution_epoch(provider.name());
                                 let res: Result<String> = async {
                                     match action {
                                         LoginAction::Click { selector } => {
