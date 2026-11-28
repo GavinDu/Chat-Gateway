@@ -2776,12 +2776,18 @@ mod queued_send_cancellation_tests {
                     }))
                     .await
                     .unwrap();
+                // The source receiver is gone: the forwarder has already
+                // consumed Done and returned before the HTTP disconnect.
+                source_tx.closed().await;
                 let _ = sent_tx.send(());
                 std::future::pending::<()>().await;
             })
             .await
         });
-        sent_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), sent_rx)
+            .await
+            .expect("forwarder must consume the terminal")
+            .unwrap();
         drop(receiver);
         let (cancelled, _) = tokio::time::timeout(Duration::from_secs(1), task)
             .await
