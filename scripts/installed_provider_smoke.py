@@ -412,6 +412,10 @@ COHORT_SKIP_REASONS = ("not_authorized", "not_supported", "not_reproduced",
 COHORT_OUTCOMES = ("recovered", "failed")
 COHORT_STOP_REASONS = ("ambiguous_submission", "rate_limited", "challenge",
                        "budget_exhausted")
+COHORT_RUNTIME_ROLES = ("client", "gateway", "helper")
+# A ten-year upper bound permits long-lived services but rejects arbitrary
+# oversized integers. Uptime is a local monotonic observation, not wall time.
+MAX_RUNTIME_UPTIME_MS = 315_576_000_000
 
 
 def _cohort_uuid(value):
@@ -438,6 +442,25 @@ def _cohort_state(value):
     return {key: _cohort_uuid(value[key]) for key in COHORT_STATES}
 
 
+def _cohort_runtime(value, state, identities):
+    _cohort_keys(value, COHORT_RUNTIME_ROLES)
+    runtime = {}
+    for role in COHORT_RUNTIME_ROLES:
+        observation = value[role]
+        _cohort_keys(observation, ("build_id", "uptime_ms"))
+        build = _cohort_uuid(observation["build_id"])
+        uptime = _cohort_int(observation["uptime_ms"], MAX_RUNTIME_UPTIME_MS)
+        # Process aliases cannot identify different builds or runtime roles
+        # within one evidence collection. Build aliases are not raw versions.
+        key = state[role]
+        binding = (role, build)
+        if key in identities and identities[key] != binding:
+            raise SmokeFailure("invalid_cohort")
+        identities[key] = binding
+        runtime[role] = (build, uptime)
+    return runtime
+
+
 def validate_opencode_cohorts(manifest: dict) -> dict:
     """Validate an owner-prepared, content-free offline incident manifest.
 
@@ -460,11 +483,13 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
     restart_delays = []
     matched_delays = []
     stopped = False
+    runtime_identities = {}
     for entry in manifest["rows"]:
         _cohort_keys(entry, ("cohort_id", "control", "status"),
                      ("skip_reason", "baseline_request_id", "result_request_id",
                       "before", "after", "delay_ms", "successes",
-                      "recurrence_ms", "outcome", "observation_window_ms"))
+                      "recurrence_ms", "outcome", "observation_window_ms",
+                      "runtime_before", "runtime_after"))
         cohort_id = _cohort_uuid(entry["cohort_id"])
         control = entry["control"]
         status = entry["status"]
@@ -489,7 +514,8 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
         _cohort_keys(entry, ("cohort_id", "control", "status",
                             "baseline_request_id", "result_request_id",
                             "before", "after", "delay_ms", "successes",
-                            "recurrence_ms", "outcome"), ("observation_window_ms",))
+                            "recurrence_ms", "outcome"), ("observation_window_ms",
+                            "runtime_before", "runtime_after"))
         baseline = _cohort_uuid(entry["baseline_request_id"])
         result = _cohort_uuid(entry["result_request_id"])
         if baseline == result or baseline in seen or result in seen:
@@ -523,8 +549,35 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
             "right_censored" if outcome == "recovered" and window is not None else
             "window_unknown" if outcome == "recovered" else "not_applicable"
         )
-        isolated = changed == expected
-        comparable = tuple(before[key] for key in ("workload", "history", "model", "config"))
+        # Optional paired measurements strengthen an otherwise alias-only
+        # control. Missing observations stay explicit rather than fabricated.
+        has_runtime = "runtime_before" in entry
+        if has_runtime != ("runtime_after" in entry):
+            raise SmokeFailure("invalid_cohort")
+        runtime_builds = None
+        runtime_status = "not_supplied"
+        build_changes = []
+        if has_runtime:
+            runtime_before = _cohort_runtime(entry["runtime_before"], before,
+                                             runtime_identities)
+            runtime_after = _cohort_runtime(entry["runtime_after"], after,
+                                            runtime_identities)
+            for role in COHORT_RUNTIME_ROLES:
+                before_build, before_uptime = runtime_before[role]
+                after_build, after_uptime = runtime_after[role]
+                if before[role] == after[role] and after_uptime < before_uptime:
+                    raise SmokeFailure("invalid_cohort")
+                if before_build != after_build:
+                    build_changes.append(role)
+            runtime_builds = tuple(runtime_before[role][0] for role in COHORT_RUNTIME_ROLES)
+            runtime_status = "confounded" if build_changes else "consistent"
+            row["runtime_uptime_ms"] = {
+                role: {"before": runtime_before[role][1], "after": runtime_after[role][1]}
+                for role in COHORT_RUNTIME_ROLES
+            }
+        isolated = changed == expected and not build_changes
+        comparable = (tuple(before[key] for key in ("workload", "history", "model", "config")),
+                      runtime_builds is not None, runtime_builds or ())
         if isolated and control == "client_restart":
             restart_delays.append((comparable, delay))
         if isolated and control == "matched_delay":
@@ -533,7 +586,8 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
                    changed_dimensions=sorted(changed), isolated=isolated,
                    delay_ms=delay, successes=successes, recurrence_ms=recurrence,
                    outcome=outcome, observation_window_ms=window,
-                   recurrence_status=recurrence_status)
+                   recurrence_status=recurrence_status, runtime_evidence=runtime_status,
+                   changed_build_roles=build_changes)
         rows.append(row)
     # Require baseline and all controls to be explicitly observed or skipped.
     # Missing controls must not silently become successful evidence.
