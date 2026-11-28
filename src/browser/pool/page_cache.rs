@@ -6,14 +6,23 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     ops::{Deref, DerefMut},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 pub(super) type SharedPages = Rc<RefCell<ProviderPageCache>>;
+
+/// Historical receipt of a completed snapshot replay on this cached page.
+/// This is not a fingerprint, live cookie generation, or account verdict.
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotReplayObservation {
+    pub(super) id: uuid::Uuid,
+    pub(super) observed_at: Instant,
+}
 
 /// Keep the entire source BrowserContext alive with a staged provider Page.
 /// In the pinned engine Page alone is not an owned credential context: its
@@ -23,6 +32,8 @@ pub(super) type SharedPages = Rc<RefCell<ProviderPageCache>>;
 pub(super) struct CachedProviderPage {
     page: Rc<Page>,
     browser_owner: Option<Rc<Browser>>,
+    observation_id: uuid::Uuid,
+    snapshot_replay: Option<SnapshotReplayObservation>,
 }
 
 impl std::ops::Deref for CachedProviderPage {
@@ -42,6 +53,8 @@ pub(super) struct ProviderPageCache {
     // exact entry generation it took may be restored on Drop.
     epochs: HashMap<Provider, u64>,
     next_epoch: u64,
+    // Weak ownership only: aliases cannot extend a browser's lifetime.
+    browser_observations: Vec<(Weak<Browser>, uuid::Uuid)>,
     // Non-secret worker-local tombstones: an evicted isolated Page must never
     // fall back into the shared Browser when a provider is requested again.
     // Full same-generation private rehydration is the separate #1471 gate.
@@ -57,9 +70,26 @@ impl ProviderPageCache {
             capacity: capacity.max(1),
             epochs: HashMap::new(),
             next_epoch: 0,
+            browser_observations: Vec::new(),
             isolated_once: HashSet::new(),
         }
     }
+    fn browser_observation_id(&mut self, browser: &Rc<Browser>) -> uuid::Uuid {
+        self.browser_observations
+            .retain(|(owner, _)| owner.strong_count() != 0);
+        let weak = Rc::downgrade(browser);
+        if let Some((_, id)) = self
+            .browser_observations
+            .iter()
+            .find(|(owner, _)| Weak::ptr_eq(owner, &weak))
+        {
+            return *id;
+        }
+        let id = uuid::Uuid::new_v4();
+        self.browser_observations.push((weak, id));
+        id
+    }
+
     pub(super) fn insert(&mut self, provider: Provider, page: Rc<Page>) {
         self.insert_with_bootstrap_status(provider, page, None);
     }
@@ -74,9 +104,25 @@ impl ProviderPageCache {
             CachedProviderPage {
                 page,
                 browser_owner: None,
+                observation_id: uuid::Uuid::new_v4(),
+                snapshot_replay: None,
             },
             script_403,
         );
+    }
+
+    /// Call only after the exact replacement page has completed snapshot replay.
+    /// No receipt is created for a cold page, failed replay or manual login.
+    pub(super) fn record_snapshot_replay(&mut self, provider: Provider) {
+        if !matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(entry) = self.pages.get_mut(&provider) {
+            entry.snapshot_replay = Some(SnapshotReplayObservation {
+                id: uuid::Uuid::new_v4(),
+                observed_at: Instant::now(),
+            });
+        }
     }
 
     /// Ownership-only entry point for a previously verified staged context.
@@ -98,6 +144,8 @@ impl ProviderPageCache {
             CachedProviderPage {
                 page: Rc::new(page),
                 browser_owner: Some(browser_owner),
+                observation_id: uuid::Uuid::new_v4(),
+                snapshot_replay: None,
             },
             script_403,
         );
@@ -195,6 +243,8 @@ pub(super) struct PageLease {
     provider: Provider,
     bootstrap_403: Option<Arc<AtomicBool>>,
     epoch: u64,
+    observation_id: uuid::Uuid,
+    snapshot_replay: Option<SnapshotReplayObservation>,
 }
 impl PageLease {
     pub(super) fn take(pages: &SharedPages, provider: Provider) -> Result<Self> {
@@ -217,6 +267,8 @@ impl PageLease {
         let CachedProviderPage {
             page,
             browser_owner,
+            observation_id,
+            snapshot_replay,
         } = cached;
         match Rc::try_unwrap(page) {
             Ok(page) => Ok(Self {
@@ -226,6 +278,8 @@ impl PageLease {
                 provider,
                 bootstrap_403: observed,
                 epoch,
+                observation_id,
+                snapshot_replay,
             }),
             Err(page) => {
                 pages.borrow_mut().insert_entry(
@@ -233,6 +287,8 @@ impl PageLease {
                     CachedProviderPage {
                         page,
                         browser_owner,
+                        observation_id,
+                        snapshot_replay,
                     },
                     observed,
                 );
@@ -240,6 +296,24 @@ impl PageLease {
             }
         }
     }
+    /// Stable for this cached page across ordinary lease return. Distinct from
+    /// the lease fencing epoch, which is intentionally advanced on reinsertion.
+    pub(super) fn observation_id(&self) -> uuid::Uuid {
+        self.observation_id
+    }
+
+    pub(super) fn snapshot_replay(&self) -> Option<SnapshotReplayObservation> {
+        self.snapshot_replay
+    }
+
+    /// Alias the actual Browser owner selected for this lease. This identifies
+    /// the owner object, not a provider account or a credential snapshot.
+    pub(super) fn browser_observation_id(&self, shared: &Rc<Browser>) -> uuid::Uuid {
+        self.pages
+            .borrow_mut()
+            .browser_observation_id(self.browser_owner.as_ref().unwrap_or(shared))
+    }
+
     /// Match session persistence to the Browser whose cookie jar backs this
     /// exact leased Page. Existing unowned pages still use the unchanged
     /// shared worker Browser. A future isolated Page must never save cookies
@@ -287,6 +361,8 @@ impl Drop for PageLease {
                     CachedProviderPage {
                         page: Rc::new(page),
                         browser_owner: self.browser_owner.take(),
+                        observation_id: self.observation_id,
+                        snapshot_replay: self.snapshot_replay,
                     },
                     self.bootstrap_403.take(),
                 );
@@ -762,6 +838,71 @@ mod tests {
         assert!(weak.upgrade().is_some());
         cache.borrow_mut().remove(&Provider::MetaAI);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn page_observation_id_survives_lease_return_but_not_replacement() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let first_page = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, first_page);
+        let first = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let original_id = first.observation_id();
+        drop(first);
+        let next = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_eq!(next.observation_id(), original_id);
+        drop(next);
+        let replacement_page = Rc::new(browser.new_page().await.unwrap());
+        pages
+            .borrow_mut()
+            .insert(Provider::ChatGPT, replacement_page);
+        let replacement = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_ne!(replacement.observation_id(), original_id);
+    }
+
+    #[tokio::test]
+    async fn snapshot_replay_receipt_follows_only_its_original_page() {
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let first = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, first);
+        let cold = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert!(cold.snapshot_replay().is_none());
+        drop(cold);
+        pages.borrow_mut().record_snapshot_replay(Provider::ChatGPT);
+        let replayed = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let receipt = replayed.snapshot_replay().unwrap();
+        drop(replayed);
+        let reused = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_eq!(reused.snapshot_replay().unwrap().id, receipt.id);
+        assert_eq!(
+            reused.snapshot_replay().unwrap().observed_at,
+            receipt.observed_at
+        );
+        drop(reused);
+        let replacement = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, replacement);
+        let cold = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert!(cold.snapshot_replay().is_none());
+    }
+
+    #[test]
+    fn browser_observation_aliases_do_not_extend_owner_lifetime() {
+        let mut cache = ProviderPageCache::new(1);
+        let shared = Rc::new(Browser::builder().stealth(false).build().unwrap());
+        let private = Rc::new(Browser::builder().stealth(false).build().unwrap());
+        let shared_id = cache.browser_observation_id(&shared);
+        let private_id = cache.browser_observation_id(&private);
+        assert_ne!(shared_id, private_id);
+        assert_eq!(shared_id, cache.browser_observation_id(&shared));
+        assert_eq!(private_id, cache.browser_observation_id(&private));
+        assert_eq!(Rc::strong_count(&private), 1);
+        drop(private);
+        assert_eq!(shared_id, cache.browser_observation_id(&shared));
+        assert_eq!(cache.browser_observations.len(), 1);
     }
 
     #[tokio::test]

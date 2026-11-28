@@ -22,11 +22,15 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         receiver: mut rx,
         thread_observation,
         first_chunk,
+        diagnostics,
+        diagnostic_epoch,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
     let identity = CompletionIdentity::new();
+    // The first chunk was observed at admission, even if the body is never polled.
     let sse_stream = async_stream::stream! {
+        let mut diagnostics = diagnostics;
         let _permit = permit;
         let mut accumulator = chat_service::ResponseAccumulator::new(provider_started_c);
         let completion_deadline =
@@ -45,7 +49,11 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         let mut pending: Option<Result<chat_backend::ChatEvent, chat_backend::GatewayError>> = Some(Ok(first_chunk));
         while let Some(item) = match pending.take() {
             Some(item) => Some(item),
-            None => chat_service::recv_with_deadline(&mut rx, completion_deadline).await,
+            None => chat_service::recv_with_deadline(
+                &mut rx,
+                completion_deadline,
+                Some(&mut diagnostics),
+            ).await,
         } {
             let update = accumulator.push(item);
             let done_after_delta =
@@ -66,17 +74,37 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 }
                 chat_service::StreamUpdate::Complete => break,
                 chat_service::StreamUpdate::Failed => {
-                    tracing::warn!(provider = %provider_c, "provider stream failed; partial response not committed");
+                    tracing::warn!(request_id = %request_id_c, provider = %provider_c, "provider stream failed; partial response not committed");
                     break;
                 }
             }
         }
         let collected = accumulator.finish();
+        diagnostics.reducer_finished();
         let full = collected.content;
         let ttft_ms = collected
             .first_event_elapsed
             .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64);
         let provider_gateway_error = collected.error;
+        // A failed reducer will never consume another provider event. Close
+        // its receiver before finalization or yielding an error to a slow
+        // client. Retain the provider permit until the existing body boundary.
+        if provider_gateway_error.is_some() {
+            drop(rx);
+        }
+        // Publish the observed reducer failure before awaiting finalization.
+        // Dropped bodies without a reducer failure are not provider errors.
+        if let Some(error) = provider_gateway_error.as_ref() {
+            record_safe_attempt_failure(
+                &state_c.provider_sessions,
+                diagnostic_epoch,
+                &request_id_c,
+                &provider_c,
+                "sse_completion",
+                safe_backend_reason(Some(error.kind)),
+                provider_started_c,
+            );
+        }
         let stream_error = provider_gateway_error.as_ref().map(|error| {
             if error.message == chat_service::INCOMPLETE_PROVIDER_STREAM {
                 "provider stream closed before terminal completion; partial response was not committed".to_owned()
