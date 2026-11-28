@@ -350,14 +350,11 @@ mod attempt_diagnostics_tests {
         let mut local = diagnostics();
         local.observe_chunk(&chunk("partial", false));
         let (_tx, mut rx) = mpsc::channel(1);
-        let local_error = recv_with_deadline(
-            &mut rx,
-            tokio::time::Instant::now(),
-            Some(&mut local),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
+        let local_error =
+            recv_with_deadline(&mut rx, tokio::time::Instant::now(), Some(&mut local))
+                .await
+                .unwrap()
+                .unwrap_err();
         local.reducer_finished();
         assert_eq!(local.terminal, ObservedTerminal::CompletionDeadline);
         assert_eq!(local.content_events, 1);
