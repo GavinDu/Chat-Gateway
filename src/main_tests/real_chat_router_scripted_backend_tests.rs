@@ -1068,6 +1068,9 @@ async fn real_router_stream_error_sends_error_event_without_committing_turn() {
         ])],
         None,
     );
+    // This fixture mounts the handler without production middleware. Exercise
+    // the real request-ID boundary for the response-to-diagnostic join.
+    let app = app.layer(axum::middleware::from_fn(attach_request_id));
     let response = send(app, true, "chatgpt/fake-model", "router_stream_error_001").await;
     assert_eq!(response.status(), StatusCode::OK);
     let request_id = response.headers()["x-request-id"]
