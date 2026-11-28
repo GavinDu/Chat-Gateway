@@ -24,6 +24,7 @@ pub(super) async fn json_provider_response(
         receiver,
         thread_observation,
         mut diagnostics,
+        diagnostic_epoch,
     } = attempt;
     let collected = state
         .chat_service
@@ -58,6 +59,7 @@ pub(super) async fn json_provider_response(
             .record_gateway_error(provider, &error);
         record_safe_attempt_failure(
             &state.provider_sessions,
+            diagnostic_epoch,
             request_id,
             provider,
             "json_completion",
