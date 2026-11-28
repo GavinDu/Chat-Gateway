@@ -1908,14 +1908,20 @@ pub(super) fn browser_thread(
                                     page.clear_bootstrap_403_before_navigation();
                                     let mut navigation_observer = crate::metaai_timing::Navigation::new(&mut page, target_url);
                                     let Some(navigation) = send_unless_disconnected(&chunks,
-                                        navigation::navigate_provider_document(navigation_observer.page(), target_url, Duration::from_secs(30))).await else { return; };
+                                        navigation::navigate_provider_document(navigation_observer.page(), target_url, Duration::from_secs(30))).await else {
+                                        trace.record("navigation_consumer_closed", page_id);
+                                        return;
+                                    };
                                     drop(navigation_observer);
                                     if let Err(error) = navigation {
+                                        trace.record("navigation_failed", page_id);
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
+                                    trace.record("navigation_returned", page_id);
                                 }
                                 if let Err(error) = providers::common::check_session(provider.name(), &page) {
+                                    trace.record("session_precheck_failed", page_id);
                                     let _ = chunks.send(Err(error)).await;
                                     return;
                                 }
@@ -1931,18 +1937,27 @@ pub(super) fn browser_thread(
                                 if provider == Provider::ChatGPT {
                                     observation::stage(Stage::AccountReadiness);
                                     let Some(account) = send_unless_disconnected(&chunks,
-                                        providers::chatgpt::verify_credentials(&mut page)).await else { return; };
+                                        providers::chatgpt::verify_credentials(&mut page)).await else {
+                                        trace.record("account_check_consumer_closed", page_id);
+                                        return;
+                                    };
                                     if let Err(error) = account {
+                                        trace.record("account_check_failed", page_id);
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
+                                    trace.record("account_check_returned", page_id);
                                 }
                                 observation::stage(Stage::ComposerReady);
                                 let composer_timer = Timer::start(Step::ComposerReady);
                                 let Some(composer) = send_unless_disconnected(&chunks,
-                                    providers::common::wait_for_selector(&mut page, &adapter.effective_selectors().input_refs(), 15_000)).await else { return; };
+                                    providers::common::wait_for_selector(&mut page, &adapter.effective_selectors().input_refs(), 15_000)).await else {
+                                    trace.record("composer_wait_consumer_closed", page_id);
+                                    return;
+                                };
                                 drop(composer_timer);
                                 if let Err(error) = composer {
+                                    trace.record("composer_wait_failed", page_id);
                                     let classified = report_composer_preflight_failure(
                                         provider.name(),
                                         &page,
@@ -1962,6 +1977,7 @@ pub(super) fn browser_thread(
                                     let _ = chunks.send(Err(classified)).await;
                                     return;
                                 }
+                                trace.record("composer_wait_returned", page_id);
                                 let ready = if thread_url.is_some() {
                                     provider_thread_navigation_ready(&page.url(), target_url, &page, adapter.as_ref())
                                 } else {
@@ -1999,12 +2015,15 @@ pub(super) fn browser_thread(
                                         &chunks,
                                         adapter.select_model(&mut page, &model),
                                     ).await else {
+                                        trace.record("model_selection_consumer_closed", page_id);
                                         return;
                                     };
                                     if let Err(e) = model_selection {
+                                        trace.record("model_selection_failed", page_id);
                                         let _ = chunks.send(Err(e)).await;
                                         return;
                                     }
+                                    trace.record("model_selection_returned", page_id);
                                 }
                                 // A disconnected client must not start a send
                                 // or generate a new saved provider session.
