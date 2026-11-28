@@ -1791,6 +1791,7 @@ pub(super) fn browser_thread(
                                 let _ = worker_receipts.try_send(crate::chat_backend::WorkerReceipt {
                                     correlation, worker_id, provider: provider.name(),
                                     stage: crate::chat_backend::WorkerReceiptStage::CommandReceived,
+                                    execution_epoch: None,
                                 });
                             }
                             let pages = pages.clone();
@@ -1813,6 +1814,7 @@ pub(super) fn browser_thread(
                             let request_metrics = metrics.clone();
                             let send_session_write_tracker = session_write_tracker.clone();
                             let timing_metrics = request_metrics.clone();
+                            let execution_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 let work = async move {
                                 use crate::metaai_timing::{Step, Timer};
@@ -1869,6 +1871,7 @@ pub(super) fn browser_thread(
                                     let _ = worker_receipts.try_send(crate::chat_backend::WorkerReceipt {
                                         correlation, worker_id, provider: provider.name(),
                                         stage: crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted,
+                                        execution_epoch: execution_sessions.execution_epoch(provider.name()),
                                     });
                                 }
                                 observation::stage(Stage::PageRestore);
@@ -2472,6 +2475,9 @@ pub(super) fn browser_thread(
                                     let activated = page_session::activate_if_changed(&applied_imports, provider, &file, || async {
                                     page_session::replace_after_success(
                                     || async {
+                                    // Changed replay may mutate the live shared jar even if
+                                    // later activation fails. Invalidate before driving it.
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     // Observe script fetch failures on the restored page too.
                                     let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
@@ -2559,12 +2565,16 @@ pub(super) fn browser_thread(
                             let login_meta = login_meta.clone();
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 let _operation = operation_gate.lock().await;
                                 let res: Result<bool> = async {
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .unwrap_or_else(|| Rc::new(tokio::sync::Mutex::new(())));
                                     let _guard = lock.lock().await;
+                                    // The revocation operation can fail after changing the
+                                    // shared jar. Fence its old epoch before browser work.
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
                                     page.goto(provider.login_url()).await?;
@@ -2653,6 +2663,7 @@ pub(super) fn browser_thread(
                             let login_meta = login_meta.clone();
                             let login_session_write_tracker = session_write_tracker.clone();
                             let applied_imports = applied_imports.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 // Serialize manual login snapshot writes + Page swaps
                                 // with sends, refresh, unlink and subsequent LoginStart.
@@ -2706,6 +2717,7 @@ pub(super) fn browser_thread(
                                             &login_session_write_tracker,
                                         ),
                                     ).await?;
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     pages.borrow_mut().insert(provider, login_page);
                                     login_pages.borrow_mut().remove(&provider);
                                     login_meta.borrow_mut().remove(&provider);
