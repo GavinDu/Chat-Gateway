@@ -1750,12 +1750,16 @@ mod tests {
         let deadline =
             tokio::time::Instant::from_std(started) + std::time::Duration::from_millis(15);
         let mut accumulator = ResponseAccumulator::new(started);
-        let first = recv_with_deadline(&mut receiver, deadline).await.unwrap();
+        let first = recv_with_deadline(&mut receiver, deadline, None)
+            .await
+            .unwrap();
         assert_eq!(
             accumulator.push(first),
             StreamUpdate::Delta("partial stream".to_owned())
         );
-        let timeout = recv_with_deadline(&mut receiver, deadline).await.unwrap();
+        let timeout = recv_with_deadline(&mut receiver, deadline, None)
+            .await
+            .unwrap();
         assert_eq!(accumulator.push(timeout), StreamUpdate::Failed);
         let collected = accumulator.finish();
         assert_eq!(collected.content, "partial stream");
