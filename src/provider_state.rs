@@ -56,6 +56,23 @@ struct RequestAttemptSlot {
     last_failure: Option<(LastFailedRequest, Instant)>,
 }
 
+/// Both the epoch and slots are protected by one mutex. A late HTTP
+/// request cannot re-open a slot after the worker invalidation boundary.
+#[derive(Debug)]
+struct RequestDiagnosticStore {
+    epoch: uuid::Uuid,
+    slots: HashMap<&'static str, RequestAttemptSlot>,
+}
+
+impl Default for RequestDiagnosticStore {
+    fn default() -> Self {
+        Self {
+            epoch: uuid::Uuid::new_v4(),
+            slots: HashMap::new(),
+        }
+    }
+}
+
 fn active_failure_provider(provider: &str) -> Option<&'static str> {
     match provider {
         "chatgpt" => Some("chatgpt"),
@@ -120,14 +137,26 @@ pub struct ProviderSessionRegistry {
     states: Arc<Mutex<HashMap<String, ProviderSessionStatus>>>,
     credential_proofs: Arc<Mutex<CredentialProofStore>>,
     /// Two known active providers only; new requests fence older completions.
-    last_request_attempts: Arc<Mutex<HashMap<&'static str, RequestAttemptSlot>>>,
+    last_request_attempts: Arc<Mutex<RequestDiagnosticStore>>,
 }
 
 impl ProviderSessionRegistry {
     /// Begin one owner-attributable request attempt before any candidate awaits.
     /// Generated request IDs are UUIDs; malformed or external strings cannot
     /// become diagnostic labels. Newer attempts hide stale prior failures.
-    pub fn begin_request_attempt(&self, provider: &str, request_id: &str) {
+    pub(crate) fn request_diagnostic_epoch(&self) -> Option<uuid::Uuid> {
+        self.last_request_attempts.lock().ok().map(|store| store.epoch)
+    }
+
+    pub(crate) fn begin_request_attempt_in_epoch(
+        &self,
+        epoch: Option<uuid::Uuid>,
+        provider: &str,
+        request_id: &str,
+    ) {
+        let Some(epoch) = epoch else {
+            return;
+        };
         let Some(provider) = active_failure_provider(provider) else {
             return;
         };
@@ -137,8 +166,11 @@ impl ProviderSessionRegistry {
         if request_id.is_nil() {
             return;
         }
-        if let Ok(mut slots) = self.last_request_attempts.lock() {
-            slots.insert(
+        if let Ok(mut store) = self.last_request_attempts.lock() {
+            if store.epoch != epoch {
+                return;
+            }
+            store.slots.insert(
                 provider,
                 RequestAttemptSlot {
                     request_id,
@@ -151,28 +183,35 @@ impl ProviderSessionRegistry {
     /// Record a failure only if the current provider slot still belongs to
     /// the same gateway request. Never retain upstream messages or response
     /// text: both stage and reason are mapped to static allowlisted strings.
-    pub fn record_request_failure(
+    pub(crate) fn record_request_failure_in_epoch(
         &self,
+        epoch: Option<uuid::Uuid>,
         provider: &str,
         request_id: &str,
         stage: &str,
         reason: &str,
         duration_ms: u64,
-    ) {
+    ) -> bool {
+        let Some(epoch) = epoch else {
+            return false;
+        };
         let Some(provider) = active_failure_provider(provider) else {
-            return;
+            return false;
         };
         let Ok(request_id) = uuid::Uuid::parse_str(request_id) else {
-            return;
+            return false;
         };
-        let Ok(mut slots) = self.last_request_attempts.lock() else {
-            return;
+        let Ok(mut store) = self.last_request_attempts.lock() else {
+            return false;
         };
-        let Some(slot) = slots.get_mut(provider) else {
-            return;
+        if store.epoch != epoch {
+            return false;
+        }
+        let Some(slot) = store.slots.get_mut(provider) else {
+            return false;
         };
         if slot.request_id != request_id {
-            return;
+            return false;
         }
         let record = LastFailedRequest {
             request_id: request_id.to_string(),
@@ -182,12 +221,13 @@ impl ProviderSessionRegistry {
             observed_at_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         };
         slot.last_failure = Some((record, Instant::now()));
+        true
     }
 
     fn last_failed_request_at(&self, provider: &str, now: Instant) -> Option<LastFailedRequest> {
         let provider = active_failure_provider(provider)?;
-        self.last_request_attempts.lock().ok().and_then(|slots| {
-            slots.get(provider).and_then(|slot| {
+        self.last_request_attempts.lock().ok().and_then(|store| {
+            store.slots.get(provider).and_then(|slot| {
                 let (record, at) = slot.last_failure.as_ref()?;
                 (now.checked_duration_since(*at)? <= LAST_FAILED_REQUEST_TTL)
                     .then(|| record.clone())
@@ -203,8 +243,8 @@ impl ProviderSessionRegistry {
         let Some(provider) = active_failure_provider(provider) else {
             return;
         };
-        if let Ok(mut slots) = self.last_request_attempts.lock() {
-            slots.remove(provider);
+        if let Ok(mut store) = self.last_request_attempts.lock() {
+            store.slots.remove(provider);
         }
     }
 
@@ -310,7 +350,8 @@ impl ProviderSessionRegistry {
             proofs.by_provider.clear();
         }
         if let Ok(mut attempts) = self.last_request_attempts.lock() {
-            attempts.clear();
+            attempts.epoch = uuid::Uuid::new_v4();
+            attempts.slots.clear();
         }
     }
 
@@ -1036,6 +1077,36 @@ mod credential_evidence_lifecycle_tests {
 mod bounded_request_diagnostic_tests {
     use super::*;
 
+    // Convenience methods for the pre-existing same-epoch fixtures. Tests
+    // crossing worker replacement explicitly hold the original epoch.
+    impl ProviderSessionRegistry {
+        fn begin_request_attempt(&self, provider: &str, request_id: &str) {
+            self.begin_request_attempt_in_epoch(
+                self.request_diagnostic_epoch(),
+                provider,
+                request_id,
+            );
+        }
+
+        fn record_request_failure(
+            &self,
+            provider: &str,
+            request_id: &str,
+            stage: &str,
+            reason: &str,
+            duration_ms: u64,
+        ) {
+            self.record_request_failure_in_epoch(
+                self.request_diagnostic_epoch(),
+                provider,
+                request_id,
+                stage,
+                reason,
+                duration_ms,
+            );
+        }
+    }
+
     const FIRST: &str = "5f855e0d-5b22-4a93-b925-98db841a1ee1";
     const SECOND: &str = "e7d97a2b-195b-43db-9c8e-9f8a0da3408d";
 
@@ -1094,7 +1165,7 @@ mod bounded_request_diagnostic_tests {
         assert!(!registry.record_credentials_verified("chatgpt", account_epoch));
         assert!(registry.last_failed_request("chatgpt").is_none());
         assert!(registry.last_failed_request("metaai").is_none());
-        assert_eq!(registry.last_request_attempts.lock().unwrap().len(), 0);
+        assert_eq!(registry.last_request_attempts.lock().unwrap().slots.len(), 0);
         assert_eq!(registry.status("metaai"), meta_state_before);
 
         // A late old-worker callback cannot resurrect an old failure.
@@ -1127,7 +1198,35 @@ mod bounded_request_diagnostic_tests {
         assert_eq!(current.reason, "timeout");
         assert_eq!(current.duration_ms, 250);
         assert!(registry.last_failed_request("metaai").is_none());
-        assert_eq!(registry.last_request_attempts.lock().unwrap().len(), 1);
+        assert_eq!(registry.last_request_attempts.lock().unwrap().slots.len(), 1);
+    }
+
+    #[test]
+    fn delayed_begin_and_same_request_id_cannot_cross_diagnostic_epoch() {
+        let registry = ProviderSessionRegistry::default();
+        let old = registry.request_diagnostic_epoch();
+        registry.begin_request_attempt_in_epoch(old, "chatgpt", FIRST);
+        registry.invalidate_all_credentials();
+        let new = registry.request_diagnostic_epoch();
+        assert_ne!(old, new);
+
+        // Reuse the request ID deliberately to exercise the epoch fence
+        // independently of the normal UUID mismatch protection.
+        registry.begin_request_attempt_in_epoch(new, "chatgpt", FIRST);
+        assert!(registry.record_request_failure_in_epoch(
+            new, "chatgpt", FIRST, "json_completion", "timeout", 10,
+        ));
+        registry.begin_request_attempt_in_epoch(old, "chatgpt", SECOND);
+        registry.begin_request_attempt_in_epoch(old, "metaai", SECOND);
+        assert!(!registry.record_request_failure_in_epoch(
+            old, "chatgpt", FIRST, "json_completion", "session_expired", 20,
+        ));
+        assert!(!registry.record_request_failure_in_epoch(
+            old, "metaai", SECOND, "json_completion", "timeout", 20,
+        ));
+        assert_eq!(registry.last_failed_request("chatgpt").unwrap().reason, "timeout");
+        assert!(registry.last_failed_request("metaai").is_none());
+        assert_eq!(registry.last_request_attempts.lock().unwrap().slots.len(), 1);
     }
 
     #[test]
@@ -1139,7 +1238,7 @@ mod bounded_request_diagnostic_tests {
         reg.record_request_failure("chatgpt", SECOND, "candidate_admission", "provider_busy", 2);
         reg.begin_request_attempt("grok", FIRST);
         reg.record_request_failure("grok", FIRST, "candidate_admission", "provider_busy", 2);
-        assert_eq!(reg.last_request_attempts.lock().unwrap().len(), 2);
+        assert_eq!(reg.last_request_attempts.lock().unwrap().slots.len(), 2);
         assert!(reg.last_failed_request("grok").is_none());
         assert_eq!(
             reg.last_failed_request("metaai").unwrap().duration_ms,
