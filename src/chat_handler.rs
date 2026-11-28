@@ -67,6 +67,7 @@ struct JsonAttempt<'a> {
     thread_observation:
         Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
     diagnostics: chat_service::AttemptDiagnostics,
+    diagnostic_epoch: Option<uuid::Uuid>,
 }
 
 // Stable fixed labels only: never put untrusted browser/provider error text
@@ -101,6 +102,7 @@ fn persistence_failure_log_category(_error: &anyhow::Error) -> &'static str {
 /// the fixed provider, stage and category, never prompt/message/account data.
 fn record_safe_attempt_failure(
     provider_sessions: &crate::provider_state::ProviderSessionRegistry,
+    diagnostic_epoch: Option<uuid::Uuid>,
     request_id: &str,
     provider: &str,
     stage: &'static str,
@@ -108,13 +110,22 @@ fn record_safe_attempt_failure(
     provider_started: Instant,
 ) {
     let duration_ms = provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    provider_sessions.record_request_failure(provider, request_id, stage, reason, duration_ms);
+    let published = provider_sessions.record_request_failure_in_epoch(
+        diagnostic_epoch,
+        provider,
+        request_id,
+        stage,
+        reason,
+        duration_ms,
+    );
     tracing::warn!(
         request_id,
         provider,
         stage,
         reason,
         duration_ms,
+        diagnostic_epoch = ?diagnostic_epoch,
+        published,
         "provider attempt failed"
     );
 }
@@ -178,6 +189,9 @@ pub(super) async fn run(
         .unwrap_or("unknown")
         .to_owned();
     let request_started = Instant::now();
+    // Capture before any request-level await. A worker replacement may occur
+    // while context or candidate admission is waiting; never retag that work.
+    let diagnostic_epoch = state.provider_sessions.request_diagnostic_epoch();
     let PreparedChatRequest {
         req,
         owner_key_id,
@@ -242,7 +256,7 @@ pub(super) async fn run(
         // No upstream text or credential values are used for diagnostics.
         state
             .provider_sessions
-            .begin_request_attempt(&provider_name, &request_id);
+            .begin_request_attempt_in_epoch(diagnostic_epoch, &provider_name, &request_id);
         let chat_service::CandidateAttempt {
             permit,
             queue_ms,
@@ -272,6 +286,7 @@ pub(super) async fn run(
                 }
                 record_safe_attempt_failure(
                     &state.provider_sessions,
+                    diagnostic_epoch,
                     &request_id,
                     &provider_name,
                     "candidate_admission",
@@ -298,7 +313,8 @@ pub(super) async fn run(
             } else {
                 chat_service::AttemptTransport::Json
             },
-        );
+        )
+        .with_diagnostic_epoch(diagnostic_epoch);
         let backend_admission_started = Instant::now();
         let backend_admission = state
             .chat_service
@@ -351,6 +367,7 @@ pub(super) async fn run(
                 );
                 record_safe_attempt_failure(
                     &state.provider_sessions,
+                    diagnostic_epoch,
                     &request_id,
                     &provider_name,
                     "backend_admission",
@@ -386,6 +403,7 @@ pub(super) async fn run(
                     );
                     record_safe_attempt_failure(
                         &state.provider_sessions,
+                        diagnostic_epoch,
                         &request_id,
                         &provider_name,
                         "first_stream_event",
@@ -456,6 +474,7 @@ pub(super) async fn run(
             receiver: rx,
             thread_observation,
             diagnostics,
+            diagnostic_epoch,
         })
         .await;
         match response {
