@@ -1867,6 +1867,18 @@ pub(super) fn browser_thread(
                                     trace.record("consumer_closed_before_page_ensure", None);
                                     return;
                                 }
+                                // A cold shared-context restore can mutate the live jar
+                                // before it succeeds. Conservatively rotate at admission
+                                // only when that path is eligible, even if it later fails.
+                                let cold_replay_eligible = {
+                                    let cache = pages.borrow();
+                                    !cache.contains_key(&provider)
+                                        && cache.require_cached_context_safe(provider).is_ok()
+                                        && cache.require_legacy_shared_replay_safe(provider).is_ok()
+                                };
+                                if cold_replay_eligible {
+                                    execution_sessions.rotate_execution_epoch(provider.name());
+                                }
                                 if let Some(correlation) = correlation.filter(|_| matches!(provider, Provider::ChatGPT | Provider::MetaAI)) {
                                     let _ = worker_receipts.try_send(crate::chat_backend::WorkerReceipt {
                                         correlation, worker_id, provider: provider.name(),
