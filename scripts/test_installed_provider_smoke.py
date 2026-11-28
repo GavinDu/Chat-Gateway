@@ -773,6 +773,56 @@ class OpenCodeCohortTests(unittest.TestCase):
                 validate_opencode_cohorts(manifest)
             self.assertEqual(error.exception.category, "invalid_cohort")
 
+    def test_hard_stop_rejects_later_observed_rows(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        for reason in ("ambiguous_submission", "rate_limited", "challenge",
+                       "budget_exhausted"):
+            manifest = self.manifest()
+            row = manifest["rows"][1]
+            manifest["rows"][1] = {
+                "cohort_id": row["cohort_id"], "control": row["control"],
+                "status": "skipped", "skip_reason": reason,
+            }
+            with self.assertRaises(SmokeFailure):
+                validate_opencode_cohorts(manifest)
+            for i in range(2, len(manifest["rows"])):
+                row = manifest["rows"][i]
+                manifest["rows"][i] = {
+                    "cohort_id": row["cohort_id"], "control": row["control"],
+                    "status": "skipped", "skip_reason": reason,
+                }
+            report = validate_opencode_cohorts(manifest)
+            self.assertFalse(report["live_verified"])
+            self.assertFalse(report["matched_delay_within_250ms"])
+
+    def test_recurrence_window_and_outcome_are_consistent(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        manifest = self.manifest()
+        row = manifest["rows"][0]
+        row["recurrence_ms"] = None
+        report = validate_opencode_cohorts(manifest)
+        self.assertEqual(report["rows"][0]["recurrence_status"], "window_unknown")
+        row["observation_window_ms"] = 6000
+        report = validate_opencode_cohorts(manifest)
+        self.assertEqual(report["rows"][0]["recurrence_status"], "right_censored")
+        self.assertEqual(report["rows"][0]["observation_window_ms"], 6000)
+        row["recurrence_ms"] = 5000
+        self.assertEqual(validate_opencode_cohorts(manifest)["rows"][0]["recurrence_status"],
+                         "observed")
+        for update in (
+            {"observation_window_ms": 4999},
+            {"observation_window_ms": None},
+            {"outcome": "not_observed", "successes": 0, "recurrence_ms": None},
+            {"outcome": "failed", "successes": 2, "recurrence_ms": None},
+        ):
+            invalid = self.manifest()
+            invalid["rows"][0].update(update)
+            with self.assertRaises(SmokeFailure):
+                validate_opencode_cohorts(invalid)
+        row.update(outcome="failed", successes=0, recurrence_ms=None)
+        self.assertEqual(validate_opencode_cohorts(manifest)["rows"][0]["recurrence_status"],
+                         "not_applicable")
+
     def test_cli_offline_mode_never_executes_even_with_conflicting_flag(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path
