@@ -570,12 +570,19 @@ def validate_opencode_cohorts(manifest: dict) -> dict:
                 if before_build != after_build:
                     build_changes.append(role)
             runtime_builds = tuple(runtime_before[role][0] for role in COHORT_RUNTIME_ROLES)
-            runtime_status = "confounded" if build_changes else "consistent"
+            # The direct API control intentionally changes client implementation.
+            # A different gateway/helper build is never an intended change.
             row["runtime_uptime_ms"] = {
                 role: {"before": runtime_before[role][1], "after": runtime_after[role][1]}
                 for role in COHORT_RUNTIME_ROLES
             }
-        isolated = changed == expected and not build_changes
+        unexpected_build_changes = [
+            role for role in build_changes
+            if not (control == "direct_api" and role == "client")
+        ]
+        if has_runtime:
+            runtime_status = "confounded" if unexpected_build_changes else "consistent"
+        isolated = changed == expected and not unexpected_build_changes
         comparable = (tuple(before[key] for key in ("workload", "history", "model", "config")),
                       runtime_builds is not None, runtime_builds or ())
         if isolated and control == "client_restart":
