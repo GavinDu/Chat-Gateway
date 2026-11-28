@@ -131,6 +131,22 @@ impl AttemptCorrelation {
     }
 }
 
+/// A worker-local ownership boundary, not proof of provider authentication,
+/// remote submission, or a live credential generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerReceiptStage {
+    CommandReceived,
+    ExecutionAdmitted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerReceipt {
+    pub(crate) correlation: AttemptCorrelation,
+    pub(crate) worker_id: uuid::Uuid,
+    pub(crate) provider: &'static str,
+    pub(crate) stage: WorkerReceiptStage,
+}
+
 /// Internal evidence from the same backend attempt, not an active-page lookup.
 /// Do not serialize or log the raw remote URL.
 pub struct RemoteThreadObservation {
@@ -151,6 +167,7 @@ impl RemoteThreadObservation {
 pub struct ObservedChatStream {
     pub(crate) events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
     pub(crate) thread_observation: Option<oneshot::Receiver<RemoteThreadObservation>>,
+    pub(crate) worker_receipts: Option<mpsc::Receiver<WorkerReceipt>>,
 }
 
 impl From<ProviderChunk> for ChatEvent {
@@ -358,6 +375,7 @@ pub trait ChatBackend: Send + Sync {
         Ok(ObservedChatStream {
             events: self.send_stream(request).await?,
             thread_observation: None,
+            worker_receipts: None,
         })
     }
 
@@ -501,7 +519,7 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         request: ChatRequest,
         correlation: Option<AttemptCorrelation>,
     ) -> std::result::Result<ObservedChatStream, GatewayError> {
-        let (source, observation) = crate::browser::pool::ObscuraPool::send_stream_correlated(
+        let (source, observation, worker_receipts) = crate::browser::pool::ObscuraPool::send_stream_correlated(
             self,
             request.provider.as_str(),
             request.prompt,
@@ -517,6 +535,7 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         Ok(ObservedChatStream {
             events: rx,
             thread_observation: Some(observation),
+            worker_receipts: Some(worker_receipts),
         })
     }
 }
@@ -627,6 +646,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
+                        worker_receipts: None,
                     })
                 }
                 ScriptedSend::ObservedEvents(events, observation) => {
@@ -641,6 +661,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: Some(proof_rx),
+                        worker_receipts: None,
                     })
                 }
                 ScriptedSend::Delay(delay, events) => {
@@ -660,6 +681,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
+                        worker_receipts: None,
                     })
                 }
                 ScriptedSend::DelayAdmission(delay, events) => {
@@ -673,6 +695,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
+                        worker_receipts: None,
                     })
                 }
                 ScriptedSend::Hold(cancelled) => {
@@ -684,6 +707,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
+                        worker_receipts: None,
                     })
                 }
                 ScriptedSend::PartialThenRelease(first, release, started) => {
@@ -710,6 +734,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
+                        worker_receipts: None,
                     })
                 }
                 ScriptedSend::PartialErrorThenHold(cancelled) => {
@@ -730,6 +755,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
+                        worker_receipts: None,
                     })
                 }
                 ScriptedSend::PartialThenHold(first, cancelled) => {
@@ -743,6 +769,7 @@ pub(crate) mod test_support {
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
+                        worker_receipts: None,
                     })
                 }
             }
