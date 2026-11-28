@@ -17,6 +17,17 @@ struct WorkerAttemptTrace {
 }
 
 impl WorkerAttemptTrace {
+    fn execution_epoch(
+        self,
+        registry: &ProviderSessionRegistry,
+        interactive_login_pending: bool,
+    ) -> Option<crate::provider_state::ExecutionEpoch> {
+        if interactive_login_pending {
+            return None;
+        }
+        registry.execution_epoch(self.provider.name())
+    }
+
     fn emit_receipt(
         self,
         chunks: &mpsc::Sender<Result<ProviderChunk>>,
@@ -1899,11 +1910,8 @@ pub(super) fn browser_thread(
                                 // A live interactive login page may change shared cookies
                                 // between explicit actions. Do not attest an execution
                                 // epoch while any such page remains in the shared Browser.
-                                let execution_epoch = if execution_login_pages.borrow().is_empty() {
-                                    execution_sessions.execution_epoch(provider.name())
-                                } else {
-                                    None
-                                };
+                                let execution_epoch = trace.execution_epoch(
+                                    &execution_sessions, !execution_login_pages.borrow().is_empty());
                                 trace.emit_receipt(&chunks, &worker_receipts,
                                     crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted,
                                     execution_epoch);
@@ -2909,6 +2917,106 @@ pub(super) fn browser_thread(
 #[cfg(test)]
 mod queued_send_cancellation_tests {
     use super::*;
+    use crate::chat_backend::{AttemptCorrelation, WorkerReceiptStage};
+
+    fn receipt_trace(provider: Provider, worker_id: uuid::Uuid) -> WorkerAttemptTrace {
+        WorkerAttemptTrace {
+            worker_id,
+            worker_started: Instant::now(),
+            command_received: Instant::now(),
+            provider,
+            correlation: AttemptCorrelation::new(
+                &uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4(),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_worker_receipt_samples_epoch_after_page_lock() {
+        let registry = ProviderSessionRegistry::default();
+        let old_worker = uuid::Uuid::new_v4();
+        let replacement = receipt_trace(Provider::ChatGPT, uuid::Uuid::new_v4());
+        let before = registry.execution_epoch("chatgpt");
+        let (chunks, _consumer) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (receipts, mut observations) = mpsc::channel(2);
+        let lock = tokio::sync::Mutex::new(());
+        let held = lock.lock().await;
+
+        replacement.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        let command = observations.try_recv().unwrap();
+        assert_ne!(command.worker_id, old_worker);
+        assert_eq!(command.worker_id, replacement.worker_id);
+        assert_eq!(command.execution_epoch, None);
+
+        let (admitted, ()) = tokio::join!(
+            biased;
+            async {
+                let guard = send_unless_disconnected(
+                    &chunks,
+                    acquire_page_lock(
+                        &lock,
+                        tokio::time::Instant::now() + Duration::from_secs(2),
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                replacement.emit_receipt(
+                    &chunks,
+                    &receipts,
+                    WorkerReceiptStage::ExecutionAdmitted,
+                    replacement.execution_epoch(&registry, false),
+                );
+                drop(guard);
+                observations.try_recv().unwrap()
+            },
+            async {
+                registry.rotate_execution_epoch("chatgpt");
+                drop(held);
+            }
+        );
+        assert_eq!(admitted.correlation, command.correlation);
+        assert_eq!(admitted.worker_id, command.worker_id);
+        assert_eq!(admitted.stage, WorkerReceiptStage::ExecutionAdmitted);
+        assert_ne!(admitted.execution_epoch, before);
+        assert_eq!(admitted.execution_epoch, registry.execution_epoch("chatgpt"));
+        assert_eq!(replacement.execution_epoch(&registry, true), None);
+    }
+
+    #[test]
+    fn receipt_emitter_ignores_abandoned_or_deferred_commands() {
+        let (chunks, consumer) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (receipts, mut observations) = mpsc::channel(2);
+        let worker = receipt_trace(Provider::ChatGPT, uuid::Uuid::new_v4());
+        let deferred = receipt_trace(Provider::Claude, worker.worker_id);
+        deferred.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        assert!(observations.try_recv().is_err());
+        drop(consumer);
+        worker.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        worker.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::ExecutionAdmitted,
+            None,
+        );
+        assert!(observations.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn already_disconnected_consumer_prevents_any_queued_side_effect() {
