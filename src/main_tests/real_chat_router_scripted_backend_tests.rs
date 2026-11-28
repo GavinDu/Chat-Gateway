@@ -1078,11 +1078,16 @@ async fn real_router_stream_error_sends_error_event_without_committing_turn() {
     let content = String::from_utf8(body.to_vec()).unwrap();
     assert!(content.contains("stream_failed"));
     assert!(content.contains("data: [DONE]"));
-    let failure = state.provider_sessions.last_failed_request("chatgpt").unwrap();
+    let failure = state
+        .provider_sessions
+        .last_failed_request("chatgpt")
+        .unwrap();
     assert_eq!(failure.request_id, request_id);
     assert_eq!(failure.stage, "sse_completion");
     assert_eq!(failure.reason, "provider_failure");
-    assert!(!serde_json::to_string(&failure).unwrap().contains("provider stopped"));
+    assert!(!serde_json::to_string(&failure)
+        .unwrap()
+        .contains("provider stopped"));
     assert!(state
         .memory
         .conversation_messages_for_owner("local", "router_stream_error_001")
