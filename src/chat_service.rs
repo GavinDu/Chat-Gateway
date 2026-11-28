@@ -121,7 +121,10 @@ impl AttemptDiagnostics {
             return;
         }
         let valid = match self.worker_receipt {
-            None => receipt.stage == WorkerReceiptStage::CommandReceived,
+            None => {
+                receipt.stage == WorkerReceiptStage::CommandReceived
+                    && receipt.execution_epoch.is_none()
+            }
             Some(previous) => {
                 previous.worker_id == receipt.worker_id
                     && previous.stage == WorkerReceiptStage::CommandReceived
@@ -281,13 +284,20 @@ mod attempt_diagnostics_tests {
             worker_id,
             provider: "chatgpt",
             stage: WorkerReceiptStage::CommandReceived,
+            execution_epoch: None,
         };
+        let registry = crate::provider_state::ProviderSessionRegistry::default();
         let admitted = WorkerReceipt {
             stage: WorkerReceiptStage::ExecutionAdmitted,
+            execution_epoch: registry.execution_epoch("chatgpt"),
             ..command
         };
 
         observed.accept_worker_receipt(admitted);
+        observed.accept_worker_receipt(WorkerReceipt {
+            execution_epoch: admitted.execution_epoch,
+            ..command
+        });
         assert!(observed.worker_receipt.is_none());
         observed.accept_worker_receipt(WorkerReceipt {
             correlation: other.correlation().unwrap(),
@@ -315,11 +325,20 @@ mod attempt_diagnostics_tests {
             ..admitted
         });
         assert_eq!(observed.worker_receipt, Some(command));
-        tx.try_send(admitted).unwrap();
+        // A queued command can cross an explicit session mutation before
+        // execution admission. Its execution receipt uses the later epoch.
+        registry.rotate_execution_epoch("chatgpt");
+        let current = WorkerReceipt {
+            execution_epoch: registry.execution_epoch("chatgpt"),
+            ..admitted
+        };
+        assert_ne!(current.execution_epoch, admitted.execution_epoch);
+        tx.try_send(current).unwrap();
         observed.drain_worker_receipts();
-        assert_eq!(observed.worker_receipt, Some(admitted));
+        assert_eq!(observed.worker_receipt, Some(current));
         observed.accept_worker_receipt(command);
-        assert_eq!(observed.worker_receipt, Some(admitted));
+        observed.accept_worker_receipt(admitted);
+        assert_eq!(observed.worker_receipt, Some(current));
         assert!(other.worker_receipt.is_none());
     }
 
