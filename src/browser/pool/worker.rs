@@ -1777,7 +1777,7 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation } => {
+                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation, worker_receipts } => {
                             let trace = WorkerAttemptTrace { worker_id, worker_started, command_received: Instant::now(), provider, correlation };
                             trace.record("command_received", None);
                             // A request can be cancelled while waiting in the
@@ -1786,6 +1786,12 @@ pub(super) fn browser_thread(
                             if chunks.is_closed() {
                                 trace.record("abandoned_before_dispatch", None);
                                 continue;
+                            }
+                            if let Some(correlation) = correlation.filter(|_| matches!(provider, Provider::ChatGPT | Provider::MetaAI)) {
+                                let _ = worker_receipts.try_send(crate::chat_backend::WorkerReceipt {
+                                    correlation, worker_id, provider: provider.name(),
+                                    stage: crate::chat_backend::WorkerReceiptStage::CommandReceived,
+                                });
                             }
                             let pages = pages.clone();
                             let operation_gate = operation_gate.clone();
@@ -1858,6 +1864,12 @@ pub(super) fn browser_thread(
                                 if chunks.is_closed() {
                                     trace.record("consumer_closed_before_page_ensure", None);
                                     return;
+                                }
+                                if let Some(correlation) = correlation.filter(|_| matches!(provider, Provider::ChatGPT | Provider::MetaAI)) {
+                                    let _ = worker_receipts.try_send(crate::chat_backend::WorkerReceipt {
+                                        correlation, worker_id, provider: provider.name(),
+                                        stage: crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted,
+                                    });
                                 }
                                 observation::stage(Stage::PageRestore);
                                 let ensure_timer = Timer::start(Step::PageEnsure);
