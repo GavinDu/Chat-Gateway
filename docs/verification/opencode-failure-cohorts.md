@@ -29,6 +29,12 @@ Observed rows additionally contain:
 - `outcome`: recovered or failed. A recovered observation requires at least one successful request; a failed intervention has zero successes and no recurrence time. If no result was observed, use a skipped row rather than supplying a fictitious response UUID. A recovery followed by another failure remains recovered with a measured recurrence.
 - Optional `observation_window_ms`: elapsed follow-up from the intervention, bounded like recurrence time. If provided, recurrence cannot exceed the window. The report distinguishes observed recurrence, right-censored recovery, unknown follow-up window and non-applicable recurrence. A censored observation never means durable recovery.
 
+### Optional paired runtime observations
+
+For each observed row, `runtime_before` and `runtime_after` may be supplied **together**, each with exactly `client`, `gateway`, and `helper`. Each role has exactly `build_id` (canonical non-nil random UUID alias for the privately recorded exact build/version) and `uptime_ms` (non-boolean integer, 0–315,576,000,000). The process identity remains the corresponding `before`/`after` state alias. Record the actual client/helper versions and gateway build identity in the owner's private measurement log; do not derive aliases from credentials, command lines or other identifiers. A single manifest may not assign a measured process alias to a different role or build. Same-process uptime must not decrease within a row; a replacement process can have a lower uptime. Independent cohort rows do not assert a chronological uptime sequence across rows.
+
+A build change confounds an otherwise isolated intervention, except that direct API intentionally substitutes a client implementation. The report includes fixed runtime evidence labels (`not_supplied`, `consistent`, `confounded`), changed build roles, and bounded before/after uptime values, not the build or state alias maps. Consistency is not source attestation. Legacy schema-v1 rows may omit both fields; they remain alias-only evidence and cannot be matched to a runtime-observed delay/restart row. When both matched rows include runtime observations, their baseline client/gateway/helper build aliases must also agree. If exact versions or identities are unavailable, record that limitation; never fabricate an observation.
+
 | Control | Expected changed dimensions |
 | --- | --- |
 | ordinary_retry | none |
@@ -41,4 +47,4 @@ The expected changes are conservative projections, not evidence of causation. Cl
 
 ## Remaining acceptance
 
-Join actual gateway request/attempt observations from #1650, capture process/build versions and uptime from owner-local measurements, preserve unknown fields and repeat independent baseline/intervention cohorts. Do not claim recovery from a single success or unverified evidence. The current offline mode only validates a compact manifest; the authorized live isolation sequence remains separate.
+Join actual gateway request/attempt observations from #1650, capture actual process/build versions and uptime from owner-local measurements using the optional paired runtime observations, preserve unknown fields and repeat independent baseline/intervention cohorts. Do not claim recovery from a single success or unverified evidence. The current offline mode only validates a compact manifest; the authorized live isolation sequence remains separate.
