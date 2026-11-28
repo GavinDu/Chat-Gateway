@@ -1666,12 +1666,15 @@ test("last-failure UI accepts only fresh fixed server evidence for two active pr
   };
   const safe = popup.controls.safeLastFailedRequest;
   assert.match(safe("chatgpt", valid), /json completion \/ backend unavailable/);
+  assert.match(safe("chatgpt", {...valid,stage:"sse_completion",reason:"timeout"}),
+    /sse completion \/ timeout/);
   assert.match(safe("metaai", valid), /5f855e0d-5b22-4a93-b925-98db841a1ee1/);
   assert.equal(safe("grok", valid), null, "deferred provider has no diagnostic display");
   assert.equal(safe("chatgpt", null), null, "no evidence is not proof of success");
   const invalid = [
     {...valid,request_id:"token=private"},
     {...valid,stage:"json_completion token=private"},
+    {...valid,stage:"sse_completion token=private"},
     {...valid,reason:"https://private.example/token?cookie=secret"},
     {...valid,duration_ms: Infinity}, {...valid,duration_ms: -1},
     {...valid,duration_ms: 120_001}, {...valid,duration_ms: 1.5},
