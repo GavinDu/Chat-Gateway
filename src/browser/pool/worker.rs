@@ -30,7 +30,11 @@ impl WorkerAttemptTrace {
         if let Some(ids) = self.correlation {
             let replay_id = receipt.map(|value| value.id);
             let replay_age_ms = receipt.map(|value| {
-                value.observed_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+                value
+                    .observed_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
             });
             tracing::info!(
                 request_id = %ids.request_id,
