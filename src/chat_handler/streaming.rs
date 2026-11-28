@@ -23,6 +23,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         thread_observation,
         first_chunk,
         diagnostics,
+        diagnostic_epoch,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
@@ -87,6 +88,19 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             .first_event_elapsed
             .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64);
         let provider_gateway_error = collected.error;
+        // Publish the observed reducer failure before awaiting finalization.
+        // Dropped bodies without a reducer failure are not provider errors.
+        if let Some(error) = provider_gateway_error.as_ref() {
+            record_safe_attempt_failure(
+                &state_c.provider_sessions,
+                diagnostic_epoch,
+                &request_id_c,
+                &provider_c,
+                "sse_completion",
+                safe_backend_reason(Some(error.kind)),
+                provider_started_c,
+            );
+        }
         let stream_error = provider_gateway_error.as_ref().map(|error| {
             if error.message == chat_service::INCOMPLETE_PROVIDER_STREAM {
                 "provider stream closed before terminal completion; partial response was not committed".to_owned()
