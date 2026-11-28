@@ -114,13 +114,14 @@ impl ProviderPageCache {
     /// Call only after the exact replacement page has completed snapshot replay.
     /// No receipt is created for a cold page, failed replay or manual login.
     pub(super) fn record_snapshot_replay(&mut self, provider: Provider) {
-        if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
-            if let Some(entry) = self.pages.get_mut(&provider) {
-                entry.snapshot_replay = Some(SnapshotReplayObservation {
-                    id: uuid::Uuid::new_v4(),
-                    observed_at: Instant::now(),
-                });
-            }
+        if !matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(entry) = self.pages.get_mut(&provider) {
+            entry.snapshot_replay = Some(SnapshotReplayObservation {
+                id: uuid::Uuid::new_v4(),
+                observed_at: Instant::now(),
+            });
         }
     }
 
