@@ -92,7 +92,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         // its receiver before finalization or yielding an error to a slow
         // client. Retain the provider permit until the existing body boundary.
         if provider_gateway_error.is_some() {
-            rx.close();
+            drop(rx);
         }
         // Publish the observed reducer failure before awaiting finalization.
         // Dropped bodies without a reducer failure are not provider errors.
