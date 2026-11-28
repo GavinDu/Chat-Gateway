@@ -5,6 +5,34 @@
 //! command delivery remain in the parent pool module.
 use super::*;
 
+/// This record is local execution evidence, not remote cancellation proof.
+/// The provider is a typed enum, and both correlation IDs are canonical UUIDs.
+#[derive(Clone, Copy)]
+struct WorkerAttemptTrace {
+    worker_id: uuid::Uuid,
+    provider: Provider,
+    correlation: Option<crate::chat_backend::AttemptCorrelation>,
+}
+
+impl WorkerAttemptTrace {
+    fn record(self, boundary: &'static str, page_id: Option<uuid::Uuid>) {
+        if !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(ids) = self.correlation {
+            tracing::info!(
+                request_id = %ids.request_id,
+                attempt_id = %ids.attempt_id,
+                worker_id = %self.worker_id,
+                page_id = ?page_id,
+                provider = self.provider.name(),
+                boundary,
+                "browser worker attempt observation"
+            );
+        }
+    }
+}
+
 /// A terminal response is not by itself proof that a reusable thread was
 /// opened. Reject unexpected redirects, ambiguous URLs and replay-only adapters.
 fn completed_thread_observation(
@@ -1429,6 +1457,7 @@ pub(super) fn browser_thread(
             local.run_until(async move {
                 // A restarted worker must never reuse a previous page/account proof.
                 provider_sessions.invalidate_all_credentials();
+                let worker_id = uuid::Uuid::new_v4();
                 let gateway_poll_tick = Duration::from_millis(cfg.server.gateway_poll_tick_ms);
                 let browser = match build_browser(&cfg) {
                     Ok(b) => b,
@@ -1661,11 +1690,16 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation } => {
+                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation } => {
+                            let trace = WorkerAttemptTrace { worker_id, provider, correlation };
+                            trace.record("command_received", None);
                             // A request can be cancelled while waiting in the
                             // worker command queue. Never navigate a page for
                             // an abandoned sender after that admission timeout.
-                            if chunks.is_closed() { continue; }
+                            if chunks.is_closed() {
+                                trace.record("abandoned_before_dispatch", None);
+                                continue;
+                            }
                             let pages = pages.clone();
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
@@ -1743,6 +1777,8 @@ pub(super) fn browser_thread(
                                     Ok(page) => page,
                                     Err(error) => { let _ = chunks.send(Err(error)).await; return; }
                                 };
+                                let page_id = Some(page.observation_id());
+                                trace.record("page_acquired", page_id);
                                 // Reopen only a validated provider-owned thread. Otherwise return
                                 // to the provider landing page to avoid cross-conversation reuse.
                                 // Navigating the current page avoids leaking one tab per conversation.
@@ -1906,6 +1942,7 @@ pub(super) fn browser_thread(
                                 });
                                 let cancel_adapter = adapter.clone();
                                 let mut terminal_url = None;
+                                trace.record("send_started", page_id);
                                 let cancelled = tokio::select! {
                                     _ = cancel_send.notified() => true,
                                     _ = providers::run_send_with_terminal_url(
@@ -1925,8 +1962,11 @@ pub(super) fn browser_thread(
                                 };
                                 if cancelled {
                                     observation::consumer_cancelled();
+                                    trace.record("backend_receiver_closed", page_id);
                                     cancel_adapter.cancel_generation(&page);
+                                    trace.record("cancel_hook_returned", page_id);
                                     providers::common::drive_page(&mut page, Duration::from_millis(100)).await;
+                                    trace.record("cancel_drive_returned", page_id);
                                     return;
                                 }
                                 // Save only after the send loop has finished and while
@@ -1990,6 +2030,10 @@ pub(super) fn browser_thread(
                                 } else if provider == Provider::ChatGPT {
                                     providers::chatgpt::attempt_diagnostics::scope(timing_metrics,work).await;
                                 } else { work.await; }
+                                // The inner future has returned, so its owned page
+                                // lease and lock guards have been dropped. Remote
+                                // termination and successful page restoration are separate.
+                                trace.record("local_work_returned", None);
                             });
                         }
                         Command::CurrentUrl { provider, reply } => {
