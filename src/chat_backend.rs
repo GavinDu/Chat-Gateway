@@ -554,6 +554,8 @@ pub(crate) mod test_support {
         Hold(oneshot::Sender<()>),
         /// Emit first content then hold the stream; notify on client drop.
         PartialThenHold(ChatEvent, oneshot::Sender<()>),
+        /// Emit a partial delta and error, then wait for receiver closure.
+        PartialErrorThenHold(oneshot::Sender<()>),
         /// Emit first content, then wait for an explicit test release.
         PartialThenRelease(
             ChatEvent,
@@ -704,6 +706,26 @@ pub(crate) mod test_support {
                                 }
                             }
                         }
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
+                }
+                ScriptedSend::PartialErrorThenHold(cancelled) => {
+                    let (tx, rx) = mpsc::channel(2);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(ChatEvent {
+                                content: "discarded partial".to_owned(),
+                                done: false,
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Err(GatewayError::provider_failure("synthetic failure")))
+                            .await;
+                        tx.closed().await;
+                        let _ = cancelled.send(());
                     });
                     Ok(ObservedChatStream {
                         events: rx,
