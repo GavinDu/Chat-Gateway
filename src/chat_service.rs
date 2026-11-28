@@ -54,6 +54,8 @@ pub(crate) struct AttemptDiagnostics {
     phase: AttemptPhase,
     attempt_id: uuid::Uuid,
     diagnostic_epoch: Option<uuid::Uuid>,
+    worker_receipts: Option<mpsc::Receiver<crate::chat_backend::WorkerReceipt>>,
+    worker_receipt: Option<crate::chat_backend::WorkerReceipt>,
     request_id: String,
     provider: String,
     started: Instant,
@@ -78,6 +80,8 @@ impl AttemptDiagnostics {
             phase: AttemptPhase::BackendAdmission,
             attempt_id: uuid::Uuid::new_v4(),
             diagnostic_epoch: None,
+            worker_receipts: None,
+            worker_receipt: None,
             request_id,
             provider,
             started,
@@ -99,6 +103,44 @@ impl AttemptDiagnostics {
 
     pub(crate) fn correlation(&self) -> Option<crate::chat_backend::AttemptCorrelation> {
         crate::chat_backend::AttemptCorrelation::new(&self.request_id, self.attempt_id)
+    }
+
+    pub(crate) fn attach_worker_receipts(
+        &mut self,
+        receipts: Option<mpsc::Receiver<crate::chat_backend::WorkerReceipt>>,
+    ) {
+        self.worker_receipts = receipts;
+    }
+
+    fn accept_worker_receipt(&mut self, receipt: crate::chat_backend::WorkerReceipt) {
+        use crate::chat_backend::WorkerReceiptStage;
+        if self.correlation() != Some(receipt.correlation)
+            || self.provider != receipt.provider
+            || receipt.worker_id.is_nil()
+        {
+            return;
+        }
+        let valid = match self.worker_receipt {
+            None => receipt.stage == WorkerReceiptStage::CommandReceived,
+            Some(previous) => {
+                previous.worker_id == receipt.worker_id
+                    && previous.stage == WorkerReceiptStage::CommandReceived
+                    && receipt.stage == WorkerReceiptStage::ExecutionAdmitted
+            }
+        };
+        if valid {
+            self.worker_receipt = Some(receipt);
+        }
+    }
+
+    fn drain_worker_receipts(&mut self) {
+        // The sideband has at most two messages per attempt. Never wait for
+        // a worker observation or consume provider events to obtain one.
+        for _ in 0..2 {
+            let receipt = self.worker_receipts.as_mut().and_then(|rx| rx.try_recv().ok());
+            let Some(receipt) = receipt else { break };
+            self.accept_worker_receipt(receipt);
+        }
     }
 
     pub(crate) fn backend_admitted(&mut self) {
@@ -163,11 +205,13 @@ impl AttemptDiagnostics {
         self.record("reducer_finished");
     }
 
-    fn record(&self, boundary: &'static str) {
+    fn record(&mut self, boundary: &'static str) {
+        self.drain_worker_receipts();
         tracing::info!(
             request_id = %self.request_id,
             attempt_id = %self.attempt_id,
             diagnostic_epoch = ?self.diagnostic_epoch,
+            worker_receipt = ?self.worker_receipt,
             transport = ?self.transport,
             phase = ?self.phase,
             provider = %self.provider,
