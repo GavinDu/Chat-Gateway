@@ -785,20 +785,18 @@ mod tests {
             .build()
             .unwrap();
         let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
-        pages.borrow_mut().insert(
-            Provider::ChatGPT,
-            Rc::new(browser.new_page().await.unwrap()),
-        );
+        let first_page = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, first_page);
         let first = PageLease::take(&pages, Provider::ChatGPT).unwrap();
         let original_id = first.observation_id();
         drop(first);
         let next = PageLease::take(&pages, Provider::ChatGPT).unwrap();
         assert_eq!(next.observation_id(), original_id);
         drop(next);
-        pages.borrow_mut().insert(
-            Provider::ChatGPT,
-            Rc::new(browser.new_page().await.unwrap()),
-        );
+        let replacement_page = Rc::new(browser.new_page().await.unwrap());
+        pages
+            .borrow_mut()
+            .insert(Provider::ChatGPT, replacement_page);
         let replacement = PageLease::take(&pages, Provider::ChatGPT).unwrap();
         assert_ne!(replacement.observation_id(), original_id);
     }
