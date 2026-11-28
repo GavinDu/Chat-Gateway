@@ -144,7 +144,10 @@ impl ProviderSessionRegistry {
     /// Snapshot the diagnostic invalidation epoch before the first request await.
     /// This is not an assertion of the worker that ultimately executes the request.
     pub(crate) fn request_diagnostic_epoch(&self) -> Option<uuid::Uuid> {
-        self.last_request_attempts.lock().ok().map(|store| store.epoch)
+        self.last_request_attempts
+            .lock()
+            .ok()
+            .map(|store| store.epoch)
     }
 
     /// Begin a bounded request slot only in its original diagnostic epoch.
@@ -1166,15 +1169,28 @@ mod bounded_request_diagnostic_tests {
         assert!(!registry.record_credentials_verified("chatgpt", account_epoch));
         assert!(registry.last_failed_request("chatgpt").is_none());
         assert!(registry.last_failed_request("metaai").is_none());
-        assert_eq!(registry.last_request_attempts.lock().unwrap().slots.len(), 0);
+        assert_eq!(
+            registry.last_request_attempts.lock().unwrap().slots.len(),
+            0
+        );
         assert_eq!(registry.status("metaai"), meta_state_before);
 
         // A late old-worker callback cannot resurrect an old failure.
         old_worker.record_request_failure_in_epoch(
-            old_epoch, "chatgpt", FIRST, "json_completion", "timeout", 120_000,
+            old_epoch,
+            "chatgpt",
+            FIRST,
+            "json_completion",
+            "timeout",
+            120_000,
         );
         old_worker.record_request_failure_in_epoch(
-            old_epoch, "metaai", SECOND, "json_completion", "timeout", 120_000,
+            old_epoch,
+            "metaai",
+            SECOND,
+            "json_completion",
+            "timeout",
+            120_000,
         );
         assert!(registry.last_failed_request("chatgpt").is_none());
         assert!(registry.last_failed_request("metaai").is_none());
@@ -1204,7 +1220,10 @@ mod bounded_request_diagnostic_tests {
         assert_eq!(current.reason, "timeout");
         assert_eq!(current.duration_ms, 250);
         assert!(registry.last_failed_request("metaai").is_none());
-        assert_eq!(registry.last_request_attempts.lock().unwrap().slots.len(), 1);
+        assert_eq!(
+            registry.last_request_attempts.lock().unwrap().slots.len(),
+            1
+        );
     }
 
     #[test]
@@ -1220,22 +1239,40 @@ mod bounded_request_diagnostic_tests {
         // independently of the normal UUID mismatch protection.
         registry.begin_request_attempt_in_epoch(new, "chatgpt", FIRST);
         assert!(registry.record_request_failure_in_epoch(
-            new, "chatgpt", FIRST, "json_completion", "timeout", 10,
+            new,
+            "chatgpt",
+            FIRST,
+            "json_completion",
+            "timeout",
+            10,
         ));
         registry.begin_request_attempt_in_epoch(old, "chatgpt", SECOND);
         registry.begin_request_attempt_in_epoch(old, "metaai", SECOND);
         assert!(!registry.record_request_failure_in_epoch(
-            old, "chatgpt", FIRST, "json_completion", "session_expired", 20,
+            old,
+            "chatgpt",
+            FIRST,
+            "json_completion",
+            "session_expired",
+            20,
         ));
         assert!(!registry.record_request_failure_in_epoch(
-            old, "metaai", SECOND, "json_completion", "timeout", 20,
+            old,
+            "metaai",
+            SECOND,
+            "json_completion",
+            "timeout",
+            20,
         ));
         assert_eq!(
             registry.last_failed_request("chatgpt").unwrap().reason,
             "timeout"
         );
         assert!(registry.last_failed_request("metaai").is_none());
-        assert_eq!(registry.last_request_attempts.lock().unwrap().slots.len(), 1);
+        assert_eq!(
+            registry.last_request_attempts.lock().unwrap().slots.len(),
+            1
+        );
     }
 
     #[test]
