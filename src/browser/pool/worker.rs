@@ -1969,6 +1969,7 @@ pub(super) fn browser_thread(
                                     trace.record("cancel_drive_returned", page_id);
                                     return;
                                 }
+                                trace.record("send_loop_returned", page_id);
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.
@@ -1987,8 +1988,10 @@ pub(super) fn browser_thread(
                                         let _ = thread_observation.send(proof);
                                     }
                                     if terminal_chunks.send(Ok(terminal)).await.is_err() {
+                                        trace.record("terminal_receiver_closed", page_id);
                                         return;
                                     }
+                                    trace.record("terminal_forwarded", page_id);
                                     observation::stage(Stage::SessionSnapshot);
                                     let _snapshot_timer = Timer::start(Step::SessionSnapshot);
                                     // A promoted private Page must persist cookies from
@@ -2023,6 +2026,8 @@ pub(super) fn browser_thread(
                                         }
                                         _ => {}
                                     }
+                                } else {
+                                    trace.record("no_terminal_observed", page_id);
                                 }
                                 };
                                 if provider == Provider::MetaAI {
