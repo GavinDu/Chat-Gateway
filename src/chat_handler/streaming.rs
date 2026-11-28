@@ -49,13 +49,11 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         let mut pending: Option<Result<chat_backend::ChatEvent, chat_backend::GatewayError>> = Some(Ok(first_chunk));
         while let Some(item) = match pending.take() {
             Some(item) => Some(item),
-            None => {
-                let item = chat_service::recv_with_deadline(&mut rx, completion_deadline).await;
-                if let Some(event) = item.as_ref() {
-                    diagnostics.observe(event);
-                }
-                item
-            },
+            None => chat_service::recv_with_deadline(
+                &mut rx,
+                completion_deadline,
+                Some(&mut diagnostics),
+            ).await,
         } {
             let update = accumulator.push(item);
             let done_after_delta =
