@@ -831,17 +831,39 @@ mod chatgpt_stream_preload_tests {
             .build()
             .unwrap();
         let mut page = browser.new_page().await.unwrap();
-        page.add_preload_script(include_str!("chatgpt_streams.js"));
-        page.goto(&encoded_data_page(
+        // This candidate has a vendor-level stream implementation in every
+        // realm. The ChatGPT-only preload must not install its own wrapper
+        // on an unrelated origin or alter the native compatibility marker.
+        let html = encoded_data_page(
             r#"<html><body><script>
-            globalThis.__wasPatched = ReadableStream.__chatGatewayPullCompat === true || ReadableStream.__obscuraPullCompat === true;
+            globalThis.__gatewayPatched = ReadableStream.__chatGatewayPullCompat === true;
+            globalThis.__nativePatched = ReadableStream.__obscuraPullCompat === true;
             </script></body></html>"#,
-        ))
-        .await
-        .unwrap();
+        );
+        page.goto(&html).await.unwrap();
         assert_eq!(
-            page.evaluate("globalThis.__wasPatched").as_bool(),
+            page.evaluate("globalThis.__gatewayPatched").as_bool(),
             Some(false)
+        );
+        assert_eq!(
+            page.evaluate("globalThis.__nativePatched").as_bool(),
+            Some(true)
+        );
+
+        let mut with_preload = browser.new_page().await.unwrap();
+        with_preload.add_preload_script(include_str!("chatgpt_streams.js"));
+        with_preload.goto(&html).await.unwrap();
+        assert_eq!(
+            with_preload
+                .evaluate("globalThis.__gatewayPatched")
+                .as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            with_preload
+                .evaluate("globalThis.__nativePatched")
+                .as_bool(),
+            Some(true)
         );
     }
 
@@ -861,7 +883,8 @@ mod chatgpt_stream_preload_tests {
         page.add_preload_script(&fixture_script);
         page.goto(&encoded_data_page(
             r#"<html><body><script>
-            globalThis.__wasPatched = ReadableStream.__chatGatewayPullCompat === true || ReadableStream.__obscuraPullCompat === true;
+            globalThis.__gatewayPatched = ReadableStream.__chatGatewayPullCompat === true;
+            globalThis.__nativePatched = ReadableStream.__obscuraPullCompat === true;
             const stream = new ReadableStream({
                 pull(controller) {
                     globalThis.__pulls = (globalThis.__pulls || 0) + 1;
@@ -880,7 +903,11 @@ mod chatgpt_stream_preload_tests {
         .unwrap();
         crate::providers::common::drive_page(&mut page, Duration::from_millis(60)).await;
         assert_eq!(
-            page.evaluate("globalThis.__wasPatched").as_bool(),
+            page.evaluate("globalThis.__gatewayPatched").as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            page.evaluate("globalThis.__nativePatched").as_bool(),
             Some(true)
         );
         assert_eq!(
