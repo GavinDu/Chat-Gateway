@@ -510,8 +510,8 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
             request.thread_url,
             correlation,
         )
-            .await
-            .map_err(map_backend_error)?;
+        .await
+        .map_err(map_backend_error)?;
         let (tx, rx) = mpsc::channel(32);
         forward_provider_stream(source, tx);
         Ok(ObservedChatStream {
