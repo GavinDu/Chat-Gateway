@@ -111,6 +111,26 @@ pub struct ChatEvent {
     pub done: bool,
 }
 
+/// Opaque gateway-owned correlation, never provider account or thread data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptCorrelation {
+    pub(crate) request_id: uuid::Uuid,
+    pub(crate) attempt_id: uuid::Uuid,
+}
+
+impl AttemptCorrelation {
+    pub(crate) fn new(request_id: &str, attempt_id: uuid::Uuid) -> Option<Self> {
+        let id = uuid::Uuid::parse_str(request_id).ok()?;
+        if id.is_nil() || id.to_string() != request_id || attempt_id.is_nil() {
+            return None;
+        }
+        Some(Self {
+            request_id: id,
+            attempt_id,
+        })
+    }
+}
+
 /// Internal evidence from the same backend attempt, not an active-page lookup.
 /// Do not serialize or log the raw remote URL.
 pub struct RemoteThreadObservation {
@@ -341,6 +361,16 @@ pub trait ChatBackend: Send + Sync {
         })
     }
 
+    /// Optional correlation for backends that observe actual execution.
+    /// Default implementations preserve the existing stream contract.
+    async fn send_stream_correlated(
+        &self,
+        request: ChatRequest,
+        _correlation: Option<AttemptCorrelation>,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        self.send_stream_with_thread_observation(request).await
+    }
+
     /// Discover models through the selected provider adapter.
     async fn models(&self, provider: ProviderId) -> std::result::Result<Vec<String>, GatewayError>;
 }
@@ -463,15 +493,23 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         &self,
         request: ChatRequest,
     ) -> std::result::Result<ObservedChatStream, GatewayError> {
-        let (source, observation) =
-            crate::browser::pool::ObscuraPool::send_stream_with_thread_observation(
-                self,
-                request.provider.as_str(),
-                request.prompt,
-                request.model,
-                request.has_history,
-                request.thread_url,
-            )
+        self.send_stream_correlated(request, None).await
+    }
+
+    async fn send_stream_correlated(
+        &self,
+        request: ChatRequest,
+        correlation: Option<AttemptCorrelation>,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        let (source, observation) = crate::browser::pool::ObscuraPool::send_stream_correlated(
+            self,
+            request.provider.as_str(),
+            request.prompt,
+            request.model,
+            request.has_history,
+            request.thread_url,
+            correlation,
+        )
             .await
             .map_err(map_backend_error)?;
         let (tx, rx) = mpsc::channel(32);
