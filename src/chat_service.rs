@@ -345,6 +345,34 @@ mod attempt_diagnostics_tests {
     }
 
     #[test]
+    fn attempt_correlation_is_canonical_and_unique_per_dispatch() {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let make = || {
+            AttemptDiagnostics::new(
+                request_id.clone(),
+                "chatgpt".into(),
+                Instant::now(),
+                AttemptTransport::Sse,
+            )
+        };
+        let first = make().correlation().unwrap();
+        let second = make().correlation().unwrap();
+        assert_eq!(first.request_id, second.request_id);
+        assert_ne!(first.attempt_id, second.attempt_id);
+        assert!(diagnostics().correlation().is_none());
+        assert!(crate::chat_backend::AttemptCorrelation::new(
+            &uuid::Uuid::nil().to_string(),
+            uuid::Uuid::new_v4(),
+        )
+        .is_none());
+        assert!(crate::chat_backend::AttemptCorrelation::new(
+            &request_id,
+            uuid::Uuid::nil(),
+        )
+        .is_none());
+    }
+
+    #[test]
     fn pre_consumer_failures_retain_phase_and_distinct_terminal_evidence() {
         let mut admission = diagnostics();
         admission.backend_admission_failed(&GatewayError::timeout("private"));
