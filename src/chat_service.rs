@@ -137,7 +137,10 @@ impl AttemptDiagnostics {
         // The sideband has at most two messages per attempt. Never wait for
         // a worker observation or consume provider events to obtain one.
         for _ in 0..2 {
-            let receipt = self.worker_receipts.as_mut().and_then(|rx| rx.try_recv().ok());
+            let receipt = self
+                .worker_receipts
+                .as_mut()
+                .and_then(|rx| rx.try_recv().ok());
             let Some(receipt) = receipt else { break };
             self.accept_worker_receipt(receipt);
         }
@@ -255,6 +258,69 @@ mod attempt_diagnostics_tests {
             content: content.into(),
             done,
         }
+    }
+
+    #[test]
+    fn worker_receipt_sideband_is_attempt_scoped_and_monotonic() {
+        use crate::chat_backend::{WorkerReceipt, WorkerReceiptStage};
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let make = || {
+            AttemptDiagnostics::new(
+                request_id.clone(),
+                "chatgpt".into(),
+                Instant::now(),
+                AttemptTransport::Sse,
+            )
+        };
+        let mut observed = make();
+        let other = make();
+        let worker_id = uuid::Uuid::new_v4();
+        let command = WorkerReceipt {
+            correlation: observed.correlation().unwrap(),
+            worker_id,
+            provider: "chatgpt",
+            stage: WorkerReceiptStage::CommandReceived,
+        };
+        let admitted = WorkerReceipt {
+            stage: WorkerReceiptStage::ExecutionAdmitted,
+            ..command
+        };
+
+        observed.accept_worker_receipt(admitted);
+        assert!(observed.worker_receipt.is_none());
+        observed.accept_worker_receipt(WorkerReceipt {
+            correlation: other.correlation().unwrap(),
+            ..command
+        });
+        observed.accept_worker_receipt(WorkerReceipt {
+            provider: "metaai",
+            ..command
+        });
+        observed.accept_worker_receipt(WorkerReceipt {
+            worker_id: uuid::Uuid::nil(),
+            ..command
+        });
+        assert!(observed.worker_receipt.is_none());
+
+        let (tx, rx) = mpsc::channel(2);
+        observed.attach_worker_receipts(Some(rx));
+        observed.drain_worker_receipts();
+        assert!(observed.worker_receipt.is_none());
+        tx.try_send(command).unwrap();
+        observed.drain_worker_receipts();
+        assert_eq!(observed.worker_receipt, Some(command));
+        observed.accept_worker_receipt(WorkerReceipt {
+            worker_id: uuid::Uuid::new_v4(),
+            ..admitted
+        });
+        assert_eq!(observed.worker_receipt, Some(command));
+        tx.try_send(admitted).unwrap();
+        observed.drain_worker_receipts();
+        assert_eq!(observed.worker_receipt, Some(admitted));
+        observed.accept_worker_receipt(command);
+        assert_eq!(observed.worker_receipt, Some(admitted));
+        assert!(other.worker_receipt.is_none());
     }
 
     #[test]
