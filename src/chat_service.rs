@@ -96,6 +96,10 @@ impl AttemptDiagnostics {
         self
     }
 
+    pub(crate) fn correlation(&self) -> Option<crate::chat_backend::AttemptCorrelation> {
+        crate::chat_backend::AttemptCorrelation::new(&self.request_id, self.attempt_id)
+    }
+
     pub(crate) fn backend_admitted(&mut self) {
         self.record("backend_admitted");
         self.phase = match self.transport {
@@ -1344,6 +1348,7 @@ impl ChatService {
         &self,
         request: BackendRequest,
         max_wait: Duration,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
     ) -> std::result::Result<ObservedChatStream, GatewayError> {
         let backend_id = self.backend.id();
         let capabilities = self.backend.capabilities();
@@ -1357,7 +1362,7 @@ impl ChatService {
         );
         match tokio::time::timeout(
             max_wait,
-            self.backend.send_stream_with_thread_observation(request),
+            self.backend.send_stream_correlated(request, correlation),
         )
         .await
         {
