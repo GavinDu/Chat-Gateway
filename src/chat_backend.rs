@@ -493,7 +493,7 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         &self,
         request: ChatRequest,
     ) -> std::result::Result<ObservedChatStream, GatewayError> {
-        self.send_stream_correlated(request, None).await
+        <Self as ChatBackend>::send_stream_correlated(self, request, None).await
     }
 
     async fn send_stream_correlated(
