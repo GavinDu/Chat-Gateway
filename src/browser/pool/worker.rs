@@ -1060,6 +1060,26 @@ async fn session_mutation_permit<'a, T>(
     }
 }
 
+/// Refresh may replay a shared jar or verify its current account. Neither
+/// is authoritative while a pending login page can still change that jar.
+/// Caller holds the operation and provider page locks before admission.
+fn refresh_admission_epoch(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    login_pending: bool,
+) -> Result<Option<crate::provider_state::ExecutionEpoch>> {
+    if !matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+        return Ok(None);
+    }
+    if login_pending {
+        anyhow::bail!("session refresh deferred while interactive login is pending");
+    }
+    registry
+        .execution_epoch(provider.name())
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))
+}
+
 /// Caller owns the browser operation and provider page locks. A committed
 /// save must promote the page before publishing readiness; a failed save
 /// leaves the old applied digest and page intact. A reset during persistence
@@ -2645,6 +2665,7 @@ pub(super) fn browser_thread(
                             let browser = browser.clone();
                             let pages = pages.clone();
                             let locks = locks.clone();
+                            let login_pages = login_pages.clone();
                             tokio::task::spawn_local(async move {
                                 let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
                                 let ownership = std::cell::Cell::new(None);
@@ -2656,10 +2677,11 @@ pub(super) fn browser_thread(
                                         return Ok(());
                                     };
                                     if reply.is_closed() { return Ok(()); }
-                                    if active {
-                                        ownership.set(Some(provider_sessions.execution_epoch(provider.name())
-                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?));
-                                    }
+                                    // Rejected admission has no owned epoch, so it
+                                    // cannot publish a provider failure or erase proof.
+                                    ownership.set(refresh_admission_epoch(
+                                        &provider_sessions, provider, !login_pages.borrow().is_empty(),
+                                    )?);
                                     // RefreshSession still mutates the legacy global Browser.
                                     // A prior isolated owner may have been evicted by the
                                     // one-Page LRU; never treat cold as permission to downgrade.
@@ -4032,6 +4054,31 @@ mod owned_readiness_probe_tests {
 #[cfg(test)]
 mod refresh_cancellation_tests {
     use super::*;
+
+    #[test]
+    fn refresh_admission_defers_active_providers_without_invalidating_proof() {
+        let registry = ProviderSessionRegistry::default();
+        let proof = registry.begin_credential_verification("chatgpt").unwrap();
+        assert!(registry.record_credentials_verified("chatgpt", proof));
+        registry.record_success("chatgpt");
+        for provider in [Provider::ChatGPT, Provider::MetaAI] {
+            let before = registry.status(provider.name());
+            let epoch = registry.execution_epoch(provider.name());
+            assert!(refresh_admission_epoch(&registry, provider, true).is_err());
+            assert_eq!(registry.execution_epoch(provider.name()), epoch);
+            assert_eq!(registry.status(provider.name()), before);
+            assert_eq!(
+                refresh_admission_epoch(&registry, provider, false).unwrap(),
+                epoch
+            );
+        }
+        assert!(registry.credentials_verified("chatgpt"));
+        assert!(registry.has_prior_positive_account_observation("chatgpt"));
+        assert_eq!(
+            refresh_admission_epoch(&registry, Provider::Claude, true).unwrap(),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn disconnected_refresh_does_not_acquire_an_available_lock() {
