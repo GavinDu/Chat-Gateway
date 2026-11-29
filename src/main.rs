@@ -3394,7 +3394,12 @@ mod first_event_tests {
         record_attempt_error(
             &provider_sessions,
             &metrics_registry,
-            provider,
+            &mut crate::chat_service::AttemptDiagnostics::new(
+                uuid::Uuid::new_v4().to_string(),
+                provider.to_owned(),
+                Instant::now(),
+                crate::chat_service::AttemptTransport::Sse,
+            ),
             Some(&error),
             0,
             Instant::now(),
@@ -3422,7 +3427,12 @@ mod first_event_tests {
         record_attempt_error(
             &registry,
             &metrics,
-            provider,
+            &mut crate::chat_service::AttemptDiagnostics::new(
+                uuid::Uuid::new_v4().to_string(),
+                provider.to_owned(),
+                Instant::now(),
+                crate::chat_service::AttemptTransport::Sse,
+            ),
             Some(&upstream),
             0,
             Instant::now(),
@@ -3443,7 +3453,12 @@ mod first_event_tests {
         record_attempt_error(
             &registry,
             &metrics,
-            untouched,
+            &mut crate::chat_service::AttemptDiagnostics::new(
+                uuid::Uuid::new_v4().to_string(),
+                untouched.to_owned(),
+                Instant::now(),
+                crate::chat_service::AttemptTransport::Sse,
+            ),
             Some(&caller_error),
             0,
             Instant::now(),
