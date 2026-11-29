@@ -54,6 +54,8 @@ pub(crate) struct AttemptDiagnostics {
     phase: AttemptPhase,
     attempt_id: uuid::Uuid,
     diagnostic_epoch: Option<uuid::Uuid>,
+    worker_receipts: Option<mpsc::Receiver<crate::chat_backend::WorkerReceipt>>,
+    worker_receipt: Option<crate::chat_backend::WorkerReceipt>,
     request_id: String,
     provider: String,
     started: Instant,
@@ -78,6 +80,8 @@ impl AttemptDiagnostics {
             phase: AttemptPhase::BackendAdmission,
             attempt_id: uuid::Uuid::new_v4(),
             diagnostic_epoch: None,
+            worker_receipts: None,
+            worker_receipt: None,
             request_id,
             provider,
             started,
@@ -99,6 +103,50 @@ impl AttemptDiagnostics {
 
     pub(crate) fn correlation(&self) -> Option<crate::chat_backend::AttemptCorrelation> {
         crate::chat_backend::AttemptCorrelation::new(&self.request_id, self.attempt_id)
+    }
+
+    pub(crate) fn attach_worker_receipts(
+        &mut self,
+        receipts: Option<mpsc::Receiver<crate::chat_backend::WorkerReceipt>>,
+    ) {
+        self.worker_receipts = receipts;
+    }
+
+    fn accept_worker_receipt(&mut self, receipt: crate::chat_backend::WorkerReceipt) {
+        use crate::chat_backend::WorkerReceiptStage;
+        if self.correlation() != Some(receipt.correlation)
+            || self.provider != receipt.provider
+            || receipt.worker_id.is_nil()
+        {
+            return;
+        }
+        let valid = match self.worker_receipt {
+            None => {
+                receipt.stage == WorkerReceiptStage::CommandReceived
+                    && receipt.execution_epoch.is_none()
+            }
+            Some(previous) => {
+                previous.worker_id == receipt.worker_id
+                    && previous.stage == WorkerReceiptStage::CommandReceived
+                    && receipt.stage == WorkerReceiptStage::ExecutionAdmitted
+            }
+        };
+        if valid {
+            self.worker_receipt = Some(receipt);
+        }
+    }
+
+    fn drain_worker_receipts(&mut self) {
+        // The sideband has at most two messages per attempt. Never wait for
+        // a worker observation or consume provider events to obtain one.
+        for _ in 0..2 {
+            let receipt = self
+                .worker_receipts
+                .as_mut()
+                .and_then(|rx| rx.try_recv().ok());
+            let Some(receipt) = receipt else { break };
+            self.accept_worker_receipt(receipt);
+        }
     }
 
     pub(crate) fn backend_admitted(&mut self) {
@@ -163,11 +211,13 @@ impl AttemptDiagnostics {
         self.record("reducer_finished");
     }
 
-    fn record(&self, boundary: &'static str) {
+    fn record(&mut self, boundary: &'static str) {
+        self.drain_worker_receipts();
         tracing::info!(
             request_id = %self.request_id,
             attempt_id = %self.attempt_id,
             diagnostic_epoch = ?self.diagnostic_epoch,
+            worker_receipt = ?self.worker_receipt,
             transport = ?self.transport,
             phase = ?self.phase,
             provider = %self.provider,
@@ -211,6 +261,85 @@ mod attempt_diagnostics_tests {
             content: content.into(),
             done,
         }
+    }
+
+    #[test]
+    fn worker_receipt_sideband_is_attempt_scoped_and_monotonic() {
+        use crate::chat_backend::{WorkerReceipt, WorkerReceiptStage};
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let make = || {
+            AttemptDiagnostics::new(
+                request_id.clone(),
+                "chatgpt".into(),
+                Instant::now(),
+                AttemptTransport::Sse,
+            )
+        };
+        let mut observed = make();
+        let other = make();
+        let worker_id = uuid::Uuid::new_v4();
+        let command = WorkerReceipt {
+            correlation: observed.correlation().unwrap(),
+            worker_id,
+            provider: "chatgpt",
+            stage: WorkerReceiptStage::CommandReceived,
+            execution_epoch: None,
+        };
+        let registry = crate::provider_state::ProviderSessionRegistry::default();
+        let admitted = WorkerReceipt {
+            stage: WorkerReceiptStage::ExecutionAdmitted,
+            execution_epoch: registry.execution_epoch("chatgpt"),
+            ..command
+        };
+
+        observed.accept_worker_receipt(admitted);
+        observed.accept_worker_receipt(WorkerReceipt {
+            execution_epoch: admitted.execution_epoch,
+            ..command
+        });
+        assert!(observed.worker_receipt.is_none());
+        observed.accept_worker_receipt(WorkerReceipt {
+            correlation: other.correlation().unwrap(),
+            ..command
+        });
+        observed.accept_worker_receipt(WorkerReceipt {
+            provider: "metaai",
+            ..command
+        });
+        observed.accept_worker_receipt(WorkerReceipt {
+            worker_id: uuid::Uuid::nil(),
+            ..command
+        });
+        assert!(observed.worker_receipt.is_none());
+
+        let (tx, rx) = mpsc::channel(2);
+        observed.attach_worker_receipts(Some(rx));
+        observed.drain_worker_receipts();
+        assert!(observed.worker_receipt.is_none());
+        tx.try_send(command).unwrap();
+        observed.drain_worker_receipts();
+        assert_eq!(observed.worker_receipt, Some(command));
+        observed.accept_worker_receipt(WorkerReceipt {
+            worker_id: uuid::Uuid::new_v4(),
+            ..admitted
+        });
+        assert_eq!(observed.worker_receipt, Some(command));
+        // A queued command can cross an explicit session mutation before
+        // execution admission. Its execution receipt uses the later epoch.
+        registry.rotate_execution_epoch("chatgpt");
+        let current = WorkerReceipt {
+            execution_epoch: registry.execution_epoch("chatgpt"),
+            ..admitted
+        };
+        assert_ne!(current.execution_epoch, admitted.execution_epoch);
+        tx.try_send(current).unwrap();
+        observed.drain_worker_receipts();
+        assert_eq!(observed.worker_receipt, Some(current));
+        observed.accept_worker_receipt(command);
+        observed.accept_worker_receipt(admitted);
+        assert_eq!(observed.worker_receipt, Some(current));
+        assert!(other.worker_receipt.is_none());
     }
 
     #[test]

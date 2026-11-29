@@ -17,6 +17,38 @@ struct WorkerAttemptTrace {
 }
 
 impl WorkerAttemptTrace {
+    fn execution_epoch(
+        self,
+        registry: &ProviderSessionRegistry,
+        interactive_login_pending: bool,
+    ) -> Option<crate::provider_state::ExecutionEpoch> {
+        if interactive_login_pending {
+            return None;
+        }
+        registry.execution_epoch(self.provider.name())
+    }
+
+    fn emit_receipt(
+        self,
+        chunks: &mpsc::Sender<Result<ProviderChunk>>,
+        receipts: &mpsc::Sender<crate::chat_backend::WorkerReceipt>,
+        stage: crate::chat_backend::WorkerReceiptStage,
+        execution_epoch: Option<crate::provider_state::ExecutionEpoch>,
+    ) {
+        if chunks.is_closed() || !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(correlation) = self.correlation {
+            let _ = receipts.try_send(crate::chat_backend::WorkerReceipt {
+                correlation,
+                worker_id: self.worker_id,
+                provider: self.provider.name(),
+                stage,
+                execution_epoch,
+            });
+        }
+    }
+
     fn record(self, boundary: &'static str, page_id: Option<uuid::Uuid>) {
         self.record_with_owner(boundary, page_id, None);
     }
@@ -1777,7 +1809,7 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation } => {
+                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation, worker_receipts } => {
                             let trace = WorkerAttemptTrace { worker_id, worker_started, command_received: Instant::now(), provider, correlation };
                             trace.record("command_received", None);
                             // A request can be cancelled while waiting in the
@@ -1787,6 +1819,8 @@ pub(super) fn browser_thread(
                                 trace.record("abandoned_before_dispatch", None);
                                 continue;
                             }
+                            trace.emit_receipt(&chunks, &worker_receipts,
+                                crate::chat_backend::WorkerReceiptStage::CommandReceived, None);
                             let pages = pages.clone();
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
@@ -1807,6 +1841,8 @@ pub(super) fn browser_thread(
                             let request_metrics = metrics.clone();
                             let send_session_write_tracker = session_write_tracker.clone();
                             let timing_metrics = request_metrics.clone();
+                            let execution_sessions = provider_sessions.clone();
+                            let execution_login_pages = login_pages.clone();
                             tokio::task::spawn_local(async move {
                                 let work = async move {
                                 use crate::metaai_timing::{Step, Timer};
@@ -1859,6 +1895,26 @@ pub(super) fn browser_thread(
                                     trace.record("consumer_closed_before_page_ensure", None);
                                     return;
                                 }
+                                // A cold shared-context restore can mutate the live jar
+                                // before it succeeds. Conservatively rotate at admission
+                                // only when that path is eligible, even if it later fails.
+                                let cold_replay_eligible = matches!(provider, Provider::ChatGPT | Provider::MetaAI) && {
+                                    let cache = pages.borrow();
+                                    !cache.contains_key(&provider)
+                                        && cache.require_cached_context_safe(provider).is_ok()
+                                        && cache.require_legacy_shared_replay_safe(provider).is_ok()
+                                };
+                                if cold_replay_eligible {
+                                    execution_sessions.rotate_execution_epoch(provider.name());
+                                }
+                                // A live interactive login page may change shared cookies
+                                // between explicit actions. Do not attest an execution
+                                // epoch while any such page remains in the shared Browser.
+                                let execution_epoch = trace.execution_epoch(
+                                    &execution_sessions, !execution_login_pages.borrow().is_empty());
+                                trace.emit_receipt(&chunks, &worker_receipts,
+                                    crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted,
+                                    execution_epoch);
                                 observation::stage(Stage::PageRestore);
                                 let ensure_timer = Timer::start(Step::PageEnsure);
                                 let Some(opened) = send_unless_disconnected(&chunks,
@@ -2460,6 +2516,9 @@ pub(super) fn browser_thread(
                                     let activated = page_session::activate_if_changed(&applied_imports, provider, &file, || async {
                                     page_session::replace_after_success(
                                     || async {
+                                    // Changed replay may mutate the live shared jar even if
+                                    // later activation fails. Invalidate before driving it.
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     // Observe script fetch failures on the restored page too.
                                     let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
@@ -2547,12 +2606,16 @@ pub(super) fn browser_thread(
                             let login_meta = login_meta.clone();
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 let _operation = operation_gate.lock().await;
                                 let res: Result<bool> = async {
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .unwrap_or_else(|| Rc::new(tokio::sync::Mutex::new(())));
                                     let _guard = lock.lock().await;
+                                    // The revocation operation can fail after changing the
+                                    // shared jar. Fence its old epoch before browser work.
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
                                     page.goto(provider.login_url()).await?;
@@ -2582,14 +2645,21 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::LoginStart { provider, reply } => {
+                        Command::LoginStart { provider, mut reply } => {
                             let browser = browser.clone();
                             let pages = pages.clone();
                             let login_pages = login_pages.clone();
                             let login_meta = login_meta.clone();
                             let operation_gate = operation_gate.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
-                                let _operation = operation_gate.lock().await;
+                                let _operation = if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                    let Some(guard) = session_mutation_permit(&mut reply, &operation_gate).await else { return; };
+                                    if reply.is_closed() { return; }
+                                    guard
+                                } else {
+                                    operation_gate.lock().await
+                                };
                                 // Check before any legacy global page navigation or cookie mutation.
                                 if let Err(error) = require_global_login_safe(&pages, provider) {
                                     let _ = reply.send(Err(error));
@@ -2606,6 +2676,9 @@ pub(super) fn browser_thread(
                                 login_pages.borrow_mut().remove(&provider);
                                 login_meta.borrow_mut().remove(&provider);
                                 let res: Result<String> = async {
+                                    // Navigation itself may change the shared jar, before
+                                    // LoginComplete can promote a page.
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     page.goto(provider.login_url()).await?;
                                     let url = page.url();
@@ -2641,6 +2714,7 @@ pub(super) fn browser_thread(
                             let login_meta = login_meta.clone();
                             let login_session_write_tracker = session_write_tracker.clone();
                             let applied_imports = applied_imports.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 // Serialize manual login snapshot writes + Page swaps
                                 // with sends, refresh, unlink and subsequent LoginStart.
@@ -2694,6 +2768,7 @@ pub(super) fn browser_thread(
                                             &login_session_write_tracker,
                                         ),
                                     ).await?;
+                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     pages.borrow_mut().insert(provider, login_page);
                                     login_pages.borrow_mut().remove(&provider);
                                     login_meta.borrow_mut().remove(&provider);
@@ -2735,13 +2810,32 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::LoginAct { provider, action, reply } => {
+                        Command::LoginAct { provider, action, mut reply } => {
                             let browser = browser.clone();
                             let login_pages = login_pages.clone();
                             let login_meta = login_meta.clone();
+                            let operation_gate = operation_gate.clone();
+                            let pages = pages.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
+                                // Active login actions drive the same Browser as sends.
+                                // Serialize them without changing deferred-provider behavior.
+                                let _operation = if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                    let Some(guard) = session_mutation_permit(&mut reply, &operation_gate).await else { return; };
+                                    if reply.is_closed() { return; }
+                                    if let Err(error) = require_global_login_safe(&pages, provider) {
+                                        let _ = reply.send(Err(error));
+                                        return;
+                                    }
+                                    Some(guard)
+                                } else {
+                                    None
+                                };
                                 sweep_login_pages(&login_pages, &login_meta);
                                 touch_login_meta(&login_meta, provider);
+                                // A click/type/navigation can mutate the shared jar even
+                                // if the action subsequently reports an error.
+                                provider_sessions.rotate_execution_epoch(provider.name());
                                 let res: Result<String> = async {
                                     match action {
                                         LoginAction::Click { selector } => {
@@ -2823,6 +2917,310 @@ pub(super) fn browser_thread(
 #[cfg(test)]
 mod queued_send_cancellation_tests {
     use super::*;
+    use crate::chat_backend::{AttemptCorrelation, WorkerReceiptStage};
+
+    fn receipt_trace(provider: Provider, worker_id: uuid::Uuid) -> WorkerAttemptTrace {
+        WorkerAttemptTrace {
+            worker_id,
+            worker_started: Instant::now(),
+            command_received: Instant::now(),
+            provider,
+            correlation: AttemptCorrelation::new(
+                &uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4(),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_command_channel_receipts_bind_actual_consumer() {
+        use std::sync::atomic::AtomicUsize;
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner: BrowserWorkerSpawner = Arc::new(
+            move |_cfg, mut commands, ready, worker_ready, registry, _, _| {
+                let generation = spawns.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ready_guard = WorkerReadyGuard(worker_ready);
+                    registry.invalidate_all_credentials();
+                    let worker_id = uuid::Uuid::new_v4();
+                    let _ = ready.send(Ok(()));
+                    while let Some(command) = commands.blocking_recv() {
+                        match command {
+                            Command::Send {
+                                provider,
+                                chunks,
+                                correlation,
+                                worker_receipts,
+                                ..
+                            } => {
+                                let trace = WorkerAttemptTrace {
+                                    worker_id,
+                                    worker_started: Instant::now(),
+                                    command_received: Instant::now(),
+                                    provider,
+                                    correlation,
+                                };
+                                trace.emit_receipt(
+                                    &chunks,
+                                    &worker_receipts,
+                                    WorkerReceiptStage::CommandReceived,
+                                    None,
+                                );
+                                trace.emit_receipt(
+                                    &chunks,
+                                    &worker_receipts,
+                                    WorkerReceiptStage::ExecutionAdmitted,
+                                    trace.execution_epoch(&registry, false),
+                                );
+                                if generation == 0 {
+                                    break;
+                                }
+                            }
+                            Command::Shutdown { reply } => {
+                                let _ = reply.send(());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            },
+        );
+        let config: AppConfig = serde_yaml::from_str("providers: []").unwrap();
+        let pool = ObscuraPool::new_with_worker_spawner(Arc::new(config), spawner)
+            .await
+            .unwrap();
+        pool.warm_all().await.unwrap();
+
+        // Both logical attempts are identified before the old worker exits.
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let first = AttemptCorrelation::new(&request_id, uuid::Uuid::new_v4()).unwrap();
+        let second = AttemptCorrelation::new(&request_id, uuid::Uuid::new_v4()).unwrap();
+        let (old_events, _old_thread, mut old_receipts) = pool
+            .send_stream_correlated(
+                "chatgpt",
+                "synthetic".into(),
+                "chatgpt".into(),
+                false,
+                None,
+                Some(first),
+            )
+            .await
+            .unwrap();
+        let old_command = tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let old_admission = tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_command.correlation, first);
+        assert_eq!(old_admission.correlation, first);
+        assert_eq!(old_command.worker_id, old_admission.worker_id);
+        assert!(old_admission.execution_epoch.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(old_events);
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while pool.worker_generation() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replacement command channel must become ready");
+
+        let (new_events, _new_thread, mut new_receipts) = pool
+            .send_stream_correlated(
+                "chatgpt",
+                "synthetic".into(),
+                "chatgpt".into(),
+                false,
+                None,
+                Some(second),
+            )
+            .await
+            .unwrap();
+        let new_command = tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let new_admission = tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_command.correlation, second);
+        assert_eq!(new_admission.correlation, second);
+        assert_eq!(new_command.worker_id, new_admission.worker_id);
+        assert_ne!(new_admission.worker_id, old_admission.worker_id);
+        assert_ne!(new_admission.execution_epoch, old_admission.execution_epoch);
+        assert_eq!(
+            new_admission.execution_epoch,
+            pool.provider_sessions().execution_epoch("chatgpt")
+        );
+        assert_eq!(old_admission.stage, WorkerReceiptStage::ExecutionAdmitted);
+        assert_eq!(new_admission.stage, WorkerReceiptStage::ExecutionAdmitted);
+        assert_eq!(old_command.stage, WorkerReceiptStage::CommandReceived);
+        assert_eq!(new_command.stage, WorkerReceiptStage::CommandReceived);
+        assert_eq!(old_command.execution_epoch, None);
+        assert_eq!(new_command.execution_epoch, None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(new_events);
+        tokio::time::timeout(Duration::from_secs(6), pool.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_worker_receipt_samples_epoch_after_page_lock() {
+        let registry = ProviderSessionRegistry::default();
+        let old_worker = uuid::Uuid::new_v4();
+        let replacement = receipt_trace(Provider::ChatGPT, uuid::Uuid::new_v4());
+        let before = registry.execution_epoch("chatgpt");
+        let (chunks, _consumer) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (receipts, mut observations) = mpsc::channel(2);
+        let lock = tokio::sync::Mutex::new(());
+        let held = lock.lock().await;
+
+        replacement.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        let command = observations.try_recv().unwrap();
+        assert_ne!(command.worker_id, old_worker);
+        assert_eq!(command.worker_id, replacement.worker_id);
+        assert_eq!(command.execution_epoch, None);
+
+        let (admitted, ()) = tokio::join!(
+            biased;
+            async {
+                let guard = send_unless_disconnected(
+                    &chunks,
+                    acquire_page_lock(
+                        &lock,
+                        tokio::time::Instant::now() + Duration::from_secs(2),
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                replacement.emit_receipt(
+                    &chunks,
+                    &receipts,
+                    WorkerReceiptStage::ExecutionAdmitted,
+                    replacement.execution_epoch(&registry, false),
+                );
+                drop(guard);
+                observations.try_recv().unwrap()
+            },
+            async {
+                registry.rotate_execution_epoch("chatgpt");
+                drop(held);
+            }
+        );
+        assert_eq!(admitted.correlation, command.correlation);
+        assert_eq!(admitted.worker_id, command.worker_id);
+        assert_eq!(admitted.stage, WorkerReceiptStage::ExecutionAdmitted);
+        assert_ne!(admitted.execution_epoch, before);
+        assert_eq!(
+            admitted.execution_epoch,
+            registry.execution_epoch("chatgpt")
+        );
+        assert_eq!(replacement.execution_epoch(&registry, true), None);
+    }
+
+    #[tokio::test]
+    async fn cancelled_queued_worker_never_emits_execution_receipt() {
+        let worker = receipt_trace(Provider::ChatGPT, uuid::Uuid::new_v4());
+        let registry = ProviderSessionRegistry::default();
+        let (chunks, consumer) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (receipts, mut observations) = mpsc::channel(2);
+        let lock = tokio::sync::Mutex::new(());
+        let held = lock.lock().await;
+
+        worker.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        let command = observations.try_recv().unwrap();
+        assert_eq!(command.stage, WorkerReceiptStage::CommandReceived);
+
+        let (admitted, ()) = tokio::join!(
+            biased;
+            async {
+                let admission = send_unless_disconnected(
+                    &chunks,
+                    acquire_page_lock(
+                        &lock,
+                        tokio::time::Instant::now() + Duration::from_secs(2),
+                    ),
+                )
+                .await;
+                if let Some(Ok(_guard)) = admission {
+                    worker.emit_receipt(
+                        &chunks,
+                        &receipts,
+                        WorkerReceiptStage::ExecutionAdmitted,
+                        worker.execution_epoch(&registry, false),
+                    );
+                    true
+                } else {
+                    false
+                }
+            },
+            async {
+                drop(consumer);
+            }
+        );
+        assert!(!admitted);
+        assert!(observations.try_recv().is_err());
+        drop(held);
+    }
+
+    #[test]
+    fn receipt_emitter_ignores_abandoned_or_deferred_commands() {
+        let (chunks, consumer) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (receipts, mut observations) = mpsc::channel(2);
+        let worker = receipt_trace(Provider::ChatGPT, uuid::Uuid::new_v4());
+        let deferred = receipt_trace(Provider::Claude, worker.worker_id);
+        deferred.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        assert!(observations.try_recv().is_err());
+        drop(consumer);
+        worker.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        worker.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::ExecutionAdmitted,
+            None,
+        );
+        assert!(observations.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn already_disconnected_consumer_prevents_any_queued_side_effect() {

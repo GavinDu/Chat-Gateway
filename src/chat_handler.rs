@@ -353,11 +353,9 @@ pub(super) async fn run(
         let chat_backend::ObservedChatStream {
             events: mut rx,
             thread_observation,
+            worker_receipts,
         } = match backend_admission {
-            Ok(stream) => {
-                diagnostics.backend_admitted();
-                stream
-            }
+            Ok(stream) => stream,
             Err(e) => {
                 diagnostics.backend_admission_failed(&e);
                 chat_service::record_backend_admission_error(
@@ -382,6 +380,9 @@ pub(super) async fn run(
                 continue;
             }
         };
+
+        diagnostics.attach_worker_receipts(worker_receipts);
+        diagnostics.backend_admitted();
 
         let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
         if req.stream {

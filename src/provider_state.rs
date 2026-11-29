@@ -131,6 +131,36 @@ struct CredentialProofStore {
 const MANUAL_VERIFICATION_NOTICE: &str =
     "provider manual verification required; resolve challenge and reset before retrying";
 
+/// Opaque provider execution boundary, separate from credential proof and
+/// request diagnostics. This transport foundation is not a health fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExecutionEpoch(uuid::Uuid);
+
+#[derive(Debug)]
+struct ExecutionEpochs {
+    chatgpt: ExecutionEpoch,
+    metaai: ExecutionEpoch,
+}
+
+impl Default for ExecutionEpochs {
+    fn default() -> Self {
+        Self {
+            chatgpt: ExecutionEpoch(uuid::Uuid::new_v4()),
+            metaai: ExecutionEpoch(uuid::Uuid::new_v4()),
+        }
+    }
+}
+
+impl ExecutionEpochs {
+    fn for_provider(&mut self, provider: &str) -> Option<&mut ExecutionEpoch> {
+        match provider {
+            "chatgpt" => Some(&mut self.chatgpt),
+            "metaai" => Some(&mut self.metaai),
+            _ => None,
+        }
+    }
+}
+
 /// Cloneable session registry. Clones share one gateway's state; independent
 /// registries are isolated, including in tests and embedded gateway instances.
 #[derive(Clone, Debug, Default)]
@@ -139,9 +169,26 @@ pub struct ProviderSessionRegistry {
     credential_proofs: Arc<Mutex<CredentialProofStore>>,
     /// Two known active providers only; new requests fence older completions.
     last_request_attempts: Arc<Mutex<RequestDiagnosticStore>>,
+    execution_epochs: Arc<Mutex<ExecutionEpochs>>,
 }
 
 impl ProviderSessionRegistry {
+    pub(crate) fn execution_epoch(&self, provider: &str) -> Option<ExecutionEpoch> {
+        let mut epochs = self.execution_epochs.lock().ok()?;
+        epochs.for_provider(provider).copied()
+    }
+
+    /// Rotate only the selected active provider at a known lifecycle boundary.
+    /// No account verdict, status, or diagnostic slot is changed here.
+    pub(crate) fn rotate_execution_epoch(&self, provider: &str) {
+        let Ok(mut epochs) = self.execution_epochs.lock() else {
+            return;
+        };
+        if let Some(epoch) = epochs.for_provider(provider) {
+            *epoch = ExecutionEpoch(uuid::Uuid::new_v4());
+        }
+    }
+
     /// Snapshot the diagnostic invalidation epoch before the first request await.
     /// This is not an assertion of the worker that ultimately executes the request.
     pub(crate) fn request_diagnostic_epoch(&self) -> Option<uuid::Uuid> {
@@ -350,6 +397,9 @@ impl ProviderSessionRegistry {
     /// that worker's generation, even if its five-minute TTL has not elapsed.
     /// Do not change persisted sessions or separate provider readiness here.
     pub fn invalidate_all_credentials(&self) {
+        if let Ok(mut epochs) = self.execution_epochs.lock() {
+            *epochs = ExecutionEpochs::default();
+        }
         if let Ok(mut proofs) = self.credential_proofs.lock() {
             proofs.by_provider.clear();
         }
@@ -421,6 +471,7 @@ impl ProviderSessionRegistry {
         // or worker disposal may release this fail-closed latch.
         self.invalidate_current_verdict_for_challenge(provider);
         self.clear_last_request(provider);
+        self.rotate_execution_epoch(provider);
         Ok(())
     }
 
@@ -1133,6 +1184,37 @@ mod bounded_request_diagnostic_tests {
         assert_eq!(latest.stage, "first_stream_event");
         assert_eq!(latest.reason, "backend_unavailable");
         assert_eq!(latest.duration_ms, 123);
+    }
+
+    #[test]
+    fn execution_epochs_are_provider_scoped_and_rotate_without_health_changes() {
+        let registry = ProviderSessionRegistry::default();
+        let clone = registry.clone();
+        let separate = ProviderSessionRegistry::default();
+        let chatgpt = registry.execution_epoch("chatgpt").unwrap();
+        let metaai = registry.execution_epoch("metaai").unwrap();
+        assert_ne!(chatgpt, metaai);
+        assert_ne!(Some(chatgpt), separate.execution_epoch("chatgpt"));
+        assert_eq!(Some(chatgpt), clone.execution_epoch("chatgpt"));
+        assert_eq!(registry.execution_epoch("claude"), None);
+
+        registry.record_success("chatgpt");
+        let status = registry.status("chatgpt");
+        registry.rotate_execution_epoch("chatgpt");
+        let next = clone.execution_epoch("chatgpt").unwrap();
+        assert_ne!(next, chatgpt);
+        assert_eq!(clone.execution_epoch("metaai"), Some(metaai));
+        assert_eq!(registry.status("chatgpt"), status);
+
+        registry.rotate_execution_epoch("claude");
+        assert_eq!(registry.execution_epoch("chatgpt"), Some(next));
+        registry.reset_for_retry("chatgpt").unwrap();
+        assert_ne!(registry.execution_epoch("chatgpt"), Some(next));
+        assert_eq!(registry.execution_epoch("metaai"), Some(metaai));
+        let before_restart = registry.execution_epoch("chatgpt");
+        registry.invalidate_all_credentials();
+        assert_ne!(registry.execution_epoch("chatgpt"), before_restart);
+        assert_ne!(registry.execution_epoch("metaai"), Some(metaai));
     }
 
     #[test]
