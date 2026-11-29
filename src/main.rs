@@ -671,7 +671,11 @@ async fn login_complete(
         Ok(r) => {
             // Successful human re-authentication must make the provider routable
             // again; otherwise needs_login is sticky because routing skips sends.
-            state.provider_sessions.record_success(&provider);
+            // Active providers publish readiness inside the worker's
+            // mutation gates; deferred adapters retain legacy behavior.
+            if !matches!(provider.as_str(), "chatgpt" | "metaai") {
+                state.provider_sessions.record_success(&provider);
+            }
             Json(serde_json::json!({
                 "ok": true, "provider": provider,
                 "session_path": r.session_path,

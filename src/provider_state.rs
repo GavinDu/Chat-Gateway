@@ -210,6 +210,17 @@ impl ProviderSessionRegistry {
         }
     }
 
+    /// Admit a potentially mutating active-provider operation. Public proof
+    /// belongs to the previous page/account, but its replay safety latch
+    /// must survive until explicit unlink or verified replacement.
+    pub(crate) fn begin_session_mutation(&self, provider: &str) -> Option<ExecutionEpoch> {
+        let mut lifecycle = self.lifecycle.lock().ok()?;
+        lifecycle.execution_epochs.for_provider(provider)?;
+        lifecycle.invalidate_current_verdict_for_challenge(provider);
+        lifecycle.rotate_execution_epoch(provider);
+        lifecycle.execution_epochs.for_provider(provider).copied()
+    }
+
     /// Snapshot the diagnostic invalidation epoch before the first request await.
     /// This is not an assertion of the worker that ultimately executes the request.
     pub(crate) fn request_diagnostic_epoch(&self) -> Option<uuid::Uuid> {
@@ -1284,6 +1295,38 @@ mod credential_evidence_lifecycle_tests {
             assert!(reg.has_prior_positive_account_observation("chatgpt"));
             assert!(!reg.record_health_if_current("chatgpt", epoch, Ok(())));
         }
+    }
+
+    #[test]
+    fn interactive_mutation_invalidates_proof_and_fences_old_login_completion() {
+        let reg = ProviderSessionRegistry::default();
+        let original = reg.execution_epoch("chatgpt").unwrap();
+        let other = reg.execution_epoch("metaai");
+        let proof = reg.begin_credential_verification("chatgpt").unwrap();
+        assert!(reg.record_credentials_verified("chatgpt", proof));
+        reg.record_success("chatgpt");
+        let admitted = reg.begin_session_mutation("chatgpt").unwrap();
+        assert_ne!(admitted, original);
+        assert_eq!(reg.execution_epoch("metaai"), other);
+        assert!(!reg.credentials_verified("chatgpt"));
+        assert!(reg.has_prior_positive_account_observation("chatgpt"));
+        assert!(!reg.record_credentials_verified("chatgpt", proof));
+        assert!(!reg.record_health_if_current("chatgpt", original, Ok(())));
+        reg.reset_for_retry("chatgpt").unwrap();
+        assert!(!reg.record_health_if_current("chatgpt", admitted, Ok(())));
+        let next = reg.begin_session_mutation("chatgpt").unwrap();
+        assert!(reg.record_health_if_current("chatgpt", next, Ok(())));
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Ready);
+        assert!(!reg.credentials_verified("chatgpt"));
+        reg.record_unlinked("chatgpt");
+        assert!(!reg.has_prior_positive_account_observation("chatgpt"));
+        assert!(!reg.record_health_if_current("chatgpt", next, Ok(())));
+        assert_eq!(
+            reg.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
+        assert!(reg.begin_session_mutation("claude").is_none());
+        assert_eq!(reg.execution_epoch("metaai"), other);
     }
 
     #[test]

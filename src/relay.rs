@@ -2428,7 +2428,9 @@ pub async fn unlink(
     let task = run_provider_mutation_detached(provider_unlink_guard, async move {
         match app.pool.unlink_session(&provider).await {
             Ok(removed) => {
-                app.provider_sessions.record_unlinked(&provider);
+                if !matches!(provider.as_str(), "chatgpt" | "metaai") {
+                    app.provider_sessions.record_unlinked(&provider);
+                }
                 app.relay.activation_states.revoke(&provider);
                 tracing::info!(
                     provider,

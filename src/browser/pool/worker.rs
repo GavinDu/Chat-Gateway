@@ -2711,9 +2711,12 @@ pub(super) fn browser_thread(
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .unwrap_or_else(|| Rc::new(tokio::sync::Mutex::new(())));
                                     let _guard = lock.lock().await;
-                                    // The revocation operation can fail after changing the
-                                    // shared jar. Fence its old epoch before browser work.
-                                    provider_sessions.rotate_execution_epoch(provider.name());
+                                    // Even failed revocation may mutate the live jar.
+                                    let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
+                                    if active {
+                                        provider_sessions.begin_session_mutation(provider.name())
+                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?;
+                                    }
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
                                     page.goto(provider.login_url()).await?;
@@ -2738,6 +2741,12 @@ pub(super) fn browser_thread(
                                     );
                                     login_pages.borrow_mut().remove(&provider);
                                     login_meta.borrow_mut().remove(&provider);
+                                    // Explicit revocation is authoritative once deletion
+                                    // succeeds, even if its caller has disconnected.
+                                    // Publish before releasing browser mutation ownership.
+                                    if active {
+                                        provider_sessions.record_unlinked(provider.name());
+                                    }
                                     Ok(removed)
                                 }.await;
                                 let _ = reply.send(res);
@@ -2774,9 +2783,11 @@ pub(super) fn browser_thread(
                                 login_pages.borrow_mut().remove(&provider);
                                 login_meta.borrow_mut().remove(&provider);
                                 let res: Result<String> = async {
-                                    // Navigation itself may change the shared jar, before
-                                    // LoginComplete can promote a page.
-                                    provider_sessions.rotate_execution_epoch(provider.name());
+                                    // Navigation can change the account before promotion.
+                                    if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                        provider_sessions.begin_session_mutation(provider.name())
+                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?;
+                                    }
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     page.goto(provider.login_url()).await?;
                                     let url = page.url();
@@ -2854,8 +2865,16 @@ pub(super) fn browser_thread(
                                     super::diagnostics::require_login_completion_ready(
                                         verify_session_page(provider, &login_page, adapter.as_ref())
                                     )?;
+                                    // Bind completion to the worker's actual ownership
+                                    // before persistence; a later reset wins publication.
+                                    let epoch = if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                        Some(provider_sessions.begin_session_mutation(provider.name())
+                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?)
+                                    } else {
+                                        None
+                                    };
                                     // A failed/aborted save must not revoke the applied
-                                    // generation for the existing warm session.
+                                    // digest for the existing warm session.
                                     page_session::invalidate_applied_after_login_save(
                                         &applied_imports,
                                         provider,
@@ -2866,14 +2885,18 @@ pub(super) fn browser_thread(
                                             &login_session_write_tracker,
                                         ),
                                     ).await?;
-                                    provider_sessions.rotate_execution_epoch(provider.name());
                                     pages.borrow_mut().insert(provider, login_page);
                                     login_pages.borrow_mut().remove(&provider);
                                     login_meta.borrow_mut().remove(&provider);
+                                    // A successful human login establishes readiness,
+                                    // not first-party proof. Never revive superseded state.
+                                    let warning = epoch.filter(|epoch| !provider_sessions.record_health_if_current(
+                                        provider.name(), *epoch, Ok(()),
+                                    )).map(|_| "session saved; readiness publication superseded".to_owned());
                                     Ok(LoginCompleted {
                                         session_path: session::session_path(provider.name())?,
                                         warm_swapped: true,
-                                        warning: None,
+                                        warning,
                                     })
                                 }.await;
                                 let _ = reply.send(res);
@@ -2931,10 +2954,13 @@ pub(super) fn browser_thread(
                                 };
                                 sweep_login_pages(&login_pages, &login_meta);
                                 touch_login_meta(&login_meta, provider);
-                                // A click/type/navigation can mutate the shared jar even
-                                // if the action subsequently reports an error.
-                                provider_sessions.rotate_execution_epoch(provider.name());
                                 let res: Result<String> = async {
+                                    // A click/type/navigation may change the shared jar
+                                    // even if the subsequent action fails.
+                                    if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                        provider_sessions.begin_session_mutation(provider.name())
+                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?;
+                                    }
                                     match action {
                                         LoginAction::Click { selector } => {
                                             let Some(page) = login_pages.borrow().get(&provider).cloned() else {
