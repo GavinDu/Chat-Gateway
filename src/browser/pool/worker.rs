@@ -1135,6 +1135,112 @@ fn begin_owned_refresh<T>(
     Ok((prepared, verification))
 }
 
+/// An admitted refresh owns both browser gates until its stage settles.
+/// Caller disconnect is deliberately not selected against a started mutation.
+struct RefreshExecution<'a> {
+    _admission: RefreshAdmission<'a>,
+    registry: &'a ProviderSessionRegistry,
+    provider: Provider,
+    ownership: &'a std::cell::Cell<Option<crate::provider_state::ExecutionEpoch>>,
+    verification_epoch: Option<uuid::Uuid>,
+    publish_ready: bool,
+}
+
+impl RefreshExecution<'_> {
+    async fn complete<T, B, BF, P, V, VF>(
+        self,
+        applied: &RefCell<HashMap<Provider, String>>,
+        snapshot: &session::SessionFile,
+        build: B,
+        promote: P,
+        verify_existing: V,
+    ) -> Result<bool>
+    where
+        B: FnOnce() -> BF,
+        BF: std::future::Future<Output = Result<(T, bool)>>,
+        P: FnOnce(T),
+        V: FnOnce() -> VF,
+        VF: std::future::Future<Output = Result<bool>>,
+    {
+        let verified = std::cell::Cell::new(false);
+        let activated =
+            page_session::activate_if_changed(applied, self.provider, snapshot, || async {
+                page_session::replace_after_success(build, |(replacement, proof)| {
+                    promote(replacement);
+                    verified.set(proof);
+                })
+                .await
+            })
+            .await?;
+        if !activated && self.provider == Provider::ChatGPT {
+            verified.set(verify_existing().await?);
+        }
+        let imported = activated || verified.get();
+        if let Some(epoch) = self.ownership.get() {
+            let verification = self.verification_epoch.filter(|_| verified.get());
+            if !self.registry.record_refresh_if_current(
+                self.provider.name(),
+                epoch,
+                verification,
+                imported,
+                self.publish_ready,
+            ) {
+                // A completed physical stage is not a credential or readiness
+                // publication for a newer execution epoch. No blind rollback.
+                self.ownership.set(None);
+                anyhow::bail!("session refresh ownership changed");
+            }
+        } else {
+            if imported {
+                self.registry.record_session_import(self.provider.name());
+            }
+            if self.publish_ready {
+                self.registry.record_success(self.provider.name());
+            }
+        }
+        Ok(verified.get())
+    }
+}
+
+/// Report only an owned refresh error; never expose underlying browser or
+/// snapshot details. Local preflight errors have no active execution owner.
+fn publish_refresh_failure(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    ownership: Option<crate::provider_state::ExecutionEpoch>,
+    error: &anyhow::Error,
+) {
+    if error
+        .downcast_ref::<page_session::ReplayRequiresIsolatedContext>()
+        .is_some()
+    {
+        tracing::warn!(
+            provider = provider.name(),
+            reason = "replay_deferred_requires_isolated_context",
+            "changed provider replay deferred to preserve live session"
+        );
+    } else if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+        if let Some(epoch) = ownership {
+            let error = if error
+                .downcast_ref::<ProviderSessionExpiredError>()
+                .is_some()
+            {
+                crate::chat_backend::GatewayError::session_expired("session refresh expired")
+            } else {
+                crate::chat_backend::GatewayError::provider_failure("session refresh failed")
+            };
+            registry.record_health_if_current(provider.name(), epoch, Err(&error));
+        }
+    } else if error
+        .downcast_ref::<ProviderSessionExpiredError>()
+        .is_some()
+    {
+        registry.record_needs_login(provider.name());
+    } else {
+        registry.record_probe_failure(provider.name());
+    }
+}
+
 /// Caller owns the browser operation and provider page locks. A committed
 /// save must promote the page before publishing readiness; a failed save
 /// leaves the old applied digest and page intact. A reset during persistence
@@ -2722,7 +2828,6 @@ pub(super) fn browser_thread(
                             let locks = locks.clone();
                             let login_pages = login_pages.clone();
                             tokio::task::spawn_local(async move {
-                                let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
                                 let ownership = std::cell::Cell::new(None);
                                 let res: Result<()> = async {
                                     // Locks are initialized before command dispatch and
@@ -2762,12 +2867,16 @@ pub(super) fn browser_thread(
                                             Ok((file, changed))
                                         },
                                     )?;
-                                    // This is per-attempt local evidence only. A saved cookie
-                                    // or successful page navigation is not account proof.
-                                    let verified_credentials = std::cell::Cell::new(false);
-                                    let activated = page_session::activate_if_changed(&applied_imports, provider, &file, || async {
-                                    page_session::replace_after_success(
-                                    || async {
+                                    let verified_credentials = RefreshExecution {
+                                        _admission: admission,
+                                        registry: &provider_sessions,
+                                        provider,
+                                        ownership: &ownership,
+                                        verification_epoch,
+                                        publish_ready,
+                                    }.complete(
+                                        &applied_imports, &file,
+                                        || async {
                                     // Active ownership was rotated atomically before replay.
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     // Observe script fetch failures on the restored page too.
@@ -2785,49 +2894,23 @@ pub(super) fn browser_thread(
                                         // Validate the same imported snapshot on the new
                                         // first-party page before replacing the warm page.
                                         providers::chatgpt::verify_credentials(&mut page).await?;
-                                        verified_credentials.set(true);
                                     }
-                                    Ok((Rc::new(page), network_bootstrap_403))
-                                    },
-                                    |(replacement, network_bootstrap_403)| {
-                                        pages.borrow_mut().insert_with_bootstrap_status(
-                                            provider,
-                                            replacement,
-                                            network_bootstrap_403,
-                                        );
-                                        pages.borrow_mut().record_snapshot_replay(provider);
-                                    },
-                                    ).await
-                                    }).await?;
-                                    if !activated && provider == Provider::ChatGPT {
-                                        // An unchanged digest MUST NOT force Chrome to sync
-                                        // again, but can still read the existing first-party
-                                        // page to establish current account readiness.
-                                        let mut page = PageLease::take(&pages, provider)?;
-                                        providers::chatgpt::verify_credentials(&mut page).await?;
-                                        verified_credentials.set(true);
-                                    }
-                                    // An unchanged saved snapshot can recover a prior explicit
-                                    // login block after a fresh first-party account check.
-                                    let imported = activated || verified_credentials.get();
-                                    if let Some(epoch) = ownership.get() {
-                                        let verification = verification_epoch.filter(|_| verified_credentials.get());
-                                        if !provider_sessions.record_refresh_if_current(
-                                            provider.name(), epoch, verification, imported, publish_ready,
-                                        ) {
-                                            // Ownership rejection is not a provider failure.
-                                            ownership.set(None);
-                                            anyhow::bail!("session refresh ownership changed");
-                                        }
-                                    } else {
-                                        if imported {
-                                            provider_sessions.record_session_import(provider.name());
-                                        }
-                                        if publish_ready {
-                                            provider_sessions.record_success(provider.name());
-                                        }
-                                    }
-                                    if verified_credentials.get() {
+
+                                            Ok(((Rc::new(page), network_bootstrap_403), provider == Provider::ChatGPT))
+                                        },
+                                        |(replacement, network_bootstrap_403)| {
+                                            pages.borrow_mut().insert_with_bootstrap_status(
+                                                provider, replacement, network_bootstrap_403,
+                                            );
+                                            pages.borrow_mut().record_snapshot_replay(provider);
+                                        },
+                                        || async {
+                                            let mut page = PageLease::take(&pages, provider)?;
+                                            providers::chatgpt::verify_credentials(&mut page).await?;
+                                            Ok(true)
+                                        },
+                                    ).await?;
+                                    if verified_credentials {
                                         tracing::info!(
                                             provider = "chatgpt",
                                             stage = "imported_session_first_party_account_check",
@@ -2838,29 +2921,7 @@ pub(super) fn browser_thread(
                                     Ok(())
                                 }.await;
                                 if let Err(error) = &res {
-                                    if error.downcast_ref::<page_session::ReplayRequiresIsolatedContext>().is_some() {
-                                        // The prior browser page, cookie jar, applied digest,
-                                        // and source-verified account proof were not mutated.
-                                        // Do not mark a previously working session degraded.
-                                        tracing::warn!(
-                                            provider = provider.name(),
-                                            reason = "replay_deferred_requires_isolated_context",
-                                            "changed provider replay deferred to preserve live session"
-                                        );
-                                    } else if active {
-                                        if let Some(epoch) = ownership.get() {
-                                            let error = if error.downcast_ref::<ProviderSessionExpiredError>().is_some() {
-                                                crate::chat_backend::GatewayError::session_expired("session refresh expired")
-                                            } else {
-                                                crate::chat_backend::GatewayError::provider_failure("session refresh failed")
-                                            };
-                                            provider_sessions.record_health_if_current(provider.name(), epoch, Err(&error));
-                                        }
-                                    } else if error.downcast_ref::<ProviderSessionExpiredError>().is_some() {
-                                        provider_sessions.record_needs_login(provider.name());
-                                    } else {
-                                        provider_sessions.record_probe_failure(provider.name());
-                                    }
+                                    publish_refresh_failure(&provider_sessions, provider, ownership.get(), error);
                                 }
                                 let _ = reply.send(res);
                             });
@@ -4308,6 +4369,187 @@ mod refresh_cancellation_tests {
         assert!(result.is_err());
         assert!(ownership.get().is_none());
         assert_eq!(registry.execution_epoch("chatgpt"), current);
+    }
+
+    #[derive(Clone, Copy)]
+    enum RefreshInvalidation {
+        Reset,
+        Unlink,
+        Restart,
+    }
+
+    async fn completion_fixture(invalidation: Option<RefreshInvalidation>, fail: bool) {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let (mut reply, receiver) = oneshot::channel::<Result<()>>();
+        let ownership = std::cell::Cell::new(None);
+        let applied = RefCell::new(HashMap::from([
+            (Provider::ChatGPT, "old-digest".to_owned()),
+            (Provider::MetaAI, "other-digest".to_owned()),
+        ]));
+        let snapshot: session::SessionFile = serde_json::from_value(serde_json::json!({
+            "cookies": [], "local_storage": {}, "ts": "synthetic"
+        }))
+        .unwrap();
+        let digest = session::session_state_hash(&snapshot).unwrap();
+        let admission = owned_refresh_admission(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (_, verification_epoch) = begin_owned_refresh(
+            &registry,
+            Provider::ChatGPT,
+            admission.epoch,
+            &ownership,
+            || Ok(((), true)),
+        )
+        .unwrap();
+        let execution_epoch = ownership.get().unwrap();
+        let promotions = std::cell::Cell::new(0);
+        let (started, observed_start) = oneshot::channel();
+        let (release, finish_stage) = oneshot::channel();
+        let run = RefreshExecution {
+            _admission: admission,
+            registry: &registry,
+            provider: Provider::ChatGPT,
+            ownership: &ownership,
+            verification_epoch,
+            publish_ready: true,
+        }
+        .complete(
+            &applied,
+            &snapshot,
+            || async {
+                started.send(()).unwrap();
+                finish_stage.await.unwrap();
+                if fail {
+                    anyhow::bail!("synthetic-private-browser-error");
+                }
+                Ok(((), true))
+            },
+            |()| promotions.set(promotions.get() + 1),
+            || async { panic!("changed snapshot must build a replacement") },
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("stage completed before release: {result:?}"),
+            started = observed_start => started.unwrap(),
+        }
+        assert!(global.try_lock().is_err());
+        assert!(page.try_lock().is_err());
+        assert_eq!(promotions.get(), 0);
+        assert_eq!(
+            applied.borrow().get(&Provider::ChatGPT).unwrap(),
+            "old-digest"
+        );
+
+        // A disconnected reply cannot interrupt an already started stage.
+        drop(receiver);
+        assert!(reply.is_closed());
+        if let Some(invalidation) = invalidation {
+            match invalidation {
+                RefreshInvalidation::Reset => {
+                    registry.reset_for_retry("chatgpt").unwrap();
+                }
+                RefreshInvalidation::Unlink => registry.record_unlinked("chatgpt"),
+                RefreshInvalidation::Restart => registry.invalidate_all_credentials(),
+            }
+            assert_ne!(registry.execution_epoch("chatgpt"), Some(execution_epoch));
+            // A newer successful observation must survive either old outcome.
+            if !matches!(invalidation, RefreshInvalidation::Unlink) {
+                let proof = registry.begin_credential_verification("chatgpt").unwrap();
+                assert!(registry.record_credentials_verified("chatgpt", proof));
+                registry.record_success("chatgpt");
+            }
+        }
+        let before = registry.status("chatgpt");
+        let before_epoch = registry.execution_epoch("chatgpt");
+        let before_proof = registry.credentials_verified("chatgpt");
+        release.send(()).unwrap();
+        let result = run.await;
+        if let Err(error) = &result {
+            publish_refresh_failure(&registry, Provider::ChatGPT, ownership.get(), error);
+        }
+        assert!(global.try_lock().is_ok());
+        assert!(page.try_lock().is_ok());
+        assert_eq!(
+            applied.borrow().get(&Provider::MetaAI).unwrap(),
+            "other-digest"
+        );
+
+        if fail {
+            assert!(result.is_err());
+            assert_eq!(promotions.get(), 0);
+            assert_eq!(
+                applied.borrow().get(&Provider::ChatGPT).unwrap(),
+                "old-digest"
+            );
+        } else {
+            assert_eq!(promotions.get(), 1);
+            assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), &digest);
+            if invalidation.is_none() {
+                assert!(result.unwrap());
+                assert!(registry.credentials_verified("chatgpt"));
+                assert_eq!(
+                    registry.status("chatgpt").state,
+                    crate::provider_state::ProviderSessionState::Ready
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "session refresh ownership changed"
+                );
+                assert!(ownership.get().is_none());
+            }
+        }
+        if invalidation.is_some() {
+            assert_eq!(registry.status("chatgpt"), before);
+            assert_eq!(registry.execution_epoch("chatgpt"), before_epoch);
+            assert_eq!(registry.credentials_verified("chatgpt"), before_proof);
+        } else if fail {
+            let status = registry.status("chatgpt");
+            assert_eq!(
+                status.state,
+                crate::provider_state::ProviderSessionState::Degraded
+            );
+            assert!(!format!("{status:?}").contains("synthetic-private-browser-error"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_started_refresh_completes_and_promotes_once() {
+        completion_fixture(None, false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_completion_does_not_publish_newer_readiness() {
+        for invalidation in [
+            RefreshInvalidation::Reset,
+            RefreshInvalidation::Unlink,
+            RefreshInvalidation::Restart,
+        ] {
+            completion_fixture(Some(invalidation), false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_never_promotes_and_stale_failure_cannot_publish() {
+        completion_fixture(None, true).await;
+        for invalidation in [
+            RefreshInvalidation::Reset,
+            RefreshInvalidation::Unlink,
+            RefreshInvalidation::Restart,
+        ] {
+            completion_fixture(Some(invalidation), true).await;
+        }
     }
 
     #[tokio::test]
