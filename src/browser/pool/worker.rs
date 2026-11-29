@@ -1097,7 +1097,13 @@ async fn owned_readiness_probe(
     }
     // Login-looking URL is ambiguous, not first-party auth expiry.
     match result {
-        Err(error) if error.downcast_ref::<ProviderSessionExpiredError>().is_some() => Ok(false),
+        Err(error)
+            if error
+                .downcast_ref::<ProviderSessionExpiredError>()
+                .is_some() =>
+        {
+            Ok(false)
+        }
         result => result,
     }
 }
@@ -3586,11 +3592,9 @@ mod owned_readiness_probe_tests {
             || Ok(true),
         );
         tokio::pin!(probe);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut probe)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut probe)
+            .await
+            .is_err());
         assert!(global.try_lock().is_err());
         registry.reset_for_retry("chatgpt").unwrap();
         drop(held);
@@ -3619,11 +3623,9 @@ mod owned_readiness_probe_tests {
             || panic!("cancelled probe must not observe"),
         );
         tokio::pin!(probe);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut probe)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut probe)
+            .await
+            .is_err());
         drop(receiver);
         assert!(!probe.await.unwrap());
         drop(held);
