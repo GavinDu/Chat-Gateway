@@ -883,6 +883,9 @@ async fn real_router_stale_and_current_worker_health_receipts() {
                 let sessions = &state.provider_sessions;
                 epoch_tx.send(sessions.execution_epoch("chatgpt")).unwrap();
                 let conv = "router_worker_health_001";
+                // Mount the production request-ID middleware for canonical
+                // attempt correlation, not a synthetic receipt with a fake ID.
+                let app = app.layer(axum::middleware::from_fn(attach_request_id));
                 let pending = tokio::spawn(async move {
                     let response = send(app, stream, "chatgpt/fake-model", conv).await;
                     let status = response.status();
