@@ -557,9 +557,10 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{
-        ChatBackend, ChatEvent, ChatRequest, GatewayError, ObservedChatStream, ProviderId,
-        RemoteThreadObservation,
+        AttemptCorrelation, ChatBackend, ChatEvent, ChatRequest, GatewayError, ObservedChatStream,
+        ProviderId, RemoteThreadObservation, WorkerReceipt, WorkerReceiptStage,
     };
+    use crate::provider_state::ExecutionEpoch;
     use std::{collections::VecDeque, time::Duration};
     use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -593,18 +594,30 @@ pub(crate) mod test_support {
             oneshot::Receiver<()>,
             Option<oneshot::Sender<()>>,
         ),
+        /// Emit attempt-bound synthetic worker receipts before a held terminal
+        /// event. The test supplies the execution epoch from its own registry.
+        ReceiptThenRelease {
+            epoch: oneshot::Receiver<Option<ExecutionEpoch>>,
+            release: oneshot::Receiver<Result<ChatEvent, GatewayError>>,
+            started: oneshot::Sender<()>,
+        },
     }
 
     pub(crate) struct ScriptedBackend {
         sends: Mutex<VecDeque<ScriptedSend>>,
         requests: Mutex<Vec<ChatRequest>>,
+        requires_receipts: bool,
     }
 
     impl ScriptedBackend {
         pub(crate) fn new(sends: Vec<ScriptedSend>) -> Self {
+            let requires_receipts = sends
+                .iter()
+                .any(|send| matches!(send, ScriptedSend::ReceiptThenRelease { .. }));
             Self {
                 sends: Mutex::new(sends.into()),
                 requests: Mutex::new(Vec::new()),
+                requires_receipts,
             }
         }
 
@@ -615,6 +628,10 @@ pub(crate) mod test_support {
 
     #[async_trait::async_trait]
     impl ChatBackend for ScriptedBackend {
+        fn requires_execution_receipt(&self, provider: &str) -> bool {
+            self.requires_receipts && matches!(provider, "chatgpt" | "metaai")
+        }
+
         async fn models(&self, provider: ProviderId) -> Result<Vec<String>, GatewayError> {
             Ok(vec![format!("{}-test-model", provider.as_str())])
         }
@@ -633,6 +650,19 @@ pub(crate) mod test_support {
             &self,
             request: ChatRequest,
         ) -> Result<ObservedChatStream, GatewayError> {
+            self.send_stream_correlated(request, None).await
+        }
+
+        async fn send_stream_correlated(
+            &self,
+            request: ChatRequest,
+            correlation: Option<AttemptCorrelation>,
+        ) -> Result<ObservedChatStream, GatewayError> {
+            let provider = match request.provider.as_str() {
+                "chatgpt" => Some("chatgpt"),
+                "metaai" => Some("metaai"),
+                _ => None,
+            };
             self.requests.lock().await.push(request);
             let scripted = self
                 .sends
@@ -747,6 +777,52 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                    })
+                }
+                ScriptedSend::ReceiptThenRelease {
+                    epoch,
+                    release,
+                    started,
+                } => {
+                    let execution_epoch = epoch.await.expect("test supplies epoch");
+                    let (receipt_tx, receipt_rx) = mpsc::channel(2);
+                    let command = WorkerReceipt {
+                        correlation: correlation.expect("router supplies attempt correlation"),
+                        worker_id: uuid::Uuid::new_v4(),
+                        provider: provider.expect("receipt fixture uses active provider"),
+                        stage: WorkerReceiptStage::CommandReceived,
+                        execution_epoch: None,
+                    };
+                    receipt_tx.try_send(command).unwrap();
+                    receipt_tx
+                        .try_send(WorkerReceipt {
+                            stage: WorkerReceiptStage::ExecutionAdmitted,
+                            execution_epoch,
+                            ..command
+                        })
+                        .unwrap();
+                    drop(receipt_tx);
+                    let (tx, rx) = mpsc::channel(2);
+                    tx.try_send(Ok(ChatEvent {
+                        content: "synthetic receipt response".to_owned(),
+                        done: false,
+                    }))
+                    .unwrap();
+                    tokio::spawn(async move {
+                        let _ = started.send(());
+                        tokio::select! {
+                            _ = tx.closed() => {}
+                            released = release => {
+                                if let Ok(event) = released {
+                                    let _ = tx.send(event).await;
+                                }
+                            }
+                        }
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: Some(receipt_rx),
                     })
                 }
                 ScriptedSend::PartialErrorThenHold(cancelled) => {
