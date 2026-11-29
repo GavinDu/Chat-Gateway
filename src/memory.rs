@@ -81,6 +81,30 @@ pub fn transcript_marker(messages: &[ChatMessage]) -> String {
 pub struct UnifiedMemory {
     max_tokens: usize,
     connection: Mutex<Connection>,
+    #[cfg(test)]
+    work: StoreWorkCounters,
+}
+
+/// Per-store, test-only observations at actual SQLite work boundaries.
+/// Not SQL statement counts, latency metrics, or a production resource limit.
+#[cfg(test)]
+#[derive(Default)]
+struct StoreWorkCounters {
+    context_transactions: std::sync::atomic::AtomicUsize,
+    context_transcript_loads: std::sync::atomic::AtomicUsize,
+    absent_reservations: std::sync::atomic::AtomicUsize,
+    turn_transactions: std::sync::atomic::AtomicUsize,
+    turn_commits: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoreWorkCounts {
+    pub context_transactions: usize,
+    pub context_transcript_loads: usize,
+    pub absent_reservations: usize,
+    pub turn_transactions: usize,
+    pub turn_commits: usize,
 }
 
 struct TurnWrite<'a> {
@@ -403,6 +427,7 @@ impl UnifiedMemory {
         Ok(Self {
             max_tokens,
             connection: Mutex::new(sqlite::open(Some(path), legacy)?),
+            work: StoreWorkCounters::default(),
         })
     }
 
@@ -414,6 +439,8 @@ impl UnifiedMemory {
             connection: Mutex::new(
                 sqlite::open(None, None).expect("initializing in-memory conversation database"),
             ),
+            #[cfg(test)]
+            work: StoreWorkCounters::default(),
         }
     }
 
@@ -434,6 +461,8 @@ impl UnifiedMemory {
         Ok(Self {
             max_tokens,
             connection: Mutex::new(sqlite::open(Some(&database), Some(&legacy))?),
+            #[cfg(test)]
+            work: StoreWorkCounters::default(),
         })
     }
 
@@ -443,6 +472,19 @@ impl UnifiedMemory {
     pub(crate) fn drop_conversations_table_for_test(&self) -> anyhow::Result<()> {
         self.lock()?.execute_batch("DROP TABLE conversations")?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // The real-router test target reads these counters.
+    pub(crate) fn work_counts_for_test(&self) -> StoreWorkCounts {
+        use std::sync::atomic::Ordering::Relaxed;
+        StoreWorkCounts {
+            context_transactions: self.work.context_transactions.load(Relaxed),
+            context_transcript_loads: self.work.context_transcript_loads.load(Relaxed),
+            absent_reservations: self.work.absent_reservations.load(Relaxed),
+            turn_transactions: self.work.turn_transactions.load(Relaxed),
+            turn_commits: self.work.turn_commits.load(Relaxed),
+        }
     }
 
     fn lock(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
@@ -666,6 +708,8 @@ impl UnifiedMemory {
                     } else {
                         connection.transaction()?
                     };
+                    #[cfg(test)]
+                    self.work.context_transactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let owner: Option<String> = tx
                         .query_row(
                             "SELECT owner_key_id FROM conversations WHERE id = ?1",
@@ -683,14 +727,21 @@ impl UnifiedMemory {
                         continue;
                     }
                     let conversation = match owner {
-                        Some(owner) if owner == owner_key_id => sqlite::load(&tx, id)?,
+                        Some(owner) if owner == owner_key_id => {
+                            #[cfg(test)]
+                            self.work.context_transcript_loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            sqlite::load(&tx, id)?
+                        }
                         Some(_) => anyhow::bail!("conversation belongs to another API key"),
                         None => None,
                     };
                     let identity = if conversation.is_some() {
                         AdmissionIdentity::Existing(read_identity(&tx, id)?)
                     } else if reserve {
-                        AdmissionIdentity::Absent(reserve_absent_admission(&tx, owner_key_id, id)?)
+                        let token = reserve_absent_admission(&tx, owner_key_id, id)?;
+                        #[cfg(test)]
+                        self.work.absent_reservations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        AdmissionIdentity::Absent(token)
                     } else {
                         AdmissionIdentity::ReadOnly
                     };
@@ -959,6 +1010,8 @@ impl UnifiedMemory {
         } = write;
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        #[cfg(test)]
+        self.work.turn_transactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let existing_owner: Option<String> = tx
             .query_row(
                 "SELECT owner_key_id FROM conversations WHERE id = ?1",
@@ -1096,6 +1149,8 @@ impl UnifiedMemory {
         };
         tx.commit()
             .map_err(|error| anyhow::anyhow!("committing conversation turn: {error}"))?;
+        #[cfg(test)]
+        self.work.turn_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(receipt)
     }
 
@@ -2202,6 +2257,7 @@ mod retrieval_ranking_tests {
             connection: Mutex::new(
                 sqlite::open(None, None).expect("in-memory SQLite should initialize"),
             ),
+            work: super::StoreWorkCounters::default(),
         }
     }
 
