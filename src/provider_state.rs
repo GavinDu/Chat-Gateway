@@ -1146,6 +1146,34 @@ mod credential_evidence_lifecycle_tests {
     }
 
     #[test]
+    fn reset_and_worker_result_linearize_without_resurrecting_state() {
+        use std::sync::Barrier;
+
+        // Whichever operation wins the shared lifecycle lock, the old
+        // success must not survive the completed reset. No sleeps or network.
+        for _ in 0..16 {
+            let reg = ProviderSessionRegistry::default();
+            let epoch = reg.execution_epoch("chatgpt").unwrap();
+            let proof = reg.begin_credential_verification("chatgpt").unwrap();
+            assert!(reg.record_credentials_verified("chatgpt", proof));
+            let barrier = Arc::new(Barrier::new(2));
+            let worker = reg.clone();
+            let worker_barrier = barrier.clone();
+            let publish = std::thread::spawn(move || {
+                worker_barrier.wait();
+                worker.record_health_if_current("chatgpt", epoch, Ok(()))
+            });
+            barrier.wait();
+            reg.reset_for_retry("chatgpt").unwrap();
+            let _accepted_before_reset = publish.join().unwrap();
+            assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Unknown);
+            assert!(!reg.credentials_verified("chatgpt"));
+            assert!(reg.has_prior_positive_account_observation("chatgpt"));
+            assert!(!reg.record_health_if_current("chatgpt", epoch, Ok(())));
+        }
+    }
+
+    #[test]
     fn current_expiry_revokes_proof_and_fences_later_success() {
         let reg = ProviderSessionRegistry::default();
         let epoch = reg.execution_epoch("chatgpt").unwrap();
