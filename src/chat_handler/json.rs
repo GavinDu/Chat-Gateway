@@ -22,10 +22,18 @@ pub(super) async fn json_provider_response(
         queue_ms,
         prompt_tokens,
         receiver,
+        thread_observation,
+        mut diagnostics,
+        diagnostic_epoch,
     } = attempt;
     let collected = state
         .chat_service
-        .collect_with_timeout(receiver, provider_started, completion_timeout)
+        .collect_with_timeout_observed(
+            receiver,
+            provider_started,
+            completion_timeout,
+            &mut diagnostics,
+        )
         .await;
     if let Some(first_content) = collected.first_event_elapsed {
         let request_ttft = provider_started
@@ -49,6 +57,15 @@ pub(super) async fn json_provider_response(
         state
             .provider_sessions
             .record_gateway_error(provider, &error);
+        record_safe_attempt_failure(
+            &state.provider_sessions,
+            diagnostic_epoch,
+            request_id,
+            provider,
+            "json_completion",
+            safe_backend_reason(Some(error.kind)),
+            provider_started,
+        );
         let message = error.to_string();
         chat_service::record_provider_outcome(
             &state.metrics,
@@ -92,6 +109,7 @@ pub(super) async fn json_provider_response(
             provider_work_ms,
             request_started,
             stream_failed: false,
+            thread_observation: thread_observation.and_then(|mut rx| rx.try_recv().ok()),
         },
     )
     .await;

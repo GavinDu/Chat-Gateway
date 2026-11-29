@@ -53,8 +53,11 @@ FIXED_CATEGORIES = frozenset({
 class SmokeFailure(Exception):
     """A fixed safe code; upstream text must never enter this exception."""
 
-    def __init__(self, category: str):
+    def __init__(self, category: str, request_id: str | None = None):
         self.category = category
+        # Only the runner's canonical response-header ID can be published.
+        # The constructor is deliberately not an attribution/attestation check.
+        self.request_id = request_id
         super().__init__(category)
 
 
@@ -116,8 +119,12 @@ def _failed_http_attempt(error: Exception) -> dict:
     result = {"status": "failed", "category": _safe_error(error)}
     if isinstance(error, urllib.error.HTTPError):
         request_id = _request_id(error.headers)
-        if request_id is not None:
-            result["request_id"] = request_id
+    elif isinstance(error, SmokeFailure):
+        request_id = _request_id({"X-Request-Id": error.request_id})
+    else:
+        request_id = None
+    if request_id is not None:
+        result["request_id"] = request_id
     return result
 
 
@@ -219,14 +226,22 @@ def _call(base_url: str, api_key: str, model: str, provider: str,
         request_id = _request_id(response.headers)
         if not 200 <= response.status < 300:
             raise SmokeFailure("invalid_response")
-        if stream:
-            parsed = consume_sse(bounded_sse_lines(response), start)
-            validate_sse(parsed, response.headers, provider, conversation_id,
-                         expected_answer)
-        else:
-            parsed = _json_document(_read_limited(response))
-            validate_json(parsed, response.headers, provider, conversation_id,
-                          expected_answer)
+        try:
+            if stream:
+                parsed = consume_sse(bounded_sse_lines(response), start)
+                validate_sse(parsed, response.headers, provider, conversation_id,
+                             expected_answer)
+            else:
+                parsed = _json_document(_read_limited(response))
+                validate_json(parsed, response.headers, provider, conversation_id,
+                              expected_answer)
+        except Exception as error:
+            # Response headers have already arrived. Retain only their safe
+            # canonical correlation UUID when validation/body read fails;
+            # never serialize the upstream body or exception details.
+            if request_id is not None:
+                raise SmokeFailure(_safe_error(error), request_id) from None
+            raise
     # Keep only a canonical UUID and bounded timing; never store parsed content.
     return {
         "status": "passed", "request_id": request_id,
@@ -384,6 +399,229 @@ def execute(
     return _report("completed", identity, results)
 
 
+# Offline incident evidence only. Each attempted intervention starts from a
+# separately observed failing state, never an automatic replay of a prompt.
+COHORT_CONTROLS = ("ordinary_retry", "matched_delay", "client_restart",
+                   "transport_reset", "direct_api")
+MAX_COHORT_ROWS = 100
+COHORT_STATES = ("client", "gateway", "helper", "transport", "workload",
+                 "history", "model", "config")
+COHORT_SKIP_REASONS = ("not_authorized", "not_supported", "not_reproduced",
+                       "ambiguous_submission", "rate_limited", "challenge",
+                       "budget_exhausted", "confounded")
+COHORT_OUTCOMES = ("recovered", "failed")
+COHORT_STOP_REASONS = ("ambiguous_submission", "rate_limited", "challenge",
+                       "budget_exhausted")
+COHORT_RUNTIME_ROLES = ("client", "gateway", "helper")
+# A ten-year upper bound permits long-lived services but rejects arbitrary
+# oversized integers. Uptime is a local monotonic observation, not wall time.
+MAX_RUNTIME_UPTIME_MS = 315_576_000_000
+
+
+def _cohort_uuid(value):
+    # Use the same strict canonical UUID boundary as live response headers.
+    if not isinstance(value, str) or _request_id({"X-Request-Id": value}) is None:
+        raise SmokeFailure("invalid_cohort")
+    return value
+
+
+def _cohort_int(value, maximum=86_400_000):
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise SmokeFailure("invalid_cohort")
+    return value
+
+
+def _cohort_keys(value, required, optional=()):
+    if (not isinstance(value, dict) or not set(required) <= value.keys()
+            or not value.keys() <= set(required) | set(optional)):
+        raise SmokeFailure("invalid_cohort")
+
+
+def _cohort_state(value):
+    _cohort_keys(value, COHORT_STATES)
+    return {key: _cohort_uuid(value[key]) for key in COHORT_STATES}
+
+
+def _cohort_runtime(value, state, identities):
+    _cohort_keys(value, COHORT_RUNTIME_ROLES)
+    runtime = {}
+    for role in COHORT_RUNTIME_ROLES:
+        observation = value[role]
+        _cohort_keys(observation, ("build_id", "uptime_ms"))
+        build = _cohort_uuid(observation["build_id"])
+        uptime = _cohort_int(observation["uptime_ms"], MAX_RUNTIME_UPTIME_MS)
+        # Process aliases cannot identify different builds or runtime roles
+        # within one evidence collection. Build aliases are not raw versions.
+        key = state[role]
+        binding = (role, build)
+        if key in identities and identities[key] != binding:
+            raise SmokeFailure("invalid_cohort")
+        identities[key] = binding
+        runtime[role] = (build, uptime)
+    return runtime
+
+
+def validate_opencode_cohorts(manifest: dict) -> dict:
+    """Validate an owner-prepared, content-free offline incident manifest.
+
+    A validated manifest is not live proof. IDs are locally scoped random
+    pseudonyms, except request IDs sourced from actual gateway headers.
+    No network, process control or provider requests are performed here.
+    """
+    _cohort_keys(manifest, ("schema_version", "provider", "source_sha", "rows"))
+    if (type(manifest["schema_version"]) is not int
+            or manifest["schema_version"] != 1
+            or manifest["provider"] not in FOCUS_PROVIDERS
+            or not isinstance(manifest["source_sha"], str)
+            or SHA_PATTERN.fullmatch(manifest["source_sha"]) is None
+            or not isinstance(manifest["rows"], list)
+            or not 1 <= len(manifest["rows"]) <= MAX_COHORT_ROWS):
+        raise SmokeFailure("invalid_cohort")
+    rows = []
+    seen = set()
+    controls = set()
+    restart_delays = []
+    matched_delays = []
+    stopped = False
+    runtime_identities = {}
+    for entry in manifest["rows"]:
+        _cohort_keys(entry, ("cohort_id", "control", "status"),
+                     ("skip_reason", "baseline_request_id", "result_request_id",
+                      "before", "after", "delay_ms", "successes",
+                      "recurrence_ms", "outcome", "observation_window_ms",
+                      "runtime_before", "runtime_after"))
+        cohort_id = _cohort_uuid(entry["cohort_id"])
+        control = entry["control"]
+        status = entry["status"]
+        if (cohort_id in seen or control not in COHORT_CONTROLS
+                or status not in ("observed", "skipped")):
+            raise SmokeFailure("invalid_cohort")
+        seen.add(cohort_id)
+        if control not in controls and control != COHORT_CONTROLS[len(controls)]:
+            raise SmokeFailure("invalid_cohort")
+        controls.add(control)
+        row = {"cohort_id": cohort_id, "control": control, "status": status}
+        if status == "skipped":
+            _cohort_keys(entry, ("cohort_id", "control", "status", "skip_reason"))
+            if entry["skip_reason"] not in COHORT_SKIP_REASONS:
+                raise SmokeFailure("invalid_cohort")
+            row["skip_reason"] = entry["skip_reason"]
+            stopped = stopped or entry["skip_reason"] in COHORT_STOP_REASONS
+            rows.append(row)
+            continue
+        if stopped:
+            raise SmokeFailure("invalid_cohort")
+        _cohort_keys(entry, ("cohort_id", "control", "status",
+                            "baseline_request_id", "result_request_id",
+                            "before", "after", "delay_ms", "successes",
+                            "recurrence_ms", "outcome"), ("observation_window_ms",
+                            "runtime_before", "runtime_after"))
+        baseline = _cohort_uuid(entry["baseline_request_id"])
+        result = _cohort_uuid(entry["result_request_id"])
+        if baseline == result or baseline in seen or result in seen:
+            raise SmokeFailure("invalid_cohort")
+        seen.update((baseline, result))
+        before = _cohort_state(entry["before"])
+        after = _cohort_state(entry["after"])
+        changed = {key for key in COHORT_STATES if before[key] != after[key]}
+        expected = {
+            "ordinary_retry": set(), "matched_delay": set(),
+            "client_restart": {"client", "transport"},
+            "transport_reset": {"transport"},
+            "direct_api": {"client", "transport"},
+        }[control]
+        delay = _cohort_int(entry["delay_ms"])
+        successes = _cohort_int(entry["successes"], 1000)
+        recurrence = entry["recurrence_ms"]
+        if recurrence is not None:
+            recurrence = _cohort_int(recurrence)
+        outcome = entry["outcome"]
+        window = entry.get("observation_window_ms")
+        if "observation_window_ms" in entry:
+            window = _cohort_int(window)
+        if (outcome not in COHORT_OUTCOMES
+                or (outcome == "recovered" and successes == 0)
+                or (outcome == "failed" and (successes != 0 or recurrence is not None))
+                or (recurrence is not None and window is not None and recurrence > window)):
+            raise SmokeFailure("invalid_cohort")
+        recurrence_status = (
+            "observed" if recurrence is not None else
+            "right_censored" if outcome == "recovered" and window is not None else
+            "window_unknown" if outcome == "recovered" else "not_applicable"
+        )
+        # Optional paired measurements strengthen an otherwise alias-only
+        # control. Missing observations stay explicit rather than fabricated.
+        has_runtime = "runtime_before" in entry
+        if has_runtime != ("runtime_after" in entry):
+            raise SmokeFailure("invalid_cohort")
+        runtime_builds = None
+        runtime_status = "not_supplied"
+        build_changes = []
+        if has_runtime:
+            runtime_before = _cohort_runtime(entry["runtime_before"], before,
+                                             runtime_identities)
+            runtime_after = _cohort_runtime(entry["runtime_after"], after,
+                                            runtime_identities)
+            for role in COHORT_RUNTIME_ROLES:
+                before_build, before_uptime = runtime_before[role]
+                after_build, after_uptime = runtime_after[role]
+                if before[role] == after[role] and after_uptime < before_uptime:
+                    raise SmokeFailure("invalid_cohort")
+                if before_build != after_build:
+                    build_changes.append(role)
+            runtime_builds = tuple(runtime_before[role][0] for role in COHORT_RUNTIME_ROLES)
+            # The direct API control intentionally changes client implementation.
+            # A different gateway/helper build is never an intended change.
+            row["runtime_uptime_ms"] = {
+                role: {"before": runtime_before[role][1], "after": runtime_after[role][1]}
+                for role in COHORT_RUNTIME_ROLES
+            }
+        unexpected_build_changes = [
+            role for role in build_changes
+            if not (control == "direct_api" and role == "client")
+        ]
+        if has_runtime:
+            runtime_status = "confounded" if unexpected_build_changes else "consistent"
+        isolated = changed == expected and not unexpected_build_changes
+        comparable = (tuple(before[key] for key in ("workload", "history", "model", "config")),
+                      runtime_builds is not None, runtime_builds or ())
+        if isolated and control == "client_restart":
+            restart_delays.append((comparable, delay))
+        if isolated and control == "matched_delay":
+            matched_delays.append((comparable, delay))
+        row.update(baseline_request_id=baseline, result_request_id=result,
+                   changed_dimensions=sorted(changed), isolated=isolated,
+                   delay_ms=delay, successes=successes, recurrence_ms=recurrence,
+                   outcome=outcome, observation_window_ms=window,
+                   recurrence_status=recurrence_status, runtime_evidence=runtime_status,
+                   changed_build_roles=build_changes)
+        rows.append(row)
+    # Require baseline and all controls to be explicitly observed or skipped.
+    # Missing controls must not silently become successful evidence.
+    if controls != set(COHORT_CONTROLS):
+        raise SmokeFailure("invalid_cohort")
+    # Match each restart with a distinct comparable delay control, not a
+    # single convenient delay from a different workload or configuration.
+    unmatched = sorted(matched_delays)
+    delay_match = bool(restart_delays)
+    for comparable, restart in sorted(restart_delays):
+        index = next((i for i, (key, delay) in enumerate(unmatched)
+                      if key == comparable and abs(delay - restart) <= 250), None)
+        if index is None:
+            delay_match = False
+        else:
+            unmatched.pop(index)
+    return {"schema_version": 1, "phase": "offline_cohort_validation",
+            "provider": manifest["provider"], "source_sha": manifest["source_sha"],
+            "rows": rows, "matched_delay_within_250ms": delay_match,
+            "live_verified": False, "provider_requests_sent": 0}
+
+
+def _read_cohort_manifest(path: str) -> dict:
+    with open(path, "rb") as source:
+        return _json_document(_read_limited(source))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=os.environ.get(
@@ -397,7 +635,19 @@ def main() -> int:
                         help="Optional 40-lowercase-hex running binary source SHA; mismatch prevents sends")
     parser.add_argument("--providers", default="chatgpt,metaai",
                         help="Comma-separated explicit provider allowlist (default: chatgpt,metaai)")
+    parser.add_argument("--validate-opencode-cohorts", metavar="PATH",
+                        help="Validate an offline redacted incident manifest; never send requests")
     args = parser.parse_args()
+    if args.validate_opencode_cohorts is not None:
+        try:
+            if args.execute or args.repeat:
+                raise SmokeFailure("invalid_cohort")
+            report = validate_opencode_cohorts(_read_cohort_manifest(args.validate_opencode_cohorts))
+        except (OSError, ValueError, TypeError, SmokeFailure, RecursionError):
+            print(json.dumps({"phase": "offline_cohort_invalid", "provider_requests_sent": 0}))
+            return 1
+        print(json.dumps(report, sort_keys=True))
+        return 0
     try:
         selected = parse_selected_providers(args.providers)
     except SmokeFailure:

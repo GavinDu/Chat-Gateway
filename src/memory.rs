@@ -32,6 +32,13 @@ pub struct LongTermMemoryItem {
     pub expires_at: Option<i64>,
 }
 
+/// Private dispatch evidence, never serialized in the public memory API.
+pub(crate) struct VersionedLongTermMemoryItem {
+    pub(crate) item: LongTermMemoryItem,
+    pub(crate) consent_epoch: i64,
+    pub(crate) revision: i64,
+}
+
 /// Stable storage validation categories for long-term memory writes.
 /// HTTP error mapping must not depend on matching arbitrary error text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +92,7 @@ struct TurnWrite<'a> {
     tab_id: Option<String>,
     compute_marker: bool,
     expected_marker: Option<&'a str>,
-    expected_identity: Option<&'a Option<ConversationIdentity>>,
+    expected_identity: Option<&'a AdmissionIdentity>,
 }
 
 /// Internal durable identity of one conversation incarnation at a revision.
@@ -111,9 +118,66 @@ impl CommitReceipt {
     }
 }
 
+/// Distinguish an existing incarnation, an explicitly absent client ID,
+/// and a server-generated ID that is not exposed before completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionIdentity {
+    Existing(ConversationIdentity),
+    Absent(String),
+    Generated,
+    ReadOnly,
+}
+
+// Reuse an unexpired owner/ID lease without extending it. A committed creation
+// revokes all leases for that exact globally unique conversation ID.
+fn reserve_absent_admission(
+    connection: &Connection,
+    owner: &str,
+    id: &str,
+) -> anyhow::Result<String> {
+    connection.execute(
+        "DELETE FROM conversation_admissions WHERE expires_at <= unixepoch()",
+        [],
+    )?;
+    let existing = connection
+        .query_row(
+            "SELECT token FROM conversation_admissions
+             WHERE owner_key_id=?1 AND conversation_id=?2",
+            rusqlite::params![owner, id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(token) = existing {
+        return Ok(token);
+    }
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM conversation_admissions WHERE owner_key_id=?1",
+        [owner],
+        |row| row.get(0),
+    )?;
+    let total: i64 =
+        connection.query_row("SELECT count(*) FROM conversation_admissions", [], |row| {
+            row.get(0)
+        })?;
+    if count >= 128 || total >= 8192 {
+        anyhow::bail!("conversation admission capacity exhausted");
+    }
+    connection.execute(
+        "INSERT INTO conversation_admissions(owner_key_id,conversation_id,expires_at)
+         VALUES(?1,?2,unixepoch()+3600)",
+        rusqlite::params![owner, id],
+    )?;
+    Ok(connection.query_row(
+        "SELECT token FROM conversation_admissions
+         WHERE owner_key_id=?1 AND conversation_id=?2",
+        rusqlite::params![owner, id],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) struct ContextSnapshot {
     pub(crate) context: (String, Vec<ChatMessage>, bool, Vec<ChatMessage>),
-    pub(crate) identity: Option<ConversationIdentity>,
+    pub(crate) identity: AdmissionIdentity,
 }
 
 fn read_identity(connection: &Connection, id: &str) -> anyhow::Result<ConversationIdentity> {
@@ -137,7 +201,7 @@ pub(crate) struct SnapshotTurn {
     pub(crate) assistant_msg: ChatMessage,
     pub(crate) provider: String,
     pub(crate) expected_marker: String,
-    pub(crate) expected_identity: Option<ConversationIdentity>,
+    pub(crate) expected_identity: AdmissionIdentity,
 }
 
 /// Async contract for bounded conversation history access and atomic turn persistence.
@@ -549,8 +613,14 @@ impl UnifiedMemory {
         new_messages: &[ChatMessage],
         token_budget: usize,
     ) -> anyhow::Result<(String, Vec<ChatMessage>, bool, Vec<ChatMessage>)> {
-        self.build_context_snapshot(owner_key_id, conversation_id, new_messages, token_budget)
-            .map(|snapshot| snapshot.context)
+        self.build_context_snapshot(
+            owner_key_id,
+            conversation_id,
+            new_messages,
+            token_budget,
+            false,
+        )
+        .map(|snapshot| snapshot.context)
     }
 
     fn build_context_snapshot(
@@ -559,6 +629,29 @@ impl UnifiedMemory {
         conversation_id: Option<&str>,
         new_messages: &[ChatMessage],
         token_budget: usize,
+        reserve: bool,
+    ) -> anyhow::Result<ContextSnapshot> {
+        self.build_context_snapshot_with_admission_boundary(
+            owner_key_id,
+            conversation_id,
+            new_messages,
+            token_budget,
+            reserve,
+            || {},
+        )
+    }
+
+    // The boundary callback is a no-op in production. Tests use a separate
+    // connection to commit at the exact point between the two transactions;
+    // it must never reenter this connection while its mutex is held.
+    fn build_context_snapshot_with_admission_boundary(
+        &self,
+        owner_key_id: &str,
+        conversation_id: Option<&str>,
+        new_messages: &[ChatMessage],
+        token_budget: usize,
+        reserve: bool,
+        mut after_absent_read: impl FnMut(),
     ) -> anyhow::Result<ContextSnapshot> {
         let (history, saved_summary, identity) = match conversation_id {
             Some(id) => {
@@ -566,49 +659,67 @@ impl UnifiedMemory {
                 // Separate reads could otherwise combine history from one commit
                 // with a summary written by a concurrent request.
                 let mut connection = self.lock()?;
-                let tx = connection.transaction()?;
-                let owner: Option<String> = tx
-                    .query_row(
-                        "SELECT owner_key_id FROM conversations WHERE id = ?1",
-                        [id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let conversation = match owner {
-                    Some(owner) if owner == owner_key_id => sqlite::load(&tx, id)?,
-                    Some(_) => anyhow::bail!("conversation belongs to another API key"),
-                    None => None,
-                };
-                let identity = if conversation.is_some() {
-                    Some(read_identity(&tx, id)?)
-                } else {
-                    None
-                };
-                let summary = if conversation.is_some() {
-                    tx.query_row(
-                        "SELECT summary, covered_through_position
-                         FROM conversation_summaries WHERE conversation_id = ?1",
-                        [id],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, i64>(1)?.max(0) as usize,
-                            ))
-                        },
-                    )
-                    .optional()?
-                } else {
-                    None
-                };
-                let history = conversation
-                    .map(|conversation| conversation.messages)
-                    .unwrap_or_default();
-                tx.commit().map_err(|error| {
-                    anyhow::anyhow!("completing context snapshot read: {error}")
-                })?;
-                (history, summary, identity)
+                let mut write_admission = false;
+                loop {
+                    let tx = if write_admission {
+                        connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+                    } else {
+                        connection.transaction()?
+                    };
+                    let owner: Option<String> = tx
+                        .query_row(
+                            "SELECT owner_key_id FROM conversations WHERE id = ?1",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if reserve && owner.is_none() && !write_admission {
+                        // A DEFERRED read cannot safely upgrade after another
+                        // writer commits. Release it and re-read under IMMEDIATE;
+                        // never carry the observed absence across transactions.
+                        tx.commit()?;
+                        after_absent_read();
+                        write_admission = true;
+                        continue;
+                    }
+                    let conversation = match owner {
+                        Some(owner) if owner == owner_key_id => sqlite::load(&tx, id)?,
+                        Some(_) => anyhow::bail!("conversation belongs to another API key"),
+                        None => None,
+                    };
+                    let identity = if conversation.is_some() {
+                        AdmissionIdentity::Existing(read_identity(&tx, id)?)
+                    } else if reserve {
+                        AdmissionIdentity::Absent(reserve_absent_admission(&tx, owner_key_id, id)?)
+                    } else {
+                        AdmissionIdentity::ReadOnly
+                    };
+                    let summary = if conversation.is_some() {
+                        tx.query_row(
+                            "SELECT summary, covered_through_position
+                             FROM conversation_summaries WHERE conversation_id = ?1",
+                            [id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, i64>(1)?.max(0) as usize,
+                                ))
+                            },
+                        )
+                        .optional()?
+                    } else {
+                        None
+                    };
+                    let history = conversation
+                        .map(|conversation| conversation.messages)
+                        .unwrap_or_default();
+                    tx.commit().map_err(|error| {
+                        anyhow::anyhow!("completing context snapshot read: {error}")
+                    })?;
+                    break (history, summary, identity);
+                }
             }
-            None => (Vec::new(), None, None),
+            None => (Vec::new(), None, AdmissionIdentity::Generated),
         };
         let has_history = !history.is_empty();
         let summary_message = saved_summary.map(|(summary, _covered)| ChatMessage {
@@ -649,6 +760,7 @@ impl UnifiedMemory {
                 conversation_id.as_deref(),
                 &new_messages,
                 token_budget,
+                true,
             )
         })
         .await
@@ -865,15 +977,40 @@ impl UnifiedMemory {
         } else {
             None
         };
-        if let Some(expected) = expected_identity {
-            // An absent or replaced incarnation is not a concurrent append.
-            // Never resurrect a deleted conversation or append to its successor.
-            if expected.as_ref().map(|value| &value.incarnation)
-                != current_identity.as_ref().map(|value| &value.incarnation)
-            {
-                anyhow::bail!("conversation incarnation changed during provider request");
+        let identity_current = match expected_identity {
+            Some(AdmissionIdentity::Existing(expected)) => {
+                let Some(current) = current_identity.as_ref() else {
+                    anyhow::bail!("conversation incarnation changed during provider request");
+                };
+                if expected.incarnation != current.incarnation {
+                    anyhow::bail!("conversation incarnation changed during provider request");
+                }
+                expected == current
             }
-        }
+            Some(AdmissionIdentity::Absent(token)) => {
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversation_admissions
+                     WHERE owner_key_id=?1 AND conversation_id=?2 AND token=?3
+                     AND expires_at > unixepoch())",
+                    rusqlite::params![owner_key_id, conversation_id, token],
+                    |row| row.get(0),
+                )?;
+                if current_identity.is_some() || !valid {
+                    anyhow::bail!("conversation absence changed during provider request");
+                }
+                true
+            }
+            Some(AdmissionIdentity::ReadOnly) => {
+                anyhow::bail!("read-only conversation snapshot cannot commit");
+            }
+            Some(AdmissionIdentity::Generated) => {
+                if current_identity.is_some() {
+                    anyhow::bail!("generated conversation ID already exists");
+                }
+                true
+            }
+            None => true,
+        };
         let mut conversation =
             sqlite::load(&tx, &conversation_id)?.unwrap_or_else(|| Conversation {
                 id: conversation_id,
@@ -889,7 +1026,7 @@ impl UnifiedMemory {
         let replay = !user_msgs.is_empty()
             && (conversation.messages.starts_with(&completed)
                 || conversation.messages.ends_with(&completed));
-        let sync_eligible = expected_identity.is_none_or(|expected| expected == &current_identity)
+        let sync_eligible = identity_current
             && expected_marker.is_none_or(|expected| {
                 !replay && transcript_marker(&conversation.messages) == expected
             });
@@ -1463,9 +1600,10 @@ impl UnifiedMemory {
         self: Arc<Self>,
         owner_key_id: String,
         expected: ProviderThread,
+        identity: ConversationIdentity,
     ) -> anyhow::Result<bool> {
         tokio::task::spawn_blocking(move || {
-            self.claim_provider_thread_sync(&owner_key_id, &expected)
+            self.claim_provider_thread_sync(&owner_key_id, &expected, &identity)
         })
         .await
         .map_err(|_| anyhow::anyhow!("provider thread claim task failed"))?
@@ -1475,6 +1613,7 @@ impl UnifiedMemory {
         &self,
         owner_key_id: &str,
         expected: &ProviderThread,
+        identity: &ConversationIdentity,
     ) -> anyhow::Result<bool> {
         let Some(marker) = expected.synced_through_message_id.as_deref() else {
             return Ok(false);
@@ -1485,8 +1624,12 @@ impl UnifiedMemory {
              WHERE conversation_id = ?1 AND provider = ?2
                AND thread_url = ?3 AND synced_through_message_id = ?4
                AND model IS ?5
-               AND EXISTS (SELECT 1 FROM conversations
-                           WHERE id = ?1 AND owner_key_id = ?6)",
+               AND EXISTS (
+                   SELECT 1 FROM conversations c
+                   JOIN conversation_identities i ON i.conversation_id = c.id
+                   WHERE c.id = ?1 AND c.owner_key_id = ?6
+                     AND i.incarnation = ?7 AND i.generation = ?8
+               )",
             rusqlite::params![
                 expected.conversation_id,
                 expected.provider,
@@ -1494,6 +1637,8 @@ impl UnifiedMemory {
                 marker,
                 expected.model,
                 owner_key_id,
+                identity.incarnation,
+                identity.generation,
             ],
         )?;
         Ok(updated == 1)
@@ -1656,54 +1801,64 @@ impl UnifiedMemory {
     }
 
     /// Retrieval is empty unless explicitly enabled and always excludes expired items.
+    #[allow(dead_code)] // Compatibility retrieval without private dispatch evidence.
     pub fn retrieve_long_term_memory_items(
         &self,
         owner_key_id: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<LongTermMemoryItem>> {
-        // Keep the opt-in check and item read in one transaction. Separate
-        // statements without a transaction allow a concurrent disable to race
-        // between the setting check and retrieval, disclosing one last batch.
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let enabled: bool = tx
-            .query_row(
-                "SELECT enabled FROM memory_settings WHERE owner_key_id=?1",
-                [owner_key_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if !enabled {
-            tx.commit()?;
-            return Ok(Vec::new());
-        }
+        Ok(self
+            .retrieve_versioned_memory_items(owner_key_id, limit)?
+            .into_iter()
+            .map(|versioned| versioned.item)
+            .collect())
+    }
 
-        // A caller-supplied zero is an explicit request for no items, not the
-        // minimum non-zero page size. Keep positive limits bounded to avoid
-        // unbounded context growth.
+    pub(crate) fn retrieve_versioned_memory_items(
+        &self,
+        owner_key_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<VersionedLongTermMemoryItem>> {
+        // A single read statement gives settings and items the same committed
+        // SQLite snapshot without reserving a writer. A concurrent disable
+        // after this read cannot revoke an already authorized batch.
         if limit == 0 {
-            tx.commit()?;
             return Ok(Vec::new());
         }
         let limit = limit.min(20) as i64;
         let now = unix_timestamp();
-        let mut statement = tx.prepare(
-            "SELECT id, memory_key, value, source_conversation_id, confidence,
-                    created_at, updated_at, expires_at
-             FROM memory_items
-             WHERE owner_key_id=?1 AND (expires_at IS NULL OR expires_at > ?2)
-             ORDER BY confidence DESC, updated_at DESC, id
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT i.id, i.memory_key, i.value, i.source_conversation_id, i.confidence,
+                    i.created_at, i.updated_at, i.expires_at, s.consent_epoch, i.revision
+             FROM memory_items i
+             JOIN memory_settings s ON s.owner_key_id = i.owner_key_id
+             WHERE i.owner_key_id = ?1 AND s.enabled = 1
+               AND (i.expires_at IS NULL OR i.expires_at > ?2)
+             ORDER BY i.confidence DESC, i.updated_at DESC, i.id
              LIMIT ?3",
         )?;
-        let rows = statement.query_map(
-            rusqlite::params![owner_key_id, now, limit],
-            memory_item_from_row,
-        )?;
-        let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        tx.commit()?;
-        Ok(items)
+        let rows = statement.query_map(rusqlite::params![owner_key_id, now, limit], |row| {
+            Ok(VersionedLongTermMemoryItem {
+                item: memory_item_from_row(row)?,
+                consent_epoch: row.get(8)?,
+                revision: row.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    #[allow(dead_code)] // Standalone SQLite benchmark does not dispatch requests.
+    pub(crate) async fn retrieve_versioned_memory_items_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        limit: usize,
+    ) -> anyhow::Result<Vec<VersionedLongTermMemoryItem>> {
+        tokio::task::spawn_blocking(move || {
+            self.retrieve_versioned_memory_items(&owner_key_id, limit)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("versioned memory retrieval task failed"))?
     }
 
     pub fn delete_long_term_memory_item(
@@ -1818,6 +1973,7 @@ pub trait LongTermMemoryStore: Send + Sync {
         owner_key_id: String,
     ) -> anyhow::Result<usize>;
 
+    #[allow(dead_code)] // Retained compatibility contract without private evidence.
     async fn retrieve_long_term_memory_items_async(
         self: Arc<Self>,
         owner_key_id: String,
@@ -2220,6 +2376,77 @@ mod provider_thread_map_isolation_tests {
         }
     }
 
+    fn identity(memory: &UnifiedMemory, id: &str) -> super::ConversationIdentity {
+        super::read_identity(&memory.lock().unwrap(), id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stale_admission_cannot_consume_republished_identical_delta_marker() {
+        let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
+        persist_conversation(&memory, "conversation-a", "owner-a");
+        let a = thread(
+            "conversation-a",
+            "chatgpt",
+            "https://chatgpt.com/c/a",
+            "marker-a",
+        );
+        memory
+            .upsert_provider_thread_for_owner("owner-a", &a)
+            .unwrap();
+        let original = identity(&memory, "conversation-a");
+
+        // A newer generation can retain identical mapping fields.
+        memory.lock().unwrap().execute(
+            "UPDATE conversation_identities SET generation = generation + 1 WHERE conversation_id = ?1",
+            ["conversation-a"],
+        ).unwrap();
+        assert!(!memory
+            .clone()
+            .claim_provider_thread_sync_async("owner-a".to_owned(), a.clone(), original.clone())
+            .await
+            .unwrap());
+        let newer = identity(&memory, "conversation-a");
+        assert_ne!(original.generation, newer.generation);
+        assert_eq!(original.incarnation, newer.incarnation);
+        assert_eq!(
+            memory
+                .get_provider_thread_for_owner("owner-a", "conversation-a", "chatgpt")
+                .unwrap(),
+            Some(a.clone())
+        );
+
+        // Recreate identical transcript and mapping; generation may repeat.
+        assert!(memory
+            .delete_conversation_for_owner("owner-a", "conversation-a")
+            .unwrap());
+        persist_conversation(&memory, "conversation-a", "owner-a");
+        memory
+            .upsert_provider_thread_for_owner("owner-a", &a)
+            .unwrap();
+        let recreated = identity(&memory, "conversation-a");
+        assert_eq!(original.generation, recreated.generation);
+        assert_ne!(original.incarnation, recreated.incarnation);
+        assert!(!memory
+            .clone()
+            .claim_provider_thread_sync_async("owner-a".to_owned(), a.clone(), original)
+            .await
+            .unwrap());
+        assert_eq!(
+            memory
+                .get_provider_thread_for_owner("owner-a", "conversation-a", "chatgpt")
+                .unwrap(),
+            Some(a.clone())
+        );
+        assert!(memory
+            .clone()
+            .claim_provider_thread_sync_async("owner-a".to_owned(), a.clone(), recreated.clone())
+            .await
+            .unwrap());
+        assert!(!memory
+            .claim_provider_thread_sync("owner-a", &a, &recreated)
+            .unwrap());
+    }
+
     #[tokio::test]
     async fn claiming_delta_consumes_only_exact_owned_thread_marker() {
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
@@ -2248,18 +2475,23 @@ mod provider_thread_map_isolation_tests {
                 .upsert_provider_thread_for_owner("owner-a", entry)
                 .unwrap();
         }
+        let admission = identity(&memory, "conversation-a");
         let mut stale = a.clone();
         stale.synced_through_message_id = Some("stale".to_owned());
         assert!(!memory
-            .claim_provider_thread_sync("owner-a", &stale)
+            .claim_provider_thread_sync("owner-a", &stale, &admission)
             .unwrap());
-        assert!(!memory.claim_provider_thread_sync("owner-b", &a).unwrap());
+        assert!(!memory
+            .claim_provider_thread_sync("owner-b", &a, &admission)
+            .unwrap());
         assert!(memory
             .clone()
-            .claim_provider_thread_sync_async("owner-a".to_owned(), a.clone())
+            .claim_provider_thread_sync_async("owner-a".to_owned(), a.clone(), admission.clone())
             .await
             .unwrap());
-        assert!(!memory.claim_provider_thread_sync("owner-a", &a).unwrap());
+        assert!(!memory
+            .claim_provider_thread_sync("owner-a", &a, &admission)
+            .unwrap());
         let invalidated = memory
             .get_provider_thread_for_owner("owner-a", "conversation-a", "chatgpt")
             .unwrap()
@@ -2654,9 +2886,10 @@ mod provider_thread_map_isolation_tests {
         let history = memory
             .conversation_messages_for_owner("owner-a", "conversation-a")
             .unwrap();
+        let admission = identity(&memory, "conversation-a");
         assert!(memory
             .clone()
-            .claim_provider_thread_sync_async("owner-a".to_owned(), a.clone())
+            .claim_provider_thread_sync_async("owner-a".to_owned(), a.clone(), admission.clone())
             .await
             .unwrap());
         drop(memory);
@@ -2668,7 +2901,9 @@ mod provider_thread_map_isolation_tests {
             .unwrap();
         assert_eq!(mapping.thread_url, a.thread_url);
         assert!(mapping.synced_through_message_id.is_none());
-        assert!(!restored.claim_provider_thread_sync("owner-a", &a).unwrap());
+        assert!(!restored
+            .claim_provider_thread_sync("owner-a", &a, &admission)
+            .unwrap());
         assert_eq!(
             restored
                 .conversation_messages_for_owner("owner-a", "conversation-a")

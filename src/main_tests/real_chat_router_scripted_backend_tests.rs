@@ -296,6 +296,199 @@ async fn real_memory_api_owner_scoped_consent_crud_and_export() {
 }
 
 #[tokio::test]
+async fn authenticated_memory_routes_enforce_scope_and_owner_identity() {
+    let (_, state) = fixture(&["chatgpt"], Vec::new(), None);
+    let auth = config::AuthConfig {
+        keys: [
+            ("owner-a", "synthetic-admin-a", "admin"),
+            ("owner-b", "synthetic-admin-b", "admin"),
+            ("chat-only", "synthetic-chat", "chat"),
+        ]
+        .into_iter()
+        .map(|(name, secret, scope)| config::ApiKeyConfig {
+            name: name.to_owned(),
+            secret_hash: hash_api_key(secret),
+            scopes: vec![scope.to_owned()],
+            provider_allowlist: None,
+        })
+        .collect(),
+    };
+    let app = Router::new()
+        .route(
+            "/v1/memory/settings",
+            get(memory_api::get_long_term_memory_settings)
+                .put(memory_api::put_long_term_memory_settings),
+        )
+        .route(
+            "/v1/memory/items",
+            axum::routing::put(memory_api::save_long_term_memory_item),
+        )
+        .route(
+            "/v1/memory/items/:item_id",
+            axum::routing::delete(memory_api::delete_long_term_memory_item),
+        )
+        .route(
+            "/v1/memory/export",
+            get(memory_api::export_long_term_memory_items),
+        )
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(auth, authenticate_api_key));
+    async fn request(
+        app: &Router,
+        secret: Option<&str>,
+        method: &str,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Owner-Key-Id", "key:owner-b");
+        if let Some(secret) = secret {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {secret}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, json)
+    }
+    let settings = "/v1/memory/settings";
+    let items = "/v1/memory/items";
+    let export = "/v1/memory/export";
+    for (secret, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("invalid"), StatusCode::UNAUTHORIZED),
+        (Some("synthetic-chat"), StatusCode::FORBIDDEN),
+    ] {
+        for path in [settings, export] {
+            assert_eq!(
+                request(&app, secret, "GET", path, serde_json::Value::Null)
+                    .await
+                    .0,
+                expected
+            );
+        }
+        assert_eq!(
+            request(
+                &app,
+                secret,
+                "PUT",
+                settings,
+                serde_json::json!({"enabled":true})
+            )
+            .await
+            .0,
+            expected
+        );
+    }
+    for secret in ["synthetic-admin-a", "synthetic-admin-b"] {
+        assert_eq!(
+            request(
+                &app,
+                Some(secret),
+                "PUT",
+                settings,
+                serde_json::json!({"enabled":true}),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    let (status, own) = request(
+        &app,
+        Some("synthetic-admin-a"),
+        "PUT",
+        items,
+        serde_json::json!({"memory_key":"fact","value":"owner-a-value","expires_at":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, foreign) = request(
+        &app,
+        Some("synthetic-admin-b"),
+        "PUT",
+        items,
+        serde_json::json!({"memory_key":"fact","value":"owner-b-value"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(own["id"], foreign["id"]);
+    let id = own["id"].as_str().unwrap();
+    let item_uri = format!("{items}/{id}");
+    assert_eq!(
+        request(
+            &app,
+            Some("synthetic-admin-b"),
+            "DELETE",
+            &item_uri,
+            serde_json::Value::Null,
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, body) = request(
+        &app,
+        Some("synthetic-admin-a"),
+        "GET",
+        export,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], id);
+    assert_eq!(body["data"][0]["value"], "owner-a-value");
+    assert!(state
+        .memory
+        .retrieve_long_term_memory_items("key:owner-a", 20)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        state
+            .memory
+            .retrieve_long_term_memory_items("key:owner-b", 20)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        request(
+            &app,
+            Some("synthetic-admin-a"),
+            "DELETE",
+            &item_uri,
+            serde_json::Value::Null,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body) = request(
+        &app,
+        Some("synthetic-admin-b"),
+        "GET",
+        export,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], foreign["id"]);
+}
+
+#[tokio::test]
 async fn real_router_completion_identity_is_unique_per_turn_for_active_providers() {
     for provider in ["metaai", "chatgpt"] {
         let (app, _) = fixture(
@@ -559,6 +752,116 @@ async fn real_router_fails_over_after_admission_deadline_without_commit() {
 }
 
 #[tokio::test]
+async fn real_router_json_failure_retains_typed_request_diagnostic() {
+    let (app, state) = fixture(
+        &["chatgpt"],
+        vec![ScriptedSend::Events(vec![Err(GatewayError::timeout(
+            "private upstream sentinel",
+        ))])],
+        None,
+    );
+    let request_id = "5f855e0d-5b22-4a93-b925-98db841a1ee1";
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-request-id", request_id)
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "chatgpt/fake-model",
+                        "stream": false,
+                        "messages": [{"role":"user","content":"synthetic prompt"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let diagnostic = state
+        .provider_sessions
+        .last_failed_request("chatgpt")
+        .expect("the typed failure must retain request correlation");
+    assert_eq!(diagnostic.request_id, request_id);
+    assert_eq!(diagnostic.stage, "json_completion");
+    assert_eq!(diagnostic.reason, "timeout");
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("private upstream sentinel"));
+}
+
+#[tokio::test]
+async fn real_router_old_json_failure_cannot_publish_into_replacement_epoch() {
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (app, state) = fixture(
+        &["chatgpt"],
+        vec![ScriptedSend::PartialThenRelease(
+            ChatEvent {
+                content: "discarded-old-answer".to_owned(),
+                done: false,
+            },
+            release_rx,
+            Some(started_tx),
+        )],
+        None,
+    );
+    let request_id = "5f855e0d-5b22-4a93-b925-98db841a1ee1";
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-request-id", request_id)
+        .body(Body::from(
+            serde_json::json!({
+                "model": "chatgpt/fake-model",
+                "stream": false,
+                "messages": [{"role":"user","content":"synthetic prompt"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let pending = tokio::spawn(app.oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+        .await
+        .expect("scripted response must start")
+        .unwrap();
+
+    // Simulate the registry boundary, not an actual Obscura process restart.
+    state.provider_sessions.invalidate_all_credentials();
+    let new_epoch = state.provider_sessions.request_diagnostic_epoch();
+    state
+        .provider_sessions
+        .begin_request_attempt_in_epoch(new_epoch, "chatgpt", request_id);
+    assert!(state.provider_sessions.record_request_failure_in_epoch(
+        new_epoch,
+        "chatgpt",
+        request_id,
+        "backend_admission",
+        "timeout",
+        10,
+    ));
+
+    // Closing the release sender terminates the old stream without Done.
+    drop(release_tx);
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+        .await
+        .expect("old response must finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let current = state
+        .provider_sessions
+        .last_failed_request("chatgpt")
+        .expect("new epoch diagnostic remains");
+    assert_eq!(current.stage, "backend_admission");
+    assert_eq!(current.reason, "timeout");
+    assert_eq!(current.duration_ms, 10);
+}
+
+#[tokio::test]
 async fn real_router_partial_json_error_never_commits_transcript() {
     let (app, state) = fixture(
         &["chatgpt"],
@@ -603,6 +906,101 @@ async fn real_router_stream_has_role_delta_done_and_durable_turn() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn real_router_attempt_observation_requires_matching_proof_and_terminal_completion() {
+    use crate::chat_backend::RemoteThreadObservation;
+
+    let url = "https://chatgpt.com/c/synthetic-observed-thread";
+    for stream in [false, true] {
+        for (proof_provider, proof_url, terminal, expect_mapping) in [
+            (Some("chatgpt"), url, "done", true),
+            (None, url, "done", false),
+            (Some("claude"), url, "done", false),
+            (
+                Some("chatgpt"),
+                "https://example.invalid/c/foreign",
+                "done",
+                false,
+            ),
+            (Some("chatgpt"), url, "error", false),
+            (Some("chatgpt"), url, "closed", false),
+        ] {
+            let mut events = vec![Ok(ChatEvent {
+                content: "synthetic observed answer".to_owned(),
+                done: false,
+            })];
+            if terminal == "done" {
+                events.push(Ok(ChatEvent {
+                    content: String::new(),
+                    done: true,
+                }));
+            } else if terminal == "error" {
+                events.push(Err(GatewayError::provider_failure(
+                    "synthetic partial failure",
+                )));
+            }
+            let first = match proof_provider {
+                Some(provider) => ScriptedSend::ObservedEvents(
+                    events,
+                    RemoteThreadObservation::new(provider.to_owned(), proof_url.to_owned()),
+                ),
+                None => ScriptedSend::Events(events),
+            };
+            let (app, state, backend) = fixture_with_backend(
+                &["chatgpt"],
+                vec![first, response_events("synthetic follow-up answer")],
+                None,
+            );
+            let id = "router_observed_thread_001";
+            let response = send(app.clone(), stream, "chatgpt/fake-model", id).await;
+            let expected_status = if stream || terminal == "done" {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            assert_eq!(response.status(), expected_status);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            if stream && terminal != "done" {
+                assert!(text.contains("stream_failed"));
+            }
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(history.len(), if terminal == "done" { 2 } else { 0 });
+            let mapping = state
+                .memory
+                .get_provider_thread_for_owner("local", id, "chatgpt")
+                .unwrap();
+            if expect_mapping {
+                let mapping = mapping.unwrap();
+                assert_eq!(mapping.thread_url, url);
+                assert_eq!(
+                    mapping.synced_through_message_id.as_deref(),
+                    Some(transcript_marker(&history).as_str())
+                );
+                let followup = send_prompt(
+                    app,
+                    stream,
+                    "chatgpt/fake-model",
+                    id,
+                    "synthetic next user turn",
+                )
+                .await;
+                assert_eq!(followup.status(), StatusCode::OK);
+                let _ = to_bytes(followup.into_body(), 65_536).await.unwrap();
+                let observed = backend.observed_requests().await;
+                assert_eq!(observed.len(), 2);
+                assert_eq!(observed[1].thread_url.as_deref(), Some(url));
+                assert!(!observed[1].prompt.contains("synthetic observed answer"));
+            } else {
+                assert!(mapping.is_none());
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -670,12 +1068,29 @@ async fn real_router_stream_error_sends_error_event_without_committing_turn() {
         ])],
         None,
     );
+    // This fixture mounts the handler without production middleware. Exercise
+    // the real request-ID boundary for the response-to-diagnostic join.
+    let app = app.layer(axum::middleware::from_fn(attach_request_id));
     let response = send(app, true, "chatgpt/fake-model", "router_stream_error_001").await;
     assert_eq!(response.status(), StatusCode::OK);
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let body = to_bytes(response.into_body(), 65_536).await.unwrap();
     let content = String::from_utf8(body.to_vec()).unwrap();
     assert!(content.contains("stream_failed"));
     assert!(content.contains("data: [DONE]"));
+    let failure = state
+        .provider_sessions
+        .last_failed_request("chatgpt")
+        .unwrap();
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(failure.stage, "sse_completion");
+    assert_eq!(failure.reason, "provider_failure");
+    assert!(!serde_json::to_string(&failure)
+        .unwrap()
+        .contains("provider stopped"));
     assert!(state
         .memory
         .conversation_messages_for_owner("local", "router_stream_error_001")
@@ -738,6 +1153,107 @@ async fn real_router_client_drop_cancels_sse_and_releases_provider_permit() {
         .conversation_messages_for_owner("local", "router_drop_sse_001")
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn real_router_sse_error_closes_backend_before_client_drains_body() {
+    use futures_util::StreamExt;
+
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (app, state) = fixture(
+        &["chatgpt"],
+        vec![ScriptedSend::PartialErrorThenHold(closed_tx)],
+        None,
+    );
+    let conversation = "router_error_slow_client_001";
+    let response = send(app, true, "chatgpt/fake-model", conversation).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut received = Vec::new();
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+            if String::from_utf8_lossy(&received).contains("stream_failed") {
+                return;
+            }
+        }
+        panic!("missing error event");
+    })
+    .await
+    .expect("error frame must arrive");
+    // Keep the body alive and intentionally do not poll the final DONE.
+    tokio::time::timeout(std::time::Duration::from_secs(2), closed_rx)
+        .await
+        .expect("backend receiver must close before client drains body")
+        .unwrap();
+    assert!(state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap()
+        .is_empty());
+    drop(body);
+}
+
+#[tokio::test]
+async fn real_router_drop_after_content_cancels_before_independent_retry() {
+    use futures_util::StreamExt;
+
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    let (app, state) = fixture(
+        &["chatgpt"],
+        vec![
+            ScriptedSend::PartialThenHold(
+                ChatEvent {
+                    content: "discarded-first-attempt".to_owned(),
+                    done: false,
+                },
+                cancelled_tx,
+            ),
+            response_events("independent-retry-answer"),
+        ],
+        None,
+    );
+    let conversation = "router_drop_after_content_001";
+    let response = send(app.clone(), true, "chatgpt/fake-model", conversation).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut received = Vec::new();
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+            if String::from_utf8_lossy(&received).contains("discarded-first-attempt") {
+                return;
+            }
+        }
+        panic!("stream closed before first content");
+    })
+    .await
+    .expect("first content must be observable before disconnect");
+    drop(body);
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancelled_rx)
+        .await
+        .expect("client drop must close the first backend receiver")
+        .expect("scripted backend must acknowledge receiver closure");
+    assert!(state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap()
+        .is_empty());
+
+    // The next request requires the same exclusive provider permit.
+    let retry = send(app, true, "chatgpt/fake-model", conversation).await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let bytes = to_bytes(retry.into_body(), 65_536).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("independent-retry-answer"));
+    assert!(!text.contains("discarded-first-attempt"));
+    assert!(text.contains("data: [DONE]"));
+    let messages = state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].content, "independent-retry-answer");
 }
 
 #[tokio::test]
@@ -893,10 +1409,24 @@ async fn imported_thread_marker_cannot_rearm_consumed_delta() {
         .memory
         .upsert_provider_thread_for_owner("local", &thread)
         .unwrap();
+    let admission = state
+        .memory
+        .clone()
+        .build_context_snapshot_async(
+            "local".to_owned(),
+            Some(conversation.to_owned()),
+            Vec::new(),
+            8000,
+        )
+        .await
+        .unwrap();
+    let memory::AdmissionIdentity::Existing(identity) = admission.identity else {
+        panic!("seeded conversation must have an existing identity");
+    };
     assert!(state
         .memory
         .clone()
-        .claim_provider_thread_sync_async("local".to_owned(), thread.clone())
+        .claim_provider_thread_sync_async("local".to_owned(), thread.clone(), identity)
         .await
         .unwrap());
 
@@ -964,6 +1494,171 @@ async fn imported_thread_marker_cannot_rearm_consumed_delta() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].thread_url.is_none());
     assert!(requests[0].prompt.contains("SYNTHETIC_CANONICAL_HISTORY"));
+}
+
+#[tokio::test]
+async fn real_router_cancelled_absent_admission_allows_explicit_retry() {
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    let (app, state, _) = fixture_with_backend(
+        &["chatgpt"],
+        vec![
+            ScriptedSend::PartialThenHold(
+                ChatEvent {
+                    content: "discarded first answer".to_owned(),
+                    done: false,
+                },
+                cancelled_tx,
+            ),
+            response_events("fresh answer"),
+        ],
+        None,
+    );
+    let conversation = "router_absent_cancel_001";
+    let response = send_prompt(
+        app.clone(),
+        true,
+        "chatgpt/fake-model",
+        conversation,
+        "INTERRUPTED_FIRST_TURN",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancelled_rx)
+        .await
+        .expect("client drop should close backend receiver")
+        .expect("scripted backend should observe cancellation");
+    assert!(state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap()
+        .is_empty());
+    assert!(state
+        .memory
+        .get_provider_thread_for_owner("local", conversation, "chatgpt")
+        .unwrap()
+        .is_none());
+
+    let retry = send_prompt(
+        app,
+        false,
+        "chatgpt/fake-model",
+        conversation,
+        "EXPLICIT_RETRY_TURN",
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(
+        state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap(),
+        vec![
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "EXPLICIT_RETRY_TURN".to_owned(),
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "fresh answer".to_owned(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn real_router_absent_admission_cannot_resurrect_deleted_conversation() {
+    for stream in [false, true] {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (app, state, _) = fixture_with_backend(
+            &["chatgpt", "claude"],
+            vec![
+                ScriptedSend::PartialThenRelease(
+                    ChatEvent {
+                        content: "stale first answer".to_owned(),
+                        done: false,
+                    },
+                    release_rx,
+                    Some(started_tx),
+                ),
+                response_events("intervening answer"),
+            ],
+            None,
+        );
+        let app = app.merge(
+            Router::new()
+                .route(
+                    "/v1/conversations/:conversation_id",
+                    get(export_conversation).delete(delete_conversation),
+                )
+                .with_state(state.clone()),
+        );
+        let conversation = "router_initially_absent_001";
+        let pending = send_prompt(
+            app.clone(),
+            stream,
+            "chatgpt/fake-model",
+            conversation,
+            "STALE_FIRST_TURN",
+        );
+        tokio::pin!(pending);
+        let mut early_response = None;
+        tokio::select! {
+            response = &mut pending => {
+                assert!(stream);
+                early_response = Some(response);
+            }
+            started = started_rx => started.unwrap(),
+        }
+        let created = send_prompt(
+            app.clone(),
+            false,
+            "claude/fake-model",
+            conversation,
+            "INTERVENING_FIRST_TURN",
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let deleted = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/conversations/{conversation}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        release_tx.send(()).unwrap();
+        let response = match early_response {
+            Some(response) => response,
+            None => pending.await,
+        };
+        assert_eq!(
+            response.status(),
+            if stream {
+                StatusCode::OK
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        );
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let content = String::from_utf8(body.to_vec()).unwrap();
+        assert!(content.contains("memory_persistence_failed"));
+        assert!(!content.contains(r#""finish_reason":"stop""#));
+        assert!(state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .memory
+            .get_provider_thread_for_owner("local", conversation, "chatgpt")
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[tokio::test]
