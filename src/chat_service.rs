@@ -467,10 +467,7 @@ mod attempt_diagnostics_tests {
         diagnostics()
             .health_scope()
             .publish(&registry, "claude", Ok(()));
-        assert_eq!(
-            registry.status("claude").state,
-            ProviderSessionState::Ready
-        );
+        assert_eq!(registry.status("claude").state, ProviderSessionState::Ready);
     }
 
     #[test]

@@ -1190,7 +1190,10 @@ mod credential_evidence_lifecycle_tests {
         assert!(!reg.credentials_verified("chatgpt"));
         assert!(!reg.has_prior_positive_account_observation("chatgpt"));
         assert!(!reg.record_health_if_current("chatgpt", epoch, Ok(())));
-        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::NeedsLogin);
+        assert_eq!(
+            reg.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
         assert_eq!(reg.execution_epoch("metaai"), other);
     }
 
