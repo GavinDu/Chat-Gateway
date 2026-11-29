@@ -317,7 +317,12 @@ pub(super) async fn run(
                 chat_service::AttemptTransport::Json
             },
         )
-        .with_diagnostic_epoch(diagnostic_epoch);
+        .with_diagnostic_epoch(diagnostic_epoch)
+        .with_execution_receipt_required(
+            state
+                .chat_service
+                .requires_execution_receipt(&provider_name),
+        );
         let backend_admission_started = Instant::now();
         let backend_admission = state
             .chat_service
@@ -361,7 +366,7 @@ pub(super) async fn run(
                 chat_service::record_backend_admission_error(
                     &state.provider_sessions,
                     &state.metrics,
-                    &provider_name,
+                    &mut diagnostics,
                     &e,
                     queue_ms,
                     provider_started,
@@ -400,7 +405,7 @@ pub(super) async fn run(
                     record_attempt_error(
                         &state.provider_sessions,
                         &state.metrics,
-                        &provider_name,
+                        &mut diagnostics,
                         gateway_error.as_ref(),
                         queue_ms,
                         provider_started,

@@ -362,6 +362,12 @@ pub trait ChatBackend: Send + Sync {
         BackendCapabilities::default()
     }
 
+    /// A backend opting into worker-owned health publication must provide
+    /// execution receipts for the selected providers. Missing is not legacy.
+    fn requires_execution_receipt(&self, _provider: &str) -> bool {
+        false
+    }
+
     async fn send_stream(
         &self,
         request: ChatRequest,
@@ -477,6 +483,10 @@ fn forward_provider_stream(
 
 #[async_trait::async_trait]
 impl ChatBackend for crate::browser::pool::ObscuraPool {
+    fn requires_execution_receipt(&self, provider: &str) -> bool {
+        matches!(provider, "chatgpt" | "metaai")
+    }
+
     fn id(&self) -> BackendId {
         BackendId::new("browser").expect("static backend id is valid")
     }

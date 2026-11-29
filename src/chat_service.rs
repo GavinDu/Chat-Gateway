@@ -49,7 +49,38 @@ pub(crate) enum AttemptTransport {
     Sse,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AttemptHealthScope {
+    Legacy,
+    Worker(Option<crate::provider_state::ExecutionEpoch>),
+}
+
+impl AttemptHealthScope {
+    pub(crate) fn publish(
+        self,
+        registry: &crate::provider_state::ProviderSessionRegistry,
+        provider: &str,
+        result: Result<(), &GatewayError>,
+    ) {
+        match self {
+            Self::Legacy => match result {
+                Ok(()) => registry.record_success(provider),
+                Err(error) => registry.record_gateway_error(provider, error),
+            },
+            Self::Worker(Some(epoch)) => {
+                if !registry.record_health_if_current(provider, epoch, result) {
+                    tracing::debug!(provider, "stale execution health publication ignored");
+                }
+            }
+            Self::Worker(None) => {
+                tracing::debug!(provider, "health publication lacks execution receipt");
+            }
+        }
+    }
+}
+
 pub(crate) struct AttemptDiagnostics {
+    requires_execution_receipt: bool,
     transport: AttemptTransport,
     phase: AttemptPhase,
     attempt_id: uuid::Uuid,
@@ -76,6 +107,7 @@ impl AttemptDiagnostics {
         transport: AttemptTransport,
     ) -> Self {
         Self {
+            requires_execution_receipt: false,
             transport,
             phase: AttemptPhase::BackendAdmission,
             attempt_id: uuid::Uuid::new_v4(),
@@ -99,6 +131,23 @@ impl AttemptDiagnostics {
     pub(crate) fn with_diagnostic_epoch(mut self, epoch: Option<uuid::Uuid>) -> Self {
         self.diagnostic_epoch = epoch;
         self
+    }
+
+    pub(crate) fn with_execution_receipt_required(mut self, required: bool) -> Self {
+        self.requires_execution_receipt = required;
+        self
+    }
+
+    pub(crate) fn health_scope(&mut self) -> AttemptHealthScope {
+        if !self.requires_execution_receipt {
+            return AttemptHealthScope::Legacy;
+        }
+        self.drain_worker_receipts();
+        AttemptHealthScope::Worker(self.worker_receipt.and_then(|receipt| {
+            (receipt.stage == crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted)
+                .then_some(receipt.execution_epoch)
+                .flatten()
+        }))
     }
 
     pub(crate) fn correlation(&self) -> Option<crate::chat_backend::AttemptCorrelation> {
@@ -771,7 +820,7 @@ impl ResponseAccumulator {
 pub(crate) fn record_attempt_error(
     provider_sessions: &crate::provider_state::ProviderSessionRegistry,
     metrics_registry: &crate::metrics::MetricsRegistry,
-    provider: &str,
+    diagnostics: &mut AttemptDiagnostics,
     typed_error: Option<&GatewayError>,
     queue_ms: u64,
     provider_started: Instant,
@@ -783,9 +832,13 @@ pub(crate) fn record_attempt_error(
     // login. An absent typed error is a generic failed attempt, never an
     // inferred authentication failure from substrings in a page or exception.
     let generic_failure = GatewayError::provider_failure("provider attempt failed");
-    provider_sessions.record_gateway_error(provider, typed_error.unwrap_or(&generic_failure));
+    diagnostics.health_scope().publish(
+        provider_sessions,
+        &diagnostics.provider,
+        Err(typed_error.unwrap_or(&generic_failure)),
+    );
     metrics_registry.record_provider_timings(
-        provider,
+        &diagnostics.provider,
         "error",
         queue_ms,
         None,
@@ -800,22 +853,24 @@ pub(crate) fn record_attempt_error(
 pub(crate) fn record_backend_admission_error(
     provider_sessions: &crate::provider_state::ProviderSessionRegistry,
     metrics_registry: &crate::metrics::MetricsRegistry,
-    provider: &str,
+    diagnostics: &mut AttemptDiagnostics,
     error: &GatewayError,
     queue_ms: u64,
     provider_started: Instant,
     request_started: Instant,
 ) {
     tracing::debug!(
-        provider,
+        provider = %diagnostics.provider,
         retryable = error.is_retryable(),
         "provider send failed before stream admission"
     );
     if !error.is_retryable() {
-        provider_sessions.record_gateway_error(provider, error);
+        diagnostics
+            .health_scope()
+            .publish(provider_sessions, &diagnostics.provider, Err(error));
     }
     metrics_registry.record_provider_timings(
-        provider,
+        &diagnostics.provider,
         "error",
         queue_ms,
         None,
@@ -1025,6 +1080,7 @@ pub(crate) async fn acquire_candidate_permit(
 /// and SSE. Provider work time is captured before that write, so the two
 /// measurements remain distinct.
 pub(crate) struct AttemptTelemetry<'a> {
+    pub(crate) health_scope: AttemptHealthScope,
     pub(crate) snapshot_marker: &'a str,
     pub(crate) snapshot_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) request_id: &'a str,
@@ -1055,7 +1111,9 @@ pub(crate) async fn finalize_provider_attempt(
         // Backend/session health is independent of the gateway's durable
         // write. A storage failure must be counted as a gateway error without
         // incorrectly degrading a provider that returned valid completion.
-        state.provider_sessions.record_success(telemetry.provider);
+        telemetry
+            .health_scope
+            .publish(&state.provider_sessions, telemetry.provider, Ok(()));
         let persistence_started = Instant::now();
         let persisted = persist_completed_turn(
             state,
@@ -1519,6 +1577,10 @@ impl ChatService {
         Self { backend }
     }
 
+    pub(crate) fn requires_execution_receipt(&self, provider: &str) -> bool {
+        self.backend.requires_execution_receipt(provider)
+    }
+
     #[allow(dead_code)] // Compatibility for callers that do not consume thread evidence.
     pub async fn stream(
         &self,
@@ -1678,10 +1740,16 @@ mod tests {
         let provider = "chatgpt";
         sessions.record_success(provider);
         let now = std::time::Instant::now();
+        let mut diagnostics = super::AttemptDiagnostics::new(
+            uuid::Uuid::new_v4().to_string(),
+            provider.to_owned(),
+            now,
+            super::AttemptTransport::Json,
+        );
         super::record_backend_admission_error(
             &sessions,
             &metrics,
-            provider,
+            &mut diagnostics,
             &GatewayError::backend_unavailable("synthetic worker failure"),
             0,
             now,
@@ -1694,7 +1762,7 @@ mod tests {
         super::record_backend_admission_error(
             &sessions,
             &metrics,
-            provider,
+            &mut diagnostics,
             &GatewayError::session_expired("synthetic expired session"),
             0,
             now,

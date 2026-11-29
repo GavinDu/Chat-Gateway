@@ -452,6 +452,7 @@ impl ProviderSessionRegistry {
     pub fn record_needs_login(&self, provider: &str) {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
             lifecycle.credential_proofs.by_provider.remove(provider);
+            lifecycle.rotate_execution_epoch(provider);
             Self::record_error_state(&mut lifecycle.states, provider, true, None);
         }
     }
@@ -527,116 +528,104 @@ impl ProviderSessionRegistry {
 
     pub fn record_success(&self, provider: &str) {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
-            let map = &mut lifecycle.states;
-            map.insert(
-                provider.to_owned(),
-                ProviderSessionStatus {
-                    state: ProviderSessionState::Ready,
-                    last_error: None,
-                    retry_after: None,
-                },
-            );
+            Self::apply_attempt_result(&mut lifecycle, provider, Ok(()));
         }
     }
 
     /// Classify canonical backend errors by type, never by upstream text.
-    /// Busy/caller/memory errors cannot make an otherwise healthy linked
-    /// provider appear logged out. Only a typed authentication failure can
-    /// force re-login; other provider failures enter a bounded cooldown.
     pub fn record_gateway_error(&self, provider: &str, error: &GatewayError) {
-        match error.kind {
-            GatewayErrorKind::SessionExpired => self.record_needs_login(provider),
-            GatewayErrorKind::Challenge => self.record_manual_challenge(provider),
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            Self::apply_attempt_result(&mut lifecycle, provider, Err(error));
+        }
+    }
+
+    /// Validate and publish under the same lock as invalidation. An execution
+    /// receipt is readiness evidence, not first-party credential proof.
+    pub(crate) fn record_health_if_current(
+        &self,
+        provider: &str,
+        expected: ExecutionEpoch,
+        result: Result<(), &GatewayError>,
+    ) -> bool {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lifecycle.execution_epochs.for_provider(provider).copied() != Some(expected) {
+            return false;
+        }
+        Self::apply_attempt_result(&mut lifecycle, provider, result);
+        true
+    }
+
+    fn apply_attempt_result(
+        lifecycle: &mut LifecycleStore,
+        provider: &str,
+        result: Result<(), &GatewayError>,
+    ) {
+        let error = match result {
+            Ok(()) => {
+                lifecycle.states.insert(
+                    provider.to_owned(),
+                    ProviderSessionStatus {
+                        state: ProviderSessionState::Ready,
+                        last_error: None,
+                        retry_after: None,
+                    },
+                );
+                return;
+            }
+            Err(error) => error,
+        };
+        let notice = match error.kind {
+            GatewayErrorKind::SessionExpired => {
+                lifecycle.credential_proofs.by_provider.remove(provider);
+                lifecycle.rotate_execution_epoch(provider);
+                Self::record_error_state(&mut lifecycle.states, provider, true, None);
+                return;
+            }
+            GatewayErrorKind::Challenge => {
+                lifecycle.invalidate_current_verdict_for_challenge(provider);
+                lifecycle.rotate_execution_epoch(provider);
+                lifecycle.states.insert(
+                    provider.to_owned(),
+                    ProviderSessionStatus {
+                        state: ProviderSessionState::Degraded,
+                        last_error: Some(MANUAL_VERIFICATION_NOTICE.to_owned()),
+                        retry_after: None,
+                    },
+                );
+                return;
+            }
             GatewayErrorKind::InvalidRequest
             | GatewayErrorKind::ModelNotFound
             | GatewayErrorKind::ProviderBusy
-            | GatewayErrorKind::Memory => {}
-            GatewayErrorKind::ProviderAssetBlocked => self.record_asset_blocked(provider),
-            GatewayErrorKind::ProviderDocumentDenied => self.record_document_denied(provider),
-            GatewayErrorKind::ProviderInputRejected => self.record_input_rejected(provider),
+            | GatewayErrorKind::Memory => return,
+            GatewayErrorKind::ProviderAssetBlocked => {
+                "provider JavaScript assets blocked (HTTP 403); check network and browser compatibility"
+            }
+            GatewayErrorKind::ProviderDocumentDenied => {
+                "provider document denied (HTTP 403); check network and browser access"
+            }
+            GatewayErrorKind::ProviderInputRejected => {
+                "provider composer rejected input; check embedded browser compatibility"
+            }
             GatewayErrorKind::Timeout
             | GatewayErrorKind::ProviderFailure
-            | GatewayErrorKind::BackendUnavailable => self.record_probe_failure(provider),
-        }
+            | GatewayErrorKind::BackendUnavailable => "provider request failed; retry may succeed",
+        };
+        lifecycle.states.insert(
+            provider.to_owned(),
+            ProviderSessionStatus {
+                state: ProviderSessionState::Degraded,
+                last_error: Some(notice.to_owned()),
+                retry_after: SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
+            },
+        );
     }
 
     /// Legacy untyped diagnostics must never force a provider into NeedsLogin.
-    /// Provider-controlled text is untrusted; only a typed backend error may
-    /// assert that authentication expired or a challenge was detected.
     pub fn record_error(&self, provider: &str, _error: &str) {
         self.record_probe_failure(provider);
-    }
-
-    /// A challenge requires owner action, but does not prove the session
-    /// credentials expired. Fail closed without a scheduled half-open retry.
-    /// New relay cookie imports cannot silently clear this manual blocker.
-    fn record_manual_challenge(&self, provider: &str) {
-        if let Ok(mut lifecycle) = self.lifecycle.lock() {
-            lifecycle.invalidate_current_verdict_for_challenge(provider);
-            lifecycle.states.insert(
-                provider.to_owned(),
-                ProviderSessionStatus {
-                    state: ProviderSessionState::Degraded,
-                    last_error: Some(MANUAL_VERIFICATION_NOTICE.to_owned()),
-                    retry_after: None,
-                },
-            );
-        }
-    }
-
-    fn record_asset_blocked(&self, provider: &str) {
-        if let Ok(mut lifecycle) = self.lifecycle.lock() {
-            let map = &mut lifecycle.states;
-            map.insert(
-                provider.to_owned(),
-                ProviderSessionStatus {
-                    state: ProviderSessionState::Degraded,
-                    last_error: Some(
-                        "provider JavaScript assets blocked (HTTP 403); check network and browser compatibility"
-                            .to_owned(),
-                    ),
-                    retry_after: SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
-                },
-            );
-        }
-    }
-
-    /// A first-party provider document 403 blocks bootstrap, but is not proof
-    /// of session expiry. Never store an upstream URL or response body.
-    fn record_document_denied(&self, provider: &str) {
-        if let Ok(mut lifecycle) = self.lifecycle.lock() {
-            let map = &mut lifecycle.states;
-            map.insert(
-                provider.to_owned(),
-                ProviderSessionStatus {
-                    state: ProviderSessionState::Degraded,
-                    last_error: Some(
-                        "provider document denied (HTTP 403); check network and browser access"
-                            .to_owned(),
-                    ),
-                    retry_after: SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
-                },
-            );
-        }
-    }
-
-    /// Editor-input incompatibility is neither a successful send nor proof of
-    /// authentication expiry. Preserve a stable, non-secret diagnostic.
-    fn record_input_rejected(&self, provider: &str) {
-        if let Ok(mut lifecycle) = self.lifecycle.lock() {
-            let map = &mut lifecycle.states;
-            map.insert(
-                provider.to_owned(),
-                ProviderSessionStatus {
-                    state: ProviderSessionState::Degraded,
-                    last_error: Some(
-                        "provider composer rejected input; check embedded browser compatibility"
-                            .to_owned(),
-                    ),
-                    retry_after: SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
-                },
-            );
-        }
     }
 
     fn record_error_state(
@@ -1076,7 +1065,7 @@ mod credential_evidence_lifecycle_tests {
 
         // A managed challenge requires manual attention, not an assertion
         // that previously seen first-party cookie material may be cleared.
-        registry.record_manual_challenge("chatgpt");
+        registry.record_gateway_error("chatgpt", &GatewayError::challenge("synthetic challenge"));
         assert!(registry.manual_challenge_required("chatgpt"));
         assert!(!registry.credentials_verified("chatgpt"));
         assert!(registry.has_prior_positive_account_observation("chatgpt"));
@@ -1115,6 +1104,64 @@ mod credential_evidence_lifecycle_tests {
         assert!(!reg.is_available("chatgpt"));
         assert!(!reg.is_routable("chatgpt"));
         assert!(reg.reset_for_retry("chatgpt").is_err());
+    }
+
+    #[test]
+    fn stale_attempt_results_cannot_mutate_new_lifecycle() {
+        for provider in ["chatgpt", "metaai"] {
+            let reg = ProviderSessionRegistry::default();
+            let stale = reg.execution_epoch(provider).unwrap();
+            reg.reset_for_retry(provider).unwrap();
+            let current = reg.execution_epoch(provider).unwrap();
+            let proof = reg.begin_credential_verification(provider).unwrap();
+            assert!(reg.record_credentials_verified(provider, proof));
+            assert!(reg.record_health_if_current(provider, current, Ok(())));
+            let before = reg.status(provider);
+            for error in [
+                GatewayError::session_expired("synthetic"),
+                GatewayError::challenge("synthetic"),
+                GatewayError::provider_failure("synthetic"),
+            ] {
+                assert!(!reg.record_health_if_current(provider, stale, Err(&error)));
+                assert_eq!(reg.status(provider), before);
+                assert!(reg.credentials_verified(provider));
+            }
+            assert!(!reg.record_health_if_current(provider, stale, Ok(())));
+            assert_eq!(reg.status(provider), before);
+            assert!(reg.record_health_if_current(
+                provider,
+                current,
+                Err(&GatewayError::challenge("synthetic")),
+            ));
+            assert!(reg.manual_challenge_required(provider));
+            assert!(!reg.credentials_verified(provider));
+            assert!(reg.has_prior_positive_account_observation(provider));
+            assert!(!reg.record_health_if_current(provider, current, Ok(())));
+            assert!(reg.manual_challenge_required(provider));
+            let before_unlink = reg.execution_epoch(provider).unwrap();
+            reg.record_unlinked(provider);
+            assert!(!reg.record_health_if_current(provider, before_unlink, Ok(())));
+            assert_eq!(reg.status(provider).state, ProviderSessionState::NeedsLogin);
+        }
+    }
+
+    #[test]
+    fn current_expiry_revokes_proof_and_fences_later_success() {
+        let reg = ProviderSessionRegistry::default();
+        let epoch = reg.execution_epoch("chatgpt").unwrap();
+        let other = reg.execution_epoch("metaai");
+        let proof = reg.begin_credential_verification("chatgpt").unwrap();
+        assert!(reg.record_credentials_verified("chatgpt", proof));
+        assert!(reg.record_health_if_current(
+            "chatgpt",
+            epoch,
+            Err(&GatewayError::session_expired("synthetic")),
+        ));
+        assert!(!reg.credentials_verified("chatgpt"));
+        assert!(!reg.has_prior_positive_account_observation("chatgpt"));
+        assert!(!reg.record_health_if_current("chatgpt", epoch, Ok(())));
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::NeedsLogin);
+        assert_eq!(reg.execution_epoch("metaai"), other);
     }
 
     #[test]
