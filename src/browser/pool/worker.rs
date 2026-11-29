@@ -3640,10 +3640,7 @@ mod owned_interactive_mutation_tests {
         let proof = registry.begin_credential_verification("chatgpt").unwrap();
         assert!(registry.record_credentials_verified("chatgpt", proof));
         registry.record_needs_login("chatgpt");
-        let applied = RefCell::new(HashMap::from([(
-            Provider::ChatGPT,
-            "old".to_owned(),
-        )]));
+        let applied = RefCell::new(HashMap::from([(Provider::ChatGPT, "old".to_owned())]));
         let result = complete_owned_login(
             &registry,
             Provider::ChatGPT,
