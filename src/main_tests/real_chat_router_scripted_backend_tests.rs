@@ -679,6 +679,156 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
 }
 
 #[tokio::test]
+async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
+    use crate::memory::StoreWorkCounts;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let (release_a, wait_a) = oneshot::channel();
+    let (release_b, wait_b) = oneshot::channel();
+    let (started_a, ready_a) = oneshot::channel();
+    let (started_b, ready_b) = oneshot::channel();
+    let (app, state, backend) = fixture_with_backend(
+        &["chatgpt", "metaai"],
+        vec![
+            response_events("seed A"),
+            response_events("seed B"),
+            ScriptedSend::PartialThenRelease(
+                ChatEvent {
+                    content: "answer A".to_owned(),
+                    done: false,
+                },
+                wait_a,
+                Some(started_a),
+            ),
+            ScriptedSend::PartialThenRelease(
+                ChatEvent {
+                    content: "answer B".to_owned(),
+                    done: false,
+                },
+                wait_b,
+                Some(started_b),
+            ),
+        ],
+        None,
+    );
+    let a = "router_sqlite_concurrent_a_001";
+    let b = "router_sqlite_concurrent_b_001";
+    for (id, model, prompt) in [
+        (a, "chatgpt/fake-model", "PRIVATE_SEED_A"),
+        (b, "metaai/fake-model", "PRIVATE_SEED_B"),
+    ] {
+        let response = send_prompt(app.clone(), false, model, id, prompt).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 65_536).await.unwrap();
+    }
+    assert_eq!(
+        state.memory.work_counts_for_test(),
+        StoreWorkCounts {
+            context_transactions: 4,
+            context_transcript_loads: 0,
+            absent_reservations: 2,
+            turn_transactions: 2,
+            turn_commits: 2,
+        }
+    );
+
+    let app_a = app.clone();
+    let pending_a = tokio::spawn(async move {
+        let response = send_prompt(app_a, false, "chatgpt/fake-model", a, "next A").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 65_536).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(2), ready_a)
+        .await
+        .expect("first provider must start")
+        .unwrap();
+    let pending_b = tokio::spawn(async move {
+        let response = send_prompt(app, true, "metaai/fake-model", b, "next B").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 65_536).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(2), ready_b)
+        .await
+        .expect("second provider must start while first is held")
+        .unwrap();
+
+    // Both context loads have completed; neither terminal can arrive until
+    // explicitly released. Observe counters only at these stable boundaries.
+    assert_eq!(
+        state.memory.work_counts_for_test(),
+        StoreWorkCounts {
+            context_transactions: 6,
+            context_transcript_loads: 2,
+            absent_reservations: 2,
+            turn_transactions: 2,
+            turn_commits: 2,
+        }
+    );
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].prompt.contains("PRIVATE_SEED_A"));
+    assert!(!requests[2].prompt.contains("PRIVATE_SEED_B"));
+    assert!(requests[3].prompt.contains("PRIVATE_SEED_B"));
+    assert!(!requests[3].prompt.contains("PRIVATE_SEED_A"));
+
+    // Complete the later request first, proving independent ownership.
+    release_b.send(()).unwrap();
+    let bytes_b = tokio::time::timeout(Duration::from_secs(2), pending_b)
+        .await
+        .expect("SSE completion must not wait for JSON")
+        .unwrap();
+    let wire_b = String::from_utf8_lossy(&bytes_b);
+    assert!(wire_b.contains("answer B"));
+    assert!(wire_b.contains("data: [DONE]"));
+    assert!(!wire_b.contains("stream_failed"));
+    assert!(!wire_b.contains("answer A"));
+    let work = state.memory.work_counts_for_test();
+    assert_eq!(work.turn_transactions, 3);
+    assert_eq!(work.turn_commits, 3);
+    assert_eq!(
+        state
+            .memory
+            .conversation_messages_for_owner("local", a)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    release_a.send(()).unwrap();
+    let bytes_a = tokio::time::timeout(Duration::from_secs(2), pending_a)
+        .await
+        .expect("JSON must complete after release")
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes_a).unwrap();
+    assert_eq!(payload["choices"][0]["message"]["content"], "answer A");
+    assert_eq!(
+        state.memory.work_counts_for_test(),
+        StoreWorkCounts {
+            context_transactions: 6,
+            context_transcript_loads: 2,
+            absent_reservations: 2,
+            turn_transactions: 4,
+            turn_commits: 4,
+        }
+    );
+    for (id, seed, answer, next, final_answer) in [
+        (a, "PRIVATE_SEED_A", "seed A", "next A", "answer A"),
+        (b, "PRIVATE_SEED_B", "seed B", "next B", "answer B"),
+    ] {
+        let messages = state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        let contents: Vec<_> = messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec![seed, answer, next, final_answer]);
+    }
+}
+
+#[tokio::test]
 async fn real_router_terminal_event_with_content_matches_json_and_sse() {
     // A backend may put all response text in its terminal event. Both
     // transports must emit it exactly once and persist the same turn.
