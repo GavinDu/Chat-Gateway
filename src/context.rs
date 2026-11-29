@@ -333,11 +333,7 @@ mod tests {
 
     #[test]
     fn fast_context_matches_diagnostic_builder_for_overlap_and_budget_matrix() {
-        let alphabet = [
-            m("user", "repeat"),
-            m("assistant", "é 🦀"),
-            m("system", ""),
-        ];
+        let alphabet = [m("user", "repeat"), m("assistant", "é 🦀"), m("system", "")];
         // Enumerate every sequence of up to three messages, including
         // empty history/input, repeated entries and divergent branches.
         let mut sequences = vec![Vec::new()];
@@ -358,9 +354,8 @@ mod tests {
                     let (prompt, messages) = ContextBuilder::build(history, incoming, budget);
                     assert_eq!(prompt, report.prompt);
                     assert_eq!(messages, report.messages);
-                    let plan = ContextBuilder::plan(
-                        history, incoming, "chatgpt", None, false, budget,
-                    );
+                    let plan =
+                        ContextBuilder::plan(history, incoming, "chatgpt", None, false, budget);
                     assert!(matches!(
                         plan,
                         super::ContextPlan::Replay { messages, .. }
