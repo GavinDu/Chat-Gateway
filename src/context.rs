@@ -698,10 +698,7 @@ mod tests {
             super::ContextMessageReason::PreservedNewestOverBudget
         );
 
-        let suffix = vec![
-            m("assistant", "last answer"),
-            m("user", "follow-up"),
-        ];
+        let suffix = vec![m("assistant", "last answer"), m("user", "follow-up")];
         let report = ContextBuilder::build_with_report(&history, &suffix, usize::MAX);
         let mut expected = history.clone();
         expected.push(m("user", "follow-up"));
