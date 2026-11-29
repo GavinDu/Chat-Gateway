@@ -398,6 +398,8 @@ impl ProviderSessionRegistry {
             .unwrap_or(true)
     }
 
+    // Direct proof removal is retained only for isolated replay-policy fixtures.
+    #[cfg(test)]
     pub fn invalidate_credentials(&self, provider: &str) {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
             lifecycle.credential_proofs.by_provider.remove(provider);
