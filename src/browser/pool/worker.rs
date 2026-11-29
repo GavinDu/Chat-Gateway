@@ -2463,7 +2463,7 @@ pub(super) fn browser_thread(
                                 finish(report);
                             });
                         }
-                        Command::RefreshSession { provider, mut reply } => {
+                        Command::RefreshSession { provider, publish_ready, mut reply } => {
                             if reply.is_closed() { continue; }
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
@@ -2474,14 +2474,14 @@ pub(super) fn browser_thread(
                             tokio::task::spawn_local(async move {
                                 let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
                                 let ownership = std::cell::Cell::new(None);
-                                let res: Result<Option<crate::provider_state::ExecutionEpoch>> = async {
-                                    let Some(_operation) = session_mutation_permit(&mut reply, &operation_gate).await else { return Ok(None); };
+                                let res: Result<()> = async {
+                                    let Some(_operation) = session_mutation_permit(&mut reply, &operation_gate).await else { return Ok(()); };
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .ok_or_else(|| anyhow::anyhow!("provider page lock missing"))?;
                                     let Some(_guard) = session_mutation_permit(&mut reply, &lock).await else {
-                                        return Ok(None);
+                                        return Ok(());
                                     };
-                                    if reply.is_closed() { return Ok(None); }
+                                    if reply.is_closed() { return Ok(()); }
                                     if active {
                                         ownership.set(Some(provider_sessions.execution_epoch(provider.name())
                                             .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?));
@@ -2572,12 +2572,19 @@ pub(super) fn browser_thread(
                                     if let Some(epoch) = ownership.get() {
                                         let verification = verification_epoch.filter(|_| verified_credentials.get());
                                         if !provider_sessions.record_refresh_if_current(
-                                            provider.name(), epoch, verification, imported,
+                                            provider.name(), epoch, verification, imported, publish_ready,
                                         ) {
+                                            // Ownership rejection is not a provider failure.
+                                            ownership.set(None);
                                             anyhow::bail!("session refresh ownership changed");
                                         }
-                                    } else if imported {
-                                        provider_sessions.record_session_import(provider.name());
+                                    } else {
+                                        if imported {
+                                            provider_sessions.record_session_import(provider.name());
+                                        }
+                                        if publish_ready {
+                                            provider_sessions.record_success(provider.name());
+                                        }
                                     }
                                     if verified_credentials.get() {
                                         tracing::info!(
@@ -2587,7 +2594,7 @@ pub(super) fn browser_thread(
                                             "imported provider page passed read-only session verification"
                                         );
                                     }
-                                    Ok(ownership.get())
+                                    Ok(())
                                 }.await;
                                 if let Err(error) = &res {
                                     if error.downcast_ref::<page_session::ReplayRequiresIsolatedContext>().is_some() {

@@ -388,7 +388,8 @@ enum Command {
     },
     RefreshSession {
         provider: Provider,
-        reply: oneshot::Sender<Result<Option<crate::provider_state::ExecutionEpoch>>>,
+        publish_ready: bool,
+        reply: oneshot::Sender<Result<()>>,
     },
     UnlinkSession {
         provider: Provider,
@@ -953,13 +954,16 @@ impl ObscuraPool {
     }
 
     pub async fn refresh_session(&self, name: &str) -> Result<()> {
-        self.refresh_session_with_receipt(name).await.map(|_| ())
+        self.refresh_session_inner(name, false).await
     }
 
-    pub(crate) async fn refresh_session_with_receipt(
-        &self,
-        name: &str,
-    ) -> Result<Option<crate::provider_state::ExecutionEpoch>> {
+    /// Embedded login requests readiness publication by the actual refresh
+    /// worker, not by a later HTTP/WebSocket continuation.
+    pub(crate) async fn refresh_session_for_login(&self, name: &str) -> Result<()> {
+        self.refresh_session_inner(name, true).await
+    }
+
+    async fn refresh_session_inner(&self, name: &str, publish_ready: bool) -> Result<()> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -967,6 +971,7 @@ impl ObscuraPool {
             .await
             .send(Command::RefreshSession {
                 provider,
+                publish_ready,
                 reply: tx,
             })
             .await

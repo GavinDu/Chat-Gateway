@@ -469,14 +469,7 @@ async fn run_browser(
                                 continue;
                             }
                             let active = if app.cfg.provider(provider).is_some_and(|p| p.enabled) {
-                                match app.pool.refresh_session_with_receipt(provider).await {
-                                    Ok(Some(epoch)) => app.provider_sessions.record_health_if_current(provider, epoch, Ok(())),
-                                    Ok(None) if !matches!(provider, "chatgpt" | "metaai") => {
-                                        app.provider_sessions.record_success(provider);
-                                        true
-                                    }
-                                    _ => false,
-                                }
+                                app.pool.refresh_session_for_login(provider).await.is_ok()
                             } else { false };
                             let _ = send(socket,json!({"type":"saved","active":active})).await;
                             break;

@@ -401,6 +401,7 @@ impl ProviderSessionRegistry {
         expected: ExecutionEpoch,
         verification: Option<uuid::Uuid>,
         imported: bool,
+        publish_ready: bool,
     ) -> bool {
         let Ok(mut lifecycle) = self.lifecycle.lock() else {
             return false;
@@ -408,7 +409,7 @@ impl ProviderSessionRegistry {
         if lifecycle.execution_epochs.for_provider(provider).copied() != Some(expected) {
             return false;
         }
-        if provider == "chatgpt" && imported {
+        if provider == "chatgpt" && (imported || publish_ready) {
             let Some(token) = verification else {
                 return false;
             };
@@ -418,6 +419,9 @@ impl ProviderSessionRegistry {
         }
         if imported {
             Self::apply_session_import(&mut lifecycle, provider);
+        }
+        if publish_ready {
+            Self::apply_attempt_result(&mut lifecycle, provider, Ok(()));
         }
         true
     }
@@ -1258,7 +1262,7 @@ mod credential_evidence_lifecycle_tests {
             .is_none());
         reg.record_needs_login("chatgpt");
         let before = reg.status("chatgpt");
-        assert!(!reg.record_refresh_if_current("chatgpt", changed, proof, true));
+        assert!(!reg.record_refresh_if_current("chatgpt", changed, proof, true, true));
         assert_eq!(reg.status("chatgpt"), before);
         assert!(!reg.credentials_verified("chatgpt"));
 
@@ -1267,8 +1271,8 @@ mod credential_evidence_lifecycle_tests {
             .begin_refresh_if_current("chatgpt", current, false)
             .unwrap();
         assert_eq!(same, current);
-        assert!(!reg.record_refresh_if_current("chatgpt", current, None, true));
-        assert!(reg.record_refresh_if_current("chatgpt", current, proof, true));
+        assert!(!reg.record_refresh_if_current("chatgpt", current, None, true, false));
+        assert!(reg.record_refresh_if_current("chatgpt", current, proof, true, false));
         assert!(reg.credentials_verified("chatgpt"));
         assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Unknown);
         reg.record_unlinked("chatgpt");
@@ -1285,10 +1289,11 @@ mod credential_evidence_lifecycle_tests {
         let (_, current) = reg
             .begin_refresh_if_current("chatgpt", epoch, false)
             .unwrap();
-        assert!(!reg.record_refresh_if_current("chatgpt", epoch, old, true));
+        assert!(!reg.record_refresh_if_current("chatgpt", epoch, old, true, true));
         assert!(!reg.credentials_verified("chatgpt"));
-        assert!(reg.record_refresh_if_current("chatgpt", epoch, current, true));
+        assert!(reg.record_refresh_if_current("chatgpt", epoch, current, true, true));
         assert!(reg.credentials_verified("chatgpt"));
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Ready);
     }
 
     #[test]
