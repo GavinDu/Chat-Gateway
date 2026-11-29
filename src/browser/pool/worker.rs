@@ -2933,6 +2933,138 @@ mod queued_send_cancellation_tests {
     }
 
     #[tokio::test]
+    async fn replacement_command_channel_receipts_bind_actual_consumer() {
+        use std::sync::atomic::AtomicUsize;
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner: BrowserWorkerSpawner = Arc::new(
+            move |_cfg, mut commands, ready, worker_ready, registry, _, _| {
+                let generation = spawns.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ready_guard = WorkerReadyGuard(worker_ready);
+                    registry.invalidate_all_credentials();
+                    let worker_id = uuid::Uuid::new_v4();
+                    let _ = ready.send(Ok(()));
+                    while let Some(command) = commands.blocking_recv() {
+                        match command {
+                            Command::Send {
+                                provider,
+                                chunks,
+                                correlation,
+                                worker_receipts,
+                                ..
+                            } => {
+                                let trace = WorkerAttemptTrace {
+                                    worker_id,
+                                    worker_started: Instant::now(),
+                                    command_received: Instant::now(),
+                                    provider,
+                                    correlation,
+                                };
+                                trace.emit_receipt(
+                                    &chunks,
+                                    &worker_receipts,
+                                    WorkerReceiptStage::CommandReceived,
+                                    None,
+                                );
+                                trace.emit_receipt(
+                                    &chunks,
+                                    &worker_receipts,
+                                    WorkerReceiptStage::ExecutionAdmitted,
+                                    trace.execution_epoch(&registry, false),
+                                );
+                                if generation == 0 {
+                                    break;
+                                }
+                            }
+                            Command::Shutdown { reply } => {
+                                let _ = reply.send(());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            },
+        );
+        let config: AppConfig = serde_yaml::from_str("providers: []").unwrap();
+        let pool = ObscuraPool::new_with_worker_spawner(Arc::new(config), spawner)
+            .await
+            .unwrap();
+        pool.warm_all().await.unwrap();
+
+        // Both logical attempts are identified before the old worker exits.
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let first = AttemptCorrelation::new(&request_id, uuid::Uuid::new_v4()).unwrap();
+        let second = AttemptCorrelation::new(&request_id, uuid::Uuid::new_v4()).unwrap();
+        let (old_events, _old_thread, mut old_receipts) = pool
+            .send_stream_correlated(
+                "chatgpt",
+                "synthetic".into(),
+                "chatgpt".into(),
+                false,
+                None,
+                Some(first),
+            )
+            .await
+            .unwrap();
+        let old_command = tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let old_admission = old_receipts.recv().await.unwrap();
+        assert_eq!(old_command.correlation, first);
+        assert_eq!(old_admission.correlation, first);
+        assert_eq!(old_command.worker_id, old_admission.worker_id);
+        assert!(old_admission.execution_epoch.is_some());
+        assert!(old_receipts.recv().await.is_none());
+        drop(old_events);
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while pool.worker_generation() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replacement command channel must become ready");
+
+        let (new_events, _new_thread, mut new_receipts) = pool
+            .send_stream_correlated(
+                "chatgpt",
+                "synthetic".into(),
+                "chatgpt".into(),
+                false,
+                None,
+                Some(second),
+            )
+            .await
+            .unwrap();
+        let new_command = tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let new_admission = new_receipts.recv().await.unwrap();
+        assert_eq!(new_command.correlation, second);
+        assert_eq!(new_admission.correlation, second);
+        assert_eq!(new_command.worker_id, new_admission.worker_id);
+        assert_ne!(new_admission.worker_id, old_admission.worker_id);
+        assert_ne!(new_admission.execution_epoch, old_admission.execution_epoch);
+        assert_eq!(
+            new_admission.execution_epoch,
+            pool.provider_sessions().execution_epoch("chatgpt")
+        );
+        assert_eq!(old_admission.stage, WorkerReceiptStage::ExecutionAdmitted);
+        assert_eq!(new_admission.stage, WorkerReceiptStage::ExecutionAdmitted);
+        assert_eq!(old_command.stage, WorkerReceiptStage::CommandReceived);
+        assert_eq!(new_command.stage, WorkerReceiptStage::CommandReceived);
+        assert_eq!(old_command.execution_epoch, None);
+        assert_eq!(new_command.execution_epoch, None);
+        assert!(new_receipts.recv().await.is_none());
+        drop(new_events);
+        pool.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn queued_worker_receipt_samples_epoch_after_page_lock() {
         let registry = ProviderSessionRegistry::default();
         let old_worker = uuid::Uuid::new_v4();
