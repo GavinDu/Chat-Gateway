@@ -137,7 +137,9 @@ fn transcript_materialization_baseline_distinguishes_context_and_commit() {
                 64,
             )
             .unwrap();
-        assert!(window.iter().any(|message| message.content == "new request"));
+        assert!(window
+            .iter()
+            .any(|message| message.content == "new request"));
         assert_eq!(transcript, canonical);
         let after_context = memory.transcript_materialization_for_test();
         assert_eq!(after_context.context_rows - before.context_rows, turns * 2);
@@ -155,10 +157,7 @@ fn transcript_materialization_baseline_distinguishes_context_and_commit() {
             &format!("seed {} {}", turns - 1, "é".repeat(32)),
         );
         let after_replay = memory.transcript_materialization_for_test();
-        assert_eq!(
-            after_replay.turn_rows - after_context.turn_rows,
-            turns * 2
-        );
+        assert_eq!(after_replay.turn_rows - after_context.turn_rows, turns * 2);
         assert_eq!(
             after_replay.turn_bytes - after_context.turn_bytes,
             expected_bytes
