@@ -1207,24 +1207,25 @@ async fn owned_readiness_probe(
     if reply.is_closed() {
         return Ok(false);
     }
+    // This weak URL/composer probe cannot distinguish a login-looking
+    // redirect from blocked bootstrap or challenge. It must not degrade
+    // even Unknown on that ambiguous observation.
+    if result.as_ref().err().is_some_and(|error| {
+        error
+            .downcast_ref::<ProviderSessionExpiredError>()
+            .is_some()
+    }) {
+        return Ok(false);
+    }
     let published = match &result {
         Ok(false) => true,
         Ok(true) => registry.record_weak_probe_if_current(provider.name(), epoch, true),
         Err(_) => registry.record_weak_probe_if_current(provider.name(), epoch, false),
     };
-    if !published {
-        return Ok(false);
-    }
-    // Login-looking URL is ambiguous, not first-party auth expiry.
-    match result {
-        Err(error)
-            if error
-                .downcast_ref::<ProviderSessionExpiredError>()
-                .is_some() =>
-        {
-            Ok(false)
-        }
-        result => result,
+    if published {
+        result
+    } else {
+        Ok(false)
     }
 }
 
@@ -1891,7 +1892,6 @@ pub(super) fn browser_thread(
                                         // credentials. Never erase the encrypted snapshot
                                         // or clear this Browser's shared cookie/storage jar
                                         // from an unverified DOM observation.
-                                        publish_probe(false);
                                         tracing::warn!(
                                             provider = %pcfg.name,
                                             reason = "startup_login_url_unverified",
@@ -3788,6 +3788,55 @@ mod owned_account_probe_tests {
         drop(held);
     }
 
+    #[tokio::test]
+    async fn account_probe_releases_both_gates_on_inflight_disconnect() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let (mut reply, receiver) = oneshot::channel();
+        let entered = std::cell::Cell::new(false);
+        let probe = owned_account_probe(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+            || async {
+                entered.set(true);
+                std::future::pending::<FirstPartyAccountVerdict>().await
+            },
+        );
+        tokio::pin!(probe);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut probe)
+            .await
+            .is_err());
+        assert!(entered.get());
+        assert!(global.try_lock().is_err());
+        assert!(page.try_lock().is_err());
+        drop(receiver);
+        assert_eq!(probe.await.verdict, FirstPartyAccountVerdict::Unknown);
+        assert!(global.try_lock().is_ok());
+        assert!(page.try_lock().is_ok());
+    }
+
+    #[test]
+    fn worker_restart_invalidates_both_account_verdicts() {
+        let registry = ProviderSessionRegistry::default();
+        let epoch = registry.execution_epoch("chatgpt");
+        registry.invalidate_all_credentials();
+        for verdict in [
+            FirstPartyAccountVerdict::Verified,
+            FirstPartyAccountVerdict::ExplicitUnauthenticated,
+        ] {
+            let observation = FirstPartyAccountObservation { verdict, epoch };
+            assert_eq!(
+                observation.current_verdict(&registry, "chatgpt"),
+                FirstPartyAccountVerdict::Unknown
+            );
+        }
+    }
+
     #[test]
     fn account_verdict_without_actual_epoch_is_inconclusive() {
         let registry = ProviderSessionRegistry::default();
@@ -4015,6 +4064,31 @@ mod owned_readiness_probe_tests {
             registry.status("chatgpt").state,
             ProviderSessionState::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_login_url_does_not_degrade_unknown() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        for provider in [Provider::ChatGPT, Provider::MetaAI] {
+            let before = registry.status(provider.name());
+            let epoch = registry.execution_epoch(provider.name());
+            let (mut reply, _receiver) = oneshot::channel();
+            assert!(!owned_readiness_probe(
+                &registry,
+                provider,
+                &global,
+                &page,
+                &mut reply,
+                || false,
+                || Err(anyhow::Error::new(ProviderSessionExpiredError)),
+            )
+            .await
+            .unwrap());
+            assert_eq!(registry.status(provider.name()), before);
+            assert_eq!(registry.execution_epoch(provider.name()), epoch);
+        }
     }
 
     #[tokio::test]
