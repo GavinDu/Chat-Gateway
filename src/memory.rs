@@ -709,7 +709,9 @@ impl UnifiedMemory {
                         connection.transaction()?
                     };
                     #[cfg(test)]
-                    self.work.context_transactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.work
+                        .context_transactions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let owner: Option<String> = tx
                         .query_row(
                             "SELECT owner_key_id FROM conversations WHERE id = ?1",
@@ -729,7 +731,9 @@ impl UnifiedMemory {
                     let conversation = match owner {
                         Some(owner) if owner == owner_key_id => {
                             #[cfg(test)]
-                            self.work.context_transcript_loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.work
+                                .context_transcript_loads
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             sqlite::load(&tx, id)?
                         }
                         Some(_) => anyhow::bail!("conversation belongs to another API key"),
@@ -740,7 +744,9 @@ impl UnifiedMemory {
                     } else if reserve {
                         let token = reserve_absent_admission(&tx, owner_key_id, id)?;
                         #[cfg(test)]
-                        self.work.absent_reservations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.work
+                            .absent_reservations
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         AdmissionIdentity::Absent(token)
                     } else {
                         AdmissionIdentity::ReadOnly
@@ -1011,7 +1017,9 @@ impl UnifiedMemory {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         #[cfg(test)]
-        self.work.turn_transactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.work
+            .turn_transactions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let existing_owner: Option<String> = tx
             .query_row(
                 "SELECT owner_key_id FROM conversations WHERE id = ?1",
@@ -1150,7 +1158,9 @@ impl UnifiedMemory {
         tx.commit()
             .map_err(|error| anyhow::anyhow!("committing conversation turn: {error}"))?;
         #[cfg(test)]
-        self.work.turn_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.work
+            .turn_commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(receipt)
     }
 
