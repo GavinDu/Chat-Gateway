@@ -131,20 +131,23 @@ impl ContextBuilder {
         incoming: &[ChatMessage],
         budget: usize,
     ) -> ContextBuildReport {
-        let mut full = history.to_vec();
-        full.extend(messages_after_overlap(&full, incoming));
+        // Borrow the reconciled history until the budget has selected a
+        // suffix. Only selected message payloads need to be cloned.
+        let unseen = incoming_after_overlap(history, incoming);
+        let full = history.iter().chain(unseen.iter());
+        let full_len = history.len() + unseen.len();
 
         let costs: Vec<usize> = full
-            .iter()
+            .clone()
             .map(|message| estimate_message_tokens(&message.content).saturating_add(8))
             .collect();
-        let mut included = vec![false; full.len()];
+        let mut included = vec![false; full_len];
         let mut tokens = 0usize;
         let mut newest_over_budget = false;
 
-        for index in (0..full.len()).rev() {
+        for index in (0..full_len).rev() {
             let cost = costs[index];
-            if tokens.saturating_add(cost) > budget && index != full.len().saturating_sub(1) {
+            if tokens.saturating_add(cost) > budget && index != full_len.saturating_sub(1) {
                 break;
             }
             if tokens.saturating_add(cost) > budget && included.iter().any(|value| *value) {
@@ -158,16 +161,16 @@ impl ContextBuilder {
         }
 
         let messages: Vec<ChatMessage> = full
-            .iter()
+            .clone()
             .zip(&included)
-            .filter_map(|(message, included)| included.then_some(message.clone()))
+            .filter(|(_, included)| **included)
+            .map(|(message, _)| message.clone())
             .collect();
         let decisions = full
-            .iter()
             .enumerate()
             .map(|(index, message)| {
                 let is_included = included[index];
-                let reason = if is_included && newest_over_budget && index == full.len() - 1 {
+                let reason = if is_included && newest_over_budget && index == full_len - 1 {
                     ContextMessageReason::PreservedNewestOverBudget
                 } else if is_included {
                     ContextMessageReason::IncludedWithinBudget
@@ -255,8 +258,15 @@ pub(crate) fn messages_after_overlap(
     stored: &[ChatMessage],
     incoming: &[ChatMessage],
 ) -> Vec<ChatMessage> {
+    incoming_after_overlap(stored, incoming).to_vec()
+}
+
+fn incoming_after_overlap<'a>(
+    stored: &[ChatMessage],
+    incoming: &'a [ChatMessage],
+) -> &'a [ChatMessage] {
     if incoming.is_empty() {
-        return Vec::new();
+        return incoming;
     }
     let common_prefix = stored
         .iter()
@@ -267,14 +277,14 @@ pub(crate) fn messages_after_overlap(
     // turns. Reconcile it even when the incoming branch is no longer a suffix.
     // A single matching user message alone may instead be an intentional repeat.
     if common_prefix == stored.len() || common_prefix >= 2 {
-        return incoming[common_prefix..].to_vec();
+        return &incoming[common_prefix..];
     }
     for overlap in (1..=stored.len().min(incoming.len())).rev() {
         if stored[stored.len() - overlap..] == incoming[..overlap] {
-            return incoming[overlap..].to_vec();
+            return &incoming[overlap..];
         }
     }
-    incoming.to_vec()
+    incoming
 }
 
 #[cfg(test)]
@@ -667,6 +677,37 @@ mod tests {
                 if preamble.contains("CONVERSATION_CONTEXT_BEGIN")
                     && messages.last().is_some_and(|message| message.content == "next question")
         ));
+    }
+
+    #[test]
+    fn borrowed_context_preserves_overlap_and_budget_decisions() {
+        let history = vec![
+            m("user", &"old 🦀".repeat(4096)),
+            m("assistant", "first answer"),
+            m("user", "repeat"),
+            m("assistant", "last answer"),
+        ];
+        let mut incoming = history.clone();
+        incoming.push(m("user", "repeat"));
+        let report = ContextBuilder::build_with_report(&history, &incoming, 0);
+        assert_eq!(report.messages, vec![m("user", "repeat")]);
+        assert_eq!(report.decisions.len(), 5);
+        assert!(report.decisions[..4].iter().all(|entry| !entry.included));
+        assert_eq!(
+            report.decisions[4].reason,
+            super::ContextMessageReason::PreservedNewestOverBudget
+        );
+
+        let suffix = vec![
+            m("assistant", "last answer"),
+            m("user", "follow-up"),
+        ];
+        let report = ContextBuilder::build_with_report(&history, &suffix, usize::MAX);
+        let mut expected = history.clone();
+        expected.push(m("user", "follow-up"));
+        assert_eq!(report.messages, expected);
+        assert_eq!(report.decisions.len(), 5);
+        assert!(report.decisions.iter().all(|entry| entry.included));
     }
 
     #[test]
