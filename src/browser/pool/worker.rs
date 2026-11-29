@@ -2992,6 +2992,56 @@ mod queued_send_cancellation_tests {
         assert_eq!(replacement.execution_epoch(&registry, true), None);
     }
 
+    #[tokio::test]
+    async fn cancelled_queued_worker_never_emits_execution_receipt() {
+        let worker = receipt_trace(Provider::ChatGPT, uuid::Uuid::new_v4());
+        let registry = ProviderSessionRegistry::default();
+        let (chunks, consumer) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (receipts, mut observations) = mpsc::channel(2);
+        let lock = tokio::sync::Mutex::new(());
+        let held = lock.lock().await;
+
+        worker.emit_receipt(
+            &chunks,
+            &receipts,
+            WorkerReceiptStage::CommandReceived,
+            None,
+        );
+        let command = observations.try_recv().unwrap();
+        assert_eq!(command.stage, WorkerReceiptStage::CommandReceived);
+
+        let (admitted, ()) = tokio::join!(
+            biased;
+            async {
+                let admission = send_unless_disconnected(
+                    &chunks,
+                    acquire_page_lock(
+                        &lock,
+                        tokio::time::Instant::now() + Duration::from_secs(2),
+                    ),
+                )
+                .await;
+                if let Some(Ok(_guard)) = admission {
+                    worker.emit_receipt(
+                        &chunks,
+                        &receipts,
+                        WorkerReceiptStage::ExecutionAdmitted,
+                        worker.execution_epoch(&registry, false),
+                    );
+                    true
+                } else {
+                    false
+                }
+            },
+            async {
+                drop(consumer);
+            }
+        );
+        assert!(!admitted);
+        assert!(observations.try_recv().is_err());
+        drop(held);
+    }
+
     #[test]
     fn receipt_emitter_ignores_abandoned_or_deferred_commands() {
         let (chunks, consumer) = mpsc::channel::<Result<ProviderChunk>>(1);
