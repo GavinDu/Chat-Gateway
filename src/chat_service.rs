@@ -1619,22 +1619,10 @@ pub(crate) fn plan_provider_send(
     token_budget: usize,
     replay_prompt: &str,
 ) -> (String, Option<String>) {
-    let saved_thread = saved_thread
-        .filter(|thread| is_reopenable_provider_thread_url(provider, &thread.thread_url));
-    let supports_reopen = providers::ADAPTERS
-        .iter()
-        .find(|spec| spec.id == provider)
-        .is_some_and(|spec| matches!(spec.threads, providers::ThreadSupport::UrlAddressable))
-        && saved_thread
-            .as_ref()
-            .is_some_and(|thread| thread.model.as_deref() == Some(model));
-    let last_marker = transcript_marker(stored_messages);
-    let thread_state = saved_thread.as_ref().map(|thread| ThreadSyncState {
-        provider: thread.provider.clone(),
-        thread_url: thread.thread_url.clone(),
-        synced_through_message_id: thread.synced_through_message_id.clone(),
-        last_stored_message_id: Some(last_marker),
+    let thread_state = eligible_thread_state(provider, model, saved_thread.as_ref(), || {
+        transcript_marker(stored_messages)
     });
+    let supports_reopen = thread_state.is_some();
     match ContextBuilder::plan(
         stored_messages,
         incoming_messages,
@@ -1649,6 +1637,78 @@ pub(crate) fn plan_provider_send(
         ),
         ContextPlan::Replay { preamble, .. } => (format!("{preamble}\n{replay_prompt}"), None),
     }
+}
+
+// Fingerprint the transcript only when the candidate has a plausible
+// synchronization claim. A missing or ineligible thread always replays.
+fn eligible_thread_state(
+    provider: &str,
+    model: &str,
+    saved_thread: Option<&ProviderThread>,
+    marker: impl FnOnce() -> String,
+) -> Option<ThreadSyncState> {
+    let thread = saved_thread?;
+    if thread.provider != provider
+        || thread.model.as_deref() != Some(model)
+        || !is_reopenable_provider_thread_url(provider, &thread.thread_url)
+        || thread
+            .synced_through_message_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+        || !providers::ADAPTERS.iter().any(|spec| {
+            spec.id == provider && matches!(spec.threads, providers::ThreadSupport::UrlAddressable)
+        })
+    {
+        return None;
+    }
+    Some(ThreadSyncState {
+        provider: thread.provider.clone(),
+        thread_url: thread.thread_url.clone(),
+        synced_through_message_id: thread.synced_through_message_id.clone(),
+        last_stored_message_id: Some(marker()),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn ineligible_thread_never_computes_transcript_marker() {
+    let valid = ProviderThread {
+        conversation_id: "marker-fixture".to_owned(),
+        provider: "chatgpt".to_owned(),
+        thread_url: "https://chatgpt.com/c/synthetic-marker".to_owned(),
+        synced_through_message_id: Some("saved".to_owned()),
+        model: Some("chatgpt/test".to_owned()),
+        updated_at: 0,
+    };
+    let mut wrong_provider = valid.clone();
+    wrong_provider.provider = "metaai".to_owned();
+    let mut wrong_model = valid.clone();
+    wrong_model.model = Some("chatgpt/other".to_owned());
+    let mut wrong_url = valid.clone();
+    wrong_url.thread_url = "https://example.com/c/synthetic-marker".to_owned();
+    let mut missing_marker = valid.clone();
+    missing_marker.synced_through_message_id = None;
+    let mut empty_marker = valid.clone();
+    empty_marker.synced_through_message_id = Some(String::new());
+    for thread in [
+        None,
+        Some(&wrong_provider),
+        Some(&wrong_model),
+        Some(&wrong_url),
+        Some(&missing_marker),
+        Some(&empty_marker),
+    ] {
+        assert!(eligible_thread_state("chatgpt", "chatgpt/test", thread, || {
+            panic!("ineligible candidate must not hash history")
+        })
+        .is_none());
+    }
+    let state = eligible_thread_state("chatgpt", "chatgpt/test", Some(&valid), || {
+        "computed".to_owned()
+    })
+    .unwrap();
+    assert_eq!(state.synced_through_message_id.as_deref(), Some("saved"));
+    assert_eq!(state.last_stored_message_id.as_deref(), Some("computed"));
 }
 
 impl ChatService {
