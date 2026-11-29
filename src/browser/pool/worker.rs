@@ -4369,6 +4369,163 @@ mod refresh_cancellation_tests {
         assert_eq!(registry.execution_epoch("chatgpt"), current);
     }
 
+    #[derive(Clone, Copy)]
+    enum RefreshInvalidation {
+        Reset,
+        Unlink,
+        Restart,
+    }
+
+    async fn completion_fixture(invalidation: Option<RefreshInvalidation>, fail: bool) {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let (mut reply, receiver) = oneshot::channel::<Result<()>>();
+        let ownership = std::cell::Cell::new(None);
+        let applied = RefCell::new(HashMap::from([
+            (Provider::ChatGPT, "old-digest".to_owned()),
+            (Provider::MetaAI, "other-digest".to_owned()),
+        ]));
+        let snapshot: session::SessionFile = serde_json::from_value(serde_json::json!({
+            "cookies": [], "local_storage": {}, "ts": "synthetic"
+        }))
+        .unwrap();
+        let digest = session::session_state_hash(&snapshot).unwrap();
+        let admission = owned_refresh_admission(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (_, verification_epoch) =
+            begin_owned_refresh(&registry, Provider::ChatGPT, admission.epoch, &ownership, || {
+                Ok(((), true))
+            })
+            .unwrap();
+        let execution_epoch = ownership.get().unwrap();
+        let promotions = std::cell::Cell::new(0);
+        let (started, observed_start) = oneshot::channel();
+        let (release, finish_stage) = oneshot::channel();
+        let run = RefreshExecution {
+            _admission: admission,
+            registry: &registry,
+            provider: Provider::ChatGPT,
+            ownership: &ownership,
+            verification_epoch,
+            publish_ready: true,
+        }
+        .complete(
+            &applied,
+            &snapshot,
+            || async {
+                started.send(()).unwrap();
+                finish_stage.await.unwrap();
+                if fail {
+                    anyhow::bail!("synthetic-private-browser-error");
+                }
+                Ok(((), true))
+            },
+            |()| promotions.set(promotions.get() + 1),
+            || async { panic!("changed snapshot must build a replacement") },
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("stage completed before release: {result:?}"),
+            started = observed_start => started.unwrap(),
+        }
+        assert!(global.try_lock().is_err());
+        assert!(page.try_lock().is_err());
+        assert_eq!(promotions.get(), 0);
+        assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), "old-digest");
+
+        // A disconnected reply cannot interrupt an already started stage.
+        drop(receiver);
+        assert!(reply.is_closed());
+        if let Some(invalidation) = invalidation {
+            match invalidation {
+                RefreshInvalidation::Reset => {
+                    registry.reset_for_retry("chatgpt").unwrap();
+                }
+                RefreshInvalidation::Unlink => registry.record_unlinked("chatgpt"),
+                RefreshInvalidation::Restart => registry.invalidate_all_credentials(),
+            }
+            assert_ne!(registry.execution_epoch("chatgpt"), Some(execution_epoch));
+        }
+        let before = registry.status("chatgpt");
+        let before_epoch = registry.execution_epoch("chatgpt");
+        let before_proof = registry.credentials_verified("chatgpt");
+        release.send(()).unwrap();
+        let result = run.await;
+        if let Err(error) = &result {
+            publish_refresh_failure(&registry, Provider::ChatGPT, ownership.get(), error);
+        }
+        assert!(global.try_lock().is_ok());
+        assert!(page.try_lock().is_ok());
+        assert_eq!(applied.borrow().get(&Provider::MetaAI).unwrap(), "other-digest");
+
+        if fail {
+            assert!(result.is_err());
+            assert_eq!(promotions.get(), 0);
+            assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), "old-digest");
+        } else {
+            assert_eq!(promotions.get(), 1);
+            assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), &digest);
+            if invalidation.is_none() {
+                assert!(result.unwrap());
+                assert!(registry.credentials_verified("chatgpt"));
+                assert_eq!(
+                    registry.status("chatgpt").state,
+                    crate::provider_state::ProviderSessionState::Ready
+                );
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "session refresh ownership changed");
+                assert!(ownership.get().is_none());
+            }
+        }
+        if invalidation.is_some() {
+            assert_eq!(registry.status("chatgpt"), before);
+            assert_eq!(registry.execution_epoch("chatgpt"), before_epoch);
+            assert_eq!(registry.credentials_verified("chatgpt"), before_proof);
+        } else if fail {
+            let status = registry.status("chatgpt");
+            assert_eq!(status.state, crate::provider_state::ProviderSessionState::Degraded);
+            assert!(!format!("{status:?}").contains("synthetic-private-browser-error"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_started_refresh_completes_and_promotes_once() {
+        completion_fixture(None, false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_completion_does_not_publish_newer_readiness() {
+        for invalidation in [
+            RefreshInvalidation::Reset,
+            RefreshInvalidation::Unlink,
+            RefreshInvalidation::Restart,
+        ] {
+            completion_fixture(Some(invalidation), false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_never_promotes_and_stale_failure_cannot_publish() {
+        completion_fixture(None, true).await;
+        for invalidation in [
+            RefreshInvalidation::Reset,
+            RefreshInvalidation::Unlink,
+            RefreshInvalidation::Restart,
+        ] {
+            completion_fixture(Some(invalidation), true).await;
+        }
+    }
+
     #[tokio::test]
     async fn disconnected_refresh_does_not_acquire_an_available_lock() {
         let (mut tx, rx) = oneshot::channel::<Result<()>>();
