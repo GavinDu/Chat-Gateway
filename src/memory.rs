@@ -70,9 +70,61 @@ pub struct Conversation {
 }
 
 /// Stable fingerprint for the canonical, ordered transcript.
+///
+/// Stream the existing JSON representation into SHA-256 instead of retaining
+/// a second transcript-sized serialized buffer. The marker format is unchanged.
 pub fn transcript_marker(messages: &[ChatMessage]) -> String {
-    let encoded = serde_json::to_vec(messages).unwrap_or_default();
-    format!("{:x}", Sha256::digest(encoded))
+    struct DigestWriter(Sha256);
+
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = DigestWriter(Sha256::new());
+    if serde_json::to_writer(&mut writer, messages).is_err() {
+        // Preserve the previous serializer-error fallback. ChatMessage
+        // contains only strings, and the digest writer itself cannot fail.
+        return format!("{:x}", Sha256::digest([]));
+    }
+    format!("{:x}", writer.0.finalize())
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_marker_matches_legacy_json_digest() {
+    let empty = Vec::new();
+    let mixed = vec![
+        ChatMessage {
+            role: "user".into(),
+            content: "quote: \" backslash: \\ newline: \n tab: \t null: \0".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "中文 café 🦀".repeat(4096),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: String::new(),
+        },
+    ];
+    let mut reversed = mixed.clone();
+    reversed.reverse();
+    let repeated: Vec<_> = mixed.iter().cloned().cycle().take(12).collect();
+    for messages in [&empty, &mixed, &reversed, &repeated] {
+        let encoded = serde_json::to_vec(messages).unwrap();
+        assert_eq!(
+            transcript_marker(messages),
+            format!("{:x}", Sha256::digest(encoded))
+        );
+    }
+    assert_ne!(transcript_marker(&mixed), transcript_marker(&reversed));
 }
 
 /// SQLite is authoritative: there is no mutable conversation cache to diverge
