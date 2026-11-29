@@ -2985,7 +2985,10 @@ mod queued_send_cancellation_tests {
         assert_eq!(admitted.worker_id, command.worker_id);
         assert_eq!(admitted.stage, WorkerReceiptStage::ExecutionAdmitted);
         assert_ne!(admitted.execution_epoch, before);
-        assert_eq!(admitted.execution_epoch, registry.execution_epoch("chatgpt"));
+        assert_eq!(
+            admitted.execution_epoch,
+            registry.execution_epoch("chatgpt")
+        );
         assert_eq!(replacement.execution_epoch(&registry, true), None);
     }
 
