@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
-const VERSION: i64 = 10;
+const VERSION: i64 = 12;
 const APPLICATION_ID: i64 = 0x4347574d; // CGWM
 const PROVIDER_THREADS_SCHEMA: &str = "
     CREATE TABLE provider_threads (
@@ -47,6 +47,31 @@ const MEMORY_SCHEMA: &str = "
     CREATE INDEX memory_items_owner_updated_idx ON memory_items(owner_key_id, updated_at DESC);
     CREATE INDEX memory_items_owner_key_idx ON memory_items(owner_key_id, memory_key);
 ";
+// Private monotonic counters. Trigger updates are part of the originating
+// statement; overflow fails the integer CHECK rather than wrapping.
+const MEMORY_REVISION_SCHEMA: &str = "
+    ALTER TABLE memory_settings ADD COLUMN consent_epoch INTEGER NOT NULL DEFAULT 0
+        CHECK(typeof(consent_epoch) = 'integer' AND consent_epoch >= 0);
+    ALTER TABLE memory_items ADD COLUMN revision INTEGER NOT NULL DEFAULT 0
+        CHECK(typeof(revision) = 'integer' AND revision >= 0);
+    CREATE TRIGGER memory_consent_on_insert AFTER INSERT ON memory_settings
+    WHEN NEW.enabled = 1
+    BEGIN
+        UPDATE memory_settings SET consent_epoch = 1 WHERE owner_key_id = NEW.owner_key_id;
+    END;
+    CREATE TRIGGER memory_consent_on_update AFTER UPDATE OF enabled ON memory_settings
+    WHEN NEW.enabled != OLD.enabled
+    BEGIN
+        UPDATE memory_settings SET consent_epoch = OLD.consent_epoch + 1
+        WHERE owner_key_id = NEW.owner_key_id;
+    END;
+    CREATE TRIGGER memory_revision_on_update AFTER UPDATE OF
+        id, owner_key_id, memory_key, value, source_conversation_id, confidence,
+        created_at, updated_at, expires_at ON memory_items
+    BEGIN
+        UPDATE memory_items SET revision = OLD.revision + 1 WHERE id = NEW.id;
+    END;
+";
 // Private durable identity, never serialized as part of a conversation.
 const IDENTITY_SCHEMA: &str = "
     CREATE TABLE conversation_identities (
@@ -59,6 +84,25 @@ const IDENTITY_SCHEMA: &str = "
     CREATE TRIGGER conversation_identity_on_insert AFTER INSERT ON conversations
     BEGIN
         INSERT INTO conversation_identities(conversation_id) VALUES(NEW.id);
+    END;
+";
+// Bounded, expiring leases for absent explicit IDs. Creation invalidates all
+// leases for that exact ID, including a different owner's competing lease;
+// deletion does not affect leases for unrelated IDs.
+const ADMISSION_SCHEMA: &str = "
+    CREATE TABLE conversation_admissions (
+        owner_key_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
+            CHECK(length(token) = 32 AND token NOT GLOB '*[^0-9a-f]*'),
+        expires_at INTEGER NOT NULL CHECK(typeof(expires_at) = 'integer'),
+        PRIMARY KEY(owner_key_id, conversation_id)
+    );
+    CREATE INDEX conversation_admissions_id_idx ON conversation_admissions(conversation_id);
+    CREATE INDEX conversation_admissions_expiry_idx ON conversation_admissions(expires_at);
+    CREATE TRIGGER conversation_admission_on_insert AFTER INSERT ON conversations
+    BEGIN
+        DELETE FROM conversation_admissions WHERE conversation_id = NEW.id;
     END;
 ";
 const SCHEMA: &str = "
@@ -199,6 +243,7 @@ fn initialize(connection: &mut Connection, legacy: Option<&Path>) -> Result<()> 
         }
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(IDENTITY_SCHEMA)?;
+        tx.execute_batch(ADMISSION_SCHEMA)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", VERSION)?;
     } else if version == 1 && app == APPLICATION_ID {
@@ -243,6 +288,10 @@ fn initialize(connection: &mut Connection, legacy: Option<&Path>) -> Result<()> 
         // Version 9 invalidates legacy markers without changing table definitions.
     } else if version == 9 && app == APPLICATION_ID {
         // Version 10 introduces durable conversation identities.
+    } else if version == 10 && app == APPLICATION_ID {
+        // Version 11 introduces bounded absent-ID admissions.
+    } else if version == 11 && app == APPLICATION_ID {
+        // Version 12 adds private memory consent and item revision counters.
     } else if version != VERSION || app != APPLICATION_ID {
         bail!("unsupported conversation schema version {version} (expected {VERSION}) or application id {app}");
     }
@@ -267,7 +316,7 @@ fn initialize(connection: &mut Connection, legacy: Option<&Path>) -> Result<()> 
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS conversations_owner_key_id_idx ON conversations(owner_key_id, id);",
     )?;
-    if (1..VERSION).contains(&version) {
+    if (1..10).contains(&version) {
         tx.execute_batch(IDENTITY_SCHEMA)?;
         tx.execute(
             "INSERT INTO conversation_identities(conversation_id)
@@ -275,7 +324,17 @@ fn initialize(connection: &mut Connection, legacy: Option<&Path>) -> Result<()> 
             [],
         )?;
     }
+    if (1..11).contains(&version) {
+        tx.execute_batch(ADMISSION_SCHEMA)?;
+    }
+    if (0..12).contains(&version) {
+        tx.execute_batch(MEMORY_REVISION_SCHEMA)?;
+    }
     validate_schema(&tx)?;
+    tx.execute(
+        "DELETE FROM conversation_admissions WHERE expires_at <= unixepoch()",
+        [],
+    )?;
     if (1..9).contains(&version) {
         // Older releases accepted client-supplied sync claims. There is no
         // reliable provenance for existing markers, so preserve the mappings
@@ -362,6 +421,8 @@ fn validate_schema(connection: &Connection) -> Result<()> {
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
     expected.execute_batch(IDENTITY_SCHEMA)?;
+    expected.execute_batch(ADMISSION_SCHEMA)?;
+    expected.execute_batch(MEMORY_REVISION_SCHEMA)?;
     for table in [
         "conversations",
         "messages",
@@ -371,6 +432,7 @@ fn validate_schema(connection: &Connection) -> Result<()> {
         "memory_settings",
         "memory_items",
         "conversation_identities",
+        "conversation_admissions",
     ] {
         let sql = |database: &Connection| -> Result<String> {
             Ok(database.query_row(
@@ -384,17 +446,24 @@ fn validate_schema(connection: &Connection) -> Result<()> {
             bail!("invalid schema definition for table '{table}'; expected version {VERSION}");
         }
     }
-    let trigger_sql = |database: &Connection| -> Result<String> {
-        Ok(database.query_row(
-            "SELECT sql FROM sqlite_master WHERE type='trigger'
-             AND name='conversation_identity_on_insert'",
-            [],
-            |row| row.get(0),
-        )?)
-    };
-    let normalize = |sql: String| sql.split_whitespace().collect::<String>().to_lowercase();
-    if normalize(trigger_sql(connection)?) != normalize(trigger_sql(&expected)?) {
-        bail!("invalid conversation identity insert trigger");
+    for trigger in [
+        "conversation_identity_on_insert",
+        "conversation_admission_on_insert",
+        "memory_consent_on_insert",
+        "memory_consent_on_update",
+        "memory_revision_on_update",
+    ] {
+        let trigger_sql = |database: &Connection| -> Result<String> {
+            Ok(database.query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                [trigger],
+                |row| row.get(0),
+            )?)
+        };
+        let normalize = |sql: String| sql.split_whitespace().collect::<String>().to_lowercase();
+        if normalize(trigger_sql(connection)?) != normalize(trigger_sql(&expected)?) {
+            bail!("invalid schema trigger '{trigger}'");
+        }
     }
     Ok(())
 }

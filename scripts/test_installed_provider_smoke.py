@@ -404,6 +404,77 @@ class ExecutionContractTests(unittest.TestCase):
         self.assertEqual(rows[0]["sse"]["status"], "passed")
         self.assertNotIn("secret", json.dumps(rows))
 
+    def test_http_200_validation_failure_preserves_only_current_response_uuid(self):
+        class Faulty200Gateway(FakeGateway):
+            def __init__(self, mode):
+                super().__init__()
+                self.mode = mode
+                self.failed_id = None
+
+            def open(self, req, timeout):
+                response = super().open(req, timeout)
+                if not req.full_url.endswith("/v1/chat/completions"):
+                    return response
+                stream = json.loads(req.data)["stream"]
+                if self.mode in ("missing_done", "error_after_content") and not stream:
+                    return response
+                if self.mode not in ("missing_done", "error_after_content") and stream:
+                    return response
+                self.failed_id = response.headers["X-Request-Id"]
+                if self.mode == "wrong_answer":
+                    response.body = json.dumps(answer("stale")).encode()
+                elif self.mode == "bad_json":
+                    response.body = b'{"credentials": "secret",'
+                elif self.mode == "read_error":
+                    def private_read(_maximum):
+                        raise OSError("private body URL https://secret.invalid")
+                    response.read = private_read
+                elif self.mode == "missing_id":
+                    response.headers["X-Request-Id"] = "cookie=secret"
+                    response.body = json.dumps(answer("stale")).encode()
+                elif self.mode == "missing_done":
+                    response.body = (
+                        b'data: {"choices":[{"delta":{"content":"OK"}}]}\n'
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n')
+                elif self.mode == "error_after_content":
+                    response.body = (
+                        b'data: {"choices":[{"delta":{"content":"OK"}}]}\n'
+                        b'data: {"error":{"message":"secret upstream body"}}\n'
+                        b'data: [DONE]\n')
+                return response
+
+        for mode, category in (
+            ("wrong_answer", "unexpected_answer"),
+            ("bad_json", "invalid_json"),
+            ("read_error", "gateway_unreachable"),
+            ("missing_id", "missing_request_id"),
+            ("missing_done", "sse_incomplete"),
+            ("error_after_content", "sse_incomplete"),
+        ):
+            with self.subTest(mode=mode):
+                gateway = Faulty200Gateway(mode)
+                report = execute("http://127.0.0.1:8080", "", 8, gateway,
+                                 selected_providers=("chatgpt",))
+                self.assertEqual(report["phase"], "completed")
+                focused = report["providers"][0]
+                failed = focused["sse"] if mode in ("missing_done", "error_after_content") else focused["json"]
+                self.assertEqual(failed["status"], "failed")
+                self.assertEqual(failed["category"], category)
+                if mode == "missing_id":
+                    self.assertNotIn("request_id", failed)
+                else:
+                    self.assertEqual(failed["request_id"], gateway.failed_id)
+                self.assertEqual(report["providers"][1]["json"],
+                                 {"status":"skipped","reason":"owner_deferred"})
+                for private in ("secret", "stale", "upstream", "credentials",
+                                "private body", "conversation_id", "model-chatgpt"):
+                    self.assertNotIn(private, json.dumps(report))
+                if mode in ("missing_done", "error_after_content"):
+                    self.assertEqual(focused["json"]["status"], "passed")
+                else:
+                    self.assertEqual(focused["sse"],
+                                     {"status":"skipped","reason":"json_not_passed"})
+
     def test_failed_json_isolated_and_sse_skipped_for_that_provider(self):
         calls = []
 
@@ -496,8 +567,17 @@ class ExecutionContractTests(unittest.TestCase):
                            if x["provider"] == "chatgpt")
                 self.assertEqual(row["json"]["status"], "passed")
                 self.assertEqual(row["sse"]["status"], "passed")
-                self.assertEqual(row["repeat"],
-                                 {"status": "failed", "category": expected})
+                self.assertEqual(row["repeat"]["status"], "failed")
+                self.assertEqual(row["repeat"]["category"], expected)
+                if fault == "duplicate_request":
+                    # The cross-turn duplicate check runs after both HTTP
+                    # responses are complete; it has no new failed request
+                    # to claim as the origin of that composite violation.
+                    self.assertNotIn("request_id", row["repeat"])
+                else:
+                    observed = row["repeat"]["request_id"]
+                    self.assertEqual(str(uuid.UUID(observed)), observed)
+                    self.assertNotEqual(uuid.UUID(observed).int, 0)
                 self.assertEqual(row["restart"]["status"], "skipped")
                 self.assertNotIn("Reply exactly", json.dumps(report))
                 self.assertNotIn("model-chatgpt", json.dumps(report))
@@ -611,6 +691,237 @@ class ExecutionContractTests(unittest.TestCase):
         self.assertEqual(report["phase"], "not_executed")
         self.assertTrue(all(row["json"]["status"] == "skipped"
                             for row in report["providers"]))
+
+
+class OpenCodeCohortTests(unittest.TestCase):
+    def manifest(self):
+        from installed_provider_smoke import COHORT_CONTROLS, COHORT_STATES
+
+        def token():
+            return str(uuid.uuid4())
+
+        rows = []
+        comparable = {key: token() for key in ("workload", "history", "model", "config")}
+        for control in COHORT_CONTROLS:
+            before = {key: token() for key in COHORT_STATES}
+            before.update(comparable)
+            after = dict(before)
+            if control in ("client_restart", "direct_api"):
+                after["client"] = token()
+            if control in ("client_restart", "direct_api", "transport_reset"):
+                after["transport"] = token()
+            rows.append({
+                "cohort_id": token(), "control": control, "status": "observed",
+                "baseline_request_id": token(), "result_request_id": token(),
+                "before": before, "after": after, "delay_ms": 1000,
+                "successes": 2, "recurrence_ms": 5000, "outcome": "recovered",
+            })
+        return {"schema_version": 1, "provider": "chatgpt",
+                "source_sha": "a" * 40, "rows": rows}
+
+    def test_controls_and_correlation_are_validated_without_network(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        manifest = self.manifest()
+        with patch("installed_provider_smoke.urllib.request.build_opener") as opener:
+            report = validate_opencode_cohorts(manifest)
+        opener.assert_not_called()
+        self.assertFalse(report["live_verified"])
+        self.assertEqual(report["provider_requests_sent"], 0)
+        self.assertTrue(report["matched_delay_within_250ms"])
+        self.assertTrue(all(row["isolated"] for row in report["rows"]))
+        self.assertNotIn(manifest["rows"][0]["before"]["history"], json.dumps(report))
+
+    def test_confounded_restart_and_missing_delay_are_explicit(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        manifest = self.manifest()
+        restart = manifest["rows"][2]
+        restart["after"]["gateway"] = str(uuid.uuid4())
+        delay = manifest["rows"][1]
+        manifest["rows"][1] = {
+            "cohort_id": delay["cohort_id"], "control": "matched_delay",
+            "status": "skipped", "skip_reason": "not_authorized",
+        }
+        report = validate_opencode_cohorts(manifest)
+        self.assertFalse(report["rows"][2]["isolated"])
+        self.assertIn("gateway", report["rows"][2]["changed_dimensions"])
+        self.assertFalse(report["matched_delay_within_250ms"])
+        self.assertEqual(report["rows"][1]["skip_reason"], "not_authorized")
+
+    def test_delay_control_from_different_workload_is_not_a_match(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        manifest = self.manifest()
+        delay = manifest["rows"][1]
+        unrelated = str(uuid.uuid4())
+        delay["before"]["workload"] = unrelated
+        delay["after"]["workload"] = unrelated
+        self.assertFalse(validate_opencode_cohorts(manifest)["matched_delay_within_250ms"])
+
+    def test_missing_control_duplicate_request_and_secret_fields_rejected(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        for mutation in (
+            lambda m: m["rows"].pop(),
+            lambda m: m["rows"].reverse(),
+            lambda m: m["rows"][1].update(
+                baseline_request_id=m["rows"][0]["baseline_request_id"]),
+            lambda m: m["rows"][0].update(prompt="private-sentinel"),
+            lambda m: m["rows"][0].update(result_request_id="private-sentinel"),
+            lambda m: m["rows"][0].update(successes=True),
+        ):
+            manifest = self.manifest()
+            mutation(manifest)
+            with self.assertRaises(SmokeFailure) as error:
+                validate_opencode_cohorts(manifest)
+            self.assertEqual(error.exception.category, "invalid_cohort")
+
+    def test_hard_stop_rejects_later_observed_rows(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        for reason in ("ambiguous_submission", "rate_limited", "challenge",
+                       "budget_exhausted"):
+            manifest = self.manifest()
+            row = manifest["rows"][1]
+            manifest["rows"][1] = {
+                "cohort_id": row["cohort_id"], "control": row["control"],
+                "status": "skipped", "skip_reason": reason,
+            }
+            with self.assertRaises(SmokeFailure):
+                validate_opencode_cohorts(manifest)
+            for i in range(2, len(manifest["rows"])):
+                row = manifest["rows"][i]
+                manifest["rows"][i] = {
+                    "cohort_id": row["cohort_id"], "control": row["control"],
+                    "status": "skipped", "skip_reason": reason,
+                }
+            report = validate_opencode_cohorts(manifest)
+            self.assertFalse(report["live_verified"])
+            self.assertFalse(report["matched_delay_within_250ms"])
+
+    def test_recurrence_window_and_outcome_are_consistent(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        manifest = self.manifest()
+        row = manifest["rows"][0]
+        row["recurrence_ms"] = None
+        report = validate_opencode_cohorts(manifest)
+        self.assertEqual(report["rows"][0]["recurrence_status"], "window_unknown")
+        row["observation_window_ms"] = 6000
+        report = validate_opencode_cohorts(manifest)
+        self.assertEqual(report["rows"][0]["recurrence_status"], "right_censored")
+        self.assertEqual(report["rows"][0]["observation_window_ms"], 6000)
+        row["recurrence_ms"] = 5000
+        self.assertEqual(validate_opencode_cohorts(manifest)["rows"][0]["recurrence_status"],
+                         "observed")
+        for update in (
+            {"observation_window_ms": 4999},
+            {"observation_window_ms": None},
+            {"outcome": "not_observed", "successes": 0, "recurrence_ms": None},
+            {"outcome": "failed", "successes": 2, "recurrence_ms": None},
+        ):
+            invalid = self.manifest()
+            invalid["rows"][0].update(update)
+            with self.assertRaises(SmokeFailure):
+                validate_opencode_cohorts(invalid)
+        row.update(outcome="failed", successes=0, recurrence_ms=None)
+        self.assertEqual(validate_opencode_cohorts(manifest)["rows"][0]["recurrence_status"],
+                         "not_applicable")
+
+    def runtime_manifest(self):
+        manifest = self.manifest()
+        builds = {role: str(uuid.uuid4()) for role in ("client", "gateway", "helper")}
+        for row in manifest["rows"]:
+            row["runtime_before"] = {
+                role: {"build_id": build, "uptime_ms": 5000}
+                for role, build in builds.items()
+            }
+            row["runtime_after"] = {
+                role: {"build_id": build, "uptime_ms": (
+                    100 if row["before"][role] != row["after"][role] else 6000
+                )}
+                for role, build in builds.items()
+            }
+        return manifest
+
+    def test_runtime_evidence_is_bounded_and_not_attested(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        legacy = validate_opencode_cohorts(self.manifest())
+        self.assertTrue(all(row["runtime_evidence"] == "not_supplied"
+                            for row in legacy["rows"]))
+        manifest = self.runtime_manifest()
+        report = validate_opencode_cohorts(manifest)
+        self.assertTrue(report["matched_delay_within_250ms"])
+        self.assertTrue(all(row["runtime_evidence"] == "consistent"
+                            for row in report["rows"]))
+        self.assertEqual(report["rows"][2]["runtime_uptime_ms"]["client"],
+                         {"before": 5000, "after": 100})
+        self.assertNotIn(manifest["rows"][0]["runtime_before"]["client"]["build_id"],
+                         json.dumps(report))
+        self.assertFalse(report["live_verified"])
+
+    def test_runtime_alias_contradictions_and_unpaired_evidence_rejected(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        for mutation in (
+            lambda m: m["rows"][0].pop("runtime_after"),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(uptime_ms=1),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(uptime_ms=True),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(uptime_ms=10**15),
+            lambda m: m["rows"][0]["runtime_after"]["gateway"].update(
+                build_id=str(uuid.uuid4())),
+            lambda m: m["rows"][0]["runtime_before"]["helper"].update(
+                build_id="private-sentinel"),
+            lambda m: m["rows"][0]["runtime_before"]["helper"].update(
+                raw_version="private-sentinel"),
+            lambda m: m["rows"][0]["before"].update(
+                helper=m["rows"][0]["before"]["gateway"]),
+        ):
+            manifest = self.runtime_manifest()
+            mutation(manifest)
+            with self.assertRaises(SmokeFailure):
+                validate_opencode_cohorts(manifest)
+
+    def test_runtime_build_change_confounds_restart_and_delay_match(self):
+        from installed_provider_smoke import validate_opencode_cohorts
+        manifest = self.runtime_manifest()
+        restart = manifest["rows"][2]
+        restart["runtime_after"]["client"]["build_id"] = str(uuid.uuid4())
+        report = validate_opencode_cohorts(manifest)
+        self.assertFalse(report["rows"][2]["isolated"])
+        self.assertEqual(report["rows"][2]["runtime_evidence"], "confounded")
+        self.assertEqual(report["rows"][2]["changed_build_roles"], ["client"])
+        self.assertFalse(report["matched_delay_within_250ms"])
+
+        manifest = self.runtime_manifest()
+        delay = manifest["rows"][1]
+        build = str(uuid.uuid4())
+        for key in ("runtime_before", "runtime_after"):
+            delay[key]["helper"]["build_id"] = build
+        report = validate_opencode_cohorts(manifest)
+        self.assertTrue(report["rows"][1]["isolated"])
+        self.assertFalse(report["matched_delay_within_250ms"])
+
+        manifest = self.runtime_manifest()
+        direct = manifest["rows"][4]
+        direct["runtime_after"]["client"]["build_id"] = str(uuid.uuid4())
+        report = validate_opencode_cohorts(manifest)
+        self.assertTrue(report["rows"][4]["isolated"])
+        self.assertEqual(report["rows"][4]["changed_build_roles"], ["client"])
+        self.assertEqual(report["rows"][4]["runtime_evidence"], "consistent")
+
+        manifest = self.runtime_manifest()
+        manifest["rows"][1].pop("runtime_before")
+        manifest["rows"][1].pop("runtime_after")
+        self.assertFalse(validate_opencode_cohorts(manifest)["matched_delay_within_250ms"])
+
+    def test_cli_offline_mode_never_executes_even_with_conflicting_flag(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "cohorts.json"
+            path.write_text(json.dumps(self.manifest()))
+            for extra, expected in (([], 0), (["--execute"], 1)):
+                with patch.object(sys, "argv", [
+                    "smoke", "--validate-opencode-cohorts", str(path), *extra
+                ]), patch("installed_provider_smoke.execute") as run, redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(), expected)
+                run.assert_not_called()
+                self.assertEqual(json.loads(out.getvalue())["provider_requests_sent"], 0)
 
 
 if __name__ == "__main__":

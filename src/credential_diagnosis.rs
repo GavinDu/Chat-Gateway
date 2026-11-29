@@ -197,7 +197,11 @@ fn gateway_failure_timestamp(e: &GatewayFailureEvidence) -> Option<u64> {
 fn fixed_gateway_stage(stage: &str) -> bool {
     matches!(
         stage,
-        "candidate_admission" | "backend_admission" | "first_stream_event" | "json_completion"
+        "candidate_admission"
+            | "backend_admission"
+            | "first_stream_event"
+            | "json_completion"
+            | "sse_completion"
     )
 }
 
@@ -304,6 +308,16 @@ fn classify(e: &Evidence, now: u64) -> Diagnosis {
             failure.stage.as_str(),
             "candidate_admission" | "backend_admission"
         ) && attempt.stage != Stage::Unknown
+        {
+            return inconclusive(provider, "conflicting_gateway_failure_stage");
+        }
+        // SSE completion is only reached after a nonempty first event.
+        // It cannot corroborate a claimed failure before any response.
+        if failure.stage == "sse_completion"
+            && matches!(
+                attempt.stage,
+                Stage::Bootstrap | Stage::Composer | Stage::Send
+            )
         {
             return inconclusive(provider, "conflicting_gateway_failure_stage");
         }
@@ -714,7 +728,12 @@ mod tests {
         }
 
         v["attempt"]["stage"] = json!("response");
-        for stage in ["backend_admission", "first_stream_event", "json_completion"] {
+        for stage in [
+            "backend_admission",
+            "first_stream_event",
+            "json_completion",
+            "sse_completion",
+        ] {
             v["gateway_failure"]["stage"] = json!(stage);
             v["gateway_failure"]["reason"] = json!("candidate_skipped");
             let result = checked(v.clone());
@@ -734,6 +753,28 @@ mod tests {
         let normal = checked(with_gateway_failure());
         assert_eq!(normal.category, "transport_or_extraction");
         assert!(!normal.live_proof);
+    }
+
+    #[test]
+    fn sse_completion_evidence_requires_compatible_provider_phase() {
+        let mut evidence = with_gateway_failure();
+        evidence["gateway_failure"]["stage"] = json!("sse_completion");
+        for stage in ["response", "stream"] {
+            evidence["attempt"]["stage"] = json!(stage);
+            let result = checked(evidence.clone());
+            assert_eq!(result.category, "transport_or_extraction");
+            assert!(!result.live_proof);
+        }
+        for stage in ["bootstrap", "composer", "send"] {
+            evidence["attempt"]["stage"] = json!(stage);
+            assert_eq!(
+                checked(evidence.clone()).reason,
+                "conflicting_gateway_failure_stage"
+            );
+        }
+        evidence["attempt"]["stage"] = json!("stream");
+        evidence["gateway_failure"]["request_id"] = json!(OTHER_ID);
+        assert_eq!(checked(evidence).reason, "gateway_request_id_mismatch");
     }
 
     #[test]

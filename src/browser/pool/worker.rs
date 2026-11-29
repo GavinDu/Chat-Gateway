@@ -5,6 +5,152 @@
 //! command delivery remain in the parent pool module.
 use super::*;
 
+/// This record is local execution evidence, not remote cancellation proof.
+/// The provider is a typed enum, and both correlation IDs are canonical UUIDs.
+#[derive(Clone, Copy)]
+struct WorkerAttemptTrace {
+    worker_id: uuid::Uuid,
+    worker_started: Instant,
+    command_received: Instant,
+    provider: Provider,
+    correlation: Option<crate::chat_backend::AttemptCorrelation>,
+}
+
+impl WorkerAttemptTrace {
+    fn record(self, boundary: &'static str, page_id: Option<uuid::Uuid>) {
+        self.record_with_owner(boundary, page_id, None);
+    }
+
+    fn record_snapshot_replay(
+        self,
+        page_id: uuid::Uuid,
+        receipt: Option<super::page_cache::SnapshotReplayObservation>,
+    ) {
+        if !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(ids) = self.correlation {
+            let replay_id = receipt.map(|value| value.id);
+            let replay_age_ms = receipt.map(|value| {
+                value
+                    .observed_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            });
+            tracing::info!(
+                request_id = %ids.request_id,
+                attempt_id = %ids.attempt_id,
+                worker_id = %self.worker_id,
+                provider = self.provider.name(),
+                page_id = %page_id,
+                replay_id = ?replay_id,
+                replay_age_ms = ?replay_age_ms,
+                "historical snapshot replay observation; live generation unknown"
+            );
+        }
+    }
+
+    fn record_with_owner(
+        self,
+        boundary: &'static str,
+        page_id: Option<uuid::Uuid>,
+        browser_owner_id: Option<uuid::Uuid>,
+    ) {
+        if !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
+            return;
+        }
+        if let Some(ids) = self.correlation {
+            tracing::info!(
+                request_id = %ids.request_id,
+                attempt_id = %ids.attempt_id,
+                worker_id = %self.worker_id,
+                page_id = ?page_id,
+                browser_owner_id = ?browser_owner_id,
+                provider = self.provider.name(),
+                boundary,
+                worker_uptime_ms = self.worker_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                command_elapsed_ms = self.command_received.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                "browser worker attempt observation"
+            );
+        }
+    }
+}
+
+/// A terminal response is not by itself proof that a reusable thread was
+/// opened. Reject unexpected redirects, ambiguous URLs and replay-only adapters.
+fn completed_thread_observation(
+    provider: Provider,
+    reopened: Option<&str>,
+    initial: &str,
+    final_url: &str,
+) -> Option<crate::chat_backend::RemoteThreadObservation> {
+    if !crate::is_reopenable_provider_thread_url(provider.name(), final_url)
+        || !pool_policy::provider_thread_url_is_same_origin(final_url, provider.login_url())
+        || !pool_policy::provider_thread_navigation_matches(final_url, final_url)
+        || !pool_policy::provider_thread_url_is_same_origin(initial, provider.login_url())
+    {
+        return None;
+    }
+    let valid_transition = match reopened {
+        Some(expected) => {
+            pool_policy::provider_thread_navigation_matches(initial, expected)
+                && pool_policy::provider_thread_navigation_matches(final_url, expected)
+        }
+        None => pool_policy::landing_is_not_previous_thread(provider.name(), initial),
+    };
+    valid_transition.then(|| {
+        crate::chat_backend::RemoteThreadObservation::new(
+            provider.name().to_owned(),
+            final_url.to_owned(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod completed_thread_observation_tests {
+    use super::*;
+
+    #[test]
+    fn completed_observation_requires_fresh_or_exact_reopened_thread() {
+        let home = "https://chatgpt.com/";
+        let thread = "https://chatgpt.com/c/thread-a";
+        assert!(completed_thread_observation(Provider::ChatGPT, None, home, thread).is_some());
+        assert!(completed_thread_observation(
+            Provider::ChatGPT,
+            Some(thread),
+            thread,
+            "https://chatgpt.com/c/thread-a/?utm_source=test",
+        )
+        .is_some());
+        for (expected, initial, final_url) in [
+            (None, thread, thread),
+            (Some(thread), thread, "https://chatgpt.com/c/thread-b"),
+            (Some(thread), home, thread),
+            (
+                None,
+                home,
+                "https://chatgpt.com/c/thread-a?conversation=foreign",
+            ),
+            (None, home, "https://chatgpt.com/c/"),
+            (None, home, "https://evil.example/c/thread-a"),
+            (None, "https://evil.example/", thread),
+        ] {
+            assert!(
+                completed_thread_observation(Provider::ChatGPT, expected, initial, final_url)
+                    .is_none()
+            );
+        }
+        assert!(completed_thread_observation(
+            Provider::MetaAI,
+            None,
+            "https://www.meta.ai/",
+            "https://www.meta.ai/c/thread-a",
+        )
+        .is_none());
+    }
+}
+
 /// A diagnostic replay must not overwrite the live cookie jar or owner vault.
 /// Keep deferred providers unchanged until their separate owner acceptance
 /// cycle; ChatGPT/Meta AI are the only active recovery providers.
@@ -820,6 +966,42 @@ async fn send_unless_disconnected<T>(
     }
 }
 
+/// Forward only this attempt's events, withholding the terminal event until
+/// the provider operation has returned. Closure wins over buffered output.
+async fn forward_send_chunks(
+    chunks: &mpsc::Sender<Result<ProviderChunk>>,
+    mut source: mpsc::Receiver<Result<ProviderChunk>>,
+) -> Option<ProviderChunk> {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = chunks.closed() => return None,
+            chunk = source.recv() => chunk?,
+        };
+        if matches!(&chunk, Ok(chunk) if chunk.done) {
+            return chunk.ok();
+        }
+        if chunks.send(chunk).await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Keep the send and forwarder in the same task. Dropping the parent drops
+/// both futures; normal return cannot leave a detached forwarding task.
+/// Observe receiver closure directly even after the forwarder sees Done.
+async fn run_send_and_forward(
+    chunks: &mpsc::Sender<Result<ProviderChunk>>,
+    source: mpsc::Receiver<Result<ProviderChunk>>,
+    operation: impl std::future::Future<Output = ()>,
+) -> (bool, Option<ProviderChunk>) {
+    let (terminal, completed) = tokio::join!(
+        forward_send_chunks(chunks, source),
+        send_unless_disconnected(chunks, operation),
+    );
+    (completed.is_none(), terminal)
+}
+
 /// A page lock may also be held by a status probe or login operation that
 /// does not use the global operation gate. Bound this second queue separately:
 /// one stuck provider must not leave an admitted send waiting forever.
@@ -1326,6 +1508,9 @@ pub(super) async fn ensure_provider_page(
     pages
         .borrow_mut()
         .insert_with_bootstrap_status(provider, Rc::new(page), network_bootstrap_403);
+    if snapshot.is_some() {
+        pages.borrow_mut().record_snapshot_replay(provider);
+    }
     Ok(true)
 }
 
@@ -1355,6 +1540,8 @@ pub(super) fn browser_thread(
             local.run_until(async move {
                 // A restarted worker must never reuse a previous page/account proof.
                 provider_sessions.invalidate_all_credentials();
+                let worker_id = uuid::Uuid::new_v4();
+                let worker_started = Instant::now();
                 let gateway_poll_tick = Duration::from_millis(cfg.server.gateway_poll_tick_ms);
                 let browser = match build_browser(&cfg) {
                     Ok(b) => b,
@@ -1548,6 +1735,9 @@ pub(super) fn browser_thread(
                                 }
                             }
                             pages.borrow_mut().insert_with_bootstrap_status(provider, Rc::new(page), network_bootstrap_403);
+                            if session_file.is_some() {
+                                pages.borrow_mut().record_snapshot_replay(provider);
+                            }
                             locks.borrow_mut().insert(provider, Rc::new(tokio::sync::Mutex::new(())));
                             tracing::info!(provider = %pcfg.name, url = provider.login_url(), "page warmed");
                         }
@@ -1587,16 +1777,25 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks } => {
+                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation } => {
+                            let trace = WorkerAttemptTrace { worker_id, worker_started, command_received: Instant::now(), provider, correlation };
+                            trace.record("command_received", None);
                             // A request can be cancelled while waiting in the
                             // worker command queue. Never navigate a page for
                             // an abandoned sender after that admission timeout.
-                            if chunks.is_closed() { continue; }
+                            if chunks.is_closed() {
+                                trace.record("abandoned_before_dispatch", None);
+                                continue;
+                            }
                             let pages = pages.clone();
                             let operation_gate = operation_gate.clone();
                             let applied_imports = applied_imports.clone();
-                            let Some(lock) = locks.borrow().get(&provider).cloned() else { continue };
+                            let Some(lock) = locks.borrow().get(&provider).cloned() else {
+                                trace.record("page_lock_missing", None);
+                                continue;
+                            };
                             let Some(adapter) = registry.get(&provider).cloned() else {
+                                trace.record("adapter_missing", None);
                                 let _ = chunks.send(Err(anyhow::anyhow!("provider not enabled"))).await;
                                 continue;
                             };
@@ -1611,6 +1810,8 @@ pub(super) fn browser_thread(
                             tokio::task::spawn_local(async move {
                                 let work = async move {
                                 use crate::metaai_timing::{Step, Timer};
+                                use providers::chatgpt::attempt_diagnostics::{self as observation,Stage};
+                                observation::command_queue(queued_at.elapsed());
                                 if provider == Provider::MetaAI {
                                     request_metrics.record_metaai_step(Step::CommandQueue, queued_at.elapsed().as_micros().min(u64::MAX as u128) as u64);
                                 }
@@ -1621,17 +1822,22 @@ pub(super) fn browser_thread(
                                     tokio::time::Instant::now() + operation_queue_timeout;
                                 let operation_timer = Timer::start(Step::OperationGate);
                                 let Some(operation) = send_unless_disconnected(&chunks,
-                                    tokio::time::timeout_at(queue_deadline, operation_gate.lock())).await else { return; };
+                                    tokio::time::timeout_at(queue_deadline, operation_gate.lock())).await else {
+                                    trace.record("operation_gate_consumer_closed", None);
+                                    return;
+                                };
                                 drop(operation_timer);
                                 let _operation = match operation {
                                     Ok(guard) => guard,
-                                    Err(_) => { let _ = chunks.send(Err(anyhow::Error::new(ProviderBusyError))).await; return; }
+                                    Err(_) => { trace.record("operation_gate_deadline", None); let _ = chunks.send(Err(anyhow::Error::new(ProviderBusyError))).await; return; }
                                 };
+                                trace.record("operation_gate_acquired", None);
                                 let page_lock_started = Instant::now();
                                 let Some(page_lock) = send_unless_disconnected(
                                     &chunks,
                                     acquire_page_lock(&lock, queue_deadline),
                                 ).await else {
+                                    trace.record("page_lock_consumer_closed", None);
                                     return;
                                 };
                                 request_metrics.record_provider_page_lock_wait(
@@ -1641,21 +1847,31 @@ pub(super) fn browser_thread(
                                 let _guard = match page_lock {
                                     Ok(guard) => guard,
                                     Err(error) => {
+                                        trace.record("page_lock_deadline", None);
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
                                 };
+                                trace.record("page_lock_acquired", None);
                                 // A queued request may have been cancelled
                                 // while another send owned the page lock.
-                                if chunks.is_closed() { return; }
+                                if chunks.is_closed() {
+                                    trace.record("consumer_closed_before_page_ensure", None);
+                                    return;
+                                }
+                                observation::stage(Stage::PageRestore);
                                 let ensure_timer = Timer::start(Step::PageEnsure);
                                 let Some(opened) = send_unless_disconnected(&chunks,
-                                    ensure_provider_page(&browser_for_save, &pages, provider)).await else { return; };
+                                    ensure_provider_page(&browser_for_save, &pages, provider)).await else {
+                                    trace.record("page_ensure_consumer_closed", None);
+                                    return;
+                                };
                                 drop(ensure_timer);
                                 let just_opened = match opened {
                                     Ok(opened) => opened,
-                                    Err(error) => { let _ = chunks.send(Err(error)).await; return; }
+                                    Err(error) => { trace.record("page_ensure_failed", None); let _ = chunks.send(Err(error)).await; return; }
                                 };
+                                trace.record(if just_opened { "page_opened" } else { "page_reused" }, None);
                                 // Do not lose the last applied digest when a ChatGPT
                                 // or Meta AI request reuses its original page/jar.
                                 // A newly created page must never inherit that claim.
@@ -1666,6 +1882,10 @@ pub(super) fn browser_thread(
                                     Ok(page) => page,
                                     Err(error) => { let _ = chunks.send(Err(error)).await; return; }
                                 };
+                                let page_id = Some(page.observation_id());
+                                let browser_owner_id = page.browser_observation_id(&browser_for_save);
+                                trace.record_with_owner("page_acquired", page_id, Some(browser_owner_id));
+                                trace.record_snapshot_replay(page.observation_id(), page.snapshot_replay());
                                 // Reopen only a validated provider-owned thread. Otherwise return
                                 // to the provider landing page to avoid cross-conversation reuse.
                                 // Navigating the current page avoids leaking one tab per conversation.
@@ -1683,18 +1903,25 @@ pub(super) fn browser_thread(
                                 if (!just_opened || thread_url.is_some()) && pool_policy::provider_send_requires_navigation(
                                     &page.url(), target_url, thread_url.is_some(),
                                 ) {
+                                    observation::stage(Stage::Navigation);
                                     let _navigation_timer = Timer::start(Step::Navigation);
                                     page.clear_bootstrap_403_before_navigation();
                                     let mut navigation_observer = crate::metaai_timing::Navigation::new(&mut page, target_url);
                                     let Some(navigation) = send_unless_disconnected(&chunks,
-                                        navigation::navigate_provider_document(navigation_observer.page(), target_url, Duration::from_secs(30))).await else { return; };
+                                        navigation::navigate_provider_document(navigation_observer.page(), target_url, Duration::from_secs(30))).await else {
+                                        trace.record("navigation_consumer_closed", page_id);
+                                        return;
+                                    };
                                     drop(navigation_observer);
                                     if let Err(error) = navigation {
+                                        trace.record("navigation_failed", page_id);
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
+                                    trace.record("navigation_returned", page_id);
                                 }
                                 if let Err(error) = providers::common::check_session(provider.name(), &page) {
+                                    trace.record("session_precheck_failed", page_id);
                                     let _ = chunks.send(Err(error)).await;
                                     return;
                                 }
@@ -1708,18 +1935,29 @@ pub(super) fn browser_thread(
                                 // before waiting for a composer, so a failed token
                                 // refresh is not misdiagnosed as selector drift.
                                 if provider == Provider::ChatGPT {
+                                    observation::stage(Stage::AccountReadiness);
                                     let Some(account) = send_unless_disconnected(&chunks,
-                                        providers::chatgpt::verify_credentials(&mut page)).await else { return; };
+                                        providers::chatgpt::verify_credentials(&mut page)).await else {
+                                        trace.record("account_check_consumer_closed", page_id);
+                                        return;
+                                    };
                                     if let Err(error) = account {
+                                        trace.record("account_check_failed", page_id);
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
+                                    trace.record("account_check_returned", page_id);
                                 }
+                                observation::stage(Stage::ComposerReady);
                                 let composer_timer = Timer::start(Step::ComposerReady);
                                 let Some(composer) = send_unless_disconnected(&chunks,
-                                    providers::common::wait_for_selector(&mut page, &adapter.effective_selectors().input_refs(), 15_000)).await else { return; };
+                                    providers::common::wait_for_selector(&mut page, &adapter.effective_selectors().input_refs(), 15_000)).await else {
+                                    trace.record("composer_wait_consumer_closed", page_id);
+                                    return;
+                                };
                                 drop(composer_timer);
                                 if let Err(error) = composer {
+                                    trace.record("composer_wait_failed", page_id);
                                     let classified = report_composer_preflight_failure(
                                         provider.name(),
                                         &page,
@@ -1739,6 +1977,7 @@ pub(super) fn browser_thread(
                                     let _ = chunks.send(Err(classified)).await;
                                     return;
                                 }
+                                trace.record("composer_wait_returned", page_id);
                                 let ready = if thread_url.is_some() {
                                     provider_thread_navigation_ready(&page.url(), target_url, &page, adapter.as_ref())
                                 } else {
@@ -1770,17 +2009,21 @@ pub(super) fn browser_thread(
                                 // Failure fails the attempt so the router
                                 // can try the next provider.
                                 if !has_history {
+                                    observation::stage(Stage::ModelSelection);
                                     let _model_timer = Timer::start(Step::ModelSelection);
                                     let Some(model_selection) = send_unless_disconnected(
                                         &chunks,
                                         adapter.select_model(&mut page, &model),
                                     ).await else {
+                                        trace.record("model_selection_consumer_closed", page_id);
                                         return;
                                     };
                                     if let Err(e) = model_selection {
+                                        trace.record("model_selection_failed", page_id);
                                         let _ = chunks.send(Err(e)).await;
                                         return;
                                     }
+                                    trace.record("model_selection_returned", page_id);
                                 }
                                 // A disconnected client must not start a send
                                 // or generate a new saved provider session.
@@ -1789,41 +2032,19 @@ pub(super) fn browser_thread(
                                 // Observe completion while forwarding chunks. Only a
                                 // successful done chunk triggers a session snapshot;
                                 // expired/failed sends must never persist stale state.
-                                let (save_tx, mut save_rx) = mpsc::channel::<Result<ProviderChunk>>(32);
-                                let (completion_tx, completion_rx) = oneshot::channel();
-                                // Keep cancellation separate from the provider result channel: a
-                                // dropped HTTP consumer must interrupt the browser send itself.
-                                let cancel_send = Arc::new(Notify::new());
-                                let cancel_forwarder = cancel_send.clone();
-                                tokio::task::spawn_local(async move {
-                                    let mut completed = false;
-                                    loop {
-                                        tokio::select! {
-                                            // Detect disconnect immediately, even if the provider
-                                            // is currently waiting on a browser operation and has
-                                            // not produced another chunk yet.
-                                            _ = chunks.closed() => {
-                                                cancel_forwarder.notify_one();
-                                                break;
-                                            }
-                                            chunk = save_rx.recv() => {
-                                                let Some(chunk) = chunk else { break };
-                                                if matches!(&chunk, Ok(chunk) if chunk.done) {
-                                                    completed = true;
-                                                }
-                                                if chunks.send(chunk).await.is_err() {
-                                                    cancel_forwarder.notify_one();
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let _ = completion_tx.send(completed);
-                                });
+                                let initial_url = page.url();
+                                let terminal_chunks = chunks.clone();
+                                let (save_tx, save_rx) = mpsc::channel::<Result<ProviderChunk>>(32);
+                                // Forward and send within the same worker task.
+                                // Receiver closure cancels the operation even if
+                                // the forwarder already consumed its terminal.
                                 let cancel_adapter = adapter.clone();
-                                let cancelled = tokio::select! {
-                                    _ = cancel_send.notified() => true,
-                                    _ = providers::run_send(
+                                let mut terminal_url = None;
+                                trace.record("send_select_entered", page_id);
+                                let (cancelled, terminal) = run_send_and_forward(
+                                    &terminal_chunks,
+                                    save_rx,
+                                    providers::run_send_with_terminal_url(
                                         adapter,
                                         &mut page,
                                         prompt,
@@ -1835,17 +2056,43 @@ pub(super) fn browser_thread(
                                             metrics: request_metrics.clone(),
                                         },
                                         save_tx,
-                                    ) => false
-                                };
+                                        &mut terminal_url,
+                                    ),
+                                ).await;
+                                trace.record("forwarder_returned", page_id);
                                 if cancelled {
+                                    observation::consumer_cancelled();
+                                    trace.record("backend_receiver_closed", page_id);
                                     cancel_adapter.cancel_generation(&page);
+                                    trace.record("cancel_hook_returned", page_id);
                                     providers::common::drive_page(&mut page, Duration::from_millis(100)).await;
+                                    trace.record("cancel_drive_returned", page_id);
                                     return;
                                 }
+                                trace.record("send_loop_returned", page_id);
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.
-                                if completion_rx.await.unwrap_or(false) {
+                                if let Some(terminal) = terminal {
+                                    // Capture before the terminal event is visible to HTTP, while
+                                    // the original attempt still owns the worker page lock.
+                                    let current_url = page.url();
+                                    if let Some(proof) = terminal_url.as_deref().and_then(|sample| {
+                                        if !pool_policy::provider_thread_navigation_matches(&current_url, sample) {
+                                            return None;
+                                        }
+                                        completed_thread_observation(
+                                            provider, thread_url.as_deref(), &initial_url, sample,
+                                        )
+                                    }) {
+                                        let _ = thread_observation.send(proof);
+                                    }
+                                    if terminal_chunks.send(Ok(terminal)).await.is_err() {
+                                        trace.record("terminal_receiver_closed", page_id);
+                                        return;
+                                    }
+                                    trace.record("terminal_forwarded", page_id);
+                                    observation::stage(Stage::SessionSnapshot);
                                     let _snapshot_timer = Timer::start(Step::SessionSnapshot);
                                     // A promoted private Page must persist cookies from
                                     // its own Browser, not the legacy shared worker jar.
@@ -1861,6 +2108,7 @@ pub(super) fn browser_thread(
                                         Ok(session::SessionSaveOutcome::DeferredRateLimited)
                                             if matches!(provider_name.as_str(), "chatgpt" | "metaai") =>
                                         {
+                                            trace.record("snapshot_save_deferred", page_id);
                                             // The reply completed, but a rotated
                                             // credential snapshot is not durable.
                                             // Never log the cookie or fingerprint.
@@ -1871,19 +2119,34 @@ pub(super) fn browser_thread(
                                             );
                                         }
                                         Err(error) => {
+                                            trace.record("snapshot_save_failed", page_id);
                                             tracing::warn!(
                                                 provider = %provider_name,
                                                 category = session_worker_failure_category(&error),
                                                 "rotated session snapshot failed"
                                             );
                                         }
-                                        _ => {}
+                                        Ok(session::SessionSaveOutcome::Unchanged) => {
+                                            trace.record("snapshot_save_unchanged", page_id);
+                                        }
+                                        Ok(session::SessionSaveOutcome::Persisted) => {
+                                            trace.record("snapshot_save_persisted", page_id);
+                                        }
+                                        Ok(session::SessionSaveOutcome::DeferredRateLimited) => {}
                                     }
+                                } else {
+                                    trace.record("no_terminal_observed", page_id);
                                 }
                                 };
                                 if provider == Provider::MetaAI {
                                     crate::metaai_timing::scope(timing_metrics, work).await;
+                                } else if provider == Provider::ChatGPT {
+                                    providers::chatgpt::attempt_diagnostics::scope(timing_metrics,work).await;
                                 } else { work.await; }
+                                // The inner future has returned, so its owned page
+                                // lease and lock guards have been dropped. Remote
+                                // termination and successful page restoration are separate.
+                                trace.record("local_work_returned", None);
                             });
                         }
                         Command::CurrentUrl { provider, reply } => {
@@ -2223,6 +2486,7 @@ pub(super) fn browser_thread(
                                             replacement,
                                             network_bootstrap_403,
                                         );
+                                        pages.borrow_mut().record_snapshot_replay(provider);
                                     },
                                     ).await
                                     }).await?;
@@ -2595,6 +2859,71 @@ mod queued_send_cancellation_tests {
             .expect("disconnection must cancel a blocked provider operation")
             .unwrap();
         assert_eq!(output, None);
+    }
+
+    #[tokio::test]
+    async fn terminal_buffered_then_disconnect_cancels_pending_send() {
+        let (chunks, receiver) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (source_tx, source_rx) = mpsc::channel(1);
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            run_send_and_forward(&chunks, source_rx, async move {
+                source_tx
+                    .send(Ok(ProviderChunk {
+                        content: "terminal".to_owned(),
+                        done: true,
+                    }))
+                    .await
+                    .unwrap();
+                // The source receiver is gone: the forwarder has already
+                // consumed Done and returned before the HTTP disconnect.
+                source_tx.closed().await;
+                let _ = sent_tx.send(());
+                std::future::pending::<()>().await;
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), sent_rx)
+            .await
+            .expect("forwarder must consume the terminal")
+            .unwrap();
+        drop(receiver);
+        let (cancelled, _) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("terminal must not detach cancellation from the send")
+            .unwrap();
+        assert!(cancelled);
+    }
+
+    #[tokio::test]
+    async fn joined_forwarder_exits_when_consumer_closes_under_backpressure() {
+        let (chunks, mut receiver) = mpsc::channel::<Result<ProviderChunk>>(1);
+        let (source_tx, source_rx) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            run_send_and_forward(&chunks, source_rx, async move {
+                for _ in 0..8 {
+                    if source_tx
+                        .send(Ok(ProviderChunk {
+                            content: "partial".to_owned(),
+                            done: false,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+        });
+        assert!(receiver.recv().await.unwrap().is_ok());
+        drop(receiver);
+        let (cancelled, terminal) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("backpressured send and forwarder must both return")
+            .unwrap();
+        assert!(cancelled);
+        assert!(terminal.is_none());
     }
 
     #[tokio::test]
