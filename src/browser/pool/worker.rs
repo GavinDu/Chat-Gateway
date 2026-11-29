@@ -3677,6 +3677,115 @@ mod login_cancel_gate_tests {
 }
 
 #[cfg(test)]
+mod owned_account_probe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn account_probe_fences_both_positive_and_negative_observations() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        for verdict in [
+            FirstPartyAccountVerdict::Verified,
+            FirstPartyAccountVerdict::ExplicitUnauthenticated,
+        ] {
+            let (mut reply, _receiver) = oneshot::channel();
+            let observed = owned_account_probe(
+                &registry,
+                Provider::ChatGPT,
+                &global,
+                &page,
+                &mut reply,
+                || false,
+                || async { verdict },
+            )
+            .await;
+            assert_eq!(observed.current_verdict(&registry, "chatgpt"), verdict);
+            assert_eq!(
+                observed.current_verdict(&registry, "metaai"),
+                FirstPartyAccountVerdict::Unknown
+            );
+            registry.reset_for_retry("chatgpt").unwrap();
+            assert_eq!(
+                observed.current_verdict(&registry, "chatgpt"),
+                FirstPartyAccountVerdict::Unknown
+            );
+            let (mut reply, _receiver) = oneshot::channel();
+            let stale = owned_account_probe(
+                &registry,
+                Provider::ChatGPT,
+                &global,
+                &page,
+                &mut reply,
+                || false,
+                || async {
+                    registry.record_unlinked("chatgpt");
+                    verdict
+                },
+            )
+            .await;
+            assert_eq!(stale.verdict, FirstPartyAccountVerdict::Unknown);
+        }
+        assert!(!registry.credentials_verified("chatgpt"));
+    }
+
+    #[tokio::test]
+    async fn account_probe_skips_pending_login_and_abandoned_request() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let (mut reply, _receiver) = oneshot::channel();
+        let observed = owned_account_probe(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || true,
+            || async { panic!("pending login must suppress account check") },
+        )
+        .await;
+        assert_eq!(observed.verdict, FirstPartyAccountVerdict::Unknown);
+        let held = global.lock().await;
+        let (mut reply, receiver) = oneshot::channel();
+        let probe = owned_account_probe(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+            || async { panic!("abandoned account check must not observe") },
+        );
+        tokio::pin!(probe);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut probe)
+            .await
+            .is_err());
+        drop(receiver);
+        assert_eq!(probe.await.verdict, FirstPartyAccountVerdict::Unknown);
+        drop(held);
+    }
+
+    #[test]
+    fn account_verdict_without_actual_epoch_is_inconclusive() {
+        let registry = ProviderSessionRegistry::default();
+        for verdict in [
+            FirstPartyAccountVerdict::Verified,
+            FirstPartyAccountVerdict::ExplicitUnauthenticated,
+        ] {
+            let observed = FirstPartyAccountObservation {
+                verdict,
+                epoch: None,
+            };
+            assert_eq!(
+                observed.current_verdict(&registry, "chatgpt"),
+                FirstPartyAccountVerdict::Unknown
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod owned_interactive_mutation_tests {
     use super::*;
     use crate::provider_state::ProviderSessionState;
