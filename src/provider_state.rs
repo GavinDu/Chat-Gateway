@@ -161,31 +161,52 @@ impl ExecutionEpochs {
     }
 }
 
+/// Execution identity, readiness and credential proof share a synchronous
+/// mutation boundary. This does not itself authorize an attempt to publish.
+#[derive(Debug, Default)]
+struct LifecycleStore {
+    states: HashMap<String, ProviderSessionStatus>,
+    credential_proofs: CredentialProofStore,
+    execution_epochs: ExecutionEpochs,
+}
+
+impl LifecycleStore {
+    fn rotate_execution_epoch(&mut self, provider: &str) {
+        if let Some(epoch) = self.execution_epochs.for_provider(provider) {
+            *epoch = ExecutionEpoch(uuid::Uuid::new_v4());
+        }
+    }
+
+    fn invalidate_current_verdict_for_challenge(&mut self, provider: &str) {
+        if let Some(current) = self.credential_proofs.by_provider.get_mut(provider) {
+            current.epoch = uuid::Uuid::new_v4();
+            current.first_party_verified_at = None;
+        }
+    }
+}
+
 /// Cloneable session registry. Clones share one gateway's state; independent
 /// registries are isolated, including in tests and embedded gateway instances.
+/// When both locks are required, acquire lifecycle before diagnostics. Neither
+/// lock may cross an await, and diagnostic methods never acquire lifecycle.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderSessionRegistry {
-    states: Arc<Mutex<HashMap<String, ProviderSessionStatus>>>,
-    credential_proofs: Arc<Mutex<CredentialProofStore>>,
+    lifecycle: Arc<Mutex<LifecycleStore>>,
     /// Two known active providers only; new requests fence older completions.
     last_request_attempts: Arc<Mutex<RequestDiagnosticStore>>,
-    execution_epochs: Arc<Mutex<ExecutionEpochs>>,
 }
 
 impl ProviderSessionRegistry {
     pub(crate) fn execution_epoch(&self, provider: &str) -> Option<ExecutionEpoch> {
-        let mut epochs = self.execution_epochs.lock().ok()?;
-        epochs.for_provider(provider).copied()
+        let mut lifecycle = self.lifecycle.lock().ok()?;
+        lifecycle.execution_epochs.for_provider(provider).copied()
     }
 
     /// Rotate only the selected active provider at a known lifecycle boundary.
     /// No account verdict, status, or diagnostic slot is changed here.
     pub(crate) fn rotate_execution_epoch(&self, provider: &str) {
-        let Ok(mut epochs) = self.execution_epochs.lock() else {
-            return;
-        };
-        if let Some(epoch) = epochs.for_provider(provider) {
-            *epoch = ExecutionEpoch(uuid::Uuid::new_v4());
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            lifecycle.rotate_execution_epoch(provider);
         }
     }
 
@@ -305,7 +326,8 @@ impl ProviderSessionRegistry {
     /// a retry reset does not authorize replacing the old shared cookie jar.
     /// Only matching epochs may publish a later source-verified verdict.
     pub fn begin_credential_verification(&self, provider: &str) -> Option<uuid::Uuid> {
-        let mut proofs = self.credential_proofs.lock().ok()?;
+        let mut lifecycle = self.lifecycle.lock().ok()?;
+        let proofs = &mut lifecycle.credential_proofs;
         let protected_live_context = proofs
             .by_provider
             .get(provider)
@@ -323,10 +345,10 @@ impl ProviderSessionRegistry {
     }
 
     pub fn record_credentials_verified(&self, provider: &str, epoch: uuid::Uuid) -> bool {
-        let Ok(mut proofs) = self.credential_proofs.lock() else {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
             return false;
         };
-        let Some(current) = proofs.by_provider.get_mut(provider) else {
+        let Some(current) = lifecycle.credential_proofs.by_provider.get_mut(provider) else {
             return false;
         };
         if current.epoch != epoch {
@@ -338,11 +360,12 @@ impl ProviderSessionRegistry {
     }
 
     fn credentials_verified_at(&self, provider: &str, now: Instant) -> bool {
-        self.credential_proofs
+        self.lifecycle
             .lock()
             .ok()
-            .and_then(|proofs| {
-                proofs
+            .and_then(|lifecycle| {
+                lifecycle
+                    .credential_proofs
                     .by_provider
                     .get(provider)
                     .and_then(|entry| entry.first_party_verified_at)
@@ -360,10 +383,11 @@ impl ProviderSessionRegistry {
     /// has expired for status, but can still protect its live page from a
     /// destructive shared-cookie-jar replay when the applied marker is lost.
     pub fn has_prior_positive_account_observation(&self, provider: &str) -> bool {
-        self.credential_proofs
+        self.lifecycle
             .lock()
-            .map(|proofs| {
-                proofs
+            .map(|lifecycle| {
+                lifecycle
+                    .credential_proofs
                     .by_provider
                     .get(provider)
                     .is_some_and(|entry| entry.historical_positive_for_replay)
@@ -374,21 +398,9 @@ impl ProviderSessionRegistry {
             .unwrap_or(true)
     }
 
-    /// Challenges hide current authentication, but cannot prove the old
-    /// browser context's cookies are safe to overwrite. Rotate the epoch to
-    /// fence late responses while preserving only the replay safety latch.
-    fn invalidate_current_verdict_for_challenge(&self, provider: &str) {
-        if let Ok(mut proofs) = self.credential_proofs.lock() {
-            if let Some(current) = proofs.by_provider.get_mut(provider) {
-                current.epoch = uuid::Uuid::new_v4();
-                current.first_party_verified_at = None;
-            }
-        }
-    }
-
     pub fn invalidate_credentials(&self, provider: &str) {
-        if let Ok(mut proofs) = self.credential_proofs.lock() {
-            proofs.by_provider.remove(provider);
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            lifecycle.credential_proofs.by_provider.remove(provider);
         }
     }
 
@@ -397,11 +409,10 @@ impl ProviderSessionRegistry {
     /// that worker's generation, even if its five-minute TTL has not elapsed.
     /// Do not change persisted sessions or separate provider readiness here.
     pub fn invalidate_all_credentials(&self) {
-        if let Ok(mut epochs) = self.execution_epochs.lock() {
-            *epochs = ExecutionEpochs::default();
-        }
-        if let Ok(mut proofs) = self.credential_proofs.lock() {
-            proofs.by_provider.clear();
+        let mut lifecycle = self.lifecycle.lock();
+        if let Ok(ref mut lifecycle) = lifecycle {
+            lifecycle.execution_epochs = ExecutionEpochs::default();
+            lifecycle.credential_proofs.by_provider.clear();
         }
         if let Ok(mut attempts) = self.last_request_attempts.lock() {
             attempts.epoch = uuid::Uuid::new_v4();
@@ -410,10 +421,10 @@ impl ProviderSessionRegistry {
     }
 
     pub fn status(&self, provider: &str) -> ProviderSessionStatus {
-        self.states
+        self.lifecycle
             .lock()
             .ok()
-            .and_then(|map| map.get(provider).cloned())
+            .and_then(|lifecycle| lifecycle.states.get(provider).cloned())
             .unwrap_or(ProviderSessionStatus {
                 state: ProviderSessionState::Unknown,
                 last_error: None,
@@ -423,10 +434,11 @@ impl ProviderSessionRegistry {
 
     /// Mark a provider as requiring authentication after its session is unlinked.
     pub fn record_unlinked(&self, provider: &str) {
-        self.invalidate_credentials(provider);
-        self.clear_last_request(provider);
-        if let Ok(mut map) = self.states.lock() {
-            map.insert(
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            lifecycle.credential_proofs.by_provider.remove(provider);
+            lifecycle.rotate_execution_epoch(provider);
+            self.clear_last_request(provider);
+            lifecycle.states.insert(
                 provider.to_owned(),
                 ProviderSessionStatus {
                     state: ProviderSessionState::NeedsLogin,
@@ -438,8 +450,10 @@ impl ProviderSessionRegistry {
     }
 
     pub fn record_needs_login(&self, provider: &str) {
-        self.invalidate_credentials(provider);
-        self.record_error_state(provider, true, None);
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            lifecycle.credential_proofs.by_provider.remove(provider);
+            Self::record_error_state(&mut lifecycle.states, provider, true, None);
+        }
     }
 
     /// Expose only a fixed, non-sensitive classification for dashboards.
@@ -452,33 +466,38 @@ impl ProviderSessionRegistry {
     }
 
     pub fn record_probe_failure(&self, provider: &str) {
-        self.record_error_state(
-            provider,
-            false,
-            SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
-        );
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            Self::record_error_state(
+                &mut lifecycle.states,
+                provider,
+                false,
+                SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
+            );
+        }
     }
 
     /// An operator reset allows the next request to probe the provider again;
     /// it does not claim that a browser session has been authenticated.
     pub fn reset_for_retry(&self, provider: &str) -> anyhow::Result<()> {
-        self.states
+        let mut lifecycle = self
+            .lifecycle
             .lock()
-            .map_err(|_| anyhow::anyhow!("provider state unavailable"))?
-            .remove(provider);
+            .map_err(|_| anyhow::anyhow!("provider state unavailable"))?;
+        lifecycle.states.remove(provider);
         // A retry reset revokes current account proof, not the former live
         // context's replay safety. Only explicit logout/known auth rejection
         // or worker disposal may release this fail-closed latch.
-        self.invalidate_current_verdict_for_challenge(provider);
+        lifecycle.invalidate_current_verdict_for_challenge(provider);
+        lifecycle.rotate_execution_epoch(provider);
         self.clear_last_request(provider);
-        self.rotate_execution_epoch(provider);
         Ok(())
     }
 
     /// New credentials permit a login retry, but do not erase a failed chat
     /// merely because the extension rotated unrelated provider cookies.
     pub fn record_session_import(&self, provider: &str) {
-        if let Ok(mut map) = self.states.lock() {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            let map = &mut lifecycle.states;
             if map
                 .get(provider)
                 .is_some_and(|status| status.state == ProviderSessionState::Degraded)
@@ -491,7 +510,8 @@ impl ProviderSessionRegistry {
 
     /// A visible composer cannot clear a failed chat attempt or explicit unlink.
     pub fn record_probe_success(&self, provider: &str) {
-        if let Ok(mut map) = self.states.lock() {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            let map = &mut lifecycle.states;
             let status = map
                 .entry(provider.to_owned())
                 .or_insert(ProviderSessionStatus {
@@ -506,7 +526,8 @@ impl ProviderSessionRegistry {
     }
 
     pub fn record_success(&self, provider: &str) {
-        if let Ok(mut map) = self.states.lock() {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            let map = &mut lifecycle.states;
             map.insert(
                 provider.to_owned(),
                 ProviderSessionStatus {
@@ -550,9 +571,9 @@ impl ProviderSessionRegistry {
     /// credentials expired. Fail closed without a scheduled half-open retry.
     /// New relay cookie imports cannot silently clear this manual blocker.
     fn record_manual_challenge(&self, provider: &str) {
-        self.invalidate_current_verdict_for_challenge(provider);
-        if let Ok(mut map) = self.states.lock() {
-            map.insert(
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            lifecycle.invalidate_current_verdict_for_challenge(provider);
+            lifecycle.states.insert(
                 provider.to_owned(),
                 ProviderSessionStatus {
                     state: ProviderSessionState::Degraded,
@@ -564,7 +585,8 @@ impl ProviderSessionRegistry {
     }
 
     fn record_asset_blocked(&self, provider: &str) {
-        if let Ok(mut map) = self.states.lock() {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            let map = &mut lifecycle.states;
             map.insert(
                 provider.to_owned(),
                 ProviderSessionStatus {
@@ -582,7 +604,8 @@ impl ProviderSessionRegistry {
     /// A first-party provider document 403 blocks bootstrap, but is not proof
     /// of session expiry. Never store an upstream URL or response body.
     fn record_document_denied(&self, provider: &str) {
-        if let Ok(mut map) = self.states.lock() {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            let map = &mut lifecycle.states;
             map.insert(
                 provider.to_owned(),
                 ProviderSessionStatus {
@@ -600,7 +623,8 @@ impl ProviderSessionRegistry {
     /// Editor-input incompatibility is neither a successful send nor proof of
     /// authentication expiry. Preserve a stable, non-secret diagnostic.
     fn record_input_rejected(&self, provider: &str) {
-        if let Ok(mut map) = self.states.lock() {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            let map = &mut lifecycle.states;
             map.insert(
                 provider.to_owned(),
                 ProviderSessionStatus {
@@ -615,35 +639,38 @@ impl ProviderSessionRegistry {
         }
     }
 
-    fn record_error_state(&self, provider: &str, expired: bool, retry_after: Option<SystemTime>) {
-        if let Ok(mut map) = self.states.lock() {
-            map.insert(
-                provider.to_owned(),
-                ProviderSessionStatus {
-                    state: if expired {
-                        ProviderSessionState::NeedsLogin
-                    } else {
-                        ProviderSessionState::Degraded
-                    },
-                    // Never retain upstream error text: it can contain credentials or PII.
-                    last_error: Some(if expired {
-                        "provider session expired; re-login required".to_owned()
-                    } else {
-                        "provider request failed; retry may succeed".to_owned()
-                    }),
-                    retry_after,
+    fn record_error_state(
+        map: &mut HashMap<String, ProviderSessionStatus>,
+        provider: &str,
+        expired: bool,
+        retry_after: Option<SystemTime>,
+    ) {
+        map.insert(
+            provider.to_owned(),
+            ProviderSessionStatus {
+                state: if expired {
+                    ProviderSessionState::NeedsLogin
+                } else {
+                    ProviderSessionState::Degraded
                 },
-            );
-        }
+                // Never retain upstream error text: it can contain credentials or PII.
+                last_error: Some(if expired {
+                    "provider session expired; re-login required".to_owned()
+                } else {
+                    "provider request failed; retry may succeed".to_owned()
+                }),
+                retry_after,
+            },
+        );
     }
 
     /// Non-mutating readiness check; it does not claim the half-open retry slot.
     pub fn is_available(&self, provider: &str) -> bool {
         let now = SystemTime::now();
-        let Ok(map) = self.states.lock() else {
+        let Ok(lifecycle) = self.lifecycle.lock() else {
             return false;
         };
-        let Some(current) = map.get(provider) else {
+        let Some(current) = lifecycle.states.get(provider) else {
             return true;
         };
         match current.state {
@@ -658,10 +685,10 @@ impl ProviderSessionRegistry {
     /// Admit only one half-open retry after a degraded cooldown.
     pub fn is_routable(&self, provider: &str) -> bool {
         let now = SystemTime::now();
-        let Ok(mut map) = self.states.lock() else {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
             return false;
         };
-        let Some(current) = map.get_mut(provider) else {
+        let Some(current) = lifecycle.states.get_mut(provider) else {
             return true;
         };
         match current.state {
@@ -1071,7 +1098,7 @@ mod credential_evidence_lifecycle_tests {
         let reg = ProviderSessionRegistry::default();
         let clone = reg.clone();
         let outcome = std::thread::spawn(move || {
-            let _guard = clone.credential_proofs.lock().unwrap();
+            let _guard = clone.lifecycle.lock().unwrap();
             panic!("synthetic proof registry poison");
         })
         .join();
@@ -1079,6 +1106,43 @@ mod credential_evidence_lifecycle_tests {
         // This flag is a replay admission barrier, not a login verdict.
         assert!(reg.has_prior_positive_account_observation("chatgpt"));
         assert!(!reg.credentials_verified("chatgpt"));
+        assert!(reg.execution_epoch("chatgpt").is_none());
+        assert!(!reg.is_available("chatgpt"));
+        assert!(!reg.is_routable("chatgpt"));
+        assert!(reg.reset_for_retry("chatgpt").is_err());
+    }
+
+    #[test]
+    fn lifecycle_invalidation_preserves_scope_and_replay_latch() {
+        let reg = ProviderSessionRegistry::default();
+        let chatgpt = reg.execution_epoch("chatgpt").unwrap();
+        let metaai = reg.execution_epoch("metaai").unwrap();
+        let proof = reg.begin_credential_verification("chatgpt").unwrap();
+        assert!(reg.record_credentials_verified("chatgpt", proof));
+        reg.record_success("chatgpt");
+        reg.reset_for_retry("chatgpt").unwrap();
+        let after_reset = reg.execution_epoch("chatgpt").unwrap();
+        assert_ne!(after_reset, chatgpt);
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Unknown);
+        assert!(reg.has_prior_positive_account_observation("chatgpt"));
+        assert!(!reg.record_credentials_verified("chatgpt", proof));
+
+        reg.record_unlinked("chatgpt");
+        let after_unlink = reg.execution_epoch("chatgpt").unwrap();
+        assert_ne!(after_unlink, after_reset);
+        assert_eq!(
+            reg.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
+        assert!(!reg.has_prior_positive_account_observation("chatgpt"));
+        assert_eq!(reg.execution_epoch("metaai"), Some(metaai));
+        reg.invalidate_all_credentials();
+        assert_ne!(reg.execution_epoch("chatgpt"), Some(after_unlink));
+        assert_ne!(reg.execution_epoch("metaai"), Some(metaai));
+        assert_eq!(
+            reg.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
     }
 
     #[test]
