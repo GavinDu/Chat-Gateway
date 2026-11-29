@@ -387,8 +387,8 @@ impl ProviderSessionRegistry {
             lifecycle.rotate_execution_epoch(provider);
         }
         let epoch = lifecycle.execution_epochs.for_provider(provider).copied()?;
-        let verification = (provider == "chatgpt")
-            .then(|| Self::begin_verification(&mut lifecycle, provider));
+        let verification =
+            (provider == "chatgpt").then(|| Self::begin_verification(&mut lifecycle, provider));
         Some((epoch, verification))
     }
 
