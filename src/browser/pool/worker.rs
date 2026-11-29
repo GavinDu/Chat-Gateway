@@ -4279,13 +4279,10 @@ mod refresh_cancellation_tests {
         let before = registry.status("chatgpt");
         let epoch = registry.execution_epoch("chatgpt");
         let ownership = std::cell::Cell::new(None);
-        let result = begin_owned_refresh::<()>(
-            &registry,
-            Provider::ChatGPT,
-            epoch,
-            &ownership,
-            || anyhow::bail!("synthetic snapshot preflight failure"),
-        );
+        let result =
+            begin_owned_refresh::<()>(&registry, Provider::ChatGPT, epoch, &ownership, || {
+                anyhow::bail!("synthetic snapshot preflight failure")
+            });
         assert!(result.is_err());
         assert!(ownership.get().is_none());
         assert_eq!(registry.status("chatgpt"), before);
@@ -4301,10 +4298,13 @@ mod refresh_cancellation_tests {
         registry.invalidate_all_credentials();
         let current = registry.execution_epoch("chatgpt");
         assert_ne!(current, admission_epoch);
-        let result =
-            begin_owned_refresh(&registry, Provider::ChatGPT, admission_epoch, &ownership, || {
-                Ok(((), true))
-            });
+        let result = begin_owned_refresh(
+            &registry,
+            Provider::ChatGPT,
+            admission_epoch,
+            &ownership,
+            || Ok(((), true)),
+        );
         assert!(result.is_err());
         assert!(ownership.get().is_none());
         assert_eq!(registry.execution_epoch("chatgpt"), current);
