@@ -4207,9 +4207,11 @@ mod refresh_cancellation_tests {
             },
         );
         tokio::pin!(pending);
-        assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
         assert!(global.try_lock().is_err());
         drop(receiver);
         assert!(pending.await.unwrap().is_none());
@@ -4236,9 +4238,11 @@ mod refresh_cancellation_tests {
             || false,
         );
         tokio::pin!(pending);
-        assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
         assert!(page.try_lock().is_ok());
         registry.invalidate_all_credentials();
         let current = registry.execution_epoch("chatgpt");
