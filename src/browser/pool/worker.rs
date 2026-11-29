@@ -1060,6 +1060,60 @@ async fn session_mutation_permit<'a, T>(
     }
 }
 
+/// Caller owns the browser operation and provider page locks. A committed
+/// save must promote the page before publishing readiness; a failed save
+/// leaves the old applied digest and page intact. A reset during persistence
+/// wins the readiness decision, not a rollback of the completed save.
+async fn complete_owned_login<F, T>(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    applied: &RefCell<HashMap<Provider, String>>,
+    persist: F,
+    promote: impl FnOnce(),
+) -> Result<Option<String>>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let epoch = if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+        Some(
+            registry
+                .begin_session_mutation(provider.name())
+                .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?,
+        )
+    } else {
+        None
+    };
+    page_session::invalidate_applied_after_login_save(applied, provider, persist).await?;
+    promote();
+    Ok(epoch
+        .filter(|epoch| !registry.record_health_if_current(provider.name(), *epoch, Ok(())))
+        .map(|_| "session saved; readiness publication superseded".to_owned()))
+}
+
+/// Explicit revocation continues after reply loss once dispatched. The
+/// actual cleanup outcome, not the caller's receipt, owns its publication.
+/// Caller holds both mutation gates throughout this future.
+async fn complete_owned_unlink<F>(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    cleanup: F,
+) -> Result<bool>
+where
+    F: std::future::Future<Output = Result<bool>>,
+{
+    let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
+    if active {
+        registry
+            .begin_session_mutation(provider.name())
+            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?;
+    }
+    let removed = cleanup.await?;
+    if active {
+        registry.record_unlinked(provider.name());
+    }
+    Ok(removed)
+}
+
 /// A read-only active-provider probe must own both browser gates before
 /// sampling its epoch. The caller never publishes its returned bool/error.
 async fn owned_readiness_probe(
@@ -1965,8 +2019,9 @@ pub(super) fn browser_thread(
                                         && cache.require_cached_context_safe(provider).is_ok()
                                         && cache.require_legacy_shared_replay_safe(provider).is_ok()
                                 };
-                                if cold_replay_eligible {
-                                    execution_sessions.rotate_execution_epoch(provider.name());
+                                if cold_replay_eligible && execution_sessions.begin_session_mutation(provider.name()).is_none() {
+                                    let _ = chunks.send(Err(anyhow::anyhow!("provider lifecycle unavailable"))).await;
+                                    return;
                                 }
                                 // A live interactive login page may change shared cookies
                                 // between explicit actions. Do not attest an execution
@@ -2711,12 +2766,7 @@ pub(super) fn browser_thread(
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .unwrap_or_else(|| Rc::new(tokio::sync::Mutex::new(())));
                                     let _guard = lock.lock().await;
-                                    // Even failed revocation may mutate the live jar.
-                                    let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
-                                    if active {
-                                        provider_sessions.begin_session_mutation(provider.name())
-                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?;
-                                    }
+                                    complete_owned_unlink(&provider_sessions, provider, async {
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
                                     page.goto(provider.login_url()).await?;
@@ -2741,13 +2791,8 @@ pub(super) fn browser_thread(
                                     );
                                     login_pages.borrow_mut().remove(&provider);
                                     login_meta.borrow_mut().remove(&provider);
-                                    // Explicit revocation is authoritative once deletion
-                                    // succeeds, even if its caller has disconnected.
-                                    // Publish before releasing browser mutation ownership.
-                                    if active {
-                                        provider_sessions.record_unlinked(provider.name());
-                                    }
                                     Ok(removed)
+                                    }).await
                                 }.await;
                                 let _ = reply.send(res);
                             });
@@ -2865,34 +2910,22 @@ pub(super) fn browser_thread(
                                     super::diagnostics::require_login_completion_ready(
                                         verify_session_page(provider, &login_page, adapter.as_ref())
                                     )?;
-                                    // Bind completion to the worker's actual ownership
-                                    // before persistence; a later reset wins publication.
-                                    let epoch = if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
-                                        Some(provider_sessions.begin_session_mutation(provider.name())
-                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?)
-                                    } else {
-                                        None
-                                    };
-                                    // A failed/aborted save must not revoke the applied
-                                    // digest for the existing warm session.
-                                    page_session::invalidate_applied_after_login_save(
-                                        &applied_imports,
+                                    let warning = complete_owned_login(
+                                        &provider_sessions,
                                         provider,
+                                        &applied_imports,
                                         session::save_session(
                                             &browser,
                                             &login_page,
                                             provider.name(),
                                             &login_session_write_tracker,
                                         ),
+                                        || {
+                                            pages.borrow_mut().insert(provider, login_page.clone());
+                                            login_pages.borrow_mut().remove(&provider);
+                                            login_meta.borrow_mut().remove(&provider);
+                                        },
                                     ).await?;
-                                    pages.borrow_mut().insert(provider, login_page);
-                                    login_pages.borrow_mut().remove(&provider);
-                                    login_meta.borrow_mut().remove(&provider);
-                                    // A successful human login establishes readiness,
-                                    // not first-party proof. Never revive superseded state.
-                                    let warning = epoch.filter(|epoch| !provider_sessions.record_health_if_current(
-                                        provider.name(), *epoch, Ok(()),
-                                    )).map(|_| "session saved; readiness publication superseded".to_owned());
                                     Ok(LoginCompleted {
                                         session_path: session::session_path(provider.name())?,
                                         warm_swapped: true,

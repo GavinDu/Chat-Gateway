@@ -204,6 +204,7 @@ impl ProviderSessionRegistry {
 
     /// Rotate only the selected active provider at a known lifecycle boundary.
     /// No account verdict, status, or diagnostic slot is changed here.
+    #[cfg(test)]
     pub(crate) fn rotate_execution_epoch(&self, provider: &str) {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
             lifecycle.rotate_execution_epoch(provider);
