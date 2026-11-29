@@ -1080,6 +1080,61 @@ fn refresh_admission_epoch(
         .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))
 }
 
+/// The real refresh command holds both gates through activation and publication.
+/// A disconnected waiter must release the global gate without claiming an epoch.
+struct RefreshAdmission<'a> {
+    _operation: tokio::sync::MutexGuard<'a, ()>,
+    _page: tokio::sync::MutexGuard<'a, ()>,
+    epoch: Option<crate::provider_state::ExecutionEpoch>,
+}
+
+async fn owned_refresh_admission<'a>(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    operation_gate: &'a tokio::sync::Mutex<()>,
+    page_lock: &'a tokio::sync::Mutex<()>,
+    reply: &mut oneshot::Sender<Result<()>>,
+    login_pending: impl FnOnce() -> bool,
+) -> Result<Option<RefreshAdmission<'a>>> {
+    let Some(operation) = session_mutation_permit(reply, operation_gate).await else {
+        return Ok(None);
+    };
+    let Some(page) = session_mutation_permit(reply, page_lock).await else {
+        return Ok(None);
+    };
+    if reply.is_closed() {
+        return Ok(None);
+    }
+    let epoch = refresh_admission_epoch(registry, provider, login_pending())?;
+    Ok(Some(RefreshAdmission {
+        _operation: operation,
+        _page: page,
+        epoch,
+    }))
+}
+
+/// A rejected local preflight is not evidence about remote provider health.
+/// Only a successful, current execution start acquires publication ownership.
+fn begin_owned_refresh<T>(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    admission_epoch: Option<crate::provider_state::ExecutionEpoch>,
+    ownership: &std::cell::Cell<Option<crate::provider_state::ExecutionEpoch>>,
+    preflight: impl FnOnce() -> Result<(T, bool)>,
+) -> Result<(T, Option<uuid::Uuid>)> {
+    let (prepared, changed) = preflight()?;
+    let verification = if let Some(epoch) = admission_epoch {
+        let (current, verification) = registry
+            .begin_refresh_if_current(provider.name(), epoch, changed)
+            .ok_or_else(|| anyhow::anyhow!("session refresh ownership changed"))?;
+        ownership.set(Some(current));
+        verification
+    } else {
+        None
+    };
+    Ok((prepared, verification))
+}
+
 /// Caller owns the browser operation and provider page locks. A committed
 /// save must promote the page before publishing readiness; a failed save
 /// leaves the old applied digest and page intact. A reset during persistence
@@ -2670,53 +2725,43 @@ pub(super) fn browser_thread(
                                 let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
                                 let ownership = std::cell::Cell::new(None);
                                 let res: Result<()> = async {
-                                    let Some(_operation) = session_mutation_permit(&mut reply, &operation_gate).await else { return Ok(()); };
+                                    // Locks are initialized before command dispatch and
+                                    // remain stable for the worker's lifetime.
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .ok_or_else(|| anyhow::anyhow!("provider page lock missing"))?;
-                                    let Some(_guard) = session_mutation_permit(&mut reply, &lock).await else {
-                                        return Ok(());
-                                    };
-                                    if reply.is_closed() { return Ok(()); }
-                                    // Rejected admission has no owned epoch, so it
-                                    // cannot publish a provider failure or erase proof.
-                                    ownership.set(refresh_admission_epoch(
-                                        &provider_sessions, provider, !login_pages.borrow().is_empty(),
-                                    )?);
-                                    // RefreshSession still mutates the legacy global Browser.
-                                    // A prior isolated owner may have been evicted by the
-                                    // one-Page LRU; never treat cold as permission to downgrade.
-                                    pages.borrow().require_legacy_shared_replay_safe(provider)?;
-                                    let file = session::load_session_file(provider.name())?
-                                        .ok_or_else(|| anyhow::anyhow!("imported provider session is missing"))?;
-                                    // Reject malformed metadata before touching live state.
-                                    session::preflight_cookie_restore(&file, provider.name())?;
-                                    // Obscura pages share a cookie jar. Once a provider has a
-                                    // successfully applied live page, changing the snapshot
-                                    // would mutate that jar before replacement verification.
-                                    // Protect its prior session/proof until isolated staging
-                                    // exists. Borrowed hashes never cross an await or log.
-                                    let fingerprint = session::session_state_hash(&file)?;
-                                    page_session::guard_verified_live_replay(
-                                        provider,
-                                        applied_imports.borrow().get(&provider).map(String::as_str),
-                                        &fingerprint,
-                                        pages.borrow().contains_key(&provider),
-                                        provider_sessions.has_prior_positive_account_observation(
-                                            provider.name(),
-                                        ),
+                                    let Some(admission) = owned_refresh_admission(
+                                        &provider_sessions, provider, &operation_gate, &lock,
+                                        &mut reply, || !login_pages.borrow().is_empty(),
+                                    ).await? else { return Ok(()); };
+                                    let (file, verification_epoch) = begin_owned_refresh(
+                                        &provider_sessions, provider, admission.epoch, &ownership, || {
+                                        // RefreshSession still mutates the legacy global Browser.
+                                        // A prior isolated owner may have been evicted by the
+                                        // one-Page LRU; never treat cold as permission to downgrade.
+                                        pages.borrow().require_legacy_shared_replay_safe(provider)?;
+                                        let file = session::load_session_file(provider.name())?
+                                            .ok_or_else(|| anyhow::anyhow!("imported provider session is missing"))?;
+                                        // Reject malformed metadata before touching live state.
+                                        session::preflight_cookie_restore(&file, provider.name())?;
+                                        // Obscura pages share a cookie jar. Once a provider has a
+                                        // successfully applied live page, changing the snapshot
+                                        // would mutate that jar before replacement verification.
+                                        // Protect its prior session/proof until isolated staging
+                                        // exists. Borrowed hashes never cross an await or log.
+                                        let fingerprint = session::session_state_hash(&file)?;
+                                        page_session::guard_verified_live_replay(
+                                            provider,
+                                            applied_imports.borrow().get(&provider).map(String::as_str),
+                                            &fingerprint,
+                                            pages.borrow().contains_key(&provider),
+                                            provider_sessions.has_prior_positive_account_observation(
+                                                provider.name(),
+                                            ),
+                                        )?;
+                                            let changed = applied_imports.borrow().get(&provider) != Some(&fingerprint);
+                                            Ok((file, changed))
+                                        },
                                     )?;
-                                    // Begin only after the non-mutating replay guard passes.
-                                    // Other adapters, including Meta AI, have no verifier.
-                                    let changed = applied_imports.borrow().get(&provider) != Some(&fingerprint);
-                                    let verification_epoch = if let Some(epoch) = ownership.get() {
-                                        let (current, verification) = provider_sessions
-                                            .begin_refresh_if_current(provider.name(), epoch, changed)
-                                            .ok_or_else(|| anyhow::anyhow!("session refresh ownership changed"))?;
-                                        ownership.set(Some(current));
-                                        verification
-                                    } else {
-                                        None
-                                    };
                                     // This is per-attempt local evidence only. A saved cookie
                                     // or successful page navigation is not account proof.
                                     let verified_credentials = std::cell::Cell::new(false);
@@ -4152,6 +4197,117 @@ mod refresh_cancellation_tests {
             refresh_admission_epoch(&registry, Provider::Claude, true).unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_disconnect_at_second_gate_releases_global_without_admission() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let held = page.lock().await;
+        let (mut reply, receiver) = oneshot::channel();
+        let checked = std::cell::Cell::new(false);
+        let epoch = registry.execution_epoch("chatgpt");
+        let pending = owned_refresh_admission(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || {
+                checked.set(true);
+                false
+            },
+        );
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
+        assert!(global.try_lock().is_err());
+        drop(receiver);
+        assert!(pending.await.unwrap().is_none());
+        assert!(!checked.get());
+        assert!(global.try_lock().is_ok());
+        assert_eq!(registry.execution_epoch("chatgpt"), epoch);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn refresh_admission_observes_epoch_after_waiting_for_global_gate() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let held = global.lock().await;
+        let (mut reply, _receiver) = oneshot::channel();
+        let previous = registry.execution_epoch("chatgpt");
+        let pending = owned_refresh_admission(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+        );
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
+        assert!(page.try_lock().is_ok());
+        registry.invalidate_all_credentials();
+        let current = registry.execution_epoch("chatgpt");
+        assert_ne!(previous, current);
+        drop(held);
+        let admission = pending.await.unwrap().unwrap();
+        assert_eq!(admission.epoch, current);
+        assert!(global.try_lock().is_err());
+        assert!(page.try_lock().is_err());
+        drop(admission);
+        assert!(global.try_lock().is_ok());
+        assert!(page.try_lock().is_ok());
+    }
+
+    #[test]
+    fn rejected_refresh_preflight_has_no_health_publication_owner() {
+        let registry = ProviderSessionRegistry::default();
+        let proof = registry.begin_credential_verification("chatgpt").unwrap();
+        assert!(registry.record_credentials_verified("chatgpt", proof));
+        registry.record_success("chatgpt");
+        let before = registry.status("chatgpt");
+        let epoch = registry.execution_epoch("chatgpt");
+        let ownership = std::cell::Cell::new(None);
+        let result =
+            begin_owned_refresh::<()>(&registry, Provider::ChatGPT, epoch, &ownership, || {
+                anyhow::bail!("synthetic snapshot preflight failure")
+            });
+        assert!(result.is_err());
+        assert!(ownership.get().is_none());
+        assert_eq!(registry.status("chatgpt"), before);
+        assert_eq!(registry.execution_epoch("chatgpt"), epoch);
+        assert!(registry.credentials_verified("chatgpt"));
+    }
+
+    #[test]
+    fn refresh_preflight_cannot_claim_superseded_execution() {
+        let registry = ProviderSessionRegistry::default();
+        let admission_epoch = registry.execution_epoch("chatgpt");
+        let ownership = std::cell::Cell::new(None);
+        registry.invalidate_all_credentials();
+        let current = registry.execution_epoch("chatgpt");
+        assert_ne!(current, admission_epoch);
+        let result = begin_owned_refresh(
+            &registry,
+            Provider::ChatGPT,
+            admission_epoch,
+            &ownership,
+            || Ok(((), true)),
+        );
+        assert!(result.is_err());
+        assert!(ownership.get().is_none());
+        assert_eq!(registry.execution_epoch("chatgpt"), current);
     }
 
     #[tokio::test]
