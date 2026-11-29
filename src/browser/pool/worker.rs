@@ -1163,19 +1163,15 @@ impl RefreshExecution<'_> {
         VF: std::future::Future<Output = Result<bool>>,
     {
         let verified = std::cell::Cell::new(false);
-        let activated = page_session::activate_if_changed(
-            applied,
-            self.provider,
-            snapshot,
-            || async {
+        let activated =
+            page_session::activate_if_changed(applied, self.provider, snapshot, || async {
                 page_session::replace_after_success(build, |(replacement, proof)| {
                     promote(replacement);
                     verified.set(proof);
                 })
                 .await
-            },
-        )
-        .await?;
+            })
+            .await?;
         if !activated && self.provider == Provider::ChatGPT {
             verified.set(verify_existing().await?);
         }
@@ -1225,14 +1221,20 @@ fn publish_refresh_failure(
         );
     } else if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
         if let Some(epoch) = ownership {
-            let error = if error.downcast_ref::<ProviderSessionExpiredError>().is_some() {
+            let error = if error
+                .downcast_ref::<ProviderSessionExpiredError>()
+                .is_some()
+            {
                 crate::chat_backend::GatewayError::session_expired("session refresh expired")
             } else {
                 crate::chat_backend::GatewayError::provider_failure("session refresh failed")
             };
             registry.record_health_if_current(provider.name(), epoch, Err(&error));
         }
-    } else if error.downcast_ref::<ProviderSessionExpiredError>().is_some() {
+    } else if error
+        .downcast_ref::<ProviderSessionExpiredError>()
+        .is_some()
+    {
         registry.record_needs_login(provider.name());
     } else {
         registry.record_probe_failure(provider.name());
@@ -4402,11 +4404,14 @@ mod refresh_cancellation_tests {
         .await
         .unwrap()
         .unwrap();
-        let (_, verification_epoch) =
-            begin_owned_refresh(&registry, Provider::ChatGPT, admission.epoch, &ownership, || {
-                Ok(((), true))
-            })
-            .unwrap();
+        let (_, verification_epoch) = begin_owned_refresh(
+            &registry,
+            Provider::ChatGPT,
+            admission.epoch,
+            &ownership,
+            || Ok(((), true)),
+        )
+        .unwrap();
         let execution_epoch = ownership.get().unwrap();
         let promotions = std::cell::Cell::new(0);
         let (started, observed_start) = oneshot::channel();
@@ -4441,7 +4446,10 @@ mod refresh_cancellation_tests {
         assert!(global.try_lock().is_err());
         assert!(page.try_lock().is_err());
         assert_eq!(promotions.get(), 0);
-        assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), "old-digest");
+        assert_eq!(
+            applied.borrow().get(&Provider::ChatGPT).unwrap(),
+            "old-digest"
+        );
 
         // A disconnected reply cannot interrupt an already started stage.
         drop(receiver);
@@ -4455,6 +4463,12 @@ mod refresh_cancellation_tests {
                 RefreshInvalidation::Restart => registry.invalidate_all_credentials(),
             }
             assert_ne!(registry.execution_epoch("chatgpt"), Some(execution_epoch));
+            // A newer successful observation must survive either old outcome.
+            if !matches!(invalidation, RefreshInvalidation::Unlink) {
+                let proof = registry.begin_credential_verification("chatgpt").unwrap();
+                assert!(registry.record_credentials_verified("chatgpt", proof));
+                registry.record_success("chatgpt");
+            }
         }
         let before = registry.status("chatgpt");
         let before_epoch = registry.execution_epoch("chatgpt");
@@ -4466,12 +4480,18 @@ mod refresh_cancellation_tests {
         }
         assert!(global.try_lock().is_ok());
         assert!(page.try_lock().is_ok());
-        assert_eq!(applied.borrow().get(&Provider::MetaAI).unwrap(), "other-digest");
+        assert_eq!(
+            applied.borrow().get(&Provider::MetaAI).unwrap(),
+            "other-digest"
+        );
 
         if fail {
             assert!(result.is_err());
             assert_eq!(promotions.get(), 0);
-            assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), "old-digest");
+            assert_eq!(
+                applied.borrow().get(&Provider::ChatGPT).unwrap(),
+                "old-digest"
+            );
         } else {
             assert_eq!(promotions.get(), 1);
             assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), &digest);
@@ -4483,7 +4503,10 @@ mod refresh_cancellation_tests {
                     crate::provider_state::ProviderSessionState::Ready
                 );
             } else {
-                assert_eq!(result.unwrap_err().to_string(), "session refresh ownership changed");
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "session refresh ownership changed"
+                );
                 assert!(ownership.get().is_none());
             }
         }
@@ -4493,7 +4516,10 @@ mod refresh_cancellation_tests {
             assert_eq!(registry.credentials_verified("chatgpt"), before_proof);
         } else if fail {
             let status = registry.status("chatgpt");
-            assert_eq!(status.state, crate::provider_state::ProviderSessionState::Degraded);
+            assert_eq!(
+                status.state,
+                crate::provider_state::ProviderSessionState::Degraded
+            );
             assert!(!format!("{status:?}").contains("synthetic-private-browser-error"));
         }
     }
