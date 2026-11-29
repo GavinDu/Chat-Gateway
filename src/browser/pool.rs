@@ -350,6 +350,30 @@ impl FirstPartyAccountVerdict {
     }
 }
 
+/// Internal observation only; the epoch never crosses the relay API.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FirstPartyAccountObservation {
+    pub(crate) verdict: FirstPartyAccountVerdict,
+    pub(crate) epoch: Option<crate::provider_state::ExecutionEpoch>,
+}
+
+impl FirstPartyAccountObservation {
+    pub(crate) fn current_verdict(
+        self,
+        registry: &ProviderSessionRegistry,
+        provider: &str,
+    ) -> FirstPartyAccountVerdict {
+        match self.verdict {
+            FirstPartyAccountVerdict::Verified | FirstPartyAccountVerdict::ExplicitUnauthenticated
+                if self.epoch.is_none() || self.epoch != registry.execution_epoch(provider) =>
+            {
+                FirstPartyAccountVerdict::Unknown
+            }
+            verdict => verdict,
+        }
+    }
+}
+
 enum Command {
     Discover {
         provider: Provider,
@@ -380,7 +404,7 @@ enum Command {
     },
     VerifyFirstPartyAccount {
         provider: Provider,
-        reply: oneshot::Sender<Result<FirstPartyAccountVerdict>>,
+        reply: oneshot::Sender<Result<FirstPartyAccountObservation>>,
     },
     TestAdapter {
         provider: Provider,
@@ -917,7 +941,10 @@ impl ObscuraPool {
     /// only source-supported ChatGPT can produce Verified/Unauthenticated.
     /// Pairing, context generation and source/image proof are separate #1328.
     #[allow(dead_code)] // Paired relay/extension action is a later gated child.
-    pub async fn verify_first_party_account(&self, name: &str) -> Result<FirstPartyAccountVerdict> {
+    pub(crate) async fn verify_first_party_account(
+        &self,
+        name: &str,
+    ) -> Result<FirstPartyAccountObservation> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider"))?;
         let (tx, rx) = oneshot::channel();

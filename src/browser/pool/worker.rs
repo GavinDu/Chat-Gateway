@@ -1114,6 +1114,52 @@ where
     Ok(removed)
 }
 
+/// Sample actual execution ownership only after both browser locks. A
+/// disconnected caller must not start a queued first-party check.
+async fn owned_account_probe<F, Fut>(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    operation_gate: &tokio::sync::Mutex<()>,
+    page_lock: &tokio::sync::Mutex<()>,
+    reply: &mut oneshot::Sender<Result<FirstPartyAccountObservation>>,
+    login_pending: impl FnOnce() -> bool,
+    observe: F,
+) -> FirstPartyAccountObservation
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = FirstPartyAccountVerdict>,
+{
+    let unknown = FirstPartyAccountObservation {
+        verdict: FirstPartyAccountVerdict::Unknown,
+        epoch: None,
+    };
+    let Some(_operation) = session_mutation_permit(reply, operation_gate).await else {
+        return unknown;
+    };
+    let Some(_page) = session_mutation_permit(reply, page_lock).await else {
+        return unknown;
+    };
+    if reply.is_closed() || login_pending() {
+        return unknown;
+    }
+    let Some(epoch) = registry.execution_epoch(provider.name()) else {
+        return unknown;
+    };
+    let verdict = tokio::select! {
+        biased;
+        _ = reply.closed() => return unknown,
+        verdict = observe() => verdict,
+    };
+    let observation = FirstPartyAccountObservation {
+        verdict,
+        epoch: Some(epoch),
+    };
+    FirstPartyAccountObservation {
+        verdict: observation.current_verdict(registry, provider.name()),
+        ..observation
+    }
+}
+
 /// A read-only active-provider probe must own both browser gates before
 /// sampling its epoch. The caller never publishes its returned bool/error.
 async fn owned_readiness_probe(
@@ -2365,42 +2411,43 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(result);
                             });
                         }
-                        Command::VerifyFirstPartyAccount { provider, reply } => {
+                        Command::VerifyFirstPartyAccount { provider, mut reply } => {
                             let pages = pages.clone();
                             let locks = locks.clone();
                             let operation_gate = operation_gate.clone();
+                            let login_pages = login_pages.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 if reply.is_closed() { return; }
-                                let result: Result<FirstPartyAccountVerdict> = async {
-                                    // No reviewed account contract for Meta AI or deferred
-                                    // providers: do not navigate, create a page, or fetch.
-                                    if provider != Provider::ChatGPT {
-                                        return Ok(FirstPartyAccountVerdict::Unsupported);
+                                let result = if provider != Provider::ChatGPT {
+                                    FirstPartyAccountObservation {
+                                        verdict: FirstPartyAccountVerdict::Unsupported,
+                                        epoch: None,
                                     }
-                                    // Preserve the existing send/refresh lock order:
-                                    // global browser-driving gate, then provider page lock.
-                                    let _operation = operation_gate.lock().await;
-                                    if reply.is_closed() {
-                                        return Ok(FirstPartyAccountVerdict::Unknown);
+                                } else {
+                                    let lock = locks.borrow().get(&provider).cloned();
+                                    if let Some(lock) = lock {
+                                        owned_account_probe(
+                                            &provider_sessions, provider, &operation_gate, &lock,
+                                            &mut reply, || !login_pages.borrow().is_empty(),
+                                            || async {
+                                                // Lease is restored when observation ends or is
+                                                // cooperatively cancelled; no vault/state writes.
+                                                let mut page = match PageLease::take(&pages, provider) {
+                                                    Ok(page) => page,
+                                                    Err(_) => return FirstPartyAccountVerdict::Unknown,
+                                                };
+                                                verify_existing_first_party_page(provider, &mut page).await
+                                            },
+                                        ).await
+                                    } else {
+                                        FirstPartyAccountObservation {
+                                            verdict: FirstPartyAccountVerdict::Unknown,
+                                            epoch: None,
+                                        }
                                     }
-                                    let Some(lock) = locks.borrow().get(&provider).cloned() else {
-                                        return Ok(FirstPartyAccountVerdict::Unknown);
-                                    };
-                                    let _guard = lock.lock().await;
-                                    if reply.is_closed() || !pages.borrow().contains_key(&provider) {
-                                        return Ok(FirstPartyAccountVerdict::Unknown);
-                                    }
-                                    // PageLease takes ownership of the *actual* warm page
-                                    // and restores it on success, error or cancellation.
-                                    // No RefCell borrow crosses an await, and the probe
-                                    // cannot mutate vault, applied fingerprint, or state.
-                                    let mut page = match PageLease::take(&pages, provider) {
-                                        Ok(page) => page,
-                                        Err(_) => return Ok(FirstPartyAccountVerdict::Unknown),
-                                    };
-                                    Ok(verify_existing_first_party_page(provider, &mut page).await)
-                                }.await;
-                                let _ = reply.send(result);
+                                };
+                                let _ = reply.send(Ok(result));
                             });
                         }
                         Command::TestAdapter { provider, reply } => {
