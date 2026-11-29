@@ -147,6 +147,10 @@ struct StoreWorkCounters {
     absent_reservations: std::sync::atomic::AtomicUsize,
     turn_transactions: std::sync::atomic::AtomicUsize,
     turn_commits: std::sync::atomic::AtomicUsize,
+    context_loaded_rows: std::sync::atomic::AtomicUsize,
+    context_loaded_bytes: std::sync::atomic::AtomicUsize,
+    turn_loaded_rows: std::sync::atomic::AtomicUsize,
+    turn_loaded_bytes: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -157,6 +161,32 @@ pub(crate) struct StoreWorkCounts {
     pub absent_reservations: usize,
     pub turn_transactions: usize,
     pub turn_commits: usize,
+}
+
+/// Successful transcript materialization only, excluding SQL engine work,
+/// allocations, metadata and loads by unrelated API operations.
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptMaterializationCounts {
+    pub context_rows: usize,
+    pub context_bytes: usize,
+    pub turn_rows: usize,
+    pub turn_bytes: usize,
+}
+
+#[cfg(test)]
+fn record_materialized_transcript(
+    messages: &[ChatMessage],
+    rows: &std::sync::atomic::AtomicUsize,
+    bytes: &std::sync::atomic::AtomicUsize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let payload_bytes = messages
+        .iter()
+        .map(|message| message.role.len() + message.content.len())
+        .sum::<usize>();
+    rows.fetch_add(messages.len(), Relaxed);
+    bytes.fetch_add(payload_bytes, Relaxed);
 }
 
 struct TurnWrite<'a> {
@@ -539,6 +569,18 @@ impl UnifiedMemory {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)] // Used by the SQLite materialization regression.
+    pub(crate) fn transcript_materialization_for_test(&self) -> TranscriptMaterializationCounts {
+        use std::sync::atomic::Ordering::Relaxed;
+        TranscriptMaterializationCounts {
+            context_rows: self.work.context_loaded_rows.load(Relaxed),
+            context_bytes: self.work.context_loaded_bytes.load(Relaxed),
+            turn_rows: self.work.turn_loaded_rows.load(Relaxed),
+            turn_bytes: self.work.turn_loaded_bytes.load(Relaxed),
+        }
+    }
+
     fn lock(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
         self.connection
             .lock()
@@ -786,7 +828,16 @@ impl UnifiedMemory {
                             self.work
                                 .context_transcript_loads
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            sqlite::load(&tx, id)?
+                            let conversation = sqlite::load(&tx, id)?;
+                            #[cfg(test)]
+                            if let Some(conversation) = &conversation {
+                                record_materialized_transcript(
+                                    &conversation.messages,
+                                    &self.work.context_loaded_rows,
+                                    &self.work.context_loaded_bytes,
+                                );
+                            }
+                            conversation
                         }
                         Some(_) => anyhow::bail!("conversation belongs to another API key"),
                         None => None,
@@ -1131,6 +1182,12 @@ impl UnifiedMemory {
                 provider: None,
                 tab_id: None,
             });
+        #[cfg(test)]
+        record_materialized_transcript(
+            &conversation.messages,
+            &self.work.turn_loaded_rows,
+            &self.work.turn_loaded_bytes,
+        );
         let completed: Vec<_> = user_msgs
             .iter()
             .cloned()
