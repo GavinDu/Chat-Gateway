@@ -913,7 +913,12 @@ mod tests {
     #[test]
     fn readiness_does_not_claim_half_open_and_only_one_request_can_claim_it() {
         let registry = ProviderSessionRegistry::default();
-        registry.record_error_state("provider", false, Some(SystemTime::UNIX_EPOCH));
+        ProviderSessionRegistry::record_error_state(
+            &mut registry.lifecycle.lock().unwrap().states,
+            "provider",
+            false,
+            Some(SystemTime::UNIX_EPOCH),
+        );
         assert!(registry.is_available("provider"));
         assert!(registry.is_available("provider"));
         assert!(registry.is_routable("provider"));
