@@ -95,6 +95,19 @@ pub(super) fn fixture_with_memory(
     (app, state, backend)
 }
 
+// Compare the complete set of provider outcome samples, not a substring
+// that could also match a double-digit counter.
+fn assert_provider_outcome(state: &AppState, outcome: &str) {
+    let metrics = state.metrics.render_with_provider_states(&[]);
+    let samples: Vec<_> = metrics
+        .lines()
+        .filter(|line| line.starts_with("gateway_provider_requests_total{"))
+        .collect();
+    let expected =
+        format!("gateway_provider_requests_total{{provider=\"chatgpt\",outcome=\"{outcome}\"}} 1");
+    assert_eq!(samples, vec![expected.as_str()]);
+}
+
 fn response_events(content: &str) -> ScriptedSend {
     ScriptedSend::Events(vec![
         Ok(ChatEvent {
@@ -872,6 +885,7 @@ async fn real_router_terminal_event_with_content_matches_json_and_sse() {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "synthetic prompt");
         assert_eq!(messages[1].content, "single terminal answer");
+        assert_provider_outcome(&state, "success");
     }
 }
 
@@ -1243,6 +1257,7 @@ async fn real_router_partial_json_error_never_commits_transcript() {
         .conversation_messages_for_owner("local", "router_partial_json_001")
         .unwrap()
         .is_empty());
+    assert_provider_outcome(&state, "error");
 }
 
 #[tokio::test]
@@ -1368,7 +1383,7 @@ async fn real_router_persistence_failure_is_an_error_for_json_and_sse() {
         // No existing conversation is read, so this fixture fails at the
         // completed-turn write *after* the scripted provider returned success.
         memory.drop_conversations_table_for_test().unwrap();
-        let (app, _, backend) = fixture_with_memory(
+        let (app, state, backend) = fixture_with_memory(
             &["chatgpt"],
             vec![response_events("synthetic upstream completion")],
             None,
@@ -1410,6 +1425,7 @@ async fn real_router_persistence_failure_is_an_error_for_json_and_sse() {
         } else {
             assert!(!content.contains("synthetic upstream completion"));
         }
+        assert_provider_outcome(&state, "error");
     }
 }
 
@@ -1454,6 +1470,7 @@ async fn real_router_stream_error_sends_error_event_without_committing_turn() {
         .conversation_messages_for_owner("local", "router_stream_error_001")
         .unwrap()
         .is_empty());
+    assert_provider_outcome(&state, "error");
 }
 
 #[tokio::test]
