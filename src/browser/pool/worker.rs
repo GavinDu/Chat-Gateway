@@ -2472,14 +2472,20 @@ pub(super) fn browser_thread(
                             let pages = pages.clone();
                             let locks = locks.clone();
                             tokio::task::spawn_local(async move {
-                                let res: Result<()> = async {
-                                    let Some(_operation) = session_mutation_permit(&mut reply, &operation_gate).await else { return Ok(()); };
+                                let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
+                                let ownership = std::cell::Cell::new(None);
+                                let res: Result<Option<crate::provider_state::ExecutionEpoch>> = async {
+                                    let Some(_operation) = session_mutation_permit(&mut reply, &operation_gate).await else { return Ok(None); };
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .ok_or_else(|| anyhow::anyhow!("provider page lock missing"))?;
                                     let Some(_guard) = session_mutation_permit(&mut reply, &lock).await else {
-                                        return Ok(());
+                                        return Ok(None);
                                     };
-                                    if reply.is_closed() { return Ok(()); }
+                                    if reply.is_closed() { return Ok(None); }
+                                    if active {
+                                        ownership.set(Some(provider_sessions.execution_epoch(provider.name())
+                                            .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))?));
+                                    }
                                     // RefreshSession still mutates the legacy global Browser.
                                     // A prior isolated owner may have been evicted by the
                                     // one-Page LRU; never treat cold as permission to downgrade.
@@ -2505,8 +2511,13 @@ pub(super) fn browser_thread(
                                     )?;
                                     // Begin only after the non-mutating replay guard passes.
                                     // Other adapters, including Meta AI, have no verifier.
-                                    let verification_epoch = if provider == Provider::ChatGPT {
-                                        provider_sessions.begin_credential_verification(provider.name())
+                                    let changed = applied_imports.borrow().get(&provider) != Some(&fingerprint);
+                                    let verification_epoch = if let Some(epoch) = ownership.get() {
+                                        let (current, verification) = provider_sessions
+                                            .begin_refresh_if_current(provider.name(), epoch, changed)
+                                            .ok_or_else(|| anyhow::anyhow!("session refresh ownership changed"))?;
+                                        ownership.set(Some(current));
+                                        verification
                                     } else {
                                         None
                                     };
@@ -2516,9 +2527,7 @@ pub(super) fn browser_thread(
                                     let activated = page_session::activate_if_changed(&applied_imports, provider, &file, || async {
                                     page_session::replace_after_success(
                                     || async {
-                                    // Changed replay may mutate the live shared jar even if
-                                    // later activation fails. Invalidate before driving it.
-                                    provider_sessions.rotate_execution_epoch(provider.name());
+                                    // Active ownership was rotated atomically before replay.
                                     let mut page = super::browser_factory::new_provider_page(&browser, provider).await?;
                                     // Observe script fetch failures on the restored page too.
                                     let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
@@ -2559,17 +2568,18 @@ pub(super) fn browser_thread(
                                     }
                                     // An unchanged saved snapshot can recover a prior explicit
                                     // login block after a fresh first-party account check.
-                                    if activated || verified_credentials.get() {
+                                    let imported = activated || verified_credentials.get();
+                                    if let Some(epoch) = ownership.get() {
+                                        let verification = verification_epoch.filter(|_| verified_credentials.get());
+                                        if !provider_sessions.record_refresh_if_current(
+                                            provider.name(), epoch, verification, imported,
+                                        ) {
+                                            anyhow::bail!("session refresh ownership changed");
+                                        }
+                                    } else if imported {
                                         provider_sessions.record_session_import(provider.name());
                                     }
-                                    if verified_credentials.get()
-                                        && verification_epoch.is_some_and(|epoch| {
-                                            provider_sessions.record_credentials_verified(
-                                                provider.name(),
-                                                epoch,
-                                            )
-                                        })
-                                    {
+                                    if verified_credentials.get() {
                                         tracing::info!(
                                             provider = "chatgpt",
                                             stage = "imported_session_first_party_account_check",
@@ -2577,7 +2587,7 @@ pub(super) fn browser_thread(
                                             "imported provider page passed read-only session verification"
                                         );
                                     }
-                                    Ok(())
+                                    Ok(ownership.get())
                                 }.await;
                                 if let Err(error) = &res {
                                     if error.downcast_ref::<page_session::ReplayRequiresIsolatedContext>().is_some() {
@@ -2589,6 +2599,15 @@ pub(super) fn browser_thread(
                                             reason = "replay_deferred_requires_isolated_context",
                                             "changed provider replay deferred to preserve live session"
                                         );
+                                    } else if active {
+                                        if let Some(epoch) = ownership.get() {
+                                            let error = if error.downcast_ref::<ProviderSessionExpiredError>().is_some() {
+                                                crate::chat_backend::GatewayError::session_expired("session refresh expired")
+                                            } else {
+                                                crate::chat_backend::GatewayError::provider_failure("session refresh failed")
+                                            };
+                                            provider_sessions.record_health_if_current(provider.name(), epoch, Err(&error));
+                                        }
                                     } else if error.downcast_ref::<ProviderSessionExpiredError>().is_some() {
                                         provider_sessions.record_needs_login(provider.name());
                                     } else {

@@ -388,7 +388,7 @@ enum Command {
     },
     RefreshSession {
         provider: Provider,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<Option<crate::provider_state::ExecutionEpoch>>>,
     },
     UnlinkSession {
         provider: Provider,
@@ -953,6 +953,13 @@ impl ObscuraPool {
     }
 
     pub async fn refresh_session(&self, name: &str) -> Result<()> {
+        self.refresh_session_with_receipt(name).await.map(|_| ())
+    }
+
+    pub(crate) async fn refresh_session_with_receipt(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::provider_state::ExecutionEpoch>> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
         self.cmd_tx

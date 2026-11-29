@@ -325,8 +325,13 @@ impl ProviderSessionRegistry {
     /// context. Explicit logout/rejection or worker restart removes the latch;
     /// a retry reset does not authorize replacing the old shared cookie jar.
     /// Only matching epochs may publish a later source-verified verdict.
+    #[cfg(test)]
     pub fn begin_credential_verification(&self, provider: &str) -> Option<uuid::Uuid> {
         let mut lifecycle = self.lifecycle.lock().ok()?;
+        Some(Self::begin_verification(&mut lifecycle, provider))
+    }
+
+    fn begin_verification(lifecycle: &mut LifecycleStore, provider: &str) -> uuid::Uuid {
         let proofs = &mut lifecycle.credential_proofs;
         let protected_live_context = proofs
             .by_provider
@@ -341,13 +346,18 @@ impl ProviderSessionRegistry {
                 historical_positive_for_replay: protected_live_context,
             },
         );
-        Some(epoch)
+        epoch
     }
 
+    #[cfg(test)]
     pub fn record_credentials_verified(&self, provider: &str, epoch: uuid::Uuid) -> bool {
         let Ok(mut lifecycle) = self.lifecycle.lock() else {
             return false;
         };
+        Self::verify_proof(&mut lifecycle, provider, epoch)
+    }
+
+    fn verify_proof(lifecycle: &mut LifecycleStore, provider: &str, epoch: uuid::Uuid) -> bool {
         let Some(current) = lifecycle.credential_proofs.by_provider.get_mut(provider) else {
             return false;
         };
@@ -356,6 +366,59 @@ impl ProviderSessionRegistry {
         }
         current.first_party_verified_at = Some(Instant::now());
         current.historical_positive_for_replay = true;
+        true
+    }
+
+    /// Called under the worker operation/page locks, after non-mutating
+    /// preflight. Rotate before changed replay, and acquire proof ownership
+    /// in the same transaction. A concurrent reset cannot mint a new token
+    /// for an operation that already lost its admission epoch.
+    pub(crate) fn begin_refresh_if_current(
+        &self,
+        provider: &str,
+        expected: ExecutionEpoch,
+        changed: bool,
+    ) -> Option<(ExecutionEpoch, Option<uuid::Uuid>)> {
+        let mut lifecycle = self.lifecycle.lock().ok()?;
+        if lifecycle.execution_epochs.for_provider(provider).copied() != Some(expected) {
+            return None;
+        }
+        if changed {
+            lifecycle.rotate_execution_epoch(provider);
+        }
+        let epoch = lifecycle.execution_epochs.for_provider(provider).copied()?;
+        let verification = (provider == "chatgpt")
+            .then(|| Self::begin_verification(&mut lifecycle, provider));
+        Some((epoch, verification))
+    }
+
+    /// Publish import readiness and actual first-party verification together.
+    /// A refresh receipt is not itself authentication, and an old proof token
+    /// cannot clear newer readiness even if the execution epoch still matches.
+    pub(crate) fn record_refresh_if_current(
+        &self,
+        provider: &str,
+        expected: ExecutionEpoch,
+        verification: Option<uuid::Uuid>,
+        imported: bool,
+    ) -> bool {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lifecycle.execution_epochs.for_provider(provider).copied() != Some(expected) {
+            return false;
+        }
+        if provider == "chatgpt" && imported {
+            let Some(token) = verification else {
+                return false;
+            };
+            if !Self::verify_proof(&mut lifecycle, provider, token) {
+                return false;
+            }
+        }
+        if imported {
+            Self::apply_session_import(&mut lifecycle, provider);
+        }
         true
     }
 
@@ -500,15 +563,19 @@ impl ProviderSessionRegistry {
     /// merely because the extension rotated unrelated provider cookies.
     pub fn record_session_import(&self, provider: &str) {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
-            let map = &mut lifecycle.states;
-            if map
-                .get(provider)
-                .is_some_and(|status| status.state == ProviderSessionState::Degraded)
-            {
-                return;
-            }
-            map.remove(provider);
+            Self::apply_session_import(&mut lifecycle, provider);
         }
+    }
+
+    fn apply_session_import(lifecycle: &mut LifecycleStore, provider: &str) {
+        if lifecycle
+            .states
+            .get(provider)
+            .is_some_and(|status| status.state == ProviderSessionState::Degraded)
+        {
+            return;
+        }
+        lifecycle.states.remove(provider);
     }
 
     /// A visible composer cannot clear a failed chat attempt or explicit unlink.
@@ -1173,6 +1240,55 @@ mod credential_evidence_lifecycle_tests {
             assert!(reg.has_prior_positive_account_observation("chatgpt"));
             assert!(!reg.record_health_if_current("chatgpt", epoch, Ok(())));
         }
+    }
+
+    #[test]
+    fn refresh_publication_is_owned_by_actual_mutation_epoch() {
+        let reg = ProviderSessionRegistry::default();
+        let original = reg.execution_epoch("chatgpt").unwrap();
+        let other = reg.execution_epoch("metaai");
+        let (changed, proof) = reg
+            .begin_refresh_if_current("chatgpt", original, true)
+            .unwrap();
+        assert_ne!(original, changed);
+        assert_eq!(reg.execution_epoch("metaai"), other);
+        reg.reset_for_retry("chatgpt").unwrap();
+        assert!(reg
+            .begin_refresh_if_current("chatgpt", changed, true)
+            .is_none());
+        reg.record_needs_login("chatgpt");
+        let before = reg.status("chatgpt");
+        assert!(!reg.record_refresh_if_current("chatgpt", changed, proof, true));
+        assert_eq!(reg.status("chatgpt"), before);
+        assert!(!reg.credentials_verified("chatgpt"));
+
+        let current = reg.execution_epoch("chatgpt").unwrap();
+        let (same, proof) = reg
+            .begin_refresh_if_current("chatgpt", current, false)
+            .unwrap();
+        assert_eq!(same, current);
+        assert!(!reg.record_refresh_if_current("chatgpt", current, None, true));
+        assert!(reg.record_refresh_if_current("chatgpt", current, proof, true));
+        assert!(reg.credentials_verified("chatgpt"));
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Unknown);
+        reg.record_unlinked("chatgpt");
+        assert!(!reg.record_health_if_current("chatgpt", current, Ok(())));
+    }
+
+    #[test]
+    fn superseded_refresh_proof_cannot_publish_even_in_same_execution_epoch() {
+        let reg = ProviderSessionRegistry::default();
+        let epoch = reg.execution_epoch("chatgpt").unwrap();
+        let (_, old) = reg
+            .begin_refresh_if_current("chatgpt", epoch, false)
+            .unwrap();
+        let (_, current) = reg
+            .begin_refresh_if_current("chatgpt", epoch, false)
+            .unwrap();
+        assert!(!reg.record_refresh_if_current("chatgpt", epoch, old, true));
+        assert!(!reg.credentials_verified("chatgpt"));
+        assert!(reg.record_refresh_if_current("chatgpt", epoch, current, true));
+        assert!(reg.credentials_verified("chatgpt"));
     }
 
     #[test]
