@@ -364,7 +364,8 @@ impl FirstPartyAccountObservation {
         provider: &str,
     ) -> FirstPartyAccountVerdict {
         match self.verdict {
-            FirstPartyAccountVerdict::Verified | FirstPartyAccountVerdict::ExplicitUnauthenticated
+            FirstPartyAccountVerdict::Verified
+            | FirstPartyAccountVerdict::ExplicitUnauthenticated
                 if self.epoch.is_none() || self.epoch != registry.execution_epoch(provider) =>
             {
                 FirstPartyAccountVerdict::Unknown
