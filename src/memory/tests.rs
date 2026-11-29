@@ -111,6 +111,67 @@ fn store(memory: &UnifiedMemory, id: &str, text: &str) {
         .unwrap();
 }
 
+#[test]
+fn transcript_materialization_baseline_distinguishes_context_and_commit() {
+    for turns in [1usize, 40] {
+        let memory = UnifiedMemory::new(8_000);
+        let id = "materialization-baseline";
+        for i in 0..turns {
+            store(&memory, id, &format!("seed {i} {}", "é".repeat(32)));
+        }
+        let before = memory.transcript_materialization_for_test();
+        let canonical = memory.conversation_messages_for_owner("local", id).unwrap();
+        let expected_bytes: usize = canonical
+            .iter()
+            .map(|message| message.role.len() + message.content.len())
+            .sum();
+        assert_eq!(canonical.len(), turns * 2);
+
+        // The prompt window is intentionally small, but the current exact
+        // overlap and synchronization contract still needs the transcript.
+        let (_, window, _, transcript) = memory
+            .build_context_for_owner_with_transcript_budget(
+                "local",
+                Some(id),
+                &[m("user", "new request")],
+                64,
+            )
+            .unwrap();
+        assert!(window.iter().any(|message| message.content == "new request"));
+        assert_eq!(transcript, canonical);
+        let after_context = memory.transcript_materialization_for_test();
+        assert_eq!(after_context.context_rows - before.context_rows, turns * 2);
+        assert_eq!(
+            after_context.context_bytes - before.context_bytes,
+            expected_bytes
+        );
+        assert_eq!(after_context.turn_rows, before.turn_rows);
+        assert_eq!(after_context.turn_bytes, before.turn_bytes);
+
+        // An exact replay of the last completed turn must remain idempotent.
+        store(
+            &memory,
+            id,
+            &format!("seed {} {}", turns - 1, "é".repeat(32)),
+        );
+        let after_replay = memory.transcript_materialization_for_test();
+        assert_eq!(
+            after_replay.turn_rows - after_context.turn_rows,
+            turns * 2
+        );
+        assert_eq!(
+            after_replay.turn_bytes - after_context.turn_bytes,
+            expected_bytes
+        );
+        assert_eq!(after_replay.context_rows, after_context.context_rows);
+        assert_eq!(after_replay.context_bytes, after_context.context_bytes);
+        assert_eq!(
+            memory.conversation_messages_for_owner("local", id).unwrap(),
+            canonical
+        );
+    }
+}
+
 fn snapshot(fixture: &Fixture) -> Vec<u8> {
     let conversation = Conversation {
         id: "legacy".into(),
