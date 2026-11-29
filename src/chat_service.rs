@@ -392,6 +392,88 @@ mod attempt_diagnostics_tests {
     }
 
     #[test]
+    fn required_receipts_gate_health_without_changing_legacy_backends() {
+        use crate::chat_backend::{WorkerReceipt, WorkerReceiptStage};
+        use crate::provider_state::{ProviderSessionRegistry, ProviderSessionState};
+
+        let registry = ProviderSessionRegistry::default();
+        let mut observed = AttemptDiagnostics::new(
+            uuid::Uuid::new_v4().to_string(),
+            "chatgpt".into(),
+            Instant::now(),
+            AttemptTransport::Json,
+        )
+        .with_execution_receipt_required(true);
+        let error = GatewayError::session_expired("synthetic");
+        registry.record_success("chatgpt");
+        let baseline = registry.status("chatgpt");
+
+        // No stream, command-only, or unavailable admission evidence must
+        // not become a trusted legacy update for a receipt-requiring backend.
+        observed
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(registry.status("chatgpt"), baseline);
+        let command = WorkerReceipt {
+            correlation: observed.correlation().unwrap(),
+            worker_id: uuid::Uuid::new_v4(),
+            provider: "chatgpt",
+            stage: WorkerReceiptStage::CommandReceived,
+            execution_epoch: None,
+        };
+        observed.accept_worker_receipt(command);
+        observed
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(registry.status("chatgpt"), baseline);
+
+        let epoch = registry.execution_epoch("chatgpt");
+        observed.accept_worker_receipt(WorkerReceipt {
+            stage: WorkerReceiptStage::ExecutionAdmitted,
+            execution_epoch: epoch,
+            ..command
+        });
+        registry.rotate_execution_epoch("chatgpt");
+        observed
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(registry.status("chatgpt"), baseline);
+
+        let mut current = AttemptDiagnostics::new(
+            uuid::Uuid::new_v4().to_string(),
+            "chatgpt".into(),
+            Instant::now(),
+            AttemptTransport::Sse,
+        )
+        .with_execution_receipt_required(true);
+        let command = WorkerReceipt {
+            correlation: current.correlation().unwrap(),
+            ..command
+        };
+        current.accept_worker_receipt(command);
+        current.accept_worker_receipt(WorkerReceipt {
+            stage: WorkerReceiptStage::ExecutionAdmitted,
+            execution_epoch: registry.execution_epoch("chatgpt"),
+            ..command
+        });
+        current
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(
+            registry.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
+        // A legacy backend has no worker-epoch contract.
+        diagnostics()
+            .health_scope()
+            .publish(&registry, "claude", Ok(()));
+        assert_eq!(
+            registry.status("claude").state,
+            ProviderSessionState::Ready
+        );
+    }
+
+    #[test]
     fn partial_error_uses_only_typed_category_and_content_lengths() {
         let mut observed = diagnostics();
         observed.observe_chunk(&chunk("é", false));
