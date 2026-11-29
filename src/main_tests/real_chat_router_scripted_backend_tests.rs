@@ -612,7 +612,19 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
         let fallback = send(app.clone(), stream, "auto", conversation).await;
         assert_eq!(fallback.status(), StatusCode::OK);
         assert_eq!(fallback.headers()["X-Gateway-Provider"], "metaai");
-        to_bytes(fallback.into_body(), 65_536).await.unwrap();
+        let bytes = to_bytes(fallback.into_body(), 65_536).await.unwrap();
+        if stream {
+            let wire = String::from_utf8_lossy(&bytes);
+            assert!(wire.contains("fallback answer"));
+            assert!(wire.contains("data: [DONE]"));
+            assert!(!wire.contains("stream_failed"));
+        } else {
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                payload["choices"][0]["message"]["content"],
+                "fallback answer"
+            );
+        }
         let requests = backend.observed_requests().await;
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[1].provider.as_str(), "chatgpt");
@@ -654,14 +666,15 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
                 turn_commits: 2,
             }
         );
-        assert_eq!(
-            state
-                .memory
-                .conversation_messages_for_owner("local", conversation)
-                .unwrap()
-                .len(),
-            4
-        );
+        let messages = state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].content, "synthetic prompt");
+        assert_eq!(messages[1].content, "seed answer");
+        assert_eq!(messages[2].content, "synthetic prompt");
+        assert_eq!(messages[3].content, "fallback answer");
     }
 }
 
@@ -1429,6 +1442,9 @@ async fn real_router_drop_after_content_cancels_before_independent_retry() {
         .await
         .expect("client drop must close the first backend receiver")
         .expect("scripted backend must acknowledge receiver closure");
+    let cancelled_work = state.memory.work_counts_for_test();
+    assert_eq!(cancelled_work.turn_transactions, 0);
+    assert_eq!(cancelled_work.turn_commits, 0);
     assert!(state
         .memory
         .conversation_messages_for_owner("local", conversation)
@@ -1449,6 +1465,9 @@ async fn real_router_drop_after_content_cancels_before_independent_retry() {
         .unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1].content, "independent-retry-answer");
+    let completed_work = state.memory.work_counts_for_test();
+    assert_eq!(completed_work.turn_transactions, 1);
+    assert_eq!(completed_work.turn_commits, 1);
 }
 
 #[tokio::test]
