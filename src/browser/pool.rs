@@ -350,6 +350,31 @@ impl FirstPartyAccountVerdict {
     }
 }
 
+/// Internal observation only; the epoch never crosses the relay API.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FirstPartyAccountObservation {
+    pub(crate) verdict: FirstPartyAccountVerdict,
+    pub(crate) epoch: Option<crate::provider_state::ExecutionEpoch>,
+}
+
+impl FirstPartyAccountObservation {
+    pub(crate) fn current_verdict(
+        self,
+        registry: &ProviderSessionRegistry,
+        provider: &str,
+    ) -> FirstPartyAccountVerdict {
+        match self.verdict {
+            FirstPartyAccountVerdict::Verified
+            | FirstPartyAccountVerdict::ExplicitUnauthenticated
+                if self.epoch.is_none() || self.epoch != registry.execution_epoch(provider) =>
+            {
+                FirstPartyAccountVerdict::Unknown
+            }
+            verdict => verdict,
+        }
+    }
+}
+
 enum Command {
     Discover {
         provider: Provider,
@@ -380,7 +405,7 @@ enum Command {
     },
     VerifyFirstPartyAccount {
         provider: Provider,
-        reply: oneshot::Sender<Result<FirstPartyAccountVerdict>>,
+        reply: oneshot::Sender<Result<FirstPartyAccountObservation>>,
     },
     TestAdapter {
         provider: Provider,
@@ -388,6 +413,7 @@ enum Command {
     },
     RefreshSession {
         provider: Provider,
+        publish_ready: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     UnlinkSession {
@@ -916,7 +942,10 @@ impl ObscuraPool {
     /// only source-supported ChatGPT can produce Verified/Unauthenticated.
     /// Pairing, context generation and source/image proof are separate #1328.
     #[allow(dead_code)] // Paired relay/extension action is a later gated child.
-    pub async fn verify_first_party_account(&self, name: &str) -> Result<FirstPartyAccountVerdict> {
+    pub(crate) async fn verify_first_party_account(
+        &self,
+        name: &str,
+    ) -> Result<FirstPartyAccountObservation> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider"))?;
         let (tx, rx) = oneshot::channel();
@@ -953,6 +982,16 @@ impl ObscuraPool {
     }
 
     pub async fn refresh_session(&self, name: &str) -> Result<()> {
+        self.refresh_session_inner(name, false).await
+    }
+
+    /// Embedded login requests readiness publication by the actual refresh
+    /// worker, not by a later HTTP/WebSocket continuation.
+    pub(crate) async fn refresh_session_for_login(&self, name: &str) -> Result<()> {
+        self.refresh_session_inner(name, true).await
+    }
+
+    async fn refresh_session_inner(&self, name: &str, publish_ready: bool) -> Result<()> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -960,6 +999,7 @@ impl ObscuraPool {
             .await
             .send(Command::RefreshSession {
                 provider,
+                publish_ready,
                 reply: tx,
             })
             .await
