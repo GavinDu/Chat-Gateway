@@ -1485,7 +1485,11 @@ pub async fn verify_first_party_account(
         return account_probe_response(provider_name, "unknown", "worker_generation_changed", None);
     }
     let (verdict, reason) = match check {
-        Ok(Ok(result)) => account_probe_result(result),
+        Ok(Ok(result)) => {
+            // Point-in-time response fence, not a freshness promise through
+            // network delivery. Never serialize the internal epoch.
+            account_probe_result(result.current_verdict(&app.provider_sessions, provider_name))
+        }
         Ok(Err(_)) => ("unknown", "worker_unavailable"),
         Err(_) => ("unknown", "first_party_check_timeout"),
     };
@@ -2428,7 +2432,9 @@ pub async fn unlink(
     let task = run_provider_mutation_detached(provider_unlink_guard, async move {
         match app.pool.unlink_session(&provider).await {
             Ok(removed) => {
-                app.provider_sessions.record_unlinked(&provider);
+                if !matches!(provider.as_str(), "chatgpt" | "metaai") {
+                    app.provider_sessions.record_unlinked(&provider);
+                }
                 app.relay.activation_states.revoke(&provider);
                 tracing::info!(
                     provider,

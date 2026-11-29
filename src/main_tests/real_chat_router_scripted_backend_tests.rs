@@ -862,6 +862,102 @@ async fn real_router_old_json_failure_cannot_publish_into_replacement_epoch() {
 }
 
 #[tokio::test]
+async fn real_router_stale_and_current_worker_health_receipts() {
+    use crate::provider_state::ProviderSessionState;
+
+    for stream in [false, true] {
+        for stale in [false, true] {
+            for terminal in ["success", "expiry", "challenge", "generic"] {
+                let (epoch_tx, epoch_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let (app, state) = fixture(
+                    &["chatgpt"],
+                    vec![ScriptedSend::ReceiptThenRelease {
+                        epoch: epoch_rx,
+                        release: release_rx,
+                        started: started_tx,
+                    }],
+                    None,
+                );
+                let sessions = &state.provider_sessions;
+                epoch_tx.send(sessions.execution_epoch("chatgpt")).unwrap();
+                let conv = "router_worker_health_001";
+                // Mount the production request-ID middleware for canonical
+                // attempt correlation, not a synthetic receipt with a fake ID.
+                let app = app.layer(axum::middleware::from_fn(attach_request_id));
+                let pending = tokio::spawn(async move {
+                    let response = send(app, stream, "chatgpt/fake-model", conv).await;
+                    let status = response.status();
+                    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+                    (status, String::from_utf8(body.to_vec()).unwrap())
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+                    .await
+                    .expect("receipt backend must start")
+                    .unwrap();
+                if stale {
+                    sessions.reset_for_retry("chatgpt").unwrap();
+                }
+                // A newer proof belongs to the replacement generation.
+                let proof = sessions.begin_credential_verification("chatgpt").unwrap();
+                assert!(sessions.record_credentials_verified("chatgpt", proof));
+                if terminal != "success" {
+                    sessions.record_success("chatgpt");
+                }
+                let before = sessions.status("chatgpt");
+                let event = match terminal {
+                    "success" => Ok(ChatEvent {
+                        content: String::new(),
+                        done: true,
+                    }),
+                    "expiry" => Err(GatewayError::session_expired("synthetic")),
+                    "challenge" => Err(GatewayError::challenge("synthetic")),
+                    _ => Err(GatewayError::provider_failure("synthetic")),
+                };
+                release_tx.send(event).unwrap();
+                let (status, body) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+                        .await
+                        .expect("router must complete")
+                        .unwrap();
+                if terminal == "success" {
+                    assert_eq!(status, StatusCode::OK);
+                    assert!(body.contains("synthetic receipt response"));
+                } else if stream {
+                    assert_eq!(status, StatusCode::OK);
+                    assert!(body.contains("stream_failed"));
+                    assert!(body.contains("data: [DONE]"));
+                    assert!(!body.contains(r#""finish_reason":"stop""#));
+                } else {
+                    assert_eq!(status, StatusCode::BAD_GATEWAY);
+                }
+                let messages = state
+                    .memory
+                    .conversation_messages_for_owner("local", conv)
+                    .unwrap();
+                assert_eq!(messages.len(), if terminal == "success" { 2 } else { 0 });
+                if stale {
+                    assert_eq!(sessions.status("chatgpt"), before);
+                    assert!(sessions.credentials_verified("chatgpt"));
+                } else {
+                    let expected = match terminal {
+                        "success" => ProviderSessionState::Ready,
+                        "expiry" => ProviderSessionState::NeedsLogin,
+                        _ => ProviderSessionState::Degraded,
+                    };
+                    assert_eq!(sessions.status("chatgpt").state, expected);
+                    assert_eq!(
+                        sessions.credentials_verified("chatgpt"),
+                        !matches!(terminal, "expiry" | "challenge")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn real_router_partial_json_error_never_commits_transcript() {
     let (app, state) = fixture(
         &["chatgpt"],

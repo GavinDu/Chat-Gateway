@@ -49,11 +49,44 @@ pub(crate) enum AttemptTransport {
     Sse,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AttemptHealthScope {
+    Legacy,
+    Worker(Option<crate::provider_state::ExecutionEpoch>),
+}
+
+impl AttemptHealthScope {
+    pub(crate) fn publish(
+        self,
+        registry: &crate::provider_state::ProviderSessionRegistry,
+        provider: &str,
+        result: Result<(), &GatewayError>,
+    ) {
+        match self {
+            Self::Legacy => match result {
+                Ok(()) => registry.record_success(provider),
+                Err(error) => registry.record_gateway_error(provider, error),
+            },
+            Self::Worker(Some(epoch)) => {
+                if !registry.record_health_if_current(provider, epoch, result) {
+                    tracing::debug!(provider, "stale execution health publication ignored");
+                }
+            }
+            Self::Worker(None) => {
+                tracing::debug!(provider, "health publication lacks execution receipt");
+            }
+        }
+    }
+}
+
 pub(crate) struct AttemptDiagnostics {
+    requires_execution_receipt: bool,
     transport: AttemptTransport,
     phase: AttemptPhase,
     attempt_id: uuid::Uuid,
     diagnostic_epoch: Option<uuid::Uuid>,
+    worker_receipts: Option<mpsc::Receiver<crate::chat_backend::WorkerReceipt>>,
+    worker_receipt: Option<crate::chat_backend::WorkerReceipt>,
     request_id: String,
     provider: String,
     started: Instant,
@@ -74,10 +107,13 @@ impl AttemptDiagnostics {
         transport: AttemptTransport,
     ) -> Self {
         Self {
+            requires_execution_receipt: false,
             transport,
             phase: AttemptPhase::BackendAdmission,
             attempt_id: uuid::Uuid::new_v4(),
             diagnostic_epoch: None,
+            worker_receipts: None,
+            worker_receipt: None,
             request_id,
             provider,
             started,
@@ -97,8 +133,69 @@ impl AttemptDiagnostics {
         self
     }
 
+    pub(crate) fn with_execution_receipt_required(mut self, required: bool) -> Self {
+        self.requires_execution_receipt = required;
+        self
+    }
+
+    pub(crate) fn health_scope(&mut self) -> AttemptHealthScope {
+        if !self.requires_execution_receipt {
+            return AttemptHealthScope::Legacy;
+        }
+        self.drain_worker_receipts();
+        AttemptHealthScope::Worker(self.worker_receipt.and_then(|receipt| {
+            (receipt.stage == crate::chat_backend::WorkerReceiptStage::ExecutionAdmitted)
+                .then_some(receipt.execution_epoch)
+                .flatten()
+        }))
+    }
+
     pub(crate) fn correlation(&self) -> Option<crate::chat_backend::AttemptCorrelation> {
         crate::chat_backend::AttemptCorrelation::new(&self.request_id, self.attempt_id)
+    }
+
+    pub(crate) fn attach_worker_receipts(
+        &mut self,
+        receipts: Option<mpsc::Receiver<crate::chat_backend::WorkerReceipt>>,
+    ) {
+        self.worker_receipts = receipts;
+    }
+
+    fn accept_worker_receipt(&mut self, receipt: crate::chat_backend::WorkerReceipt) {
+        use crate::chat_backend::WorkerReceiptStage;
+        if self.correlation() != Some(receipt.correlation)
+            || self.provider != receipt.provider
+            || receipt.worker_id.is_nil()
+        {
+            return;
+        }
+        let valid = match self.worker_receipt {
+            None => {
+                receipt.stage == WorkerReceiptStage::CommandReceived
+                    && receipt.execution_epoch.is_none()
+            }
+            Some(previous) => {
+                previous.worker_id == receipt.worker_id
+                    && previous.stage == WorkerReceiptStage::CommandReceived
+                    && receipt.stage == WorkerReceiptStage::ExecutionAdmitted
+            }
+        };
+        if valid {
+            self.worker_receipt = Some(receipt);
+        }
+    }
+
+    fn drain_worker_receipts(&mut self) {
+        // The sideband has at most two messages per attempt. Never wait for
+        // a worker observation or consume provider events to obtain one.
+        for _ in 0..2 {
+            let receipt = self
+                .worker_receipts
+                .as_mut()
+                .and_then(|rx| rx.try_recv().ok());
+            let Some(receipt) = receipt else { break };
+            self.accept_worker_receipt(receipt);
+        }
     }
 
     pub(crate) fn backend_admitted(&mut self) {
@@ -163,11 +260,13 @@ impl AttemptDiagnostics {
         self.record("reducer_finished");
     }
 
-    fn record(&self, boundary: &'static str) {
+    fn record(&mut self, boundary: &'static str) {
+        self.drain_worker_receipts();
         tracing::info!(
             request_id = %self.request_id,
             attempt_id = %self.attempt_id,
             diagnostic_epoch = ?self.diagnostic_epoch,
+            worker_receipt = ?self.worker_receipt,
             transport = ?self.transport,
             phase = ?self.phase,
             provider = %self.provider,
@@ -211,6 +310,164 @@ mod attempt_diagnostics_tests {
             content: content.into(),
             done,
         }
+    }
+
+    #[test]
+    fn worker_receipt_sideband_is_attempt_scoped_and_monotonic() {
+        use crate::chat_backend::{WorkerReceipt, WorkerReceiptStage};
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let make = || {
+            AttemptDiagnostics::new(
+                request_id.clone(),
+                "chatgpt".into(),
+                Instant::now(),
+                AttemptTransport::Sse,
+            )
+        };
+        let mut observed = make();
+        let other = make();
+        let worker_id = uuid::Uuid::new_v4();
+        let command = WorkerReceipt {
+            correlation: observed.correlation().unwrap(),
+            worker_id,
+            provider: "chatgpt",
+            stage: WorkerReceiptStage::CommandReceived,
+            execution_epoch: None,
+        };
+        let registry = crate::provider_state::ProviderSessionRegistry::default();
+        let admitted = WorkerReceipt {
+            stage: WorkerReceiptStage::ExecutionAdmitted,
+            execution_epoch: registry.execution_epoch("chatgpt"),
+            ..command
+        };
+
+        observed.accept_worker_receipt(admitted);
+        observed.accept_worker_receipt(WorkerReceipt {
+            execution_epoch: admitted.execution_epoch,
+            ..command
+        });
+        assert!(observed.worker_receipt.is_none());
+        observed.accept_worker_receipt(WorkerReceipt {
+            correlation: other.correlation().unwrap(),
+            ..command
+        });
+        observed.accept_worker_receipt(WorkerReceipt {
+            provider: "metaai",
+            ..command
+        });
+        observed.accept_worker_receipt(WorkerReceipt {
+            worker_id: uuid::Uuid::nil(),
+            ..command
+        });
+        assert!(observed.worker_receipt.is_none());
+
+        let (tx, rx) = mpsc::channel(2);
+        observed.attach_worker_receipts(Some(rx));
+        observed.drain_worker_receipts();
+        assert!(observed.worker_receipt.is_none());
+        tx.try_send(command).unwrap();
+        observed.drain_worker_receipts();
+        assert_eq!(observed.worker_receipt, Some(command));
+        observed.accept_worker_receipt(WorkerReceipt {
+            worker_id: uuid::Uuid::new_v4(),
+            ..admitted
+        });
+        assert_eq!(observed.worker_receipt, Some(command));
+        // A queued command can cross an explicit session mutation before
+        // execution admission. Its execution receipt uses the later epoch.
+        registry.rotate_execution_epoch("chatgpt");
+        let current = WorkerReceipt {
+            execution_epoch: registry.execution_epoch("chatgpt"),
+            ..admitted
+        };
+        assert_ne!(current.execution_epoch, admitted.execution_epoch);
+        tx.try_send(current).unwrap();
+        observed.drain_worker_receipts();
+        assert_eq!(observed.worker_receipt, Some(current));
+        observed.accept_worker_receipt(command);
+        observed.accept_worker_receipt(admitted);
+        assert_eq!(observed.worker_receipt, Some(current));
+        assert!(other.worker_receipt.is_none());
+    }
+
+    #[test]
+    fn required_receipts_gate_health_without_changing_legacy_backends() {
+        use crate::chat_backend::{WorkerReceipt, WorkerReceiptStage};
+        use crate::provider_state::{ProviderSessionRegistry, ProviderSessionState};
+
+        let registry = ProviderSessionRegistry::default();
+        let mut observed = AttemptDiagnostics::new(
+            uuid::Uuid::new_v4().to_string(),
+            "chatgpt".into(),
+            Instant::now(),
+            AttemptTransport::Json,
+        )
+        .with_execution_receipt_required(true);
+        let error = GatewayError::session_expired("synthetic");
+        registry.record_success("chatgpt");
+        let baseline = registry.status("chatgpt");
+
+        // No stream, command-only, or unavailable admission evidence must
+        // not become a trusted legacy update for a receipt-requiring backend.
+        observed
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(registry.status("chatgpt"), baseline);
+        let command = WorkerReceipt {
+            correlation: observed.correlation().unwrap(),
+            worker_id: uuid::Uuid::new_v4(),
+            provider: "chatgpt",
+            stage: WorkerReceiptStage::CommandReceived,
+            execution_epoch: None,
+        };
+        observed.accept_worker_receipt(command);
+        observed
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(registry.status("chatgpt"), baseline);
+
+        let epoch = registry.execution_epoch("chatgpt");
+        observed.accept_worker_receipt(WorkerReceipt {
+            stage: WorkerReceiptStage::ExecutionAdmitted,
+            execution_epoch: epoch,
+            ..command
+        });
+        registry.rotate_execution_epoch("chatgpt");
+        observed
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(registry.status("chatgpt"), baseline);
+
+        let mut current = AttemptDiagnostics::new(
+            uuid::Uuid::new_v4().to_string(),
+            "chatgpt".into(),
+            Instant::now(),
+            AttemptTransport::Sse,
+        )
+        .with_execution_receipt_required(true);
+        let command = WorkerReceipt {
+            correlation: current.correlation().unwrap(),
+            ..command
+        };
+        current.accept_worker_receipt(command);
+        current.accept_worker_receipt(WorkerReceipt {
+            stage: WorkerReceiptStage::ExecutionAdmitted,
+            execution_epoch: registry.execution_epoch("chatgpt"),
+            ..command
+        });
+        current
+            .health_scope()
+            .publish(&registry, "chatgpt", Err(&error));
+        assert_eq!(
+            registry.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
+        // A legacy backend has no worker-epoch contract.
+        diagnostics()
+            .health_scope()
+            .publish(&registry, "claude", Ok(()));
+        assert_eq!(registry.status("claude").state, ProviderSessionState::Ready);
     }
 
     #[test]
@@ -642,7 +899,7 @@ impl ResponseAccumulator {
 pub(crate) fn record_attempt_error(
     provider_sessions: &crate::provider_state::ProviderSessionRegistry,
     metrics_registry: &crate::metrics::MetricsRegistry,
-    provider: &str,
+    diagnostics: &mut AttemptDiagnostics,
     typed_error: Option<&GatewayError>,
     queue_ms: u64,
     provider_started: Instant,
@@ -654,9 +911,13 @@ pub(crate) fn record_attempt_error(
     // login. An absent typed error is a generic failed attempt, never an
     // inferred authentication failure from substrings in a page or exception.
     let generic_failure = GatewayError::provider_failure("provider attempt failed");
-    provider_sessions.record_gateway_error(provider, typed_error.unwrap_or(&generic_failure));
+    diagnostics.health_scope().publish(
+        provider_sessions,
+        &diagnostics.provider,
+        Err(typed_error.unwrap_or(&generic_failure)),
+    );
     metrics_registry.record_provider_timings(
-        provider,
+        &diagnostics.provider,
         "error",
         queue_ms,
         None,
@@ -671,22 +932,24 @@ pub(crate) fn record_attempt_error(
 pub(crate) fn record_backend_admission_error(
     provider_sessions: &crate::provider_state::ProviderSessionRegistry,
     metrics_registry: &crate::metrics::MetricsRegistry,
-    provider: &str,
+    diagnostics: &mut AttemptDiagnostics,
     error: &GatewayError,
     queue_ms: u64,
     provider_started: Instant,
     request_started: Instant,
 ) {
     tracing::debug!(
-        provider,
+        provider = %diagnostics.provider,
         retryable = error.is_retryable(),
         "provider send failed before stream admission"
     );
     if !error.is_retryable() {
-        provider_sessions.record_gateway_error(provider, error);
+        diagnostics
+            .health_scope()
+            .publish(provider_sessions, &diagnostics.provider, Err(error));
     }
     metrics_registry.record_provider_timings(
-        provider,
+        &diagnostics.provider,
         "error",
         queue_ms,
         None,
@@ -896,6 +1159,7 @@ pub(crate) async fn acquire_candidate_permit(
 /// and SSE. Provider work time is captured before that write, so the two
 /// measurements remain distinct.
 pub(crate) struct AttemptTelemetry<'a> {
+    pub(crate) health_scope: AttemptHealthScope,
     pub(crate) snapshot_marker: &'a str,
     pub(crate) snapshot_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) request_id: &'a str,
@@ -926,7 +1190,9 @@ pub(crate) async fn finalize_provider_attempt(
         // Backend/session health is independent of the gateway's durable
         // write. A storage failure must be counted as a gateway error without
         // incorrectly degrading a provider that returned valid completion.
-        state.provider_sessions.record_success(telemetry.provider);
+        telemetry
+            .health_scope
+            .publish(&state.provider_sessions, telemetry.provider, Ok(()));
         let persistence_started = Instant::now();
         let persisted = persist_completed_turn(
             state,
@@ -1390,6 +1656,10 @@ impl ChatService {
         Self { backend }
     }
 
+    pub(crate) fn requires_execution_receipt(&self, provider: &str) -> bool {
+        self.backend.requires_execution_receipt(provider)
+    }
+
     #[allow(dead_code)] // Compatibility for callers that do not consume thread evidence.
     pub async fn stream(
         &self,
@@ -1549,10 +1819,16 @@ mod tests {
         let provider = "chatgpt";
         sessions.record_success(provider);
         let now = std::time::Instant::now();
+        let mut diagnostics = super::AttemptDiagnostics::new(
+            uuid::Uuid::new_v4().to_string(),
+            provider.to_owned(),
+            now,
+            super::AttemptTransport::Json,
+        );
         super::record_backend_admission_error(
             &sessions,
             &metrics,
-            provider,
+            &mut diagnostics,
             &GatewayError::backend_unavailable("synthetic worker failure"),
             0,
             now,
@@ -1565,7 +1841,7 @@ mod tests {
         super::record_backend_admission_error(
             &sessions,
             &metrics,
-            provider,
+            &mut diagnostics,
             &GatewayError::session_expired("synthetic expired session"),
             0,
             now,
