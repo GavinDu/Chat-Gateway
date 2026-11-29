@@ -39,10 +39,7 @@ impl Drop for Fixture {
 }
 
 fn open(path: &Path, legacy: Option<&Path>) -> anyhow::Result<UnifiedMemory> {
-    Ok(UnifiedMemory {
-        max_tokens: 8000,
-        connection: Mutex::new(sqlite::open(Some(path), legacy)?),
-    })
+    UnifiedMemory::open_path_for_test(path, legacy, 8000)
 }
 
 // Test-only compatibility helpers keep older fixture assertions readable while
