@@ -191,7 +191,7 @@ fn json_import_clears_synthetic_tab_ids_but_preserves_real_thread_urls() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -513,7 +513,9 @@ fn schema_v5_migrates_to_v6_with_long_term_memory_disabled_by_default() {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TRIGGER conversation_identity_on_insert;
+                "DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
                  DROP TABLE conversation_identities;
                  ALTER TABLE conversations ADD COLUMN tab_id TEXT;
                  DROP INDEX memory_items_owner_updated_idx;
@@ -530,7 +532,7 @@ fn schema_v5_migrates_to_v6_with_long_term_memory_disabled_by_default() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 12);
     assert!(!memory.long_term_memory_enabled("owner-a").unwrap());
     let item_count: i64 = memory
         .lock()
@@ -802,6 +804,83 @@ fn long_term_memory_disable_stops_retrieval_without_erasing_inspectable_items() 
     assert_eq!(
         memory.list_long_term_memory_items("owner-a").unwrap().len(),
         1
+    );
+}
+
+#[test]
+fn personal_memory_read_uses_committed_wal_snapshot_without_writer_reservation() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    let writer = fixture.open();
+    for owner in ["owner-a", "owner-b"] {
+        reader.set_long_term_memory_enabled(owner, true).unwrap();
+        reader
+            .save_long_term_memory_item(owner, "key", owner, None, 0.9, None)
+            .unwrap();
+        reader
+            .save_long_term_memory_item(owner, "expired", "hidden", None, 1.0, Some(0))
+            .unwrap();
+    }
+    reader
+        .lock()
+        .unwrap()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let before = reader
+        .retrieve_long_term_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].value, "owner-a");
+
+    let mut connection = writer.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "UPDATE memory_settings SET enabled=0 WHERE owner_key_id='owner-a'",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE memory_items SET value='uncommitted' WHERE owner_key_id='owner-b'",
+        [],
+    )
+    .unwrap();
+    // A read-only authorization snapshot must not fail with SQLITE_BUSY.
+    // Neither the pending disable nor the pending item update is visible.
+    let a = reader
+        .retrieve_long_term_memory_items("owner-a", 100)
+        .unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].id, before[0].id);
+    assert_eq!(a[0].value, "owner-a");
+    let b = reader
+        .retrieve_long_term_memory_items("owner-b", 20)
+        .unwrap();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].value, "owner-b");
+    assert!(reader
+        .retrieve_long_term_memory_items("unknown-owner", 20)
+        .unwrap()
+        .is_empty());
+    assert!(reader
+        .retrieve_long_term_memory_items("owner-a", 0)
+        .unwrap()
+        .is_empty());
+    tx.commit().unwrap();
+
+    assert!(reader
+        .retrieve_long_term_memory_items("owner-a", 20)
+        .unwrap()
+        .is_empty());
+    let b = reader
+        .retrieve_long_term_memory_items("owner-b", 20)
+        .unwrap();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].value, "uncommitted");
+    assert_eq!(
+        reader.list_long_term_memory_items("owner-a").unwrap().len(),
+        2
     );
 }
 
@@ -1243,7 +1322,7 @@ fn schema_v1_database_migrates_provider_thread_map_without_losing_conversations(
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 12);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -1662,7 +1741,7 @@ fn schema_v3_migration_assigns_existing_conversations_to_local_owner() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 12);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -1810,7 +1889,7 @@ fn schema_v4_migration_adds_summary_table_without_losing_tenant_data() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 12);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -2038,7 +2117,14 @@ fn schema_v6_migration_clears_synthetic_tabs_and_preserves_real_metadata_and_his
         let connection = memory.lock().unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER conversation_identity_on_insert;
+                "DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
                  DROP TABLE conversation_identities;
                  ALTER TABLE conversations ADD COLUMN tab_id TEXT;",
             )
@@ -2085,7 +2171,7 @@ fn schema_v6_migration_clears_synthetic_tabs_and_preserves_real_metadata_and_his
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -2287,7 +2373,14 @@ fn version_seven_migration_clears_synthetic_tab_id_and_preserves_history() {
         let connection = rusqlite::Connection::open(fixture.db()).unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER conversation_identity_on_insert;
+                "DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
                  DROP TABLE conversation_identities;
                  ALTER TABLE conversations ADD COLUMN tab_id TEXT;",
             )
@@ -2329,7 +2422,7 @@ fn version_seven_migration_clears_synthetic_tab_id_and_preserves_history() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 12);
     let columns: Vec<String> = migrated
         .lock()
         .unwrap()
@@ -2533,7 +2626,14 @@ fn v9_upgrade_allocates_durable_identity_and_recreation_changes_it() {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TRIGGER conversation_identity_on_insert;
+                "DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
                  DROP TABLE conversation_identities;
                  PRAGMA user_version=9;",
             )
@@ -2587,6 +2687,368 @@ fn v9_upgrade_allocates_durable_identity_and_recreation_changes_it() {
         first.conversation("identity-test").unwrap(),
         Some(before_delete)
     );
+}
+
+#[tokio::test]
+async fn v10_upgrade_preserves_identities_and_admissions_expire() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    store(&memory, "migration-a", "preserve");
+    let identity = read_identity(&memory.lock().unwrap(), "migration-a").unwrap();
+    let history = memory.conversation("migration-a").unwrap();
+    memory
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+             DROP TABLE conversation_admissions;
+             PRAGMA user_version=10;",
+        )
+        .unwrap();
+    drop(memory);
+    let memory = Arc::new(fixture.open());
+    assert_eq!(
+        read_identity(&memory.lock().unwrap(), "migration-a").unwrap(),
+        identity
+    );
+    assert_eq!(memory.conversation("migration-a").unwrap(), history);
+    let snapshot = |memory: Arc<UnifiedMemory>| async move {
+        memory
+            .build_context_snapshot_async(
+                "local".to_owned(),
+                Some("pending-a".to_owned()),
+                Vec::new(),
+                8000,
+            )
+            .await
+            .unwrap()
+    };
+    let first = snapshot(memory.clone()).await;
+    drop(memory);
+    let reopened = Arc::new(fixture.open());
+    assert_eq!(snapshot(reopened.clone()).await.identity, first.identity);
+    reopened
+        .lock()
+        .unwrap()
+        .execute("UPDATE conversation_admissions SET expires_at=0", [])
+        .unwrap();
+    let next = snapshot(reopened.clone()).await;
+    assert_ne!(next.identity, first.identity);
+    assert!(reopened
+        .clone()
+        .persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: "local".to_owned(),
+            conversation_id: "pending-a".to_owned(),
+            user_msgs: vec![m("user", "stale")],
+            assistant_msg: m("assistant", "stale answer"),
+            provider: "chatgpt".to_owned(),
+            expected_marker: transcript_marker(&first.context.3),
+            expected_identity: first.identity,
+        })
+        .await
+        .is_err());
+    assert!(reopened.conversation("pending-a").unwrap().is_none());
+}
+
+#[test]
+fn existing_snapshot_reads_committed_wal_view_without_writer_reservation() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    let writer = fixture.open();
+    store(&reader, "existing-a", "committed");
+    let before = reader.conversation("existing-a").unwrap().unwrap();
+    let expected_identity = read_identity(&reader.lock().unwrap(), "existing-a").unwrap();
+    reader
+        .lock()
+        .unwrap()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+
+    let mut connection = writer.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "UPDATE messages SET content='uncommitted' WHERE conversation_id='existing-a'",
+        [],
+    )
+    .unwrap();
+
+    // The independent writer is still holding its transaction. An IMMEDIATE
+    // snapshot would fail SQLITE_BUSY with the reader's zero busy timeout.
+    let snapshot = reader
+        .build_context_snapshot("local", Some("existing-a"), &[], 8000, true)
+        .unwrap();
+    assert_eq!(snapshot.context.3, before.messages);
+    assert_eq!(
+        snapshot.identity,
+        AdmissionIdentity::Existing(expected_identity)
+    );
+    assert!(reader
+        .build_context_snapshot("foreign", Some("existing-a"), &[], 8000, true)
+        .is_err());
+    assert!(reader
+        .build_context_snapshot("local", Some("absent-a"), &[], 8000, true)
+        .is_err());
+    let read_only = reader
+        .build_context_snapshot("local", Some("absent-a"), &[], 8000, false)
+        .unwrap();
+    assert_eq!(read_only.identity, AdmissionIdentity::ReadOnly);
+    tx.rollback().unwrap();
+    let absent = reader
+        .build_context_snapshot("local", Some("absent-a"), &[], 8000, true)
+        .unwrap();
+    assert!(matches!(absent.identity, AdmissionIdentity::Absent(_)));
+}
+
+#[test]
+fn admission_escalation_rechecks_competing_creator_and_owner() {
+    for creator in [Some("local"), Some("foreign"), None] {
+        let fixture = Fixture::new();
+        let reader = fixture.open();
+        let writer = fixture.open();
+        let id = "competing-creator";
+        let mut boundary_calls = 0;
+        let result = reader.build_context_snapshot_with_admission_boundary(
+            "local",
+            Some(id),
+            &[],
+            8000,
+            true,
+            || {
+                boundary_calls += 1;
+                if let Some(owner) = creator {
+                    writer
+                        .store_turn_for_owner(
+                            owner,
+                            id.to_owned(),
+                            vec![m("user", "committed competing prompt")],
+                            m("assistant", "committed competing answer"),
+                            "chatgpt".to_owned(),
+                            "tab".to_owned(),
+                        )
+                        .unwrap();
+                }
+            },
+        );
+        assert_eq!(boundary_calls, 1);
+        match creator {
+            Some("local") => {
+                let snapshot = result.unwrap();
+                let current = writer.conversation(id).unwrap().unwrap();
+                assert_eq!(snapshot.context.3, current.messages);
+                assert_eq!(
+                    snapshot.identity,
+                    AdmissionIdentity::Existing(
+                        read_identity(&writer.lock().unwrap(), id).unwrap()
+                    )
+                );
+            }
+            Some("foreign") => {
+                let error = result.err().expect("foreign creator must be denied");
+                assert!(error.to_string().contains("another API key"));
+            }
+            None => {
+                let snapshot = result.unwrap();
+                assert!(snapshot.context.3.is_empty());
+                assert!(matches!(snapshot.identity, AdmissionIdentity::Absent(_)));
+            }
+            Some(_) => unreachable!(),
+        }
+        let leases: i64 = reader
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM conversation_admissions WHERE conversation_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leases, if creator.is_none() { 1 } else { 0 });
+    }
+}
+
+#[test]
+fn absent_admission_capacity_is_owner_scoped_and_read_only_context_does_not_reserve() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    let read_only = memory
+        .build_context_for_owner_with_transcript_budget("local", Some("read-only-id"), &[], 8000)
+        .unwrap();
+    assert!(read_only.3.is_empty());
+    let connection = memory.lock().unwrap();
+    let count = || {
+        connection
+            .query_row("SELECT count(*) FROM conversation_admissions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    for index in 0..128 {
+        reserve_absent_admission(&connection, "local", &format!("reserved-{index}")).unwrap();
+    }
+    assert_eq!(count(), 128);
+    assert!(reserve_absent_admission(&connection, "local", "overflow-id").is_err());
+    assert!(reserve_absent_admission(&connection, "other", "overflow-id").is_ok());
+    assert_eq!(count(), 129);
+    connection
+        .execute(
+            "UPDATE conversation_admissions SET expires_at=0 WHERE owner_key_id='local'",
+            [],
+        )
+        .unwrap();
+    assert!(reserve_absent_admission(&connection, "local", "overflow-id").is_ok());
+    assert_eq!(count(), 2);
+}
+
+#[tokio::test]
+async fn absent_admission_cannot_resurrect_after_create_delete_or_purge() {
+    for purge in [false, true] {
+        let fixture = Fixture::new();
+        let first = Arc::new(fixture.open());
+        let snapshot = first
+            .clone()
+            .build_context_snapshot_async(
+                "local".to_owned(),
+                Some("absent-target-a".to_owned()),
+                Vec::new(),
+                8000,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(snapshot.identity, AdmissionIdentity::Absent(_)));
+        let second = fixture.open();
+        store(&second, "absent-target-a", "intervening");
+        if purge {
+            assert_eq!(second.purge_expired_conversations(i64::MAX).unwrap(), 1);
+        } else {
+            assert!(second
+                .delete_conversation_for_owner("local", "absent-target-a")
+                .unwrap());
+        }
+        drop(second);
+        let reopened = Arc::new(fixture.open());
+        let turn = SnapshotTurn {
+            owner_key_id: "local".to_owned(),
+            conversation_id: "absent-target-a".to_owned(),
+            user_msgs: vec![m("user", "stale")],
+            assistant_msg: m("assistant", "stale answer"),
+            provider: "chatgpt".to_owned(),
+            expected_marker: transcript_marker(&snapshot.context.3),
+            expected_identity: snapshot.identity,
+        };
+        assert!(reopened
+            .clone()
+            .persist_turn_from_snapshot(turn)
+            .await
+            .is_err());
+        assert!(reopened.conversation("absent-target-a").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn absent_admission_first_write_and_unrelated_owner_deletion_are_isolated() {
+    let fixture = Fixture::new();
+    let memory = Arc::new(fixture.open());
+    let other = Arc::new(fixture.open());
+    let snapshot = |id: &'static str| {
+        let memory = memory.clone();
+        async move {
+            memory
+                .build_context_snapshot_async(
+                    "local".to_owned(),
+                    Some(id.to_owned()),
+                    Vec::new(),
+                    8000,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let turn = |id: &str, admission: ContextSnapshot, answer: &str| SnapshotTurn {
+        owner_key_id: "local".to_owned(),
+        conversation_id: id.to_owned(),
+        user_msgs: vec![m("user", "question")],
+        assistant_msg: m("assistant", answer),
+        provider: "chatgpt".to_owned(),
+        expected_marker: transcript_marker(&admission.context.3),
+        expected_identity: admission.identity,
+    };
+    let first = snapshot("first-a").await;
+    let second = snapshot("first-a").await;
+    let winner = other
+        .clone()
+        .persist_turn_from_snapshot(turn("first-a", first, "winner"))
+        .await
+        .unwrap();
+    assert!(winner.is_some());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("first-a", second, "loser"))
+        .await
+        .is_err());
+    assert_eq!(
+        memory.conversation("first-a").unwrap().unwrap().messages,
+        vec![m("user", "question"), m("assistant", "winner")]
+    );
+
+    let same_suffix = snapshot("pending-a").await;
+    let different_suffix = snapshot("pending-b").await;
+    other
+        .store_turn_for_owner_with_tab_id(
+            "other-owner",
+            "foreign-a".to_owned(),
+            vec![m("user", "foreign question")],
+            m("assistant", "foreign answer"),
+            "chatgpt".to_owned(),
+            None,
+        )
+        .unwrap();
+    assert!(!other
+        .delete_conversation_for_owner("local", "foreign-a")
+        .unwrap());
+    assert_eq!(snapshot("pending-a").await.identity, same_suffix.identity);
+    assert!(other
+        .delete_conversation_for_owner("other-owner", "foreign-a")
+        .unwrap());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("pending-a", same_suffix, "valid"))
+        .await
+        .unwrap()
+        .is_some());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("pending-b", different_suffix, "valid"))
+        .await
+        .unwrap()
+        .is_some());
+    let exact = snapshot("exact-a").await;
+    other
+        .store_turn_for_owner_with_tab_id(
+            "other-owner",
+            "exact-a".to_owned(),
+            vec![m("user", "foreign")],
+            m("assistant", "foreign answer"),
+            "chatgpt".to_owned(),
+            None,
+        )
+        .unwrap();
+    assert!(other
+        .delete_conversation_for_owner("other-owner", "exact-a")
+        .unwrap());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("exact-a", exact, "stale"))
+        .await
+        .is_err());
+    assert!(memory.conversation("exact-a").unwrap().is_none());
 }
 
 #[test]
@@ -2647,7 +3109,14 @@ fn v8_upgrade_invalidates_legacy_sync_once_and_preserves_history() {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TRIGGER conversation_identity_on_insert;
+                "DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
                  DROP TABLE conversation_identities;
                  PRAGMA user_version=8;",
             )
@@ -2699,7 +3168,14 @@ fn failed_v8_migration_rolls_back_schema_and_history() {
         let connection = Connection::open(fixture.db()).unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER conversation_identity_on_insert;
+                "DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
                  DROP TABLE conversation_identities;
                  ALTER TABLE conversations ADD COLUMN tab_id TEXT;
                  CREATE INDEX conversations_tab_id_idx ON conversations(tab_id);
@@ -3577,4 +4053,217 @@ async fn async_store_keeps_interleaved_conversation_thread_maps_isolated() {
         transcript_b,
         vec![m("user", "question B"), m("assistant", "answer B")]
     );
+}
+
+#[test]
+fn v12_memory_revisions_migrate_and_survive_reopen() {
+    let fixture = Fixture::new();
+    let original = {
+        let memory = fixture.open();
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        memory
+            .set_long_term_memory_enabled("owner-b", true)
+            .unwrap();
+        let item = memory
+            .save_long_term_memory_item("owner-a", "key", "value", None, 1.0, None)
+            .unwrap();
+        memory
+            .save_long_term_memory_item("owner-b", "key", "other", None, 1.0, None)
+            .unwrap();
+        memory
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER memory_consent_on_insert;
+                 DROP TRIGGER memory_consent_on_update;
+                 DROP TRIGGER memory_revision_on_update;
+                 ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                 ALTER TABLE memory_items DROP COLUMN revision;
+                 PRAGMA user_version=11;",
+            )
+            .unwrap();
+        item
+    };
+    let counters = |memory: &UnifiedMemory, owner: &str| -> (i64, i64) {
+        memory
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT s.consent_epoch, i.revision FROM memory_settings s
+                 JOIN memory_items i ON s.owner_key_id=i.owner_key_id
+                 WHERE s.owner_key_id=?1 AND i.memory_key='key'",
+                [owner],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    {
+        let memory = fixture.open();
+        assert_eq!(
+            memory.list_long_term_memory_items("owner-a").unwrap(),
+            vec![original.clone()]
+        );
+        assert!(!memory.long_term_memory_enabled("missing").unwrap());
+        assert_eq!(counters(&memory, "owner-a"), (0, 0));
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        assert_eq!(counters(&memory, "owner-a"), (0, 0));
+        memory
+            .set_long_term_memory_enabled("owner-a", false)
+            .unwrap();
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        let item = memory
+            .save_long_term_memory_item("owner-a", "key", "value", None, 1.0, None)
+            .unwrap();
+        assert_eq!(item.id, original.id);
+        memory
+            .store_turn_for_owner(
+                "owner-a",
+                "revision-source".into(),
+                vec![m("user", "source")],
+                m("assistant", "reply"),
+                "chatgpt".into(),
+                "tab".into(),
+            )
+            .unwrap();
+        memory
+            .save_long_term_memory_item(
+                "owner-a",
+                "key",
+                "value",
+                Some("revision-source"),
+                1.0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(counters(&memory, "owner-a"), (2, 2));
+        assert!(memory
+            .delete_conversation_for_owner("owner-a", "revision-source")
+            .unwrap());
+        assert_eq!(counters(&memory, "owner-a"), (2, 3));
+        assert_eq!(
+            memory.list_long_term_memory_items("owner-a").unwrap()[0].source_conversation_id,
+            None
+        );
+        assert_eq!(counters(&memory, "owner-b"), (0, 0));
+        let wire = serde_json::to_value(item).unwrap();
+        assert!(wire.get("revision").is_none());
+        assert!(wire.get("consent_epoch").is_none());
+    }
+    let reopened = fixture.open();
+    assert_eq!(counters(&reopened, "owner-a"), (2, 3));
+    assert_eq!(counters(&reopened, "owner-b"), (0, 0));
+}
+
+#[test]
+fn v12_memory_revision_overflow_rolls_back_and_missing_trigger_fails_closed() {
+    let fixture = Fixture::new();
+    {
+        let memory = fixture.open();
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        memory
+            .save_long_term_memory_item("owner-a", "key", "original", None, 1.0, None)
+            .unwrap();
+        let connection = memory.lock().unwrap();
+        connection
+            .execute(
+                "UPDATE memory_items SET revision=?1 WHERE owner_key_id='owner-a'",
+                [i64::MAX],
+            )
+            .unwrap();
+        assert!(connection
+            .execute(
+                "UPDATE memory_items SET value='changed' WHERE owner_key_id='owner-a'",
+                [],
+            )
+            .is_err());
+        let item: (String, i64) = connection
+            .query_row(
+                "SELECT value, revision FROM memory_items WHERE owner_key_id='owner-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(item, ("original".into(), i64::MAX));
+        connection
+            .execute(
+                "UPDATE memory_settings SET consent_epoch=?1 WHERE owner_key_id='owner-a'",
+                [i64::MAX],
+            )
+            .unwrap();
+        assert!(connection
+            .execute(
+                "UPDATE memory_settings SET enabled=0 WHERE owner_key_id='owner-a'",
+                [],
+            )
+            .is_err());
+        let settings: (bool, i64) = connection
+            .query_row(
+                "SELECT enabled, consent_epoch FROM memory_settings WHERE owner_key_id='owner-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(settings, (true, i64::MAX));
+        connection
+            .execute_batch("DROP TRIGGER memory_revision_on_update;")
+            .unwrap();
+    }
+    assert!(open(&fixture.db(), None).is_err());
+}
+
+#[test]
+fn versioned_memory_snapshot_observes_committed_private_versions() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    reader
+        .set_long_term_memory_enabled("owner-a", true)
+        .unwrap();
+    let saved = reader
+        .save_long_term_memory_item("owner-a", "key", "value", None, 1.0, None)
+        .unwrap();
+    let before = reader
+        .retrieve_versioned_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    let mut writer = Connection::open(fixture.db()).unwrap();
+    let tx = writer.transaction().unwrap();
+    tx.execute(
+        "UPDATE memory_items SET value=value, updated_at=updated_at WHERE id=?1",
+        [&saved.id],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE memory_settings SET enabled=0 WHERE owner_key_id='owner-a'",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE memory_settings SET enabled=1 WHERE owner_key_id='owner-a'",
+        [],
+    )
+    .unwrap();
+    let pending = reader
+        .retrieve_versioned_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(pending[0].revision, before[0].revision);
+    assert_eq!(pending[0].consent_epoch, before[0].consent_epoch);
+    tx.commit().unwrap();
+    let committed = reader
+        .retrieve_versioned_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(committed[0].item, before[0].item);
+    assert_eq!(committed[0].revision, before[0].revision + 1);
+    assert_eq!(committed[0].consent_epoch, before[0].consent_epoch + 2);
+    assert!(reader
+        .retrieve_versioned_memory_items("owner-b", 20)
+        .unwrap()
+        .is_empty());
 }

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 #[path = "pool/browser_factory.rs"]
 mod browser_factory;
@@ -366,6 +366,8 @@ enum Command {
         completion_idle: Duration,
         provider_guard: ProviderGuard,
         chunks: mpsc::Sender<Result<ProviderChunk>>,
+        thread_observation: oneshot::Sender<crate::chat_backend::RemoteThreadObservation>,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
     },
     CurrentUrl {
         provider: Provider,
@@ -802,6 +804,7 @@ impl ObscuraPool {
     /// requested model (for UI selection on new conversations only)
     /// and `has_history` marks a returning conversation (selection
     /// skipped — the model is already fixed by the prior turns).
+    #[allow(dead_code)] // Compatibility for callers that do not consume thread evidence.
     pub async fn send_stream(
         &self,
         name: &str,
@@ -810,6 +813,23 @@ impl ObscuraPool {
         has_history: bool,
         thread_url: Option<String>,
     ) -> Result<mpsc::Receiver<Result<ProviderChunk>>> {
+        self.send_stream_correlated(name, prompt, model, has_history, thread_url, None)
+            .await
+            .map(|(events, _)| events)
+    }
+
+    pub(crate) async fn send_stream_correlated(
+        &self,
+        name: &str,
+        prompt: String,
+        model: String,
+        has_history: bool,
+        thread_url: Option<String>,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
+    ) -> Result<(
+        mpsc::Receiver<Result<ProviderChunk>>,
+        oneshot::Receiver<crate::chat_backend::RemoteThreadObservation>,
+    )> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let timeout = Duration::from_secs(
@@ -825,6 +845,7 @@ impl ObscuraPool {
                 .unwrap_or(15_000),
         );
         let (tx, rx) = mpsc::channel(32);
+        let (observation_tx, observation_rx) = oneshot::channel();
         self.cmd_tx
             .read()
             .await
@@ -839,13 +860,16 @@ impl ObscuraPool {
                 completion_idle,
                 provider_guard: self.provider_guard.clone(),
                 chunks: tx,
+                thread_observation: observation_tx,
+                correlation,
             })
             .await
             .map_err(|_| browser_worker_unavailable())?;
-        Ok(rx)
+        Ok((rx, observation_rx))
     }
 
-    /// Read the active provider page URL after a completed send.
+    /// Diagnostic only: never use a separate active-page read as send evidence.
+    #[allow(dead_code)]
     pub async fn current_url(&self, name: &str) -> Result<String> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;

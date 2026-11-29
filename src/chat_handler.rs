@@ -23,7 +23,7 @@ struct StreamingAttempt {
     owner_key_id: String,
     windowed: Vec<ChatMessage>,
     snapshot_marker: String,
-    snapshot_identity: Option<memory::ConversationIdentity>,
+    snapshot_identity: memory::AdmissionIdentity,
     provider: String,
     model: String,
     provider_model: String,
@@ -37,7 +37,11 @@ struct StreamingAttempt {
     permit: browser::pool::ObscuraPermit,
     receiver:
         tokio::sync::mpsc::Receiver<Result<chat_backend::ChatEvent, chat_backend::GatewayError>>,
+    thread_observation:
+        Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
     first_chunk: chat_backend::ChatEvent,
+    diagnostics: chat_service::AttemptDiagnostics,
+    diagnostic_epoch: Option<uuid::Uuid>,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -48,7 +52,7 @@ struct JsonAttempt<'a> {
     owner_key_id: &'a str,
     windowed: &'a [ChatMessage],
     snapshot_marker: &'a str,
-    snapshot_identity: &'a Option<memory::ConversationIdentity>,
+    snapshot_identity: &'a memory::AdmissionIdentity,
     provider: &'a str,
     model: &'a str,
     provider_model: &'a str,
@@ -61,6 +65,10 @@ struct JsonAttempt<'a> {
     prompt_tokens: u64,
     receiver:
         tokio::sync::mpsc::Receiver<Result<chat_backend::ChatEvent, chat_backend::GatewayError>>,
+    thread_observation:
+        Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
+    diagnostics: chat_service::AttemptDiagnostics,
+    diagnostic_epoch: Option<uuid::Uuid>,
 }
 
 // Stable fixed labels only: never put untrusted browser/provider error text
@@ -95,6 +103,7 @@ fn persistence_failure_log_category(_error: &anyhow::Error) -> &'static str {
 /// the fixed provider, stage and category, never prompt/message/account data.
 fn record_safe_attempt_failure(
     provider_sessions: &crate::provider_state::ProviderSessionRegistry,
+    diagnostic_epoch: Option<uuid::Uuid>,
     request_id: &str,
     provider: &str,
     stage: &'static str,
@@ -102,13 +111,22 @@ fn record_safe_attempt_failure(
     provider_started: Instant,
 ) {
     let duration_ms = provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    provider_sessions.record_request_failure(provider, request_id, stage, reason, duration_ms);
+    let published = provider_sessions.record_request_failure_in_epoch(
+        diagnostic_epoch,
+        provider,
+        request_id,
+        stage,
+        reason,
+        duration_ms,
+    );
     tracing::warn!(
         request_id,
         provider,
         stage,
         reason,
         duration_ms,
+        diagnostic_epoch = ?diagnostic_epoch,
+        published,
         "provider attempt failed"
     );
 }
@@ -172,6 +190,9 @@ pub(super) async fn run(
         .unwrap_or("unknown")
         .to_owned();
     let request_started = Instant::now();
+    // Capture before any request-level await. A worker replacement may occur
+    // while context or candidate admission is waiting; never retag that work.
+    let diagnostic_epoch = state.provider_sessions.request_diagnostic_epoch();
     let PreparedChatRequest {
         req,
         owner_key_id,
@@ -234,9 +255,11 @@ pub(super) async fn run(
     for provider_name in candidates {
         // Newer request IDs fence late failures from older same-provider work.
         // No upstream text or credential values are used for diagnostics.
-        state
-            .provider_sessions
-            .begin_request_attempt(&provider_name, &request_id);
+        state.provider_sessions.begin_request_attempt_in_epoch(
+            diagnostic_epoch,
+            &provider_name,
+            &request_id,
+        );
         let chat_service::CandidateAttempt {
             permit,
             queue_ms,
@@ -248,6 +271,7 @@ pub(super) async fn run(
             provider: &provider_name,
             owner_key_id: &owner_key_id,
             conversation_id: conversation_id.as_deref(),
+            admission_identity: &snapshot_identity,
             model: &req.model,
             stored_messages: &stored_messages,
             incoming_messages: &req.messages,
@@ -265,6 +289,7 @@ pub(super) async fn run(
                 }
                 record_safe_attempt_failure(
                     &state.provider_sessions,
+                    diagnostic_epoch,
                     &request_id,
                     &provider_name,
                     "candidate_admission",
@@ -282,10 +307,21 @@ pub(super) async fn run(
         };
 
         let provider_started = Instant::now();
+        let mut diagnostics = chat_service::AttemptDiagnostics::new(
+            request_id.clone(),
+            provider_name.clone(),
+            provider_started,
+            if req.stream {
+                chat_service::AttemptTransport::Sse
+            } else {
+                chat_service::AttemptTransport::Json
+            },
+        )
+        .with_diagnostic_epoch(diagnostic_epoch);
         let backend_admission_started = Instant::now();
         let backend_admission = state
             .chat_service
-            .stream_with_timeout(
+            .observed_stream_with_timeout(
                 BackendRequest {
                     provider: match ProviderId::new(provider_name.clone()) {
                         Some(provider) => provider,
@@ -303,6 +339,7 @@ pub(super) async fn run(
                     thread_url,
                 },
                 provider_timeout,
+                diagnostics.correlation(),
             )
             .await;
         state.metrics.record_chat_phase(
@@ -313,9 +350,16 @@ pub(super) async fn run(
                 .as_millis()
                 .min(u64::MAX as u128) as u64,
         );
-        let mut rx = match backend_admission {
-            Ok(rx) => rx,
+        let chat_backend::ObservedChatStream {
+            events: mut rx,
+            thread_observation,
+        } = match backend_admission {
+            Ok(stream) => {
+                diagnostics.backend_admitted();
+                stream
+            }
             Err(e) => {
+                diagnostics.backend_admission_failed(&e);
                 chat_service::record_backend_admission_error(
                     &state.provider_sessions,
                     &state.metrics,
@@ -327,6 +371,7 @@ pub(super) async fn run(
                 );
                 record_safe_attempt_failure(
                     &state.provider_sessions,
+                    diagnostic_epoch,
                     &request_id,
                     &provider_name,
                     "backend_admission",
@@ -341,9 +386,14 @@ pub(super) async fn run(
         let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
         if req.stream {
             let first_chunk_timeout = provider_timeout.saturating_sub(provider_started.elapsed());
-            let first = match chat_service::classify_initial_stream_event(
-                first_event(&mut rx, first_chunk_timeout).await,
-            ) {
+            let first_event = first_event(&mut rx, first_chunk_timeout).await;
+            let first_failure_reason = match &first_event {
+                chat_service::FirstEvent::Timeout => "timeout",
+                chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
+                _ => "unclassified",
+            };
+            diagnostics.observe_first_event(&first_event);
+            let first = match chat_service::classify_initial_stream_event(first_event) {
                 Ok(chunk) => chunk,
                 Err((message, gateway_error)) => {
                     record_attempt_error(
@@ -357,10 +407,11 @@ pub(super) async fn run(
                     );
                     record_safe_attempt_failure(
                         &state.provider_sessions,
+                        diagnostic_epoch,
                         &request_id,
                         &provider_name,
                         "first_stream_event",
-                        safe_backend_reason(gateway_error.as_ref().map(|e| e.kind)),
+                        first_failure_reason,
                         provider_started,
                     );
                     last_err = Some(message);
@@ -399,7 +450,10 @@ pub(super) async fn run(
                 prompt_tokens: estimate_tokens(&provider_prompt),
                 permit,
                 receiver: rx,
+                thread_observation,
                 first_chunk: first_stream_chunk.expect("streaming path prefetches its first chunk"),
+                diagnostics,
+                diagnostic_epoch,
             });
         }
 
@@ -423,19 +477,14 @@ pub(super) async fn run(
             queue_ms,
             prompt_tokens: estimate_tokens(&provider_prompt),
             receiver: rx,
+            thread_observation,
+            diagnostics,
+            diagnostic_epoch,
         })
         .await;
         match response {
             Ok(response) => return response,
             Err(message) => {
-                record_safe_attempt_failure(
-                    &state.provider_sessions,
-                    &request_id,
-                    &provider_name,
-                    "json_completion",
-                    "unclassified",
-                    provider_started,
-                );
                 last_err = Some(message);
                 continue;
             }

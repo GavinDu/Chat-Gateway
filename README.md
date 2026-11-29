@@ -241,9 +241,9 @@ database override, the import source is `data/conversations.json`.
 
 ### JSON import and schema migrations
 
-On first startup, the gateway creates the current schema (currently version 10,
+On first startup, the gateway creates the current schema (currently version 12,
 recorded in `PRAGMA user_version`) and imports the legacy JSON snapshot in the
-**same transaction**. Existing supported schema versions 1–9 are upgraded
+**same transaction**. Existing supported schema versions 1–11 are upgraded
 transactionally at startup. A completion
 marker prevents reimport on later starts, including after conversation deletion.
 Version 9 clears legacy provider-thread synchronization markers once because
@@ -251,8 +251,18 @@ older versions did not establish their provenance. Thread URLs, models and
 canonical transcripts are retained; the next send must use Replay rather than
 trusting the old marker. This does not verify remote thread identity.
 Version 10 adds a private durable conversation incarnation and generation
-counter. This storage foundation does not yet wire those identities into
-provider request or mapping publication fencing.
+counter, used for provider request and mapping publication fencing. Version 11
+adds durable, owner-scoped admission leases for explicit absent IDs. A lease
+expires after one hour and is not extended by reuse. Creating a conversation
+revokes leases for that exact globally unique ID, including competing owners;
+unrelated IDs are unaffected. Expired leases are reclaimed at startup and
+admission; capacity is limited to 128 leases per owner and 8192 globally.
+No empty conversation or permanent tombstone is persisted. A DELETE of an ID
+that is already absent retains its existing not-found semantics.
+Version 12 adds private durable consent epochs and item revisions. These
+advance independently of wall-clock timestamps, remain outside public memory
+API/export payloads, and provide a foundation for later dispatch revalidation.
+Older binaries cannot open v12; preserve a pre-upgrade SQLite backup.
 The import clears legacy synthetic `tab-*` values while preserving real
 provider-thread URLs and message history. The source JSON is never modified,
 renamed, or deleted automatically. Keep it
@@ -525,7 +535,7 @@ Inspect the effective policy with `GET /v1/admin/memory-egress-policy`; when API
 
 Use only destinations you have deliberately authorized. An unset or empty variable denies personal long-term memory to every provider. Invalid provider IDs cause requests to fail with a generic policy error; logs do not include memory contents. Current-turn content and the conversation transcript are separate data classes and are not blocked by this personal-memory setting.
 
-Personal long-term memory retrieval is wired into the chat request path, but is **disabled by default for each owner**. Both the owner's explicit opt-in and an explicit allowlist entry for the selected provider are required. The gateway retrieves at most 20 eligible, non-expired owner-scoped items when any provider is allowlisted; the final provider prompt receives only policy-authorized items. The current selection reserves an estimated 512-token personal-memory budget within the estimated 8,000-token context budget. Selection uses the same renderer as provider injection, including escaped fields and framing, so the rendered memory suffix stays within the reserved estimate. This is not an exact provider tokenizer limit or a hard provider character limit. A status of `personal_memory_retrieval_wired: true` means the code path exists, not that an owner has opted in or a provider is allowed.
+Personal long-term memory retrieval is wired into the chat request path, but is **disabled by default for each owner**. Both the owner's explicit opt-in and an explicit allowlist entry for the selected provider are required. The gateway retrieves at most 20 eligible, non-expired owner-scoped items when any provider is allowlisted; the final provider prompt receives only policy-authorized items. The canonical context and Delta/Replay plan use the same estimated 8,000-token budget whether memory is enabled or disabled. Each candidate may include only previously selected, still-authorized personal memory that fits in the residual estimated space after its canonical prompt is rendered, capped at an estimated 512 tokens. Selection uses the same renderer as provider injection, including escaped fields and framing. If no space remains, personal memory is omitted rather than trimming canonical context. Candidate authorization reflects the committed eligibility and version read before dispatch; a later revocation cannot retroactively withdraw content already handed to a provider. This is not an exact provider tokenizer limit or a hard provider character limit. A status of `personal_memory_retrieval_wired: true` means the code path exists, not that an owner has opted in or a provider is allowed.
 
 Owner-scoped controls (require the `admin` scope when API-key authentication is configured):
 

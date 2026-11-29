@@ -2,14 +2,17 @@
 //!
 //! The service owns backend dispatch and common event-stream consumption so
 //! streaming and non-streaming handlers share the same provider event contract.
-use crate::chat_backend::{BackendRequest, ChatBackend, ChatEvent, GatewayError};
+use crate::chat_backend::{
+    BackendRequest, ChatBackend, ChatEvent, GatewayError, ObservedChatStream,
+    RemoteThreadObservation,
+};
 use crate::{
     api::api_error,
     app_state::{AppState, AuthKeyContext},
     budget_personal_memory_items,
     context::{self, ContextBuilder, ContextPlan, ThreadSyncState},
     conversation_context_read_error, is_reopenable_provider_thread_url,
-    memory::{ChatMessage, ConversationStore, LongTermMemoryStore, ProviderThread},
+    memory::{ChatMessage, ConversationStore, ProviderThread, VersionedLongTermMemoryItem},
     memory_egress, persist_completed_turn, providers,
     read_conversation_context_with_transcript_for_owner, transcript_marker,
 };
@@ -20,6 +23,436 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+
+/// Transport-consumer observation only: this is not a browser cleanup acknowledgement
+/// or a durable transcript commit. Never retain provider text in the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedTerminal {
+    Pending,
+    Done,
+    Error(crate::chat_backend::GatewayErrorKind),
+    ChannelClosed,
+    FirstOutputTimeout,
+    CompletionDeadline,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AttemptPhase {
+    BackendAdmission,
+    FirstStreamEvent,
+    ResponseConsumption,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AttemptTransport {
+    Json,
+    Sse,
+}
+
+pub(crate) struct AttemptDiagnostics {
+    transport: AttemptTransport,
+    phase: AttemptPhase,
+    attempt_id: uuid::Uuid,
+    diagnostic_epoch: Option<uuid::Uuid>,
+    request_id: String,
+    provider: String,
+    started: Instant,
+    content_events: usize,
+    content_bytes: usize,
+    first_observed_ms: Option<u64>,
+    last_observed_ms: Option<u64>,
+    terminal: ObservedTerminal,
+    reducer_finished: bool,
+    pre_consumer_failure: bool,
+}
+
+impl AttemptDiagnostics {
+    pub(crate) fn new(
+        request_id: String,
+        provider: String,
+        started: Instant,
+        transport: AttemptTransport,
+    ) -> Self {
+        Self {
+            transport,
+            phase: AttemptPhase::BackendAdmission,
+            attempt_id: uuid::Uuid::new_v4(),
+            diagnostic_epoch: None,
+            request_id,
+            provider,
+            started,
+            content_events: 0,
+            content_bytes: 0,
+            first_observed_ms: None,
+            last_observed_ms: None,
+            terminal: ObservedTerminal::Pending,
+            reducer_finished: false,
+            pre_consumer_failure: false,
+        }
+    }
+
+    /// Epoch sampled at HTTP request entry, not attested execution generation.
+    pub(crate) fn with_diagnostic_epoch(mut self, epoch: Option<uuid::Uuid>) -> Self {
+        self.diagnostic_epoch = epoch;
+        self
+    }
+
+    pub(crate) fn correlation(&self) -> Option<crate::chat_backend::AttemptCorrelation> {
+        crate::chat_backend::AttemptCorrelation::new(&self.request_id, self.attempt_id)
+    }
+
+    pub(crate) fn backend_admitted(&mut self) {
+        self.record("backend_admitted");
+        self.phase = match self.transport {
+            AttemptTransport::Json => AttemptPhase::ResponseConsumption,
+            AttemptTransport::Sse => AttemptPhase::FirstStreamEvent,
+        };
+    }
+
+    pub(crate) fn backend_admission_failed(&mut self, error: &GatewayError) {
+        self.terminal = ObservedTerminal::Error(error.kind);
+        self.pre_consumer_failure = true;
+        self.record("backend_admission_failed");
+    }
+
+    pub(crate) fn observe_first_event(&mut self, first: &FirstEvent) {
+        match first {
+            FirstEvent::Chunk(chunk) => {
+                self.observe_chunk(chunk);
+                self.phase = AttemptPhase::ResponseConsumption;
+                return;
+            }
+            FirstEvent::EmptyCompletion => self.terminal = ObservedTerminal::Done,
+            FirstEvent::Error(error) => self.terminal = ObservedTerminal::Error(error.kind),
+            FirstEvent::Closed => self.terminal = ObservedTerminal::ChannelClosed,
+            FirstEvent::Timeout => self.terminal = ObservedTerminal::FirstOutputTimeout,
+        }
+        self.pre_consumer_failure = true;
+        self.record("first_stream_event_failed");
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub(crate) fn observe_chunk(&mut self, chunk: &ChatEvent) {
+        if !chunk.content.is_empty() {
+            let elapsed = self.elapsed_ms();
+            self.first_observed_ms.get_or_insert(elapsed);
+            self.last_observed_ms = Some(elapsed);
+            self.content_events = self.content_events.saturating_add(1);
+            self.content_bytes = self.content_bytes.saturating_add(chunk.content.len());
+        }
+        if chunk.done {
+            self.terminal = ObservedTerminal::Done;
+        }
+    }
+
+    pub(crate) fn observe(&mut self, event: &Result<ChatEvent, GatewayError>) {
+        match event {
+            Ok(chunk) => self.observe_chunk(chunk),
+            Err(error) => self.terminal = ObservedTerminal::Error(error.kind),
+        }
+    }
+
+    pub(crate) fn reducer_finished(&mut self) {
+        if self.terminal == ObservedTerminal::Pending {
+            self.terminal = ObservedTerminal::ChannelClosed;
+        }
+        self.reducer_finished = true;
+        self.record("reducer_finished");
+    }
+
+    fn record(&self, boundary: &'static str) {
+        tracing::info!(
+            request_id = %self.request_id,
+            attempt_id = %self.attempt_id,
+            diagnostic_epoch = ?self.diagnostic_epoch,
+            transport = ?self.transport,
+            phase = ?self.phase,
+            provider = %self.provider,
+            boundary,
+            observed_terminal = ?self.terminal,
+            content_events = self.content_events,
+            content_bytes = self.content_bytes,
+            first_observed_ms = ?self.first_observed_ms,
+            last_observed_ms = ?self.last_observed_ms,
+            observed_elapsed_ms = self.elapsed_ms(),
+            "provider response consumer observation"
+        );
+    }
+}
+
+impl Drop for AttemptDiagnostics {
+    fn drop(&mut self) {
+        if !self.reducer_finished && !self.pre_consumer_failure {
+            // This also covers a response dropped before its first poll.
+            // Do not infer why it was dropped or that the worker has stopped.
+            self.record("consumer_dropped_before_reducer_finish");
+        }
+    }
+}
+
+#[cfg(test)]
+mod attempt_diagnostics_tests {
+    use super::*;
+
+    fn diagnostics() -> AttemptDiagnostics {
+        AttemptDiagnostics::new(
+            "request-test".into(),
+            "chatgpt".into(),
+            Instant::now(),
+            AttemptTransport::Sse,
+        )
+    }
+
+    fn chunk(content: &str, done: bool) -> ChatEvent {
+        ChatEvent {
+            content: content.into(),
+            done,
+        }
+    }
+
+    #[test]
+    fn partial_error_uses_only_typed_category_and_content_lengths() {
+        let mut observed = diagnostics();
+        observed.observe_chunk(&chunk("é", false));
+        observed.observe(&Ok(chunk("", false)));
+        observed.observe(&Ok(chunk("abc", false)));
+        observed.observe(&Err(GatewayError::timeout("SECRET_SENTINEL")));
+        observed.reducer_finished();
+        assert_eq!(
+            observed.terminal,
+            ObservedTerminal::Error(crate::chat_backend::GatewayErrorKind::Timeout)
+        );
+        assert_eq!(observed.content_events, 2);
+        assert_eq!(observed.content_bytes, 5);
+        assert!(observed.first_observed_ms.is_some());
+        assert!(observed.last_observed_ms >= observed.first_observed_ms);
+        assert!(observed.reducer_finished);
+    }
+
+    #[test]
+    fn closed_channel_and_empty_terminal_are_not_conflated() {
+        let mut closed = diagnostics();
+        closed.reducer_finished();
+        assert_eq!(closed.terminal, ObservedTerminal::ChannelClosed);
+        assert_eq!(closed.first_observed_ms, None);
+
+        let mut empty = diagnostics();
+        empty.observe_chunk(&chunk("", true));
+        empty.reducer_finished();
+        assert_eq!(empty.terminal, ObservedTerminal::Done);
+        assert_eq!(empty.content_events, 0);
+        assert_eq!(empty.content_bytes, 0);
+    }
+
+    #[test]
+    fn unpolled_stream_drop_records_once_without_content_or_error_text() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Buffer(Arc::new(Mutex::new(Vec::new())));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut observed = diagnostics();
+            observed.observe_chunk(&chunk("PRIVATE_CONTENT_SENTINEL", false));
+            let body = async_stream::stream! {
+                let mut observed = observed;
+                observed.reducer_finished();
+                yield ();
+            };
+            drop(body);
+
+            let mut failed = diagnostics();
+            failed.observe(&Err(GatewayError::timeout("PRIVATE_ERROR_SENTINEL")));
+            failed.reducer_finished();
+        });
+
+        let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logged
+                .matches("provider response consumer observation")
+                .count(),
+            2
+        );
+        assert_eq!(
+            logged
+                .matches("consumer_dropped_before_reducer_finish")
+                .count(),
+            1
+        );
+        assert!(logged.contains("request-test"));
+        assert!(logged.contains("Error(Timeout)"));
+        assert!(!logged.contains("PRIVATE_CONTENT_SENTINEL"));
+        assert!(!logged.contains("PRIVATE_ERROR_SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn json_collector_observes_typed_error_and_keeps_attempts_distinct() {
+        use crate::chat_backend::test_support::ScriptedBackend;
+
+        let service = ChatService::new(Arc::new(ScriptedBackend::new(vec![])));
+        let started = Instant::now();
+        let mut observed = AttemptDiagnostics::new(
+            "request-test".into(),
+            "chatgpt".into(),
+            started,
+            AttemptTransport::Json,
+        );
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(chunk("first", false))).await.unwrap();
+        tx.send(Err(GatewayError::timeout("private error")))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let collected = service
+            .collect_with_timeout_observed(rx, started, Duration::from_secs(2), &mut observed)
+            .await;
+        assert_eq!(collected.content, "first");
+        assert!(collected.error.is_some());
+        assert_eq!(observed.content_events, 1);
+        assert_eq!(observed.content_bytes, 5);
+        assert_eq!(
+            observed.terminal,
+            ObservedTerminal::Error(crate::chat_backend::GatewayErrorKind::Timeout)
+        );
+        assert!(observed.reducer_finished);
+
+        let next = diagnostics();
+        assert_ne!(next.attempt_id, observed.attempt_id);
+        assert_eq!(next.content_events, 0);
+        assert_eq!(next.terminal, ObservedTerminal::Pending);
+    }
+
+    #[tokio::test]
+    async fn completion_deadline_is_distinct_from_backend_timeout() {
+        let mut local = diagnostics();
+        local.observe_chunk(&chunk("partial", false));
+        let (_tx, mut rx) = mpsc::channel(1);
+        let local_error =
+            recv_with_deadline(&mut rx, tokio::time::Instant::now(), Some(&mut local))
+                .await
+                .unwrap()
+                .unwrap_err();
+        local.reducer_finished();
+        assert_eq!(local.terminal, ObservedTerminal::CompletionDeadline);
+        assert_eq!(local.content_events, 1);
+        assert_eq!(
+            local_error.kind,
+            crate::chat_backend::GatewayErrorKind::Timeout
+        );
+
+        let mut backend = diagnostics();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Err(GatewayError::timeout("provider completion timed out")))
+            .await
+            .unwrap();
+        let backend_error = recv_with_deadline(
+            &mut rx,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            Some(&mut backend),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        backend.reducer_finished();
+        assert_eq!(backend_error, local_error);
+        assert_eq!(
+            backend.terminal,
+            ObservedTerminal::Error(crate::chat_backend::GatewayErrorKind::Timeout)
+        );
+    }
+
+    #[test]
+    fn attempt_correlation_is_canonical_and_unique_per_dispatch() {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let make = || {
+            AttemptDiagnostics::new(
+                request_id.clone(),
+                "chatgpt".into(),
+                Instant::now(),
+                AttemptTransport::Sse,
+            )
+        };
+        let first = make().correlation().unwrap();
+        let second = make().correlation().unwrap();
+        assert_eq!(first.request_id, second.request_id);
+        assert_ne!(first.attempt_id, second.attempt_id);
+        assert!(diagnostics().correlation().is_none());
+        assert!(crate::chat_backend::AttemptCorrelation::new(
+            &uuid::Uuid::nil().to_string(),
+            uuid::Uuid::new_v4(),
+        )
+        .is_none());
+        assert!(
+            crate::chat_backend::AttemptCorrelation::new(&request_id, uuid::Uuid::nil(),).is_none()
+        );
+    }
+
+    #[test]
+    fn pre_consumer_failures_retain_phase_and_distinct_terminal_evidence() {
+        let mut admission = diagnostics();
+        admission.backend_admission_failed(&GatewayError::timeout("private"));
+        assert!(admission.pre_consumer_failure);
+        assert!(!admission.reducer_finished);
+        assert_eq!(
+            admission.terminal,
+            ObservedTerminal::Error(crate::chat_backend::GatewayErrorKind::Timeout)
+        );
+
+        let mut first = diagnostics();
+        first.backend_admitted();
+        first.observe_first_event(&FirstEvent::Timeout);
+        assert_eq!(first.terminal, ObservedTerminal::FirstOutputTimeout);
+        assert!(first.pre_consumer_failure);
+        assert_eq!(first.content_bytes, 0);
+
+        let mut success = diagnostics();
+        success.backend_admitted();
+        let id = success.attempt_id;
+        success.observe_first_event(&FirstEvent::Chunk(chunk("first", false)));
+        success.observe(&Ok(chunk("last", true)));
+        success.reducer_finished();
+        assert_eq!(success.attempt_id, id);
+        assert_eq!(success.content_events, 2);
+        assert_eq!(success.content_bytes, 9);
+        assert_eq!(success.terminal, ObservedTerminal::Done);
+    }
+
+    #[test]
+    fn admitted_first_chunk_is_observed_before_body_poll_and_not_a_commit() {
+        let mut observed = diagnostics();
+        observed.observe_chunk(&chunk("first", true));
+        assert_eq!(observed.terminal, ObservedTerminal::Done);
+        assert_eq!(observed.content_events, 1);
+        assert!(!observed.reducer_finished);
+        let next = diagnostics();
+        assert_eq!(next.terminal, ObservedTerminal::Pending);
+        assert_eq!(next.content_bytes, 0);
+        assert_eq!(next.first_observed_ms, None);
+    }
+}
 
 /// Keep provider timing metrics and completion logs identical for streaming
 /// and non-streaming requests. State transitions remain at the call site
@@ -100,13 +533,26 @@ pub fn completion_deadline(started: Instant, max_wait: Duration) -> tokio::time:
 /// A fixed end-to-end completion deadline: an already-started stream must not
 /// indefinitely hold a provider permit after its first delta. Both SSE and
 /// JSON consumers use this helper, and the caller drops the receiver on error.
-pub async fn recv_with_deadline(
+pub(crate) async fn recv_with_deadline(
     events: &mut mpsc::Receiver<Result<ChatEvent, GatewayError>>,
     deadline: tokio::time::Instant,
+    diagnostics: Option<&mut AttemptDiagnostics>,
 ) -> Option<Result<ChatEvent, GatewayError>> {
     match tokio::time::timeout_at(deadline, events.recv()).await {
-        Ok(item) => item,
-        Err(_) => Some(Err(GatewayError::timeout("provider completion timed out"))),
+        Ok(item) => {
+            if let (Some(observed), Some(event)) = (diagnostics, item.as_ref()) {
+                observed.observe(event);
+            }
+            item
+        }
+        Err(_) => {
+            // The local consumer deadline is not evidence that the backend
+            // itself reported a timeout. Preserve the existing public error.
+            if let Some(observed) = diagnostics {
+                observed.terminal = ObservedTerminal::CompletionDeadline;
+            }
+            Some(Err(GatewayError::timeout("provider completion timed out")))
+        }
     }
 }
 
@@ -269,13 +715,14 @@ pub(crate) struct CandidateAttemptRequest<'a> {
     pub(crate) provider: &'a str,
     pub(crate) owner_key_id: &'a str,
     pub(crate) conversation_id: Option<&'a str>,
+    pub(crate) admission_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) model: &'a str,
     pub(crate) stored_messages: &'a [ChatMessage],
     pub(crate) incoming_messages: &'a [ChatMessage],
     pub(crate) token_budget: usize,
     pub(crate) replay_prompt: &'a str,
     pub(crate) policy: &'a memory_egress::MemoryEgressPolicy,
-    pub(crate) personal_memory_items: &'a [memory_egress::PersonalMemoryItem],
+    pub(crate) personal_memory_items: &'a [CachedPersonalMemoryItem],
 }
 
 pub(crate) struct CandidateAttempt {
@@ -299,6 +746,7 @@ pub(crate) async fn prepare_candidate_attempt(
         provider,
         owner_key_id,
         conversation_id,
+        admission_identity,
         model,
         stored_messages,
         incoming_messages,
@@ -353,6 +801,7 @@ pub(crate) async fn prepare_candidate_attempt(
         state,
         owner_key_id,
         conversation_id,
+        admission_identity,
         provider,
         model,
         stored_messages,
@@ -384,6 +833,14 @@ pub(crate) async fn prepare_candidate_attempt(
                 "server_error",
                 "memory_persistence_failed",
                 "provider thread synchronization could not be claimed safely",
+            ))));
+        }
+        Err(CandidatePromptError::UnreadablePersonalMemory) => {
+            return Err(CandidateAttemptError::Fatal(Box::new(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "memory_read_failed",
+                "personal memory authorization could not be revalidated safely",
             ))));
         }
         Err(CandidatePromptError::MemoryEgressDenied) => {
@@ -440,7 +897,7 @@ pub(crate) async fn acquire_candidate_permit(
 /// measurements remain distinct.
 pub(crate) struct AttemptTelemetry<'a> {
     pub(crate) snapshot_marker: &'a str,
-    pub(crate) snapshot_identity: &'a Option<crate::memory::ConversationIdentity>,
+    pub(crate) snapshot_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) request_id: &'a str,
     pub(crate) provider: &'a str,
     pub(crate) queue_ms: u64,
@@ -448,6 +905,7 @@ pub(crate) struct AttemptTelemetry<'a> {
     pub(crate) provider_work_ms: u64,
     pub(crate) request_started: Instant,
     pub(crate) stream_failed: bool,
+    pub(crate) thread_observation: Option<RemoteThreadObservation>,
 }
 
 /// One completion boundary for both transports: never record a successful
@@ -485,6 +943,7 @@ pub(crate) async fn finalize_provider_attempt(
                 expected_identity: telemetry.snapshot_identity.clone(),
             },
             model,
+            telemetry.thread_observation,
         )
         .await;
         let persistence_ms = persistence_started
@@ -577,15 +1036,47 @@ pub(crate) async fn resolve_chat_candidates(
     Ok((candidates, provider_model))
 }
 
+/// Private request evidence, separate from the provider-facing rendered item.
+pub(crate) struct CachedPersonalMemoryItem {
+    rendered: memory_egress::PersonalMemoryItem,
+    consent_epoch: i64,
+    revision: i64,
+}
+
+fn budget_versioned_memory_items(
+    items: Vec<VersionedLongTermMemoryItem>,
+    token_budget: usize,
+) -> (Vec<CachedPersonalMemoryItem>, usize) {
+    let (selected, used) = budget_personal_memory_items(
+        items
+            .iter()
+            .map(|versioned| versioned.item.clone())
+            .collect(),
+        token_budget,
+    );
+    let cached = selected
+        .into_iter()
+        .filter_map(|rendered| {
+            let versioned = items.iter().find(|item| item.item.id == rendered.id)?;
+            Some(CachedPersonalMemoryItem {
+                rendered,
+                consent_epoch: versioned.consent_epoch,
+                revision: versioned.revision,
+            })
+        })
+        .collect();
+    (cached, used)
+}
+
 pub(crate) struct PreparedChatContext {
     pub(crate) memory_egress_policy: memory_egress::MemoryEgressPolicy,
-    pub(crate) personal_memory_items: Vec<memory_egress::PersonalMemoryItem>,
+    pub(crate) personal_memory_items: Vec<CachedPersonalMemoryItem>,
     pub(crate) context_token_budget: usize,
     pub(crate) prompt: String,
     pub(crate) windowed: Vec<ChatMessage>,
     pub(crate) has_history: bool,
     pub(crate) stored_messages: Vec<ChatMessage>,
-    pub(crate) snapshot_identity: Option<crate::memory::ConversationIdentity>,
+    pub(crate) snapshot_identity: crate::memory::AdmissionIdentity,
 }
 
 /// Prepare one immutable, owner-scoped context snapshot before provider
@@ -606,8 +1097,28 @@ pub(crate) async fn prepare_chat_context(
         ))
     })?;
 
-    // Do not reserve memory context tokens when no provider is authorized
-    // to receive personal items. Disabled personal memory requires no read.
+    prepare_chat_context_with_policy(
+        state,
+        owner_key_id,
+        conversation_id,
+        incoming_messages,
+        memory_egress_policy,
+    )
+    .await
+}
+
+const CANONICAL_CONTEXT_BUDGET: usize = 8000;
+const PERSONAL_MEMORY_BUDGET: usize = 512;
+
+async fn prepare_chat_context_with_policy(
+    state: &AppState,
+    owner_key_id: &str,
+    conversation_id: Option<&str>,
+    incoming_messages: &[ChatMessage],
+    memory_egress_policy: memory_egress::MemoryEgressPolicy,
+) -> Result<PreparedChatContext, Box<Response>> {
+    // No memory read is needed when every provider is denied. Optional
+    // personal memory must not change the canonical context or send plan.
     let retrieved_memory = if !memory_egress_policy
         .allowed_personal_memory_providers()
         .is_empty()
@@ -615,7 +1126,7 @@ pub(crate) async fn prepare_chat_context(
         state
             .memory
             .clone()
-            .retrieve_long_term_memory_items_async(owner_key_id.to_owned(), 20)
+            .retrieve_versioned_memory_items_async(owner_key_id.to_owned(), 20)
             .await
             .map_err(|_| {
                 Box::new(api_error(
@@ -628,9 +1139,9 @@ pub(crate) async fn prepare_chat_context(
     } else {
         Vec::new()
     };
-    let (personal_memory_items, memory_tokens) =
-        budget_personal_memory_items(retrieved_memory, 512);
-    let context_token_budget = 8000usize.saturating_sub(memory_tokens);
+    let (personal_memory_items, _) =
+        budget_versioned_memory_items(retrieved_memory, PERSONAL_MEMORY_BUDGET);
+    let context_token_budget = CANONICAL_CONTEXT_BUDGET;
 
     let snapshot = read_conversation_context_with_transcript_for_owner(
         state.memory.clone(),
@@ -663,6 +1174,28 @@ pub(crate) async fn prepare_chat_context(
     })
 }
 
+/// Fit only previously selected and revalidated facts in the residual
+/// estimated space after the canonical candidate prompt is fully rendered.
+/// The baseline itself is never trimmed to accommodate optional memory.
+fn fit_personal_memory_to_candidate(
+    prompt: &str,
+    items: Vec<memory_egress::PersonalMemoryItem>,
+    token_budget: usize,
+) -> Vec<memory_egress::PersonalMemoryItem> {
+    let remaining = token_budget
+        .saturating_sub(context::estimate_message_tokens(prompt))
+        .min(PERSONAL_MEMORY_BUDGET);
+    let mut selected = Vec::new();
+    for item in items {
+        selected.push(item);
+        let rendered = memory_egress::render_personal_memory(&selected);
+        if context::estimate_message_tokens(&rendered) > remaining {
+            selected.pop();
+        }
+    }
+    selected
+}
+
 /// The canonical transcript is read once at the request boundary. Each
 /// candidate may still need an owner-scoped, provider-specific thread lookup
 /// under its exclusive permit; a failed read must never become a replay send.
@@ -670,6 +1203,7 @@ pub(crate) struct CandidatePromptRequest<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) owner_key_id: &'a str,
     pub(crate) conversation_id: Option<&'a str>,
+    pub(crate) admission_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) provider: &'a str,
     pub(crate) model: &'a str,
     pub(crate) stored_messages: &'a [ChatMessage],
@@ -677,12 +1211,13 @@ pub(crate) struct CandidatePromptRequest<'a> {
     pub(crate) token_budget: usize,
     pub(crate) replay_prompt: &'a str,
     pub(crate) policy: &'a memory_egress::MemoryEgressPolicy,
-    pub(crate) personal_memory_items: &'a [memory_egress::PersonalMemoryItem],
+    pub(crate) personal_memory_items: &'a [CachedPersonalMemoryItem],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CandidatePromptError {
     UnreadableThreadState,
+    UnreadablePersonalMemory,
     ThreadSyncClaimFailed,
     MemoryEgressDenied,
 }
@@ -717,30 +1252,90 @@ pub(crate) async fn prepare_candidate_prompt(
         request.token_budget,
         request.replay_prompt,
     );
-    request
-        .policy
-        .append_personal_memory_to_prompt(
-            request.provider,
-            &mut prompt,
-            request.personal_memory_items,
-        )
-        .map_err(|_| CandidatePromptError::MemoryEgressDenied)?;
     // Do not trust this marker again once the remote thread may be mutated.
     // The provider permit is still held. A successful local commit restores
     // synchronization; cancellation, failure and restart leave it invalid.
     if thread_url.is_some() {
         let expected = saved_thread.ok_or(CandidatePromptError::ThreadSyncClaimFailed)?;
+        let crate::memory::AdmissionIdentity::Existing(identity) = request.admission_identity
+        else {
+            return Err(CandidatePromptError::ThreadSyncClaimFailed);
+        };
         let claimed = request
             .state
             .memory
             .clone()
-            .claim_provider_thread_sync_async(request.owner_key_id.to_owned(), expected)
+            .claim_provider_thread_sync_async(
+                request.owner_key_id.to_owned(),
+                expected,
+                identity.clone(),
+            )
             .await
             .map_err(|_| CandidatePromptError::ThreadSyncClaimFailed)?;
         if !claimed {
             return Err(CandidatePromptError::ThreadSyncClaimFailed);
         }
     }
+    // Revalidate at the last candidate preparation boundary, after pacing,
+    // permit acquisition and any asynchronous thread claim. Keep only data
+    // that was originally budgeted AND is still eligible at this read.
+    // Revocation after this read cannot recall an already admitted send.
+    let current_items = if !request.personal_memory_items.is_empty()
+        && request
+            .policy
+            .authorize(
+                request.provider,
+                memory_egress::ProviderDataClass::PersonalLongTermMemory,
+            )
+            .is_ok()
+    {
+        let current = request
+            .state
+            .memory
+            .clone()
+            .retrieve_versioned_memory_items_async(request.owner_key_id.to_owned(), 20)
+            .await
+            .map_err(|_| CandidatePromptError::UnreadablePersonalMemory)?;
+        request
+            .personal_memory_items
+            .iter()
+            .filter(|cached| {
+                current.iter().any(|item| {
+                    item.item.id == cached.rendered.id
+                        && item.consent_epoch == cached.consent_epoch
+                        && item.revision == cached.revision
+                        && format!("{}: {}", item.item.memory_key, item.item.value)
+                            == cached.rendered.content
+                })
+            })
+            .map(|cached| cached.rendered.clone())
+            .collect::<Vec<_>>()
+    } else {
+        // The policy renderer will withhold all items for a denied provider.
+        // Preserve its existing denial diagnostics without a storage read.
+        request
+            .personal_memory_items
+            .iter()
+            .map(|cached| cached.rendered.clone())
+            .collect()
+    };
+    let current_items = if request
+        .policy
+        .authorize(
+            request.provider,
+            memory_egress::ProviderDataClass::PersonalLongTermMemory,
+        )
+        .is_ok()
+    {
+        fit_personal_memory_to_candidate(&prompt, current_items, request.token_budget)
+    } else {
+        // Preserve existing policy denial diagnostics; no facts are appended.
+        current_items
+    };
+    request
+        .policy
+        .append_personal_memory_to_prompt(request.provider, &mut prompt, &current_items)
+        .map_err(|_| CandidatePromptError::MemoryEgressDenied)?;
     Ok((prompt, thread_url))
 }
 
@@ -795,6 +1390,7 @@ impl ChatService {
         Self { backend }
     }
 
+    #[allow(dead_code)] // Compatibility for callers that do not consume thread evidence.
     pub async fn stream(
         &self,
         request: BackendRequest,
@@ -815,12 +1411,40 @@ impl ChatService {
     /// A backend may stall *before* it returns a stream receiver (for example
     /// while its command queue is saturated). Bound admission as well as event
     /// collection; dropping the pending future cancels the admission attempt.
+    #[allow(dead_code)] // Compatibility for callers that do not consume thread evidence.
     pub async fn stream_with_timeout(
         &self,
         request: BackendRequest,
         max_wait: Duration,
     ) -> std::result::Result<mpsc::Receiver<Result<ChatEvent, GatewayError>>, GatewayError> {
         match tokio::time::timeout(max_wait, self.stream(request)).await {
+            Ok(result) => result,
+            Err(_) => Err(GatewayError::timeout("provider submission timed out")),
+        }
+    }
+
+    pub(crate) async fn observed_stream_with_timeout(
+        &self,
+        request: BackendRequest,
+        max_wait: Duration,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        let backend_id = self.backend.id();
+        let capabilities = self.backend.capabilities();
+        tracing::debug!(
+            backend = backend_id.as_str(),
+            streaming = capabilities.streaming,
+            model_selection = capabilities.model_selection,
+            system_role = capabilities.system_role,
+            addressable_threads = capabilities.addressable_threads,
+            "executing request through chat backend"
+        );
+        match tokio::time::timeout(
+            max_wait,
+            self.backend.send_stream_correlated(request, correlation),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(GatewayError::timeout("provider submission timed out")),
         }
@@ -835,20 +1459,32 @@ impl ChatService {
         events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
         attempt_started: Instant,
     ) -> CollectedResponse {
-        self.collect_inner(events, attempt_started, None).await
+        self.collect_inner(events, attempt_started, None, None)
+            .await
     }
 
-    /// Use the configured provider completion deadline in production. A
-    /// backend that keeps the channel open without a terminal event must not
-    /// hang an HTTP request forever. Dropping the receiver also cancels the
-    /// producer through the existing backend cancellation contract.
+    /// Deadline-bound collection without a diagnostic record for reducer tests.
+    #[cfg(test)]
     pub async fn collect_with_timeout(
         &self,
         events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
         attempt_started: Instant,
         max_wait: Duration,
     ) -> CollectedResponse {
-        self.collect_inner(events, attempt_started, Some(max_wait))
+        self.collect_inner(events, attempt_started, Some(max_wait), None)
+            .await
+    }
+
+    /// Production JSON collection uses the same reducer and absolute deadline.
+    /// Dropping the consumer closes its receiver; this is not worker cleanup proof.
+    pub(crate) async fn collect_with_timeout_observed(
+        &self,
+        events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
+        attempt_started: Instant,
+        max_wait: Duration,
+        diagnostics: &mut AttemptDiagnostics,
+    ) -> CollectedResponse {
+        self.collect_inner(events, attempt_started, Some(max_wait), Some(diagnostics))
             .await
     }
 
@@ -857,14 +1493,19 @@ impl ChatService {
         mut events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
         attempt_started: Instant,
         max_wait: Option<Duration>,
+        mut diagnostics: Option<&mut AttemptDiagnostics>,
     ) -> CollectedResponse {
         let mut accumulator = ResponseAccumulator::new(attempt_started);
         let deadline = max_wait.map(|budget| completion_deadline(attempt_started, budget));
         loop {
             let next = if let Some(deadline) = deadline {
-                recv_with_deadline(&mut events, deadline).await
+                recv_with_deadline(&mut events, deadline, diagnostics.as_deref_mut()).await
             } else {
-                events.recv().await
+                let next = events.recv().await;
+                if let (Some(observed), Some(event)) = (diagnostics.as_deref_mut(), next.as_ref()) {
+                    observed.observe(event);
+                }
+                next
             };
             let Some(item) = next else {
                 break;
@@ -873,7 +1514,11 @@ impl ChatService {
                 break;
             }
         }
-        accumulator.finish()
+        let collected = accumulator.finish();
+        if let Some(observed) = diagnostics {
+            observed.reducer_finished();
+        }
+        collected
     }
 }
 
@@ -1102,12 +1747,16 @@ mod tests {
         let deadline =
             tokio::time::Instant::from_std(started) + std::time::Duration::from_millis(15);
         let mut accumulator = ResponseAccumulator::new(started);
-        let first = recv_with_deadline(&mut receiver, deadline).await.unwrap();
+        let first = recv_with_deadline(&mut receiver, deadline, None)
+            .await
+            .unwrap();
         assert_eq!(
             accumulator.push(first),
             StreamUpdate::Delta("partial stream".to_owned())
         );
-        let timeout = recv_with_deadline(&mut receiver, deadline).await.unwrap();
+        let timeout = recv_with_deadline(&mut receiver, deadline, None)
+            .await
+            .unwrap();
         assert_eq!(accumulator.push(timeout), StreamUpdate::Failed);
         let collected = accumulator.finish();
         assert_eq!(collected.content, "partial stream");
@@ -1665,5 +2314,418 @@ mod first_event_tests {
             first_event(&mut rx, Duration::from_millis(1)).await,
             FirstEvent::Timeout
         ));
+    }
+}
+
+#[cfg(test)]
+mod delta_admission_identity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn candidate_rejects_stale_incarnation_before_consuming_current_delta() {
+        let (_, state) =
+            crate::real_chat_router_scripted_backend_tests::fixture(&["chatgpt"], vec![], None);
+        let id = "delta-identity-fixture";
+        let history = vec![
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "synthetic prior prompt".to_owned(),
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "synthetic prior answer".to_owned(),
+            },
+        ];
+        let mapping = ProviderThread {
+            conversation_id: id.to_owned(),
+            provider: "chatgpt".to_owned(),
+            thread_url: "https://chatgpt.com/c/synthetic-identity".to_owned(),
+            synced_through_message_id: Some(transcript_marker(&history)),
+            model: Some("chatgpt/fake-model".to_owned()),
+            updated_at: 1,
+        };
+        let seed = || {
+            state
+                .memory
+                .store_turn_for_owner_with_tab_id(
+                    "local",
+                    id.to_owned(),
+                    vec![history[0].clone()],
+                    history[1].clone(),
+                    "chatgpt".to_owned(),
+                    None,
+                )
+                .unwrap();
+            state
+                .memory
+                .upsert_provider_thread_for_owner("local", &mapping)
+                .unwrap();
+        };
+        seed();
+        let old = state
+            .memory
+            .clone()
+            .build_context_snapshot_async("local".to_owned(), Some(id.to_owned()), vec![], 8000)
+            .await
+            .unwrap();
+        assert!(state
+            .memory
+            .delete_conversation_for_owner("local", id)
+            .unwrap());
+        seed();
+        let current = state
+            .memory
+            .clone()
+            .build_context_snapshot_async("local".to_owned(), Some(id.to_owned()), vec![], 8000)
+            .await
+            .unwrap();
+        assert_eq!(old.context.3, current.context.3);
+        assert_ne!(old.identity, current.identity);
+
+        let incoming = [ChatMessage {
+            role: "user".to_owned(),
+            content: "synthetic follow-up".to_owned(),
+        }];
+        let policy = memory_egress::MemoryEgressPolicy::from_allowlist("").unwrap();
+        let _permit = state.pool.acquire("chatgpt").await.unwrap();
+        for identity in [
+            &old.identity,
+            &crate::memory::AdmissionIdentity::ReadOnly,
+            &crate::memory::AdmissionIdentity::Generated,
+        ] {
+            let result = prepare_candidate_prompt(CandidatePromptRequest {
+                state: &state,
+                owner_key_id: "local",
+                conversation_id: Some(id),
+                admission_identity: identity,
+                provider: "chatgpt",
+                model: "chatgpt/fake-model",
+                stored_messages: &old.context.3,
+                incoming_messages: &incoming,
+                token_budget: 8000,
+                replay_prompt: "synthetic replay",
+                policy: &policy,
+                personal_memory_items: &[],
+            })
+            .await;
+            assert_eq!(result, Err(CandidatePromptError::ThreadSyncClaimFailed));
+            assert_eq!(
+                state
+                    .memory
+                    .get_provider_thread_for_owner("local", id, "chatgpt")
+                    .unwrap(),
+                Some(mapping.clone())
+            );
+        }
+        let (_, url) = prepare_candidate_prompt(CandidatePromptRequest {
+            state: &state,
+            owner_key_id: "local",
+            conversation_id: Some(id),
+            admission_identity: &current.identity,
+            provider: "chatgpt",
+            model: "chatgpt/fake-model",
+            stored_messages: &current.context.3,
+            incoming_messages: &incoming,
+            token_budget: 8000,
+            replay_prompt: "synthetic replay",
+            policy: &policy,
+            personal_memory_items: &[],
+        })
+        .await
+        .unwrap();
+        assert_eq!(url.as_deref(), Some(mapping.thread_url.as_str()));
+        assert!(state
+            .memory
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap()
+            .synced_through_message_id
+            .is_none());
+    }
+}
+
+#[cfg(test)]
+mod dispatch_memory_revalidation_tests {
+    use super::*;
+
+    async fn candidate_prompt(
+        state: &AppState,
+        owner: &str,
+        provider: &str,
+        policy: &memory_egress::MemoryEgressPolicy,
+        cached: &[CachedPersonalMemoryItem],
+    ) -> String {
+        let _permit = state.pool.acquire(provider).await.unwrap();
+        prepare_candidate_prompt(CandidatePromptRequest {
+            state,
+            owner_key_id: owner,
+            conversation_id: None,
+            admission_identity: &crate::memory::AdmissionIdentity::Generated,
+            provider,
+            model: "fake-model",
+            stored_messages: &[],
+            incoming_messages: &[],
+            token_budget: 7500,
+            replay_prompt: "synthetic current request",
+            policy,
+            personal_memory_items: cached,
+        })
+        .await
+        .unwrap()
+        .0
+    }
+
+    #[tokio::test]
+    async fn admitted_candidates_revalidate_cached_memory_without_adding_new_facts() {
+        let (_, state) = crate::real_chat_router_scripted_backend_tests::fixture(
+            &["chatgpt", "claude", "metaai"],
+            vec![],
+            None,
+        );
+        let owner = "memory-dispatch-owner";
+        let memory = &state.memory;
+        memory.set_long_term_memory_enabled(owner, true).unwrap();
+        memory
+            .save_long_term_memory_item(owner, "keep", "KEEP_SENTINEL", None, 1.0, None)
+            .unwrap();
+        let deleted = memory
+            .save_long_term_memory_item(owner, "delete", "DELETE_SENTINEL", None, 1.0, None)
+            .unwrap();
+        memory
+            .save_long_term_memory_item(owner, "update", "OLD_SENTINEL", None, 1.0, None)
+            .unwrap();
+        memory
+            .save_long_term_memory_item(owner, "expiry", "EXPIRY_SENTINEL", None, 1.0, None)
+            .unwrap();
+        let (cached, _) = budget_versioned_memory_items(
+            memory.retrieve_versioned_memory_items(owner, 20).unwrap(),
+            512,
+        );
+        assert_eq!(cached.len(), 4);
+        let policy = memory_egress::MemoryEgressPolicy::from_allowlist("chatgpt,claude").unwrap();
+        let original = candidate_prompt(&state, owner, "chatgpt", &policy, &cached).await;
+        for sentinel in [
+            "KEEP_SENTINEL",
+            "DELETE_SENTINEL",
+            "OLD_SENTINEL",
+            "EXPIRY_SENTINEL",
+        ] {
+            assert!(original.contains(sentinel));
+        }
+
+        assert!(memory
+            .delete_long_term_memory_item(owner, &deleted.id)
+            .unwrap());
+        memory
+            .save_long_term_memory_item(owner, "update", "NEW_SENTINEL", None, 1.0, None)
+            .unwrap();
+        memory
+            .save_long_term_memory_item(owner, "expiry", "EXPIRY_SENTINEL", None, 1.0, Some(0))
+            .unwrap();
+        memory
+            .save_long_term_memory_item(owner, "new", "ADDED_SENTINEL", None, 1.0, None)
+            .unwrap();
+        let failover = candidate_prompt(&state, owner, "claude", &policy, &cached).await;
+        assert!(failover.contains("KEEP_SENTINEL"));
+        for sentinel in [
+            "DELETE_SENTINEL",
+            "OLD_SENTINEL",
+            "NEW_SENTINEL",
+            "EXPIRY_SENTINEL",
+            "ADDED_SENTINEL",
+        ] {
+            assert!(!failover.contains(sentinel));
+        }
+        let denied = candidate_prompt(&state, owner, "metaai", &policy, &cached).await;
+        assert!(!denied.contains("KEEP_SENTINEL"));
+        let foreign = candidate_prompt(&state, "foreign", "claude", &policy, &cached).await;
+        assert!(!foreign.contains("KEEP_SENTINEL"));
+        memory.set_long_term_memory_enabled(owner, false).unwrap();
+        let disabled = candidate_prompt(&state, owner, "chatgpt", &policy, &cached).await;
+        assert!(!disabled.contains("KEEP_SENTINEL"));
+        let baseline = candidate_prompt(&state, owner, "chatgpt", &policy, &[]).await;
+        assert_eq!(disabled, baseline);
+        memory.set_long_term_memory_enabled(owner, true).unwrap();
+        let reenabled = candidate_prompt(&state, owner, "chatgpt", &policy, &cached).await;
+        assert_eq!(reenabled, baseline);
+    }
+
+    #[tokio::test]
+    async fn identical_memory_upsert_and_recreation_revoke_cached_versions() {
+        let (_, state) = crate::real_chat_router_scripted_backend_tests::fixture(
+            &["chatgpt", "claude"],
+            vec![],
+            None,
+        );
+        let owner = "memory-version-owner";
+        let memory = &state.memory;
+        memory.set_long_term_memory_enabled(owner, true).unwrap();
+        let first = memory
+            .save_long_term_memory_item(owner, "first", "FIRST_SENTINEL", None, 1.0, None)
+            .unwrap();
+        let second = memory
+            .save_long_term_memory_item(owner, "second", "SECOND_SENTINEL", None, 1.0, None)
+            .unwrap();
+        memory
+            .save_long_term_memory_item(owner, "keep", "KEEP_SENTINEL", None, 1.0, None)
+            .unwrap();
+        memory
+            .store_turn_for_owner(
+                owner,
+                "memory-version-source".into(),
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "source".into(),
+                }],
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "reply".into(),
+                },
+                "chatgpt".into(),
+                "tab".into(),
+            )
+            .unwrap();
+        memory
+            .save_long_term_memory_item(
+                owner,
+                "provenance",
+                "PROVENANCE_SENTINEL",
+                Some("memory-version-source"),
+                1.0,
+                None,
+            )
+            .unwrap();
+        let (cached, _) = budget_versioned_memory_items(
+            memory.retrieve_versioned_memory_items(owner, 20).unwrap(),
+            512,
+        );
+        let policy = memory_egress::MemoryEgressPolicy::from_allowlist("chatgpt,claude").unwrap();
+        let original = candidate_prompt(&state, owner, "chatgpt", &policy, &cached).await;
+        assert!(original.contains("PROVENANCE_SENTINEL"));
+        assert!(original.contains("FIRST_SENTINEL"));
+        assert!(original.contains("SECOND_SENTINEL"));
+
+        let updated = memory
+            .save_long_term_memory_item(owner, "first", "FIRST_SENTINEL", None, 1.0, None)
+            .unwrap();
+        assert_eq!(updated.id, first.id);
+        assert!(memory
+            .delete_long_term_memory_item(owner, &second.id)
+            .unwrap());
+        let recreated = memory
+            .save_long_term_memory_item(owner, "second", "SECOND_SENTINEL", None, 1.0, None)
+            .unwrap();
+        assert_ne!(recreated.id, second.id);
+        assert!(memory
+            .delete_conversation_for_owner(owner, "memory-version-source")
+            .unwrap());
+
+        let failover = candidate_prompt(&state, owner, "claude", &policy, &cached).await;
+        assert!(!failover.contains("FIRST_SENTINEL"));
+        assert!(!failover.contains("SECOND_SENTINEL"));
+        assert!(!failover.contains("PROVENANCE_SENTINEL"));
+        assert!(failover.contains("KEEP_SENTINEL"));
+    }
+}
+
+#[cfg(test)]
+mod optional_memory_context_priority_tests {
+    use super::*;
+
+    #[test]
+    fn rendered_memory_fits_only_in_residual_candidate_space() {
+        let item = memory_egress::PersonalMemoryItem {
+            id: "synthetic".into(),
+            content: "escaped <tag> & value".into(),
+        };
+        let prompt = "canonical request";
+        let base = context::estimate_message_tokens(prompt);
+        let cost =
+            context::estimate_message_tokens(&memory_egress::render_personal_memory([&item]));
+        assert_eq!(
+            fit_personal_memory_to_candidate(prompt, vec![item.clone()], base + cost),
+            vec![item.clone()]
+        );
+        assert!(
+            fit_personal_memory_to_candidate(prompt, vec![item.clone()], base + cost - 1)
+                .is_empty()
+        );
+        assert!(fit_personal_memory_to_candidate(prompt, vec![item], base - 1).is_empty());
+        let oversized = memory_egress::PersonalMemoryItem {
+            id: "oversized".into(),
+            content: "x".repeat(4096),
+        };
+        assert!(fit_personal_memory_to_candidate(prompt, vec![oversized], usize::MAX).is_empty());
+    }
+
+    #[tokio::test]
+    async fn optional_memory_never_shrinks_the_canonical_context_or_candidate() {
+        let (_, state) =
+            crate::real_chat_router_scripted_backend_tests::fixture(&["chatgpt"], vec![], None);
+        let owner = "memory-context-priority";
+        state
+            .memory
+            .set_long_term_memory_enabled(owner, true)
+            .unwrap();
+        state
+            .memory
+            .save_long_term_memory_item(owner, "fact", &"m".repeat(1500), None, 1.0, None)
+            .unwrap();
+        let incoming = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "s".repeat(400),
+            },
+            ChatMessage {
+                role: "developer".into(),
+                content: "d".repeat(400),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "u".repeat(30700),
+            },
+        ];
+        let denied = memory_egress::MemoryEgressPolicy::from_allowlist("").unwrap();
+        let allowed = memory_egress::MemoryEgressPolicy::from_allowlist("chatgpt").unwrap();
+        let baseline = prepare_chat_context_with_policy(&state, owner, None, &incoming, denied)
+            .await
+            .unwrap();
+        let with_memory =
+            prepare_chat_context_with_policy(&state, owner, None, &incoming, allowed.clone())
+                .await
+                .unwrap();
+        assert_eq!(baseline.windowed, incoming);
+        assert_eq!(with_memory.windowed, baseline.windowed);
+        assert_eq!(with_memory.prompt, baseline.prompt);
+        assert_eq!(with_memory.context_token_budget, CANONICAL_CONTEXT_BUDGET);
+        assert_eq!(with_memory.personal_memory_items.len(), 1);
+
+        let _permit = state.pool.acquire("chatgpt").await.unwrap();
+        let (expected, _) = plan_provider_send(
+            "chatgpt",
+            "fake-model",
+            &[],
+            &incoming,
+            None,
+            CANONICAL_CONTEXT_BUDGET,
+            &baseline.prompt,
+        );
+        let (actual, _) = prepare_candidate_prompt(CandidatePromptRequest {
+            state: &state,
+            owner_key_id: owner,
+            conversation_id: None,
+            admission_identity: &crate::memory::AdmissionIdentity::Generated,
+            provider: "chatgpt",
+            model: "fake-model",
+            stored_messages: &[],
+            incoming_messages: &incoming,
+            token_budget: with_memory.context_token_budget,
+            replay_prompt: &with_memory.prompt,
+            policy: &allowed,
+            personal_memory_items: &with_memory.personal_memory_items,
+        })
+        .await
+        .unwrap();
+        assert_eq!(actual, expected);
     }
 }

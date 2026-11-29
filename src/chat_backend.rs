@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::Result;
 use std::{error::Error, fmt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRequest {
@@ -109,6 +109,48 @@ pub struct BackendCapabilities {
 pub struct ChatEvent {
     pub content: String,
     pub done: bool,
+}
+
+/// Opaque gateway-owned correlation, never provider account or thread data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptCorrelation {
+    pub(crate) request_id: uuid::Uuid,
+    pub(crate) attempt_id: uuid::Uuid,
+}
+
+impl AttemptCorrelation {
+    pub(crate) fn new(request_id: &str, attempt_id: uuid::Uuid) -> Option<Self> {
+        let id = uuid::Uuid::parse_str(request_id).ok()?;
+        if id.is_nil() || id.to_string() != request_id || attempt_id.is_nil() {
+            return None;
+        }
+        Some(Self {
+            request_id: id,
+            attempt_id,
+        })
+    }
+}
+
+/// Internal evidence from the same backend attempt, not an active-page lookup.
+/// Do not serialize or log the raw remote URL.
+pub struct RemoteThreadObservation {
+    provider: String,
+    url: String,
+}
+
+impl RemoteThreadObservation {
+    pub(crate) fn new(provider: String, url: String) -> Self {
+        Self { provider, url }
+    }
+
+    pub(crate) fn into_url_for(self, provider: &str) -> Option<String> {
+        (self.provider == provider).then_some(self.url)
+    }
+}
+
+pub struct ObservedChatStream {
+    pub(crate) events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
+    pub(crate) thread_observation: Option<oneshot::Receiver<RemoteThreadObservation>>,
 }
 
 impl From<ProviderChunk> for ChatEvent {
@@ -307,6 +349,28 @@ pub trait ChatBackend: Send + Sync {
         request: ChatRequest,
     ) -> std::result::Result<mpsc::Receiver<Result<ChatEvent, GatewayError>>, GatewayError>;
 
+    /// Backends without attempt-bound evidence may still complete canonical
+    /// turns, but cannot certify a remote provider-thread mapping.
+    async fn send_stream_with_thread_observation(
+        &self,
+        request: ChatRequest,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        Ok(ObservedChatStream {
+            events: self.send_stream(request).await?,
+            thread_observation: None,
+        })
+    }
+
+    /// Optional correlation for backends that observe actual execution.
+    /// Default implementations preserve the existing stream contract.
+    async fn send_stream_correlated(
+        &self,
+        request: ChatRequest,
+        _correlation: Option<AttemptCorrelation>,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        self.send_stream_with_thread_observation(request).await
+    }
+
     /// Discover models through the selected provider adapter.
     async fn models(&self, provider: ProviderId) -> std::result::Result<Vec<String>, GatewayError>;
 }
@@ -420,19 +484,40 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         &self,
         request: ChatRequest,
     ) -> std::result::Result<mpsc::Receiver<Result<ChatEvent, GatewayError>>, GatewayError> {
-        let source = crate::browser::pool::ObscuraPool::send_stream(
+        <Self as ChatBackend>::send_stream_with_thread_observation(self, request)
+            .await
+            .map(|stream| stream.events)
+    }
+
+    async fn send_stream_with_thread_observation(
+        &self,
+        request: ChatRequest,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        <Self as ChatBackend>::send_stream_correlated(self, request, None).await
+    }
+
+    async fn send_stream_correlated(
+        &self,
+        request: ChatRequest,
+        correlation: Option<AttemptCorrelation>,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        let (source, observation) = crate::browser::pool::ObscuraPool::send_stream_correlated(
             self,
             request.provider.as_str(),
             request.prompt,
             request.model,
             request.has_history,
             request.thread_url,
+            correlation,
         )
         .await
         .map_err(map_backend_error)?;
         let (tx, rx) = mpsc::channel(32);
         forward_provider_stream(source, tx);
-        Ok(rx)
+        Ok(ObservedChatStream {
+            events: rx,
+            thread_observation: Some(observation),
+        })
     }
 }
 
@@ -440,7 +525,10 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
 /// HTTP handler is decomposed, the production router without an Obscura page.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{ChatBackend, ChatEvent, ChatRequest, GatewayError, ProviderId};
+    use super::{
+        ChatBackend, ChatEvent, ChatRequest, GatewayError, ObservedChatStream, ProviderId,
+        RemoteThreadObservation,
+    };
     use std::{collections::VecDeque, time::Duration};
     use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -451,6 +539,12 @@ pub(crate) mod test_support {
         HangOnAdmission(oneshot::Sender<()>),
         /// Emit events in order, including incomplete or errored streams.
         Events(Vec<Result<ChatEvent, GatewayError>>),
+        /// Supply synthetic attempt-owned evidence with the scripted events.
+        /// Deliberately supports errors too, to test that proof alone cannot commit.
+        ObservedEvents(
+            Vec<Result<ChatEvent, GatewayError>>,
+            RemoteThreadObservation,
+        ),
         /// Simulate delayed first content without blocking the HTTP worker.
         Delay(Duration, Vec<Result<ChatEvent, GatewayError>>),
         /// Simulate a backend that holds request admission open before
@@ -460,6 +554,8 @@ pub(crate) mod test_support {
         Hold(oneshot::Sender<()>),
         /// Emit first content then hold the stream; notify on client drop.
         PartialThenHold(ChatEvent, oneshot::Sender<()>),
+        /// Emit a partial delta and error, then wait for receiver closure.
+        PartialErrorThenHold(oneshot::Sender<()>),
         /// Emit first content, then wait for an explicit test release.
         PartialThenRelease(
             ChatEvent,
@@ -496,6 +592,16 @@ pub(crate) mod test_support {
             &self,
             request: ChatRequest,
         ) -> Result<mpsc::Receiver<Result<ChatEvent, GatewayError>>, GatewayError> {
+            Ok(self
+                .send_stream_with_thread_observation(request)
+                .await?
+                .events)
+        }
+
+        async fn send_stream_with_thread_observation(
+            &self,
+            request: ChatRequest,
+        ) -> Result<ObservedChatStream, GatewayError> {
             self.requests.lock().await.push(request);
             let scripted = self
                 .sends
@@ -518,7 +624,24 @@ pub(crate) mod test_support {
                             .await
                             .expect("scripted receiver is still held by this function");
                     }
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
+                }
+                ScriptedSend::ObservedEvents(events, observation) => {
+                    let (proof_tx, proof_rx) = oneshot::channel();
+                    let _ = proof_tx.send(observation);
+                    let (tx, rx) = mpsc::channel(events.len().max(1));
+                    for event in events {
+                        tx.send(event)
+                            .await
+                            .expect("scripted receiver is still held by this function");
+                    }
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: Some(proof_rx),
+                    })
                 }
                 ScriptedSend::Delay(delay, events) => {
                     let (tx, rx) = mpsc::channel(8);
@@ -534,7 +657,10 @@ pub(crate) mod test_support {
                             }
                         }
                     });
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
                 }
                 ScriptedSend::DelayAdmission(delay, events) => {
                     tokio::time::sleep(delay).await;
@@ -544,7 +670,10 @@ pub(crate) mod test_support {
                             .await
                             .expect("scripted receiver is still held by this function");
                     }
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
                 }
                 ScriptedSend::Hold(cancelled) => {
                     let (tx, rx) = mpsc::channel::<Result<ChatEvent, GatewayError>>(1);
@@ -552,7 +681,10 @@ pub(crate) mod test_support {
                         tx.closed().await;
                         let _ = cancelled.send(());
                     });
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
                 }
                 ScriptedSend::PartialThenRelease(first, release, started) => {
                     let (tx, rx) = mpsc::channel(1);
@@ -575,7 +707,30 @@ pub(crate) mod test_support {
                             }
                         }
                     });
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
+                }
+                ScriptedSend::PartialErrorThenHold(cancelled) => {
+                    let (tx, rx) = mpsc::channel(2);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(ChatEvent {
+                                content: "discarded partial".to_owned(),
+                                done: false,
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Err(GatewayError::provider_failure("synthetic failure")))
+                            .await;
+                        tx.closed().await;
+                        let _ = cancelled.send(());
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
                 }
                 ScriptedSend::PartialThenHold(first, cancelled) => {
                     let (tx, rx) = mpsc::channel(1);
@@ -585,7 +740,10 @@ pub(crate) mod test_support {
                         }
                         let _ = cancelled.send(());
                     });
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                    })
                 }
             }
         }

@@ -534,7 +534,7 @@ function safeSyncAttemptTimestamp(value) {
 // interpolate a raw upstream error, URL, token or malformed status into the UI.
 const SAFE_LAST_FAILURE_STAGES = new Set([
   "candidate_admission", "backend_admission",
-  "first_stream_event", "json_completion"
+  "first_stream_event", "json_completion", "sse_completion"
 ]);
 const SAFE_LAST_FAILURE_REASONS = new Set([
   "invalid_request", "model_not_found", "provider_busy", "session_expired",
