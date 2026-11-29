@@ -103,9 +103,8 @@ fn assert_provider_outcome(state: &AppState, outcome: &str) {
         .lines()
         .filter(|line| line.starts_with("gateway_provider_requests_total{"))
         .collect();
-    let expected = format!(
-        "gateway_provider_requests_total{{provider=\"chatgpt\",outcome=\"{outcome}\"}} 1"
-    );
+    let expected =
+        format!("gateway_provider_requests_total{{provider=\"chatgpt\",outcome=\"{outcome}\"}} 1");
     assert_eq!(samples, vec![expected.as_str()]);
 }
 
