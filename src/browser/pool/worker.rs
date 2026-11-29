@@ -1080,6 +1080,39 @@ fn refresh_admission_epoch(
         .ok_or_else(|| anyhow::anyhow!("provider lifecycle unavailable"))
 }
 
+/// The real refresh command holds both gates through activation and publication.
+/// A disconnected waiter must release the global gate without claiming an epoch.
+struct RefreshAdmission<'a> {
+    _operation: tokio::sync::MutexGuard<'a, ()>,
+    _page: tokio::sync::MutexGuard<'a, ()>,
+    epoch: Option<crate::provider_state::ExecutionEpoch>,
+}
+
+async fn owned_refresh_admission<'a>(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    operation_gate: &'a tokio::sync::Mutex<()>,
+    page_lock: &'a tokio::sync::Mutex<()>,
+    reply: &mut oneshot::Sender<Result<()>>,
+    login_pending: impl FnOnce() -> bool,
+) -> Result<Option<RefreshAdmission<'a>>> {
+    let Some(operation) = session_mutation_permit(reply, operation_gate).await else {
+        return Ok(None);
+    };
+    let Some(page) = session_mutation_permit(reply, page_lock).await else {
+        return Ok(None);
+    };
+    if reply.is_closed() {
+        return Ok(None);
+    }
+    let epoch = refresh_admission_epoch(registry, provider, login_pending())?;
+    Ok(Some(RefreshAdmission {
+        _operation: operation,
+        _page: page,
+        epoch,
+    }))
+}
+
 /// Caller owns the browser operation and provider page locks. A committed
 /// save must promote the page before publishing readiness; a failed save
 /// leaves the old applied digest and page intact. A reset during persistence
@@ -2670,18 +2703,17 @@ pub(super) fn browser_thread(
                                 let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
                                 let ownership = std::cell::Cell::new(None);
                                 let res: Result<()> = async {
-                                    let Some(_operation) = session_mutation_permit(&mut reply, &operation_gate).await else { return Ok(()); };
+                                    // Locks are initialized before command dispatch and
+                                    // remain stable for the worker's lifetime.
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .ok_or_else(|| anyhow::anyhow!("provider page lock missing"))?;
-                                    let Some(_guard) = session_mutation_permit(&mut reply, &lock).await else {
-                                        return Ok(());
-                                    };
-                                    if reply.is_closed() { return Ok(()); }
+                                    let Some(admission) = owned_refresh_admission(
+                                        &provider_sessions, provider, &operation_gate, &lock,
+                                        &mut reply, || !login_pages.borrow().is_empty(),
+                                    ).await? else { return Ok(()); };
                                     // Rejected admission has no owned epoch, so it
                                     // cannot publish a provider failure or erase proof.
-                                    ownership.set(refresh_admission_epoch(
-                                        &provider_sessions, provider, !login_pages.borrow().is_empty(),
-                                    )?);
+                                    ownership.set(admission.epoch);
                                     // RefreshSession still mutates the legacy global Browser.
                                     // A prior isolated owner may have been evicted by the
                                     // one-Page LRU; never treat cold as permission to downgrade.
@@ -4152,6 +4184,73 @@ mod refresh_cancellation_tests {
             refresh_admission_epoch(&registry, Provider::Claude, true).unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_disconnect_at_second_gate_releases_global_without_admission() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let held = page.lock().await;
+        let (mut reply, receiver) = oneshot::channel();
+        let checked = std::cell::Cell::new(false);
+        let epoch = registry.execution_epoch("chatgpt");
+        let pending = owned_refresh_admission(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || {
+                checked.set(true);
+                false
+            },
+        );
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending)
+            .await
+            .is_err());
+        assert!(global.try_lock().is_err());
+        drop(receiver);
+        assert!(pending.await.unwrap().is_none());
+        assert!(!checked.get());
+        assert!(global.try_lock().is_ok());
+        assert_eq!(registry.execution_epoch("chatgpt"), epoch);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn refresh_admission_observes_epoch_after_waiting_for_global_gate() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let held = global.lock().await;
+        let (mut reply, _receiver) = oneshot::channel();
+        let previous = registry.execution_epoch("chatgpt");
+        let pending = owned_refresh_admission(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+        );
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending)
+            .await
+            .is_err());
+        assert!(page.try_lock().is_ok());
+        registry.invalidate_all_credentials();
+        let current = registry.execution_epoch("chatgpt");
+        assert_ne!(previous, current);
+        drop(held);
+        let admission = pending.await.unwrap().unwrap();
+        assert_eq!(admission.epoch, current);
+        assert!(global.try_lock().is_err());
+        assert!(page.try_lock().is_err());
+        drop(admission);
+        assert!(global.try_lock().is_ok());
+        assert!(page.try_lock().is_ok());
     }
 
     #[tokio::test]
