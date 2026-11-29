@@ -3630,6 +3630,142 @@ mod login_cancel_gate_tests {
 }
 
 #[cfg(test)]
+mod owned_interactive_mutation_tests {
+    use super::*;
+    use crate::provider_state::ProviderSessionState;
+
+    #[tokio::test]
+    async fn failed_login_save_preserves_digest_and_does_not_promote() {
+        let registry = ProviderSessionRegistry::default();
+        let proof = registry.begin_credential_verification("chatgpt").unwrap();
+        assert!(registry.record_credentials_verified("chatgpt", proof));
+        registry.record_needs_login("chatgpt");
+        let applied = RefCell::new(HashMap::from([(
+            Provider::ChatGPT,
+            "old".to_owned(),
+        )]));
+        let result = complete_owned_login(
+            &registry,
+            Provider::ChatGPT,
+            &applied,
+            async { Err::<(), _>(anyhow::anyhow!("private save failure")) },
+            || panic!("failed save cannot promote"),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "login_session_snapshot_save_failed"
+        );
+        assert_eq!(applied.borrow().get(&Provider::ChatGPT).unwrap(), "old");
+        assert_eq!(
+            registry.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
+        assert!(!registry.credentials_verified("chatgpt"));
+    }
+
+    #[tokio::test]
+    async fn committed_login_publishes_only_for_current_epoch() {
+        for stale in [false, true] {
+            let registry = ProviderSessionRegistry::default();
+            let applied = RefCell::new(HashMap::from([
+                (Provider::ChatGPT, "old".to_owned()),
+                (Provider::MetaAI, "other".to_owned()),
+            ]));
+            let promoted = std::cell::Cell::new(false);
+            let warning = complete_owned_login(
+                &registry,
+                Provider::ChatGPT,
+                &applied,
+                async {
+                    if stale {
+                        registry.reset_for_retry("chatgpt").unwrap();
+                    }
+                    Ok(())
+                },
+                || {
+                    assert!(!applied.borrow().contains_key(&Provider::ChatGPT));
+                    assert_eq!(
+                        registry.status("chatgpt").state,
+                        ProviderSessionState::Unknown
+                    );
+                    promoted.set(true);
+                },
+            )
+            .await
+            .unwrap();
+            assert!(promoted.get());
+            assert_eq!(warning.is_some(), stale);
+            assert_eq!(applied.borrow().get(&Provider::MetaAI).unwrap(), "other");
+            assert_eq!(
+                registry.status("chatgpt").state,
+                if stale {
+                    ProviderSessionState::Unknown
+                } else {
+                    ProviderSessionState::Ready
+                }
+            );
+            assert!(!registry.credentials_verified("chatgpt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unlink_publishes_after_cleanup_even_if_response_is_abandoned() {
+        let registry = ProviderSessionRegistry::default();
+        let proof = registry.begin_credential_verification("chatgpt").unwrap();
+        assert!(registry.record_credentials_verified("chatgpt", proof));
+        registry.record_success("chatgpt");
+        let original = registry.execution_epoch("chatgpt").unwrap();
+        let other = registry.execution_epoch("metaai");
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let _operation = global.lock().await;
+        let _page = page.lock().await;
+        let (reply, receiver) = oneshot::channel::<Result<bool>>();
+        let result = complete_owned_unlink(&registry, Provider::ChatGPT, async {
+            assert!(!registry.credentials_verified("chatgpt"));
+            assert!(registry.has_prior_positive_account_observation("chatgpt"));
+            assert_eq!(
+                registry.status("chatgpt").state,
+                ProviderSessionState::Ready
+            );
+            drop(receiver);
+            Ok(true)
+        })
+        .await;
+        assert!(reply.send(result).is_err());
+        assert_eq!(
+            registry.status("chatgpt").state,
+            ProviderSessionState::NeedsLogin
+        );
+        assert!(!registry.has_prior_positive_account_observation("chatgpt"));
+        assert!(!registry.record_health_if_current("chatgpt", original, Ok(())));
+        assert_eq!(registry.execution_epoch("metaai"), other);
+        assert!(global.try_lock().is_err());
+        assert!(page.try_lock().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_unlink_preserves_replay_latch_without_positive_proof() {
+        let registry = ProviderSessionRegistry::default();
+        let proof = registry.begin_credential_verification("chatgpt").unwrap();
+        assert!(registry.record_credentials_verified("chatgpt", proof));
+        registry.record_success("chatgpt");
+        let result = complete_owned_unlink(&registry, Provider::ChatGPT, async {
+            Err(anyhow::anyhow!("synthetic cleanup failure"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!registry.credentials_verified("chatgpt"));
+        assert!(registry.has_prior_positive_account_observation("chatgpt"));
+        assert_eq!(
+            registry.status("chatgpt").state,
+            ProviderSessionState::Ready
+        );
+    }
+}
+
+#[cfg(test)]
 mod owned_readiness_probe_tests {
     use super::*;
     use crate::provider_state::ProviderSessionState;
