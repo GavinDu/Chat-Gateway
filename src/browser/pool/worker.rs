@@ -3012,12 +3012,18 @@ mod queued_send_cancellation_tests {
             .await
             .unwrap()
             .unwrap();
-        let old_admission = old_receipts.recv().await.unwrap();
+        let old_admission = tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(old_command.correlation, first);
         assert_eq!(old_admission.correlation, first);
         assert_eq!(old_command.worker_id, old_admission.worker_id);
         assert!(old_admission.execution_epoch.is_some());
-        assert!(old_receipts.recv().await.is_none());
+        assert!(tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
+            .await
+            .unwrap()
+            .is_none());
         drop(old_events);
 
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -3043,7 +3049,10 @@ mod queued_send_cancellation_tests {
             .await
             .unwrap()
             .unwrap();
-        let new_admission = new_receipts.recv().await.unwrap();
+        let new_admission = tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(new_command.correlation, second);
         assert_eq!(new_admission.correlation, second);
         assert_eq!(new_command.worker_id, new_admission.worker_id);
@@ -3059,9 +3068,15 @@ mod queued_send_cancellation_tests {
         assert_eq!(new_command.stage, WorkerReceiptStage::CommandReceived);
         assert_eq!(old_command.execution_epoch, None);
         assert_eq!(new_command.execution_epoch, None);
-        assert!(new_receipts.recv().await.is_none());
+        assert!(tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
+            .await
+            .unwrap()
+            .is_none());
         drop(new_events);
-        pool.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(6), pool.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
