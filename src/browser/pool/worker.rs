@@ -3020,10 +3020,12 @@ mod queued_send_cancellation_tests {
         assert_eq!(old_admission.correlation, first);
         assert_eq!(old_command.worker_id, old_admission.worker_id);
         assert!(old_admission.execution_epoch.is_some());
-        assert!(tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), old_receipts.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
         drop(old_events);
 
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -3068,10 +3070,12 @@ mod queued_send_cancellation_tests {
         assert_eq!(new_command.stage, WorkerReceiptStage::CommandReceived);
         assert_eq!(old_command.execution_epoch, None);
         assert_eq!(new_command.execution_epoch, None);
-        assert!(tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), new_receipts.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
         drop(new_events);
         tokio::time::timeout(Duration::from_secs(6), pool.shutdown())
             .await
