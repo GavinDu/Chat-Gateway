@@ -122,6 +122,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             &full,
             &model_c,
             chat_service::AttemptTelemetry {
+                health_scope: diagnostics.health_scope(),
                 snapshot_marker: &snapshot_marker_c,
                 snapshot_identity: &snapshot_identity_c,
                 request_id: &request_id_c,
@@ -139,9 +140,9 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             // Only typed provider authentication failures require
             // re-login. Never infer that from arbitrary upstream text.
             if let Some(error) = provider_gateway_error.as_ref() {
-                state_c
-                    .provider_sessions
-                    .record_gateway_error(&provider_c, error);
+                diagnostics
+                    .health_scope()
+                    .publish(&state_c.provider_sessions, &provider_c, Err(error));
             }
             let error = serde_json::json!({
                 "error": { "message": message, "type": "provider_error", "code": "stream_failed" }
