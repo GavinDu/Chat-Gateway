@@ -54,9 +54,9 @@ pub(super) async fn json_provider_response(
     let provider_work_ms = provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let total_ms = request_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     if let Some(error) = failed {
-        state
-            .provider_sessions
-            .record_gateway_error(provider, &error);
+        diagnostics
+            .health_scope()
+            .publish(&state.provider_sessions, provider, Err(&error));
         record_safe_attempt_failure(
             &state.provider_sessions,
             diagnostic_epoch,
@@ -100,6 +100,7 @@ pub(super) async fn json_provider_response(
         &full,
         model,
         chat_service::AttemptTelemetry {
+            health_scope: diagnostics.health_scope(),
             snapshot_marker,
             snapshot_identity,
             request_id,

@@ -317,7 +317,12 @@ pub(super) async fn run(
                 chat_service::AttemptTransport::Json
             },
         )
-        .with_diagnostic_epoch(diagnostic_epoch);
+        .with_diagnostic_epoch(diagnostic_epoch)
+        .with_execution_receipt_required(
+            state
+                .chat_service
+                .requires_execution_receipt(&provider_name),
+        );
         let backend_admission_started = Instant::now();
         let backend_admission = state
             .chat_service
@@ -353,17 +358,15 @@ pub(super) async fn run(
         let chat_backend::ObservedChatStream {
             events: mut rx,
             thread_observation,
+            worker_receipts,
         } = match backend_admission {
-            Ok(stream) => {
-                diagnostics.backend_admitted();
-                stream
-            }
+            Ok(stream) => stream,
             Err(e) => {
                 diagnostics.backend_admission_failed(&e);
                 chat_service::record_backend_admission_error(
                     &state.provider_sessions,
                     &state.metrics,
-                    &provider_name,
+                    &mut diagnostics,
                     &e,
                     queue_ms,
                     provider_started,
@@ -383,6 +386,9 @@ pub(super) async fn run(
             }
         };
 
+        diagnostics.attach_worker_receipts(worker_receipts);
+        diagnostics.backend_admitted();
+
         let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
         if req.stream {
             let first_chunk_timeout = provider_timeout.saturating_sub(provider_started.elapsed());
@@ -399,7 +405,7 @@ pub(super) async fn run(
                     record_attempt_error(
                         &state.provider_sessions,
                         &state.metrics,
-                        &provider_name,
+                        &mut diagnostics,
                         gateway_error.as_ref(),
                         queue_ms,
                         provider_started,

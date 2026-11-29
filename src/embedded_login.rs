@@ -469,9 +469,8 @@ async fn run_browser(
                                 continue;
                             }
                             let active = if app.cfg.provider(provider).is_some_and(|p| p.enabled) {
-                                app.pool.refresh_session(provider).await.is_ok()
+                                app.pool.refresh_session_for_login(provider).await.is_ok()
                             } else { false };
-                            if active { app.provider_sessions.record_success(provider); }
                             let _ = send(socket,json!({"type":"saved","active":active})).await;
                             break;
                         }

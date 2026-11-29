@@ -79,7 +79,8 @@ pub async fn revoke(
     if !stopped {
         return error(StatusCode::SERVICE_UNAVAILABLE, "session_revoke_failed");
     }
-    let removed = if app.cfg.provider(&provider).is_some_and(|p| p.enabled) {
+    let enabled = app.cfg.provider(&provider).is_some_and(|p| p.enabled);
+    let removed = if enabled {
         // Existing implementation clears warmed Obscura storage before deletion.
         app.pool.unlink_session(&provider).await
     } else {
@@ -89,7 +90,9 @@ pub async fn revoke(
     };
     let response = match removed {
         Ok(removed) => {
-            app.provider_sessions.record_unlinked(&provider);
+            if !enabled || !matches!(provider.as_str(), "chatgpt" | "metaai") {
+                app.provider_sessions.record_unlinked(&provider);
+            }
             (
                 [(header::CACHE_CONTROL, "no-store")],
                 Json(json!({"ok":true,"removed":removed})),
