@@ -3565,6 +3565,121 @@ mod login_cancel_gate_tests {
 }
 
 #[cfg(test)]
+mod owned_readiness_probe_tests {
+    use super::*;
+    use crate::provider_state::ProviderSessionState;
+
+    #[tokio::test]
+    async fn queued_probe_samples_epoch_only_after_both_gates() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let held = page.lock().await;
+        let (mut reply, _receiver) = oneshot::channel();
+        let probe = owned_readiness_probe(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+            || Ok(true),
+        );
+        tokio::pin!(probe);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut probe)
+                .await
+                .is_err()
+        );
+        assert!(global.try_lock().is_err());
+        registry.reset_for_retry("chatgpt").unwrap();
+        drop(held);
+        assert!(probe.await.unwrap());
+        assert_eq!(
+            registry.status("chatgpt").state,
+            ProviderSessionState::Ready
+        );
+        assert!(!registry.credentials_verified("chatgpt"));
+    }
+
+    #[tokio::test]
+    async fn abandoned_or_interactive_probe_never_observes_or_publishes() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        let held = global.lock().await;
+        let (mut reply, receiver) = oneshot::channel();
+        let probe = owned_readiness_probe(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || false,
+            || panic!("cancelled probe must not observe"),
+        );
+        tokio::pin!(probe);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut probe)
+                .await
+                .is_err()
+        );
+        drop(receiver);
+        assert!(!probe.await.unwrap());
+        drop(held);
+        let (mut reply, _receiver) = oneshot::channel();
+        assert!(!owned_readiness_probe(
+            &registry,
+            Provider::ChatGPT,
+            &global,
+            &page,
+            &mut reply,
+            || true,
+            || panic!("interactive login must suppress observation"),
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            registry.status("chatgpt").state,
+            ProviderSessionState::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_observation_rejects_ready_and_failure() {
+        let registry = ProviderSessionRegistry::default();
+        let global = tokio::sync::Mutex::new(());
+        let page = tokio::sync::Mutex::new(());
+        for ready in [false, true] {
+            let (mut reply, _receiver) = oneshot::channel();
+            let observed = owned_readiness_probe(
+                &registry,
+                Provider::MetaAI,
+                &global,
+                &page,
+                &mut reply,
+                || false,
+                || {
+                    registry.record_unlinked("metaai");
+                    if ready {
+                        Ok(true)
+                    } else {
+                        Err(anyhow::Error::new(ProviderSessionExpiredError))
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!observed);
+            assert_eq!(
+                registry.status("metaai").state,
+                ProviderSessionState::NeedsLogin
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod refresh_cancellation_tests {
     use super::*;
 
