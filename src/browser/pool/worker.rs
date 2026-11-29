@@ -1060,6 +1060,48 @@ async fn session_mutation_permit<'a, T>(
     }
 }
 
+/// A read-only active-provider probe must own both browser gates before
+/// sampling its epoch. The caller never publishes its returned bool/error.
+async fn owned_readiness_probe(
+    registry: &ProviderSessionRegistry,
+    provider: Provider,
+    operation_gate: &tokio::sync::Mutex<()>,
+    page_lock: &tokio::sync::Mutex<()>,
+    reply: &mut oneshot::Sender<Result<bool>>,
+    login_pending: impl FnOnce() -> bool,
+    observe: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let Some(_operation) = session_mutation_permit(reply, operation_gate).await else {
+        return Ok(false);
+    };
+    let Some(_page) = session_mutation_permit(reply, page_lock).await else {
+        return Ok(false);
+    };
+    if reply.is_closed() || login_pending() {
+        return Ok(false);
+    }
+    let Some(epoch) = registry.execution_epoch(provider.name()) else {
+        return Ok(false);
+    };
+    let result = observe();
+    if reply.is_closed() {
+        return Ok(false);
+    }
+    let published = match &result {
+        Ok(false) => true,
+        Ok(true) => registry.record_weak_probe_if_current(provider.name(), epoch, true),
+        Err(_) => registry.record_weak_probe_if_current(provider.name(), epoch, false),
+    };
+    if !published {
+        return Ok(false);
+    }
+    // Login-looking URL is ambiguous, not first-party auth expiry.
+    match result {
+        Err(error) if error.downcast_ref::<ProviderSessionExpiredError>().is_some() => Ok(false),
+        result => result,
+    }
+}
+
 /// An explicit owner Cancel is a real cleanup operation, not a passive
 /// status response. It must not remove login UI state while LoginComplete is
 /// saving credentials or while LoginStart/UnlinkSession is driving the shared
@@ -1611,6 +1653,19 @@ pub(super) fn browser_thread(
                 // Keep only a bounded working set; other providers open on demand.
                 for pcfg in cfg.providers.iter().filter(|pcfg| pcfg.enabled).take(cfg.obscura.max_cached_provider_pages) {
                     let Some(provider) = Provider::from_name(&pcfg.name) else { continue };
+                    let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
+                    let epoch = provider_sessions.execution_epoch(provider.name());
+                    let publish_probe = |ready| {
+                        if active {
+                            if let Some(epoch) = epoch {
+                                provider_sessions.record_weak_probe_if_current(provider.name(), epoch, ready);
+                            }
+                        } else if ready {
+                            provider_sessions.record_success(provider.name());
+                        } else {
+                            provider_sessions.record_probe_failure(provider.name());
+                        }
+                    };
                     match super::browser_factory::new_provider_page(&browser, provider).await {
                         Ok(mut page) => {
                             let network_bootstrap_403 = crate::browser::network_tap::attach_provider_network_tap(&mut page, provider);
@@ -1667,7 +1722,7 @@ pub(super) fn browser_thread(
                                 );
                                 match cleanup {
                                     Ok(false) => {
-                                        provider_sessions.record_probe_failure(provider.name());
+                                        publish_probe(false);
                                         tracing::warn!(
                                             provider = %pcfg.name,
                                             reason = "startup_replay_failed_unverified",
@@ -1676,7 +1731,7 @@ pub(super) fn browser_thread(
                                         continue;
                                     }
                                     Err(error) => {
-                                        provider_sessions.record_probe_failure(provider.name());
+                                        publish_probe(false);
                                         tracing::error!(
                                             provider = %pcfg.name,
                                             category = session_worker_failure_category(&error),
@@ -1686,7 +1741,7 @@ pub(super) fn browser_thread(
                                     }
                                     Ok(true) => {}
                                 }
-                                provider_sessions.record_probe_failure(provider.name());
+                                publish_probe(false);
                                 tracing::warn!(provider = %pcfg.name,
                                     "provider warm-up failed; page withheld and saved session retained");
                                 continue;
@@ -1700,7 +1755,7 @@ pub(super) fn browser_thread(
                                     None => Err(anyhow::anyhow!("provider adapter is not registered")),
                                 };
                                 match verification {
-                                    Ok(true) => provider_sessions.record_success(provider.name()),
+                                    Ok(true) => publish_probe(true),
                                     // No chat input is inconclusive, not evidence of expiry.
                                     Ok(false) => {}
                                     Err(error) if error.downcast_ref::<ProviderSessionExpiredError>().is_some()
@@ -1710,7 +1765,7 @@ pub(super) fn browser_thread(
                                         // credentials. Never erase the encrypted snapshot
                                         // or clear this Browser's shared cookie/storage jar
                                         // from an unverified DOM observation.
-                                        provider_sessions.record_probe_failure(provider.name());
+                                        publish_probe(false);
                                         tracing::warn!(
                                             provider = %pcfg.name,
                                             reason = "startup_login_url_unverified",
@@ -1730,7 +1785,7 @@ pub(super) fn browser_thread(
                                             Ok(())
                                         })();
                                         if let Err(cleanup_error) = cleanup {
-                                            provider_sessions.record_probe_failure(provider.name());
+                                            publish_probe(false);
                                             tracing::error!(
                                                 provider = %pcfg.name,
                                                 category = session_worker_failure_category(&cleanup_error),
@@ -1739,7 +1794,7 @@ pub(super) fn browser_thread(
                                             continue;
                                         }
                                         if let Err(_navigation_error) = page.goto(provider.login_url()).await {
-                                            provider_sessions.record_probe_failure(provider.name());
+                                            publish_probe(false);
                                             tracing::error!(
                                                 provider = %pcfg.name,
                                                 // Obscura's native error is not anyhow::Error.
@@ -1757,7 +1812,7 @@ pub(super) fn browser_thread(
                                         );
                                     }
                                     Err(error) => {
-                                        provider_sessions.record_probe_failure(provider.name());
+                                        publish_probe(false);
                                         tracing::warn!(
                                             provider = %pcfg.name,
                                             category = session_worker_failure_category(&error),
@@ -2217,23 +2272,34 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(result);
                             });
                         }
-                        Command::VerifySession { provider, reply } => {
+                        Command::VerifySession { provider, mut reply } => {
                             let pages = pages.clone();
                             let locks = locks.clone();
                             let registry = registry.clone();
+                            let operation_gate = operation_gate.clone();
+                            let login_pages = login_pages.clone();
+                            let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 let result: Result<bool> = async {
                                     let lock = locks.borrow().get(&provider).cloned()
                                         .ok_or_else(|| anyhow::anyhow!("provider page lock missing"))?;
                                     let adapter = registry.get(&provider).cloned()
                                         .ok_or_else(|| anyhow::anyhow!("provider not enabled"))?;
-                                    let _guard = lock.lock().await;
-                                    let Some(page) = pages.borrow().get(&provider).cloned() else {
-                                        return Ok(false);
+                                    let observe = || {
+                                        let Some(page) = pages.borrow().get(&provider).cloned() else {
+                                            return Ok(false);
+                                        };
+                                        verify_session_page(provider, &page, adapter.as_ref())
                                     };
-                                    // An inconclusive probe is false, never a verified login.
-                                    // Preserve the distinction used during warm-up and by status.
-                                    verify_session_page(provider, &page, adapter.as_ref())
+                                    if matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+                                        owned_readiness_probe(
+                                            &provider_sessions, provider, &operation_gate, &lock,
+                                            &mut reply, || !login_pages.borrow().is_empty(), observe,
+                                        ).await
+                                    } else {
+                                        let _guard = lock.lock().await;
+                                        observe()
+                                    }
                                 }.await;
                                 let _ = reply.send(result);
                             });

@@ -612,6 +612,46 @@ impl ProviderSessionRegistry {
         }
     }
 
+    /// Weak URL/composer probes are not account authentication. Promote only
+    /// Unknown readiness; an inconclusive failure may degrade Unknown but
+    /// must not override established readiness, login blocks, or proof.
+    pub(crate) fn record_weak_probe_if_current(
+        &self,
+        provider: &str,
+        expected: ExecutionEpoch,
+        ready: bool,
+    ) -> bool {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lifecycle.execution_epochs.for_provider(provider).copied() != Some(expected) {
+            return false;
+        }
+        let unknown = lifecycle
+            .states
+            .get(provider)
+            .is_none_or(|status| status.state == ProviderSessionState::Unknown);
+        if !unknown {
+            return true;
+        }
+        if ready {
+            Self::apply_attempt_result(&mut lifecycle, provider, Ok(()));
+        } else if !lifecycle
+            .credential_proofs
+            .by_provider
+            .get(provider)
+            .is_some_and(|proof| proof.historical_positive_for_replay)
+        {
+            Self::record_error_state(
+                &mut lifecycle.states,
+                provider,
+                false,
+                SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
+            );
+        }
+        true
+    }
+
     /// Validate and publish under the same lock as invalidation. An execution
     /// receipt is readiness evidence, not first-party credential proof.
     pub(crate) fn record_health_if_current(
@@ -1244,6 +1284,60 @@ mod credential_evidence_lifecycle_tests {
             assert!(reg.has_prior_positive_account_observation("chatgpt"));
             assert!(!reg.record_health_if_current("chatgpt", epoch, Ok(())));
         }
+    }
+
+    #[test]
+    fn weak_probe_cannot_override_newer_or_authoritative_lifecycle_state() {
+        let reg = ProviderSessionRegistry::default();
+        let original = reg.execution_epoch("chatgpt").unwrap();
+        let other = reg.execution_epoch("metaai");
+        reg.reset_for_retry("chatgpt").unwrap();
+        for ready in [false, true] {
+            assert!(!reg.record_weak_probe_if_current("chatgpt", original, ready));
+        }
+        let current = reg.execution_epoch("chatgpt").unwrap();
+        assert!(reg.record_weak_probe_if_current("chatgpt", current, true));
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Ready);
+        assert!(!reg.credentials_verified("chatgpt"));
+        let proof = reg.begin_credential_verification("chatgpt").unwrap();
+        assert!(reg.record_credentials_verified("chatgpt", proof));
+        assert!(reg.record_weak_probe_if_current("chatgpt", current, false));
+        assert!(reg.credentials_verified("chatgpt"));
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Ready);
+        reg.record_gateway_error("chatgpt", &GatewayError::challenge("synthetic"));
+        let challenge = reg.execution_epoch("chatgpt").unwrap();
+        for ready in [false, true] {
+            assert!(reg.record_weak_probe_if_current("chatgpt", challenge, ready));
+            assert!(reg.manual_challenge_required("chatgpt"));
+        }
+        reg.record_unlinked("chatgpt");
+        let unlinked = reg.execution_epoch("chatgpt").unwrap();
+        let before = reg.status("chatgpt");
+        for ready in [false, true] {
+            assert!(!reg.record_weak_probe_if_current("chatgpt", challenge, ready));
+            assert!(reg.record_weak_probe_if_current("chatgpt", unlinked, ready));
+            assert_eq!(reg.status("chatgpt"), before);
+        }
+        reg.invalidate_all_credentials();
+        assert!(!reg.record_weak_probe_if_current("chatgpt", unlinked, true));
+        assert_eq!(reg.status("metaai").state, ProviderSessionState::Unknown);
+        assert_ne!(reg.execution_epoch("metaai"), other);
+    }
+
+    #[test]
+    fn weak_probe_failure_only_degrades_unknown_without_replay_protection() {
+        let reg = ProviderSessionRegistry::default();
+        let epoch = reg.execution_epoch("metaai").unwrap();
+        assert!(reg.record_weak_probe_if_current("metaai", epoch, false));
+        assert_eq!(reg.status("metaai").state, ProviderSessionState::Degraded);
+        assert!(reg.record_weak_probe_if_current("metaai", epoch, true));
+        assert_eq!(reg.status("metaai").state, ProviderSessionState::Degraded);
+        let epoch = reg.execution_epoch("chatgpt").unwrap();
+        let proof = reg.begin_credential_verification("chatgpt").unwrap();
+        assert!(reg.record_credentials_verified("chatgpt", proof));
+        assert!(reg.record_weak_probe_if_current("chatgpt", epoch, false));
+        assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Unknown);
+        assert!(reg.credentials_verified("chatgpt"));
     }
 
     #[test]
