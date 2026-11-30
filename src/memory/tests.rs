@@ -249,12 +249,7 @@ async fn fingerprint_backfill_async_repairs_digest_and_rejects_wrong_cursor() {
         .is_err());
     let second = memory
         .clone()
-        .backfill_fingerprints_batch_async(
-            "local".into(),
-            "async-a".into(),
-            Some(cursor),
-            1,
-        )
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), Some(cursor), 1)
         .await
         .unwrap();
     assert_eq!(second.visited, 1);
