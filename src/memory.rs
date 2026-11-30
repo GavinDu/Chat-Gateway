@@ -69,6 +69,17 @@ pub struct Conversation {
     pub tab_id: Option<String>,
 }
 
+// Version 1: domain separation plus byte-length framing of exact fields.
+pub(crate) fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"chat-gateway:message:v1\0");
+    for field in [&message.role, &message.content] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.finalize().into()
+}
+
 /// Stable fingerprint for the canonical, ordered transcript.
 ///
 /// Stream the existing JSON representation into SHA-256 instead of retaining
@@ -272,6 +283,21 @@ struct TurnWrite<'a> {
 pub(crate) struct ConversationIdentity {
     incarnation: String,
     generation: i64,
+}
+
+/// Internal maintenance cursor. Never interpreted as evidence of complete
+/// fingerprint coverage or remote synchronization.
+#[derive(Clone, Debug)]
+pub(crate) struct FingerprintBackfillCursor {
+    conversation_id: String,
+    identity: ConversationIdentity,
+    next_position: i64,
+}
+
+#[allow(dead_code)] // Internal maintenance API; no automatic scheduler yet.
+pub(crate) struct FingerprintBackfillBatch {
+    pub(crate) visited: usize,
+    pub(crate) next: Option<FingerprintBackfillCursor>,
 }
 
 /// Gateway-owned evidence emitted only by a successful canonical commit.
@@ -651,6 +677,100 @@ impl UnifiedMemory {
         self.connection
             .lock()
             .map_err(|error| anyhow::anyhow!("conversation database lock poisoned: {error}"))
+    }
+
+    /// Explicit maintenance operation, separate from admission/commit.
+    /// A completed scan is not proof of coverage: direct canonical edits
+    /// may invalidate an earlier row without advancing the turn generation.
+    #[allow(dead_code)] // No automatic scheduler or production fast path yet.
+    pub(crate) async fn backfill_fingerprints_batch_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: String,
+        cursor: Option<FingerprintBackfillCursor>,
+        requested_rows: usize,
+    ) -> anyhow::Result<FingerprintBackfillBatch> {
+        tokio::task::spawn_blocking(move || {
+            self.backfill_fingerprints_batch(
+                &owner_key_id,
+                &conversation_id,
+                cursor,
+                requested_rows,
+            )
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("fingerprint backfill task failed: {error}"))?
+    }
+
+    fn backfill_fingerprints_batch(
+        &self,
+        owner_key_id: &str,
+        conversation_id: &str,
+        cursor: Option<FingerprintBackfillCursor>,
+        requested_rows: usize,
+    ) -> anyhow::Result<FingerprintBackfillBatch> {
+        const MAX_ROWS: usize = 128;
+        anyhow::ensure!(requested_rows > 0, "fingerprint batch must not be empty");
+        let limit = requested_rows.min(MAX_ROWS);
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_key_id FROM conversations WHERE id=?1",
+                [conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        anyhow::ensure!(
+            owner.as_deref() == Some(owner_key_id),
+            "conversation unavailable for fingerprint backfill"
+        );
+        let identity = read_identity(&tx, conversation_id)?;
+        let mut position = match cursor {
+            Some(cursor) => {
+                anyhow::ensure!(
+                    cursor.conversation_id == conversation_id && cursor.identity == identity,
+                    "stale fingerprint backfill cursor"
+                );
+                cursor.next_position
+            }
+            None => 0,
+        };
+        let mut visited = 0;
+        {
+            let mut select = tx.prepare(
+                "SELECT position,role,content FROM messages
+                 WHERE conversation_id=?1 AND position>=?2 ORDER BY position LIMIT ?3",
+            )?;
+            let mut rows = select.query(rusqlite::params![conversation_id, position, limit as i64])?;
+            let mut write = tx.prepare(
+                "INSERT INTO message_fingerprints(conversation_id,position,version,digest)
+                 VALUES(?1,?2,1,?3)
+                 ON CONFLICT(conversation_id,position) DO UPDATE
+                 SET version=excluded.version,digest=excluded.digest",
+            )?;
+            while let Some(row) = rows.next()? {
+                let actual: i64 = row.get(0)?;
+                anyhow::ensure!(actual == position, "invalid message ordering during backfill");
+                let message = ChatMessage {
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                };
+                let digest = message_fingerprint(&message);
+                write.execute(rusqlite::params![conversation_id, position, digest.as_slice()])?;
+                position = position
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("fingerprint backfill position overflow"))?;
+                visited += 1;
+            }
+        }
+        tx.commit()?;
+        let next = (visited == limit).then(|| FingerprintBackfillCursor {
+            conversation_id: conversation_id.to_owned(),
+            identity,
+            next_position: position,
+        });
+        Ok(FingerprintBackfillBatch { visited, next })
     }
 
     /// Read a conversation without converting database errors into missing history.

@@ -1,4 +1,4 @@
-use super::{ChatMessage, Conversation};
+use super::{message_fingerprint, ChatMessage, Conversation};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{collections::HashMap, fs, path::Path, time::Duration};
@@ -561,19 +561,6 @@ fn visit_messages(
         count = count.checked_add(1).context("message count overflow")?;
     }
     Ok(count)
-}
-
-// Version 1: domain separation plus byte-length framing of exact fields.
-fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-
-    let mut digest = Sha256::new();
-    digest.update(b"chat-gateway:message:v1\0");
-    for field in [&message.role, &message.content] {
-        digest.update((field.len() as u64).to_be_bytes());
-        digest.update(field.as_bytes());
-    }
-    digest.finalize().into()
 }
 
 pub(super) fn append(
