@@ -316,7 +316,7 @@ fn incoming_after_overlap<'a>(
 // The longest candidate is a fast path; divergent repetitive input needs
 // at most linear message equality comparisons rather than retrying each
 // candidate suffix independently. The table holds lengths, not messages.
-fn longest_suffix_prefix<T: Eq>(stored: &[T], incoming: &[T]) -> usize {
+pub(crate) fn longest_suffix_prefix<T: Eq>(stored: &[T], incoming: &[T]) -> usize {
     let limit = stored.len().min(incoming.len());
     let tail = &stored[stored.len() - limit..];
     let pattern = &incoming[..limit];

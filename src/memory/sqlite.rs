@@ -570,6 +570,91 @@ fn visit_messages(
     Ok(count)
 }
 
+// The positional primary key bounds message payload retrieval; COUNT still
+// scans index entries. Unselected payloads are not validated by this API.
+pub(super) fn indexed_exact_overlap(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    id: &str,
+    incoming: &[ChatMessage],
+) -> Result<Option<usize>> {
+    const MAX_INCOMING: usize = 128;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT owner_key_id FROM conversations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(existing) if existing == owner => {}
+        Some(_) => bail!("conversation belongs to another API key"),
+        None => return Ok(None),
+    }
+    if incoming.len() > MAX_INCOMING {
+        return Ok(None);
+    }
+    let (count, minimum, maximum, invalid): (i64, Option<i64>, Option<i64>, bool) =
+        tx.query_row(
+            "SELECT count(*),min(position),max(position),
+                    coalesce(max(typeof(position)!='integer'),0)
+             FROM messages WHERE conversation_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    if invalid
+        || (count == 0 && (minimum.is_some() || maximum.is_some()))
+        || (count > 0 && (minimum != Some(0) || maximum != Some(count - 1)))
+    {
+        bail!("invalid message ordering in conversation '{id}'");
+    }
+    let limit = count.min(incoming.len() as i64);
+    if limit == 0 {
+        return Ok(Some(0));
+    }
+
+    let read = |start: i64| -> Result<Vec<ChatMessage>> {
+        let mut statement = tx.prepare(
+            "SELECT position,role,content FROM messages
+             WHERE conversation_id=?1 AND position>=?2 AND position<?3
+             ORDER BY position",
+        )?;
+        let mut rows = statement.query(params![id, start, start + limit])?;
+        let mut messages = Vec::with_capacity(limit as usize);
+        while let Some(row) = rows.next()? {
+            let position: i64 = row.get(0)?;
+            if position != start + messages.len() as i64 {
+                bail!("invalid message ordering in conversation '{id}'");
+            }
+            messages.push(ChatMessage {
+                role: row.get(1)?,
+                content: row.get(2)?,
+            });
+        }
+        if messages.len() != limit as usize {
+            bail!("incomplete indexed message window in conversation '{id}'");
+        }
+        Ok(messages)
+    };
+    let prefix = read(0)?;
+    let common = prefix
+        .iter()
+        .zip(incoming)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common as i64 == count || common >= 2 {
+        return Ok(Some(common));
+    }
+    // When the windows coincide reuse the decoded rows.
+    let suffix = if count == limit {
+        prefix
+    } else {
+        drop(prefix);
+        read(count - limit)?
+    };
+    Ok(Some(crate::context::longest_suffix_prefix(&suffix, incoming)))
+}
+
 pub(super) fn append(
     connection: &Connection,
     conversation: &Conversation,
