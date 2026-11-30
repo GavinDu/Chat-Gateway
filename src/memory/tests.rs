@@ -663,6 +663,123 @@ async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
 }
 
 #[test]
+fn compact_admission_matches_full_snapshot_and_exact_delta() {
+    let memory = UnifiedMemory::new(8000);
+    for size in [0usize, 2, 40] {
+        let id = format!("compact-admission-{size}");
+        let history: Vec<_> = (0..size)
+            .map(|i| {
+                if i % 2 == 0 {
+                    m("user", "repeat <tag> 中文")
+                } else {
+                    m("assistant", "answer 🦀")
+                }
+            })
+            .collect();
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.clone(),
+                    messages: history.clone(),
+                    provider: Some("chatgpt".into()),
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO conversation_summaries
+                 (conversation_id,summary,covered_through_position,updated_at)
+                 VALUES(?1,'Earlier <data> 中文',0,1)",
+                [&id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut extension = history.clone();
+        extension.push(m("user", "next & <new>"));
+        let cases = [
+            Vec::new(),
+            vec![m("user", "next")],
+            vec![m("assistant", "next")],
+            vec![m("user", "repeat <tag> 中文")],
+            history.clone(),
+            extension,
+            history.iter().take(3).cloned().collect(),
+            history
+                .iter()
+                .skip(size.saturating_sub(3))
+                .cloned()
+                .collect(),
+            vec![m("user", "🦀".repeat(100).as_str())],
+            vec![m("user", "new"); 128],
+        ];
+        for budget in [0, 8, 32, 128, 8000] {
+            for incoming in &cases {
+                let legacy = memory
+                    .build_context_snapshot("local", Some(&id), incoming, budget, true)
+                    .unwrap();
+                let before = memory.work_counts_for_test();
+                let compact = memory
+                    .build_compact_context_snapshot("local", Some(&id), incoming, budget)
+                    .unwrap();
+                let after = memory.work_counts_for_test();
+                let (prompt, selected, present, stored) = legacy.context;
+                assert_eq!(compact.context, (prompt, selected, present));
+                assert_eq!(compact.identity, legacy.identity);
+                assert_eq!(compact.marker, transcript_marker(&stored));
+                assert_eq!(
+                    compact.delta_prompt,
+                    crate::context::safe_delta(&stored, incoming, budget)
+                        .map(crate::context::render_prompt)
+                );
+                assert_eq!(
+                    after.context_transcript_loads,
+                    before.context_transcript_loads
+                );
+                assert_eq!(after.context_transactions - before.context_transactions, 1);
+            }
+        }
+        assert!(memory
+            .build_compact_context_snapshot("other", Some(&id), &[], 8000)
+            .is_err());
+        if size == 40 {
+            memory
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=15",
+                    [&id],
+                )
+                .unwrap();
+            assert!(memory
+                .build_compact_context_snapshot("local", Some(&id), &[m("user", "next")], 8)
+                .is_err());
+        }
+    }
+    for id in [None, Some("compact-absent")] {
+        let incoming = [m("user", "next")];
+        let compact = memory
+            .build_compact_context_snapshot("local", id, &incoming, 8000)
+            .unwrap();
+        let legacy = memory
+            .build_context_snapshot("local", id, &incoming, 8000, true)
+            .unwrap();
+        let (prompt, selected, present, stored) = legacy.context;
+        assert_eq!(compact.context, (prompt, selected, present));
+        assert_eq!(compact.identity, legacy.identity);
+        assert_eq!(compact.marker, transcript_marker(&stored));
+        assert!(compact.delta_prompt.is_none());
+    }
+    assert!(memory
+        .build_compact_context_snapshot("local", None, &vec![m("user", "new"); 129], 8000)
+        .is_err());
+}
+
+#[test]
 fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
     for budget in [0, 8, 32, 128, 8_000] {
         let memory = UnifiedMemory::new(budget);
@@ -3597,6 +3714,82 @@ fn admission_escalation_rechecks_competing_creator_and_owner() {
             )
             .unwrap();
         assert_eq!(leases, if creator.is_none() { 1 } else { 0 });
+    }
+}
+
+#[test]
+fn compact_admission_rechecks_competing_creator_and_owner() {
+    for creator in [Some("local"), Some("foreign"), None] {
+        let fixture = Fixture::new();
+        let reader = fixture.open();
+        let writer = fixture.open();
+        let id = "compact-competing-creator";
+        let incoming = [m("user", "new prompt")];
+        let mut boundary_calls = 0;
+        let result = reader.build_compact_context_snapshot_with_admission_boundary(
+            "local",
+            Some(id),
+            &incoming,
+            8000,
+            || {
+                boundary_calls += 1;
+                if let Some(owner) = creator {
+                    writer
+                        .store_turn_for_owner(
+                            owner,
+                            id.to_owned(),
+                            vec![m("user", "committed competing prompt")],
+                            m("assistant", "committed competing answer"),
+                            "chatgpt".to_owned(),
+                            "tab".to_owned(),
+                        )
+                        .unwrap();
+                }
+            },
+        );
+        assert_eq!(boundary_calls, 1);
+        match creator {
+            Some("local") => {
+                let snapshot = result.unwrap();
+                let current = writer.conversation(id).unwrap().unwrap();
+                let (prompt, selected) = ContextBuilder::build(&current.messages, &incoming, 8000);
+                assert_eq!(snapshot.context, (prompt, selected, true));
+                assert_eq!(snapshot.marker, transcript_marker(&current.messages));
+                assert_eq!(
+                    snapshot.delta_prompt,
+                    Some(crate::context::render_prompt(&incoming))
+                );
+                assert_eq!(
+                    snapshot.identity,
+                    AdmissionIdentity::Existing(
+                        read_identity(&writer.lock().unwrap(), id).unwrap()
+                    )
+                );
+            }
+            Some("foreign") => {
+                let error = result.err().expect("foreign creator must be denied");
+                assert!(error.to_string().contains("another API key"));
+            }
+            None => {
+                let snapshot = result.unwrap();
+                assert!(!snapshot.context.2);
+                assert_eq!(snapshot.marker, transcript_marker(&[]));
+                assert!(snapshot.delta_prompt.is_none());
+                assert!(matches!(snapshot.identity, AdmissionIdentity::Absent(_)));
+            }
+            Some(_) => unreachable!(),
+        }
+        let leases: i64 = reader
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM conversation_admissions WHERE conversation_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leases, if creator.is_none() { 1 } else { 0 });
+        assert_eq!(reader.work_counts_for_test().context_transcript_loads, 0);
     }
 }
 

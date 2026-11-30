@@ -388,6 +388,14 @@ pub(crate) struct ContextSnapshot {
     pub(crate) identity: AdmissionIdentity,
 }
 
+/// Compact canonical evidence from a single admission snapshot.
+pub(crate) struct CompactContextSnapshot {
+    pub(crate) context: (String, Vec<ChatMessage>, bool),
+    pub(crate) identity: AdmissionIdentity,
+    pub(crate) marker: String,
+    pub(crate) delta_prompt: Option<String>,
+}
+
 fn read_identity(connection: &Connection, id: &str) -> anyhow::Result<ConversationIdentity> {
     Ok(connection.query_row(
         "SELECT incarnation, generation FROM conversation_identities WHERE conversation_id=?1",
@@ -1228,6 +1236,164 @@ impl UnifiedMemory {
             context: (prompt, context, has_history, history),
             identity,
         })
+    }
+
+    // Keep the canonical marker, replay window and safe delta in one read
+    // transaction. No derived fingerprint or remote mapping is trusted here.
+    fn build_compact_context_snapshot(
+        &self,
+        owner_key_id: &str,
+        conversation_id: Option<&str>,
+        incoming: &[ChatMessage],
+        token_budget: usize,
+    ) -> anyhow::Result<CompactContextSnapshot> {
+        self.build_compact_context_snapshot_with_admission_boundary(
+            owner_key_id,
+            conversation_id,
+            incoming,
+            token_budget,
+            || {},
+        )
+    }
+
+    // The callback must not reenter this connection while its mutex is held.
+    fn build_compact_context_snapshot_with_admission_boundary(
+        &self,
+        owner_key_id: &str,
+        conversation_id: Option<&str>,
+        incoming: &[ChatMessage],
+        token_budget: usize,
+        mut after_absent_read: impl FnMut(),
+    ) -> anyhow::Result<CompactContextSnapshot> {
+        anyhow::ensure!(incoming.len() <= 128, "compact admission input too large");
+        let empty = |identity| {
+            let (prompt, selected) = ContextBuilder::build(&[], incoming, token_budget);
+            CompactContextSnapshot {
+                context: (prompt, selected, false),
+                identity,
+                marker: transcript_marker(&[]),
+                delta_prompt: None,
+            }
+        };
+        let Some(id) = conversation_id else {
+            return Ok(empty(AdmissionIdentity::Generated));
+        };
+        let mut connection = self.lock()?;
+        let mut write_admission = false;
+        loop {
+            let tx = if write_admission {
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+            } else {
+                connection.transaction()?
+            };
+            #[cfg(test)]
+            self.work
+                .context_transactions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_key_id FROM conversations WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match owner {
+                Some(owner) if owner == owner_key_id => {}
+                Some(_) => anyhow::bail!("conversation belongs to another API key"),
+                None if !write_admission => {
+                    tx.commit()?;
+                    after_absent_read();
+                    write_admission = true;
+                    continue;
+                }
+                None => {
+                    let token = reserve_absent_admission(&tx, owner_key_id, id)?;
+                    #[cfg(test)]
+                    self.work
+                        .absent_reservations
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tx.commit()?;
+                    return Ok(empty(AdmissionIdentity::Absent(token)));
+                }
+            }
+            let history = sqlite::scan_commit_history(&tx, id, incoming.len().max(1), true)?;
+            let identity = AdmissionIdentity::Existing(read_identity(&tx, id)?);
+            let common = history
+                .prefix
+                .iter()
+                .zip(incoming)
+                .take_while(|(left, right)| left == right)
+                .count();
+            let overlap = if common == history.count || common >= 2 {
+                common
+            } else {
+                crate::context::longest_suffix_prefix(&history.suffix, incoming)
+            };
+            // A full extension can only exist if all historical rows fit in
+            // the prefix window. Otherwise only a single-user followup can
+            // qualify; its last-row and overlap evidence is in the suffix.
+            let delta = if history.count == history.prefix.len() {
+                crate::context::safe_delta(&history.prefix, incoming, token_budget)
+            } else if incoming.len() == 1 {
+                crate::context::safe_delta(&history.suffix, incoming, token_budget)
+            } else {
+                None
+            };
+            let delta_prompt = delta.map(crate::context::render_prompt);
+            let marker = history
+                .marker
+                .ok_or_else(|| anyhow::anyhow!("admission transcript marker missing"))?;
+            let summary = tx
+                .query_row(
+                    "SELECT summary,covered_through_position FROM conversation_summaries
+                     WHERE conversation_id=?1",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+                .map(|(summary, _covered)| ChatMessage {
+                    role: "system".to_owned(),
+                    content: format!("Conversation summary of earlier turns:\n{summary}"),
+                });
+            let budget = token_budget.saturating_sub(
+                summary
+                    .as_ref()
+                    .map(|message| estimate_message_tokens(&message.content).saturating_add(8))
+                    .unwrap_or(0),
+            );
+            let mut selected =
+                sqlite::select_context_suffix(&tx, id, &incoming[overlap..], budget)?;
+            if let Some(summary) = summary {
+                selected.insert(0, summary);
+            }
+            tx.commit()?;
+            let prompt = crate::context::render_prompt(&selected);
+            return Ok(CompactContextSnapshot {
+                context: (prompt, selected, history.count != 0),
+                identity,
+                marker,
+                delta_prompt,
+            });
+        }
+    }
+
+    pub(crate) async fn build_compact_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        incoming: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<CompactContextSnapshot> {
+        tokio::task::spawn_blocking(move || {
+            self.build_compact_context_snapshot(
+                &owner_key_id,
+                conversation_id.as_deref(),
+                &incoming,
+                token_budget,
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
     }
 
     pub(crate) async fn build_context_snapshot_async(
