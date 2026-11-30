@@ -3752,8 +3752,7 @@ fn compact_admission_rechecks_competing_creator_and_owner() {
             Some("local") => {
                 let snapshot = result.unwrap();
                 let current = writer.conversation(id).unwrap().unwrap();
-                let (prompt, selected) =
-                    ContextBuilder::build(&current.messages, &incoming, 8000);
+                let (prompt, selected) = ContextBuilder::build(&current.messages, &incoming, 8000);
                 assert_eq!(snapshot.context, (prompt, selected, true));
                 assert_eq!(snapshot.marker, transcript_marker(&current.messages));
                 assert_eq!(
