@@ -967,12 +967,11 @@ impl UnifiedMemory {
         // Callers of this API do not consume the full transcript.
         // Preserve the old path for larger incoming sequences.
         if new_messages.len() > 128 {
-            let (prompt, context, has_history, _) = self
-                .build_context_for_owner_with_transcript(
-                    owner_key_id,
-                    conversation_id,
-                    new_messages,
-                )?;
+            let (prompt, context, has_history, _) = self.build_context_for_owner_with_transcript(
+                owner_key_id,
+                conversation_id,
+                new_messages,
+            )?;
             return Ok((prompt, context, has_history));
         }
         let Some(id) = conversation_id else {
@@ -1028,7 +1027,9 @@ impl UnifiedMemory {
                 .unwrap_or(0),
         );
         let overlap = sqlite::indexed_exact_overlap(&tx, owner_key_id, id, new_messages)?
-            .ok_or_else(|| anyhow::anyhow!("indexed overlap unavailable for existing conversation"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("indexed overlap unavailable for existing conversation")
+            })?;
         let mut context = sqlite::select_context_suffix(&tx, id, &new_messages[overlap..], budget)?;
         if let Some(summary) = summary {
             context.insert(0, summary);
