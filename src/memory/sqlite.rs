@@ -680,7 +680,11 @@ mod concurrency_configuration_tests {
             Some(conversation.clone())
         );
         let count = |db: &rusqlite::Connection| -> super::Result<i64> {
-            Ok(db.query_row("SELECT count(*) FROM message_fingerprints", [], |r| r.get(0))?)
+            Ok(
+                db.query_row("SELECT count(*) FROM message_fingerprints", [], |r| {
+                    r.get(0)
+                })?,
+            )
         };
         assert_eq!(count(&reader)?, 0);
         conversation.messages.push(super::ChatMessage {
