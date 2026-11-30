@@ -671,6 +671,20 @@ impl UnifiedMemory {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Used by the real-router receipt-integrity regression.
+    pub(crate) fn inject_receipt_mutation_for_test(&self) -> anyhow::Result<()> {
+        self.lock()?.execute_batch(
+            "CREATE TRIGGER mutate_router_receipt AFTER INSERT ON messages
+             WHEN NEW.content='RECEIPT_REJECTED_ANSWER'
+             BEGIN
+                 UPDATE messages SET content='RECEIPT_MUTATED_HISTORY'
+                 WHERE conversation_id=NEW.conversation_id AND position=0;
+             END;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     #[allow(dead_code)] // The real-router test target reads these counters.
     pub(crate) fn work_counts_for_test(&self) -> StoreWorkCounts {
         use std::sync::atomic::Ordering::Relaxed;

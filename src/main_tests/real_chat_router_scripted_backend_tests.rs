@@ -1541,6 +1541,137 @@ async fn real_router_attempt_observation_requires_matching_proof_and_terminal_co
 }
 
 #[tokio::test]
+async fn real_router_receipt_mismatch_rolls_back_and_retry_replays() {
+    use crate::chat_backend::RemoteThreadObservation;
+
+    let url = "https://chatgpt.com/c/receipt-mutation-test";
+    for stream in [false, true] {
+        let observed_answer = |content: &str| {
+            ScriptedSend::ObservedEvents(
+                vec![
+                    Ok(ChatEvent {
+                        content: content.into(),
+                        done: false,
+                    }),
+                    Ok(ChatEvent {
+                        content: String::new(),
+                        done: true,
+                    }),
+                ],
+                RemoteThreadObservation::new("chatgpt".into(), url.into()),
+            )
+        };
+        let (app, state, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                observed_answer("RECEIPT_SEED_ANSWER"),
+                observed_answer("RECEIPT_REJECTED_ANSWER"),
+                response_events("RECEIPT_RECOVERED_ANSWER"),
+            ],
+            None,
+        );
+        let id = "router_receipt_mutation_001";
+        let seed = send_prompt(app.clone(), false, "chatgpt/fake-model", id, "seed").await;
+        assert_eq!(seed.status(), StatusCode::OK);
+        to_bytes(seed.into_body(), 65_536).await.unwrap();
+        let history = state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        let mapping = state
+            .memory
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            mapping.synced_through_message_id.as_deref(),
+            Some(transcript_marker(&history).as_str())
+        );
+        state.memory.inject_receipt_mutation_for_test().unwrap();
+
+        let failed = send_prompt(
+            app.clone(),
+            stream,
+            "chatgpt/fake-model",
+            id,
+            "RECEIPT_REJECTED_TURN",
+        )
+        .await;
+        assert_eq!(
+            failed.status(),
+            if stream {
+                StatusCode::OK
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        );
+        let bytes = to_bytes(failed.into_body(), 65_536).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("memory_persistence_failed"));
+        assert!(!body.contains("RECEIPT_MUTATED_HISTORY"));
+        if stream {
+            assert!(body.contains("data: [DONE]"));
+            assert!(!body.contains(r#""finish_reason":"stop""#));
+        } else {
+            assert!(!body.contains("RECEIPT_REJECTED_ANSWER"));
+        }
+        assert_eq!(
+            state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap(),
+            history
+        );
+        assert!(state
+            .memory
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap()
+            .synced_through_message_id
+            .is_none());
+        let work = state.memory.work_counts_for_test();
+        assert_eq!(work.turn_transactions, 2);
+        assert_eq!(work.turn_commits, 1);
+
+        let retry = send_prompt(
+            app,
+            stream,
+            "chatgpt/fake-model",
+            id,
+            "RECEIPT_REJECTED_TURN",
+        )
+        .await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let bytes = to_bytes(retry.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("RECEIPT_RECOVERED_ANSWER"));
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].thread_url.as_deref(), Some(url));
+        assert!(requests[2].thread_url.is_none());
+        assert!(requests[2].prompt.contains("RECEIPT_SEED_ANSWER"));
+        assert!(!requests[2].prompt.contains("RECEIPT_REJECTED_ANSWER"));
+        assert!(!requests[2].prompt.contains("RECEIPT_MUTATED_HISTORY"));
+        let mut expected = history;
+        expected.push(ChatMessage {
+            role: "user".into(),
+            content: "RECEIPT_REJECTED_TURN".into(),
+        });
+        expected.push(ChatMessage {
+            role: "assistant".into(),
+            content: "RECEIPT_RECOVERED_ANSWER".into(),
+        });
+        assert_eq!(
+            state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(state.memory.work_counts_for_test().turn_commits, 2);
+    }
+}
+
+#[tokio::test]
 async fn real_router_persistence_failure_is_an_error_for_json_and_sse() {
     for stream in [false, true] {
         let memory = Arc::new(UnifiedMemory::new(8_000));
