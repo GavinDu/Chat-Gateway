@@ -643,13 +643,13 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
         assert_eq!(requests[1].provider.as_str(), "chatgpt");
         assert_eq!(requests[2].provider.as_str(), "metaai");
         assert!(requests[2].prompt.contains("seed answer"));
-        // Both attempts reuse the same request context snapshot. The turn
+        // Both attempts reuse the compact request snapshot without a full load. The turn
         // write reconciles current history inside its own transaction.
         assert_eq!(
             state.memory.work_counts_for_test(),
             StoreWorkCounts {
                 context_transactions: 3,
-                context_transcript_loads: 1,
+                context_transcript_loads: 0,
                 absent_reservations: 1,
                 turn_transactions: 2,
                 turn_commits: 2,
@@ -673,7 +673,7 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
             state.memory.work_counts_for_test(),
             StoreWorkCounts {
                 context_transactions: 4,
-                context_transcript_loads: 2,
+                context_transcript_loads: 0,
                 absent_reservations: 1,
                 turn_transactions: 2,
                 turn_commits: 2,
@@ -766,13 +766,13 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
         .expect("second provider must start while first is held")
         .unwrap();
 
-    // Both context loads have completed; neither terminal can arrive until
+    // Both compact snapshots have completed; neither terminal can arrive until
     // explicitly released. Observe counters only at these stable boundaries.
     assert_eq!(
         state.memory.work_counts_for_test(),
         StoreWorkCounts {
             context_transactions: 6,
-            context_transcript_loads: 2,
+            context_transcript_loads: 0,
             absent_reservations: 2,
             turn_transactions: 2,
             turn_commits: 2,
@@ -819,7 +819,7 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
         state.memory.work_counts_for_test(),
         StoreWorkCounts {
             context_transactions: 6,
-            context_transcript_loads: 2,
+            context_transcript_loads: 0,
             absent_reservations: 2,
             turn_transactions: 4,
             turn_commits: 4,

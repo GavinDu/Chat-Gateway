@@ -1482,8 +1482,11 @@ async fn prepare_chat_context_with_policy(
             .await
             .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
             let (prompt, windowed, has_history, stored_messages) = snapshot.context;
-            let evidence =
-                DispatchEvidence::from_history(&stored_messages, incoming_messages, context_token_budget);
+            let evidence = DispatchEvidence::from_history(
+                &stored_messages,
+                incoming_messages,
+                context_token_budget,
+            );
             (prompt, windowed, has_history, evidence, snapshot.identity)
         };
     if prompt.is_empty() {

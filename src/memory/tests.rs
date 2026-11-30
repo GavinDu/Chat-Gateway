@@ -665,7 +665,7 @@ async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
 #[test]
 fn compact_admission_matches_full_snapshot_and_exact_delta() {
     let memory = UnifiedMemory::new(8000);
-    for size in [0, 2, 40] {
+    for size in [0usize, 2, 40] {
         let id = format!("compact-admission-{size}");
         let history: Vec<_> = (0..size)
             .map(|i| {
@@ -709,7 +709,11 @@ fn compact_admission_matches_full_snapshot_and_exact_delta() {
             history.clone(),
             extension,
             history.iter().take(3).cloned().collect(),
-            history.iter().skip(size.saturating_sub(3)).cloned().collect(),
+            history
+                .iter()
+                .skip(size.saturating_sub(3))
+                .cloned()
+                .collect(),
             vec![m("user", "🦀".repeat(100).as_str())],
             vec![m("user", "new"); 128],
         ];
@@ -732,7 +736,10 @@ fn compact_admission_matches_full_snapshot_and_exact_delta() {
                     crate::context::safe_delta(&stored, incoming, budget)
                         .map(crate::context::render_prompt)
                 );
-                assert_eq!(after.context_transcript_loads, before.context_transcript_loads);
+                assert_eq!(
+                    after.context_transcript_loads,
+                    before.context_transcript_loads
+                );
                 assert_eq!(after.context_transactions - before.context_transactions, 1);
             }
         }
