@@ -1451,9 +1451,8 @@ impl UnifiedMemory {
             let replay = completed_turn_replayed(&history.prefix, &user_msgs, &assistant_msg)
                 || completed_turn_replayed(&history.suffix, &user_msgs, &assistant_msg);
             let sync_eligible = identity_current
-                && expected_marker.is_none_or(|expected| {
-                    !replay && history.marker.as_deref() == Some(expected)
-                });
+                && expected_marker
+                    .is_none_or(|expected| !replay && history.marker.as_deref() == Some(expected));
             if !sync_eligible {
                 tx.execute(
                     "UPDATE provider_threads SET synced_through_message_id = NULL
@@ -1523,7 +1522,8 @@ impl UnifiedMemory {
                 &self.work.turn_loaded_rows,
                 &self.work.turn_loaded_bytes,
             );
-            let replay = completed_turn_replayed(&conversation.messages, &user_msgs, &assistant_msg);
+            let replay =
+                completed_turn_replayed(&conversation.messages, &user_msgs, &assistant_msg);
             let sync_eligible = identity_current
                 && expected_marker.is_none_or(|expected| {
                     !replay && transcript_marker(&conversation.messages) == expected
@@ -1568,10 +1568,9 @@ impl UnifiedMemory {
                     identity: read_identity(&tx, &conversation.id)?,
                     owner_key_id: owner_key_id.to_owned(),
                     conversation_id: conversation.id.clone(),
-                    provider: conversation
-                        .provider
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("committed conversation provider missing"))?,
+                    provider: conversation.provider.clone().ok_or_else(|| {
+                        anyhow::anyhow!("committed conversation provider missing")
+                    })?,
                     marker: transcript_marker(&conversation.messages),
                 })
             } else {

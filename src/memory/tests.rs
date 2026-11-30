@@ -374,7 +374,11 @@ fn streaming_turn_commit_matches_legacy_transcript_marker_and_summary() {
         (seed.clone(), seed[37..39].to_vec(), seed[39].clone()),
         (seed.clone(), seed[38..].to_vec(), m("assistant", "suffix")),
         (seed.clone(), seed[..2].to_vec(), m("assistant", "prefix")),
-        (seed.clone(), vec![seed[0].clone()], m("assistant", "repeat")),
+        (
+            seed.clone(),
+            vec![seed[0].clone()],
+            m("assistant", "repeat"),
+        ),
     ];
     for size in [128, 129] {
         cases.push((

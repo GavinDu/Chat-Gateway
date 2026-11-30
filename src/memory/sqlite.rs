@@ -668,9 +668,11 @@ pub(super) fn scan_commit_history(
 
     // Match load(): decode provider even though the caller will overwrite it.
     let provider: Option<Option<String>> = connection
-        .query_row("SELECT provider FROM conversations WHERE id=?1", [id], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT provider FROM conversations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
         .optional()?;
     let mut prefix = Vec::with_capacity(window);
     let mut suffix = VecDeque::with_capacity(window);
@@ -888,7 +890,9 @@ pub(super) fn append_messages_owned(
     )?;
     for (offset, message) in messages.iter().enumerate() {
         let position = i64::try_from(
-            first.checked_add(offset).context("message position overflow")?,
+            first
+                .checked_add(offset)
+                .context("message position overflow")?,
         )?;
         insert.execute(params![id, position, message.role, message.content])?;
         let digest = message_fingerprint(message);
