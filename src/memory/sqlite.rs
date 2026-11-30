@@ -647,6 +647,97 @@ pub(super) fn verified_fingerprint_window(
     }))
 }
 
+// Validate the full canonical transcript but retain only exact comparison
+// windows, not all message payloads. No fingerprint metadata is trusted.
+pub(super) struct CommitHistory {
+    pub(super) count: usize,
+    pub(super) prefix: Vec<ChatMessage>,
+    pub(super) suffix: Vec<ChatMessage>,
+    pub(super) marker: Option<String>,
+}
+
+pub(super) fn scan_commit_history(
+    connection: &Connection,
+    id: &str,
+    window: usize,
+    compute_marker: bool,
+) -> Result<CommitHistory> {
+    use serde::ser::SerializeSeq;
+    use serde::Serializer;
+    use std::collections::VecDeque;
+
+    // Match load(): decode provider even though the caller will overwrite it.
+    let provider: Option<Option<String>> = connection
+        .query_row(
+            "SELECT provider FROM conversations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut prefix = Vec::with_capacity(window);
+    let mut suffix = VecDeque::with_capacity(window);
+    let mut writer = super::TranscriptDigestWriter::new();
+    let mut serializer = serde_json::Serializer::new(&mut writer);
+    let mut sequence = if compute_marker {
+        Some((&mut serializer).serialize_seq(None)?)
+    } else {
+        None
+    };
+    let count = visit_messages(connection, id, |message| {
+        if let Some(sequence) = sequence.as_mut() {
+            sequence.serialize_element(&message)?;
+        }
+        if prefix.len() < window {
+            prefix.push(message.clone());
+        }
+        if window > 0 {
+            if suffix.len() == window {
+                suffix.pop_front();
+            }
+            suffix.push_back(message);
+        }
+        Ok(())
+    })?;
+    if let Some(sequence) = sequence {
+        sequence.end()?;
+    }
+    if provider.is_none() && count != 0 {
+        bail!("orphaned messages in conversation '{id}'");
+    }
+    Ok(CommitHistory {
+        count: usize::try_from(count)?,
+        prefix,
+        suffix: suffix.into_iter().collect(),
+        marker: compute_marker.then(|| writer.finish()),
+    })
+}
+
+pub(super) fn rolling_summary(
+    connection: &Connection,
+    id: &str,
+    covered: usize,
+    max_chars: usize,
+) -> Result<String> {
+    let mut statement = connection.prepare(
+        "SELECT role,content FROM messages WHERE conversation_id=?1 AND position<?2
+         ORDER BY position DESC",
+    )?;
+    let mut rows = statement.query(params![id, i64::try_from(covered)?])?;
+    let mut lines = Vec::new();
+    let mut used = 0;
+    while let Some(row) = rows.next()? {
+        let message = ChatMessage {
+            role: row.get(0)?,
+            content: row.get(1)?,
+        };
+        if !super::push_summary_line(&mut lines, &mut used, &message, max_chars) {
+            break;
+        }
+    }
+    lines.reverse();
+    Ok(lines.join("\n"))
+}
+
 // The positional primary key bounds message payload retrieval; COUNT still
 // scans index entries. Unselected payloads are not validated by this API.
 pub(super) fn indexed_exact_overlap(
@@ -799,10 +890,28 @@ pub(super) fn append_owned(
     first: usize,
     owner_key_id: &str,
 ) -> Result<()> {
+    append_messages_owned(
+        connection,
+        &conversation.id,
+        conversation.provider.as_deref(),
+        first,
+        conversation.messages.get(first..).unwrap_or(&[]),
+        owner_key_id,
+    )
+}
+
+pub(super) fn append_messages_owned(
+    connection: &Connection,
+    id: &str,
+    provider: Option<&str>,
+    first: usize,
+    messages: &[ChatMessage],
+    owner_key_id: &str,
+) -> Result<()> {
     let existing_owner: Option<String> = connection
         .query_row(
             "SELECT owner_key_id FROM conversations WHERE id = ?1",
-            [&conversation.id],
+            [id],
             |row| row.get(0),
         )
         .optional()?;
@@ -822,7 +931,7 @@ pub(super) fn append_owned(
          VALUES(?1,?2,?3,?4)
          ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,
              last_activity_at=excluded.last_activity_at",
-        params![conversation.id, conversation.provider, now, owner_key_id],
+        params![id, provider, now, owner_key_id],
     )?;
     let mut insert = connection.prepare(
         "INSERT INTO messages(conversation_id,position,role,content) VALUES(?1,?2,?3,?4)",
@@ -831,20 +940,20 @@ pub(super) fn append_owned(
         "INSERT INTO message_fingerprints(conversation_id,position,version,digest)
          VALUES(?1,?2,1,?3)",
     )?;
-    for (position, message) in conversation.messages.iter().enumerate().skip(first) {
-        insert.execute(params![
-            conversation.id,
-            position as i64,
-            message.role,
-            message.content
-        ])?;
+    for (offset, message) in messages.iter().enumerate() {
+        let position = i64::try_from(
+            first
+                .checked_add(offset)
+                .context("message position overflow")?,
+        )?;
+        insert.execute(params![id, position, message.role, message.content])?;
         let digest = message_fingerprint(message);
-        fingerprint.execute(params![conversation.id, position as i64, digest.as_slice()])?;
+        fingerprint.execute(params![id, position, digest.as_slice()])?;
     }
     let updated = connection.execute(
         "UPDATE conversation_identities SET generation = generation + 1
          WHERE conversation_id = ?1",
-        [&conversation.id],
+        [id],
     )?;
     if updated != 1 {
         bail!("conversation durable identity missing during append");

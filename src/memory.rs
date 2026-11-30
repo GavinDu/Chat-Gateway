@@ -85,26 +85,36 @@ pub(crate) fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
 /// Stream the existing JSON representation into SHA-256 instead of retaining
 /// a second transcript-sized serialized buffer. The marker format is unchanged.
 pub fn transcript_marker(messages: &[ChatMessage]) -> String {
-    struct DigestWriter(Sha256);
-
-    impl std::io::Write for DigestWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = DigestWriter(Sha256::new());
+    let mut writer = TranscriptDigestWriter::new();
     if serde_json::to_writer(&mut writer, messages).is_err() {
         // Preserve the previous serializer-error fallback. ChatMessage
         // contains only strings, and the digest writer itself cannot fail.
         return format!("{:x}", Sha256::digest([]));
     }
-    format!("{:x}", writer.0.finalize())
+    writer.finish()
+}
+
+struct TranscriptDigestWriter(Sha256);
+
+impl TranscriptDigestWriter {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
+impl std::io::Write for TranscriptDigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1488,87 +1498,154 @@ impl UnifiedMemory {
             }
             None => true,
         };
-        let mut conversation =
-            sqlite::load(&tx, &conversation_id)?.unwrap_or_else(|| Conversation {
-                id: conversation_id,
-                messages: Vec::new(),
-                provider: None,
-                tab_id: None,
-            });
-        #[cfg(test)]
-        record_materialized_transcript(
-            &conversation.messages,
-            &self.work.turn_loaded_rows,
-            &self.work.turn_loaded_bytes,
-        );
-        let replay = completed_turn_replayed(&conversation.messages, &user_msgs, &assistant_msg);
-        let sync_eligible = identity_current
-            && expected_marker.is_none_or(|expected| {
-                !replay && transcript_marker(&conversation.messages) == expected
-            });
-        if !sync_eligible {
-            // Do not certify a prefix this attempt did not observe, or a
-            // duplicate completion that was deduplicated locally.
-            tx.execute(
-                "UPDATE provider_threads SET synced_through_message_id = NULL
-                 WHERE conversation_id = ?1 AND provider = ?2",
-                rusqlite::params![conversation.id, provider],
+        let receipt = if user_msgs.len() <= 128 {
+            let history = sqlite::scan_commit_history(
+                &tx,
+                &conversation_id,
+                user_msgs.len() + 1,
+                identity_current && expected_marker.is_some(),
             )?;
-        }
-        let first = conversation.messages.len();
-        if !replay {
-            let unseen = messages_after_overlap(&conversation.messages, &user_msgs);
-            conversation.messages.extend(unseen);
-            conversation.messages.push(assistant_msg);
-        }
-        conversation.provider = Some(provider);
-        if let Some(tab_id) = tab_id {
-            conversation.tab_id = Some(tab_id);
-        } else if conversation
-            .tab_id
-            .as_deref()
-            .is_some_and(|tab_id| tab_id.starts_with("tab-"))
-        {
-            // Remove legacy synthetic identifiers without erasing real tab metadata.
-            conversation.tab_id = None;
-        }
-        sqlite::append_owned(&tx, &conversation, first, owner_key_id)?;
-        // Maintain a bounded deterministic summary in the same transaction as the turn.
-        const RECENT_MESSAGES_TO_KEEP: usize = 8;
-        const SUMMARY_START_THRESHOLD: usize = 16;
-        if conversation.messages.len() >= SUMMARY_START_THRESHOLD {
-            let covered = conversation.messages.len() - RECENT_MESSAGES_TO_KEEP;
-            let summary = extractive_rolling_summary(&conversation.messages[..covered], 1200);
-            if !summary.is_empty() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    .min(i64::MAX as u64) as i64;
+            #[cfg(test)]
+            {
+                record_materialized_transcript(
+                    &history.prefix,
+                    &self.work.turn_loaded_rows,
+                    &self.work.turn_loaded_bytes,
+                );
+                record_materialized_transcript(
+                    &history.suffix,
+                    &self.work.turn_loaded_rows,
+                    &self.work.turn_loaded_bytes,
+                );
+            }
+            let replay = completed_turn_replayed(&history.prefix, &user_msgs, &assistant_msg)
+                || completed_turn_replayed(&history.suffix, &user_msgs, &assistant_msg);
+            let sync_eligible = identity_current
+                && expected_marker
+                    .is_none_or(|expected| !replay && history.marker.as_deref() == Some(expected));
+            if !sync_eligible {
                 tx.execute(
-                    "INSERT INTO conversation_summaries(conversation_id,summary,covered_through_position,updated_at)
-                     VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(conversation_id) DO UPDATE SET
-                        summary=excluded.summary,
-                        covered_through_position=excluded.covered_through_position,
-                        updated_at=excluded.updated_at",
-                    rusqlite::params![conversation.id, summary, covered as i64, now],
+                    "UPDATE provider_threads SET synced_through_message_id = NULL
+                     WHERE conversation_id = ?1 AND provider = ?2",
+                    rusqlite::params![conversation_id, provider],
                 )?;
             }
-        }
-        let receipt = if compute_marker && sync_eligible {
-            Some(CommitReceipt {
-                identity: read_identity(&tx, &conversation.id)?,
-                owner_key_id: owner_key_id.to_owned(),
-                conversation_id: conversation.id.clone(),
-                provider: conversation
-                    .provider
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("committed conversation provider missing"))?,
-                marker: transcript_marker(&conversation.messages),
-            })
+            let mut appended = Vec::new();
+            if !replay {
+                let common = history
+                    .prefix
+                    .iter()
+                    .zip(&user_msgs)
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                let overlap = if common == history.count || common >= 2 {
+                    common
+                } else {
+                    crate::context::longest_suffix_prefix(&history.suffix, &user_msgs)
+                };
+                appended.extend(user_msgs.into_iter().skip(overlap));
+                appended.push(assistant_msg);
+            }
+            let count = history
+                .count
+                .checked_add(appended.len())
+                .ok_or_else(|| anyhow::anyhow!("message count overflow"))?;
+            // tab_id was a compatibility-only field; SQLite never persists it.
+            sqlite::append_messages_owned(
+                &tx,
+                &conversation_id,
+                Some(&provider),
+                history.count,
+                &appended,
+                owner_key_id,
+            )?;
+            if count >= 16 {
+                let covered = count - 8;
+                let summary = sqlite::rolling_summary(&tx, &conversation_id, covered, 1200)?;
+                write_rolling_summary(&tx, &conversation_id, covered, &summary)?;
+            }
+            if compute_marker && sync_eligible {
+                let marker = sqlite::scan_commit_history(&tx, &conversation_id, 0, true)?
+                    .marker
+                    .ok_or_else(|| anyhow::anyhow!("committed transcript marker missing"))?;
+                Some(CommitReceipt {
+                    identity: read_identity(&tx, &conversation_id)?,
+                    owner_key_id: owner_key_id.to_owned(),
+                    conversation_id,
+                    provider,
+                    marker,
+                })
+            } else {
+                None
+            }
         } else {
-            None
+            let mut conversation =
+                sqlite::load(&tx, &conversation_id)?.unwrap_or_else(|| Conversation {
+                    id: conversation_id,
+                    messages: Vec::new(),
+                    provider: None,
+                    tab_id: None,
+                });
+            #[cfg(test)]
+            record_materialized_transcript(
+                &conversation.messages,
+                &self.work.turn_loaded_rows,
+                &self.work.turn_loaded_bytes,
+            );
+            let replay =
+                completed_turn_replayed(&conversation.messages, &user_msgs, &assistant_msg);
+            let sync_eligible = identity_current
+                && expected_marker.is_none_or(|expected| {
+                    !replay && transcript_marker(&conversation.messages) == expected
+                });
+            if !sync_eligible {
+                // Do not certify a prefix this attempt did not observe, or a
+                // duplicate completion that was deduplicated locally.
+                tx.execute(
+                    "UPDATE provider_threads SET synced_through_message_id = NULL
+                     WHERE conversation_id = ?1 AND provider = ?2",
+                    rusqlite::params![conversation.id, provider],
+                )?;
+            }
+            let first = conversation.messages.len();
+            if !replay {
+                let unseen = messages_after_overlap(&conversation.messages, &user_msgs);
+                conversation.messages.extend(unseen);
+                conversation.messages.push(assistant_msg);
+            }
+            conversation.provider = Some(provider);
+            if let Some(tab_id) = tab_id {
+                conversation.tab_id = Some(tab_id);
+            } else if conversation
+                .tab_id
+                .as_deref()
+                .is_some_and(|tab_id| tab_id.starts_with("tab-"))
+            {
+                // Remove legacy synthetic identifiers without erasing real tab metadata.
+                conversation.tab_id = None;
+            }
+            sqlite::append_owned(&tx, &conversation, first, owner_key_id)?;
+            // Maintain a bounded deterministic summary in the same transaction as the turn.
+            const RECENT_MESSAGES_TO_KEEP: usize = 8;
+            const SUMMARY_START_THRESHOLD: usize = 16;
+            if conversation.messages.len() >= SUMMARY_START_THRESHOLD {
+                let covered = conversation.messages.len() - RECENT_MESSAGES_TO_KEEP;
+                let summary = extractive_rolling_summary(&conversation.messages[..covered], 1200);
+                write_rolling_summary(&tx, &conversation.id, covered, &summary)?;
+            }
+            if compute_marker && sync_eligible {
+                Some(CommitReceipt {
+                    identity: read_identity(&tx, &conversation.id)?,
+                    owner_key_id: owner_key_id.to_owned(),
+                    conversation_id: conversation.id.clone(),
+                    provider: conversation.provider.clone().ok_or_else(|| {
+                        anyhow::anyhow!("committed conversation provider missing")
+                    })?,
+                    marker: transcript_marker(&conversation.messages),
+                })
+            } else {
+                None
+            }
         };
         tx.commit()
             .map_err(|error| anyhow::anyhow!("committing conversation turn: {error}"))?;
@@ -2430,24 +2507,62 @@ fn summary_excerpt_matches_legacy_normalization_and_truncation() {
     }
 }
 
+fn push_summary_line(
+    lines: &mut Vec<String>,
+    used: &mut usize,
+    message: &ChatMessage,
+    max_chars: usize,
+) -> bool {
+    let excerpt = normalized_summary_excerpt(&message.content, 180);
+    if excerpt.is_empty() {
+        return true;
+    }
+    let line = format!("{}: {}", message.role, excerpt);
+    let cost = line.chars().count() + 1;
+    if *used + cost > max_chars && !lines.is_empty() {
+        return false;
+    }
+    *used += cost;
+    lines.push(line);
+    true
+}
+
 fn extractive_rolling_summary(messages: &[ChatMessage], max_chars: usize) -> String {
     let mut lines = Vec::new();
     let mut used = 0usize;
     for message in messages.iter().rev() {
-        let excerpt = normalized_summary_excerpt(&message.content, 180);
-        if excerpt.is_empty() {
-            continue;
-        }
-        let line = format!("{}: {}", message.role, excerpt);
-        let cost = line.chars().count() + 1;
-        if used + cost > max_chars && !lines.is_empty() {
+        if !push_summary_line(&mut lines, &mut used, message, max_chars) {
             break;
         }
-        used += cost;
-        lines.push(line);
     }
     lines.reverse();
     lines.join("\n")
+}
+
+fn write_rolling_summary(
+    connection: &Connection,
+    id: &str,
+    covered: usize,
+    summary: &str,
+) -> anyhow::Result<()> {
+    if summary.is_empty() {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    connection.execute(
+        "INSERT INTO conversation_summaries(conversation_id,summary,covered_through_position,updated_at)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(conversation_id) DO UPDATE SET
+            summary=excluded.summary,
+            covered_through_position=excluded.covered_through_position,
+            updated_at=excluded.updated_at",
+        rusqlite::params![id, summary, i64::try_from(covered)?, now],
+    )?;
+    Ok(())
 }
 
 /// Async operations for opt-in cross-conversation memory controls and items.
