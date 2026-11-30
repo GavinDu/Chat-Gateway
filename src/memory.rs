@@ -742,7 +742,8 @@ impl UnifiedMemory {
                 "SELECT position,role,content FROM messages
                  WHERE conversation_id=?1 AND position>=?2 ORDER BY position LIMIT ?3",
             )?;
-            let mut rows = select.query(rusqlite::params![conversation_id, position, limit as i64])?;
+            let mut rows =
+                select.query(rusqlite::params![conversation_id, position, limit as i64])?;
             let mut write = tx.prepare(
                 "INSERT INTO message_fingerprints(conversation_id,position,version,digest)
                  VALUES(?1,?2,1,?3)
@@ -751,13 +752,20 @@ impl UnifiedMemory {
             )?;
             while let Some(row) = rows.next()? {
                 let actual: i64 = row.get(0)?;
-                anyhow::ensure!(actual == position, "invalid message ordering during backfill");
+                anyhow::ensure!(
+                    actual == position,
+                    "invalid message ordering during backfill"
+                );
                 let message = ChatMessage {
                     role: row.get(1)?,
                     content: row.get(2)?,
                 };
                 let digest = message_fingerprint(&message);
-                write.execute(rusqlite::params![conversation_id, position, digest.as_slice()])?;
+                write.execute(rusqlite::params![
+                    conversation_id,
+                    position,
+                    digest.as_slice()
+                ])?;
                 position = position
                     .checked_add(1)
                     .ok_or_else(|| anyhow::anyhow!("fingerprint backfill position overflow"))?;
