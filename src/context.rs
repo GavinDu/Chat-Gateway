@@ -384,7 +384,11 @@ mod tests {
                 .unwrap_or(0)
         }
 
-        let alphabet = [m("user", "repeat"), m("assistant", "repeat"), m("user", "é 🦀")];
+        let alphabet = [
+            m("user", "repeat"),
+            m("assistant", "repeat"),
+            m("user", "é 🦀"),
+        ];
         let mut sequences = vec![Vec::new()];
         for len in 1..=4usize {
             for mut code in 0..alphabet.len().pow(len as u32) {
