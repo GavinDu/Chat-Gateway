@@ -2292,14 +2292,9 @@ impl UnifiedMemory {
         // Identity is necessary but not sufficient: a direct canonical edit
         // need not advance generation. Verify the actual durable mapping and
         // transcript after the upsert, including any SQLite trigger effects.
-        if Self::read_provider_thread(
-            &tx,
-            owner_key_id,
-            &thread.conversation_id,
-            &thread.provider,
-        )?
-        .as_ref()
-            != Some(thread)
+        let persisted =
+            Self::read_provider_thread(&tx, owner_key_id, &thread.conversation_id, &thread.provider)?;
+        if persisted.as_ref() != Some(thread)
             || read_identity(&tx, &thread.conversation_id)? != receipt.identity
         {
             return Ok(false);
