@@ -733,6 +733,41 @@ mod concurrency_configuration_tests {
         super::append(&tx, &conversation, 3)?;
         tx.commit()?;
         assert_eq!(count(&reader)?, 1);
+        let tx = writer.transaction()?;
+        tx.execute(
+            "UPDATE messages SET position=4 WHERE conversation_id=?1 AND position=3",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&tx)?, 0);
+        assert_eq!(count(&reader)?, 1);
+        tx.rollback()?;
+        assert_eq!(count(&reader)?, 1);
+        writer.execute(
+            "UPDATE messages SET position=4 WHERE conversation_id=?1 AND position=3",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&reader)?, 0);
+        writer.execute(
+            "UPDATE messages SET position=3 WHERE conversation_id=?1 AND position=4",
+            [&conversation.id],
+        )?;
+        conversation.messages.push(super::ChatMessage {
+            role: "user".into(),
+            content: "delete".into(),
+        });
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 4)?;
+        tx.commit()?;
+        assert_eq!(count(&reader)?, 1);
+        writer.execute(
+            "DELETE FROM messages WHERE conversation_id=?1 AND position=4",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&reader)?, 0);
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 4)?;
+        tx.commit()?;
+        assert_eq!(count(&reader)?, 1);
         writer.execute("DELETE FROM conversations WHERE id=?1", [&conversation.id])?;
         assert_eq!(count(&reader)?, 0);
         drop(reader);
