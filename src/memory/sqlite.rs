@@ -654,6 +654,43 @@ pub(super) struct CommitEvidence {
     pub(super) overlap: usize,
     pub(super) replay: bool,
     pub(super) marker: Option<String>,
+    pub(super) planned_marker: Option<String>,
+}
+
+// Fork the SHA state before closing the JSON array. Both digests use the
+// same compact serde_json message encoding; only array separators are manual.
+#[derive(Clone)]
+struct TranscriptArrayDigest {
+    writer: super::TranscriptDigestWriter,
+    empty: bool,
+}
+
+impl TranscriptArrayDigest {
+    fn new() -> Result<Self> {
+        use std::io::Write;
+        let mut writer = super::TranscriptDigestWriter::new();
+        writer.write_all(b"[")?;
+        Ok(Self {
+            writer,
+            empty: true,
+        })
+    }
+
+    fn push(&mut self, message: &ChatMessage) -> Result<()> {
+        use std::io::Write;
+        if !self.empty {
+            self.writer.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut self.writer, message)?;
+        self.empty = false;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String> {
+        use std::io::Write;
+        self.writer.write_all(b"]")?;
+        Ok(self.writer.finish())
+    }
 }
 
 pub(super) fn scan_commit_evidence(
@@ -663,9 +700,6 @@ pub(super) fn scan_commit_evidence(
     assistant: Option<&ChatMessage>,
     compute_marker: bool,
 ) -> Result<CommitEvidence> {
-    use serde::ser::SerializeSeq;
-    use serde::Serializer;
-
     anyhow::ensure!(
         incoming.len() <= super::MAX_COMPACT_CHAT_MESSAGES,
         "compact commit input too large"
@@ -683,16 +717,10 @@ pub(super) fn scan_commit_evidence(
     let mut completed = assistant
         .filter(|_| !incoming.is_empty())
         .map(|message| StreamingAdmissionMatch::with_tail(incoming, Some(message)));
-    let mut writer = super::TranscriptDigestWriter::new();
-    let mut serializer = serde_json::Serializer::new(&mut writer);
-    let mut sequence = if compute_marker {
-        Some((&mut serializer).serialize_seq(None)?)
-    } else {
-        None
-    };
+    let mut digest = compute_marker.then(TranscriptArrayDigest::new).transpose()?;
     let count = visit_messages(connection, id, |message| {
-        if let Some(sequence) = sequence.as_mut() {
-            sequence.serialize_element(&message)?;
+        if let Some(digest) = digest.as_mut() {
+            digest.push(&message)?;
         }
         overlap.observe(&message)?;
         if let Some(completed) = completed.as_mut() {
@@ -700,17 +728,33 @@ pub(super) fn scan_commit_evidence(
         }
         Ok(())
     })?;
-    if let Some(sequence) = sequence {
-        sequence.end()?;
-    }
     if provider.is_none() && count != 0 {
         bail!("orphaned messages in conversation '{id}'");
     }
+    let overlap = overlap.overlap();
+    let replay = completed.is_some_and(|matcher| matcher.full_prefix_or_suffix());
+    let marker = digest
+        .clone()
+        .map(TranscriptArrayDigest::finish)
+        .transpose()?;
+    let planned_marker = match (digest, assistant) {
+        (Some(mut digest), Some(assistant)) => {
+            if !replay {
+                for message in &incoming[overlap..] {
+                    digest.push(message)?;
+                }
+                digest.push(assistant)?;
+            }
+            Some(digest.finish()?)
+        }
+        _ => None,
+    };
     Ok(CommitEvidence {
         count: usize::try_from(count)?,
-        overlap: overlap.overlap(),
-        replay: completed.is_some_and(|matcher| matcher.full_prefix_or_suffix()),
-        marker: compute_marker.then(|| writer.finish()),
+        overlap,
+        replay,
+        marker,
+        planned_marker,
     })
 }
 
@@ -897,6 +941,42 @@ fn streaming_admission_match_agrees_with_legacy_exact_overlap() {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn forked_array_digest_matches_canonical_json_for_prefix_and_append() {
+    let messages = [
+        ChatMessage {
+            role: "user".into(),
+            content: "quote \" slash \\ newline \n null \0 中文 🦀".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: "repeat".repeat(4096),
+        },
+    ];
+    for split in 0..=messages.len() {
+        let mut digest = TranscriptArrayDigest::new().unwrap();
+        for message in &messages[..split] {
+            digest.push(message).unwrap();
+        }
+        assert_eq!(
+            digest.clone().finish().unwrap(),
+            super::transcript_marker(&messages[..split])
+        );
+        for message in &messages[split..] {
+            digest.push(message).unwrap();
+        }
+        assert_eq!(
+            digest.finish().unwrap(),
+            super::transcript_marker(&messages)
+        );
     }
 }
 
