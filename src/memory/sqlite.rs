@@ -757,9 +757,8 @@ mod concurrency_configuration_tests {
         super::append_owned(&tx, &conversation, 0, "owner")?;
         tx.commit()?;
         let tx = reader.transaction()?;
-        let read = |start, count| {
-            super::verified_fingerprint_window(&tx, "owner", "window", start, count)
-        };
+        let read =
+            |start, count| super::verified_fingerprint_window(&tx, "owner", "window", start, count);
         let verified = read(0, 2)?.unwrap();
         assert_eq!(verified.start, 0);
         assert_eq!(
