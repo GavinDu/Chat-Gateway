@@ -1789,6 +1789,78 @@ fn compact_dispatch_matches_legacy_candidate_plan() {
 
 #[cfg(test)]
 #[test]
+fn compact_dispatch_isolates_provider_switch_and_stale_retry() {
+    let history = [
+        ChatMessage {
+            role: "user".into(),
+            content: "old-private-history".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "old-private-answer".into(),
+        },
+    ];
+    let incoming = [ChatMessage {
+        role: "user".into(),
+        content: "new-turn".into(),
+    }];
+    let evidence = DispatchEvidence::from_history(&history, &incoming, 8000);
+    let url = "https://chatgpt.com/c/compact-fixture";
+    let thread = ProviderThread {
+        conversation_id: "compact-fixture".into(),
+        provider: "chatgpt".into(),
+        thread_url: url.into(),
+        synced_through_message_id: Some(evidence.marker.clone()),
+        model: Some("chatgpt/test".into()),
+        updated_at: 0,
+    };
+    let replay = "synthetic bounded replay";
+    let (delta, target) = plan_compact_provider_send(
+        "chatgpt",
+        "chatgpt/test",
+        &evidence,
+        Some(thread.clone()),
+        replay,
+    );
+    assert_eq!(target.as_deref(), Some(url));
+    assert_eq!(delta, context::render_prompt(&incoming));
+    assert!(!delta.contains("old-private"));
+    let (switched, target) = plan_compact_provider_send(
+        "metaai",
+        "metaai/test",
+        &evidence,
+        Some(thread.clone()),
+        replay,
+    );
+    assert_eq!(target, None);
+    assert!(switched.contains("Provider: metaai"));
+    assert!(switched.ends_with(replay));
+    let mut stale = thread.clone();
+    stale.synced_through_message_id = Some("newer-transcript-marker".into());
+    let (retried, target) = plan_compact_provider_send(
+        "chatgpt",
+        "chatgpt/test",
+        &evidence,
+        Some(stale),
+        replay,
+    );
+    assert_eq!(target, None);
+    assert!(retried.contains("Provider: chatgpt"));
+    assert!(retried.ends_with(replay));
+    let over_budget = DispatchEvidence::from_history(&history, &incoming, 0);
+    let (bounded, target) = plan_compact_provider_send(
+        "chatgpt",
+        "chatgpt/test",
+        &over_budget,
+        Some(thread),
+        replay,
+    );
+    assert_eq!(target, None);
+    assert_eq!(bounded, retried);
+}
+
+#[cfg(test)]
+#[test]
 fn ineligible_thread_never_computes_transcript_marker() {
     let valid = ProviderThread {
         conversation_id: "marker-fixture".to_owned(),
