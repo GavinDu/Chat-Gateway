@@ -705,8 +705,8 @@ mod concurrency_configuration_tests {
     }
 
     #[test]
-    fn streamed_descriptor_is_snapshot_consistent_across_wal_append_and_restart() -> super::Result<()>
-    {
+    fn streamed_descriptor_is_snapshot_consistent_across_wal_append_and_restart(
+    ) -> super::Result<()> {
         let path = std::env::temp_dir().join(format!(
             "chat-gateway-descriptor-{}.sqlite3",
             uuid::Uuid::new_v4()
@@ -750,7 +750,10 @@ mod concurrency_configuration_tests {
 
         let mut restarted = super::open(Some(&path), None)?;
         let tx = restarted.transaction()?;
-        assert_eq!(scan_descriptor(&tx, "local", &conversation.id)?, Some(after));
+        assert_eq!(
+            scan_descriptor(&tx, "local", &conversation.id)?,
+            Some(after)
+        );
         tx.commit()?;
         drop(restarted);
         let _ = std::fs::remove_file(&path);
