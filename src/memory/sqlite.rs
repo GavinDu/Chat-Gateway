@@ -667,7 +667,7 @@ pub(super) fn scan_commit_history(
     use std::collections::VecDeque;
 
     // Match load(): decode provider even though the caller will overwrite it.
-    let _: Option<Option<String>> = connection
+    let provider: Option<Option<String>> = connection
         .query_row("SELECT provider FROM conversations WHERE id=?1", [id], |row| {
             row.get(0)
         })
@@ -698,6 +698,9 @@ pub(super) fn scan_commit_history(
     })?;
     if let Some(sequence) = sequence {
         sequence.end()?;
+    }
+    if provider.is_none() && count != 0 {
+        bail!("orphaned messages in conversation '{id}'");
     }
     Ok(CommitHistory {
         count: usize::try_from(count)?,
@@ -798,7 +801,9 @@ pub(super) fn append_messages_owned(
          VALUES(?1,?2,1,?3)",
     )?;
     for (offset, message) in messages.iter().enumerate() {
-        let position = i64::try_from(first.checked_add(offset).context("message position overflow")?)?;
+        let position = i64::try_from(
+            first.checked_add(offset).context("message position overflow")?,
+        )?;
         insert.execute(params![id, position, message.role, message.content])?;
         let digest = message_fingerprint(message);
         fingerprint.execute(params![id, position, digest.as_slice()])?;
