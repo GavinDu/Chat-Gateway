@@ -216,6 +216,68 @@ fn fingerprint_backfill_batches_fence_identity_and_repair_invalidated_rows() {
         .is_err());
 }
 
+#[tokio::test]
+async fn fingerprint_backfill_async_repairs_digest_and_rejects_wrong_cursor() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    store(&memory, "async-a", "seed");
+    store(&memory, "async-b", "other");
+    {
+        let db = memory.lock().unwrap();
+        db.execute(
+            "UPDATE message_fingerprints SET digest=zeroblob(32)
+             WHERE conversation_id='async-a' AND position=0",
+            [],
+        )
+        .unwrap();
+    }
+    let first = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.visited, 1);
+    let cursor = first.next.unwrap();
+    assert!(memory
+        .clone()
+        .backfill_fingerprints_batch_async(
+            "local".into(),
+            "async-b".into(),
+            Some(cursor.clone()),
+            1,
+        )
+        .await
+        .is_err());
+    let second = memory
+        .clone()
+        .backfill_fingerprints_batch_async(
+            "local".into(),
+            "async-a".into(),
+            Some(cursor),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.visited, 1);
+    let end = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), second.next, 1)
+        .await
+        .unwrap();
+    assert_eq!(end.visited, 0);
+    assert!(end.next.is_none());
+    let digest: Vec<u8> = memory
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT digest FROM message_fingerprints
+             WHERE conversation_id='async-a' AND position=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, message_fingerprint(&m("user", "seed")));
+}
+
 #[test]
 fn fingerprint_backfill_rolls_back_on_corrupt_row_or_gap() {
     let memory = UnifiedMemory::new(8_000);
