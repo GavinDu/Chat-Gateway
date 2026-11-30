@@ -309,12 +309,48 @@ fn incoming_after_overlap<'a>(
     if common_prefix == stored.len() || common_prefix >= 2 {
         return &incoming[common_prefix..];
     }
-    for overlap in (1..=stored.len().min(incoming.len())).rev() {
-        if stored[stored.len() - overlap..] == incoming[..overlap] {
-            return &incoming[overlap..];
-        }
+    &incoming[longest_suffix_prefix(stored, incoming)..]
+}
+
+// Exact KMP prefix matching on only the potentially overlapping window.
+// The longest candidate is a fast path; divergent repetitive input needs
+// at most linear message equality comparisons rather than retrying each
+// candidate suffix independently. The table holds lengths, not messages.
+fn longest_suffix_prefix<T: Eq>(stored: &[T], incoming: &[T]) -> usize {
+    let limit = stored.len().min(incoming.len());
+    let tail = &stored[stored.len() - limit..];
+    let pattern = &incoming[..limit];
+    if tail == pattern {
+        return limit;
     }
-    incoming
+    if limit == 1 {
+        return 0;
+    }
+
+    let mut prefix = vec![0usize; limit];
+    for index in 1..limit {
+        let mut matched = prefix[index - 1];
+        while matched > 0 && pattern[index] != pattern[matched] {
+            matched = prefix[matched - 1];
+        }
+        if pattern[index] == pattern[matched] {
+            matched += 1;
+        }
+        prefix[index] = matched;
+    }
+
+    let mut matched = 0;
+    for message in tail {
+        while matched > 0 && message != &pattern[matched] {
+            matched = prefix[matched - 1];
+        }
+        if message == &pattern[matched] {
+            matched += 1;
+        }
+        // A full pattern match could occur only on the last message because
+        // tail and pattern have the same length.
+    }
+    matched
 }
 
 #[cfg(test)]
@@ -329,6 +365,97 @@ mod tests {
             role: role.to_string(),
             content: content.to_string(),
         }
+    }
+
+    #[test]
+    fn exact_overlap_matches_legacy_prefix_and_suffix_priority() {
+        fn legacy(stored: &[ChatMessage], incoming: &[ChatMessage]) -> usize {
+            let common_prefix = stored
+                .iter()
+                .zip(incoming)
+                .take_while(|(left, right)| left == right)
+                .count();
+            if common_prefix == stored.len() || common_prefix >= 2 {
+                return common_prefix;
+            }
+            (1..=stored.len().min(incoming.len()))
+                .rev()
+                .find(|&overlap| stored[stored.len() - overlap..] == incoming[..overlap])
+                .unwrap_or(0)
+        }
+
+        let alphabet = [m("user", "repeat"), m("assistant", "repeat"), m("user", "é 🦀")];
+        let mut sequences = vec![Vec::new()];
+        for len in 1..=4usize {
+            for mut code in 0..alphabet.len().pow(len as u32) {
+                let mut sequence = Vec::new();
+                for _ in 0..len {
+                    sequence.push(alphabet[code % alphabet.len()].clone());
+                    code /= alphabet.len();
+                }
+                sequences.push(sequence);
+            }
+        }
+        for stored in &sequences {
+            for incoming in &sequences {
+                let expected = legacy(stored, incoming);
+                assert_eq!(
+                    super::incoming_after_overlap(stored, incoming),
+                    &incoming[expected..]
+                );
+                let expected_suffix = (1..=stored.len().min(incoming.len()))
+                    .rev()
+                    .find(|&overlap| stored[stored.len() - overlap..] == incoming[..overlap])
+                    .unwrap_or(0);
+                assert_eq!(
+                    super::longest_suffix_prefix(stored, incoming),
+                    expected_suffix
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_suffix_overlap_uses_linear_comparisons_on_repetitive_mismatch() {
+        use std::cell::Cell;
+
+        struct Counted<'a> {
+            value: u8,
+            comparisons: &'a Cell<usize>,
+        }
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.comparisons.set(self.comparisons.get() + 1);
+                self.value == other.value
+            }
+        }
+        impl Eq for Counted<'_> {}
+
+        let count = Cell::new(0);
+        let size = 4096;
+        let incoming: Vec<_> = (0..size)
+            .map(|_| Counted {
+                value: 1,
+                comparisons: &count,
+            })
+            .collect();
+        let mut stored: Vec<_> = (0..size)
+            .map(|_| Counted {
+                value: 1,
+                comparisons: &count,
+            })
+            .collect();
+        stored[size - 1].value = 2;
+        assert_eq!(super::longest_suffix_prefix(&stored, &incoming), 0);
+        assert!(count.get() <= 7 * size);
+
+        // Moving the mismatch earlier leaves a long exact suffix. No hash
+        // approximation is allowed, even for repetitive entries.
+        stored[size - 1].value = 1;
+        stored[1].value = 2;
+        count.set(0);
+        assert_eq!(super::longest_suffix_prefix(&stored, &incoming), size - 2);
+        assert!(count.get() <= 7 * size);
     }
 
     #[test]
