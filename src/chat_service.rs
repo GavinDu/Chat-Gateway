@@ -6,6 +6,8 @@ use crate::chat_backend::{
     BackendRequest, ChatBackend, ChatEvent, GatewayError, ObservedChatStream,
     RemoteThreadObservation,
 };
+#[cfg(test)]
+use crate::context::{ContextBuilder, ContextPlan};
 use crate::{
     api::api_error,
     app_state::{AppState, AuthKeyContext},
@@ -16,8 +18,6 @@ use crate::{
     memory_egress, persist_completed_turn, providers,
     read_conversation_context_with_transcript_for_owner, transcript_marker,
 };
-#[cfg(test)]
-use crate::context::{ContextBuilder, ContextPlan};
 use anyhow::Result;
 use axum::{extract::Extension, http::StatusCode, response::Response};
 use std::{
@@ -1345,7 +1345,8 @@ impl DispatchEvidence {
     fn from_history(history: &[ChatMessage], incoming: &[ChatMessage], budget: usize) -> Self {
         Self {
             marker: transcript_marker(history),
-            delta_prompt: context::safe_delta(history, incoming, budget).map(context::render_prompt),
+            delta_prompt: context::safe_delta(history, incoming, budget)
+                .map(context::render_prompt),
         }
     }
 }
@@ -1456,11 +1457,8 @@ async fn prepare_chat_context_with_policy(
     .await
     .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
     let (prompt, windowed, has_history, stored_messages) = snapshot.context;
-    let dispatch_evidence = DispatchEvidence::from_history(
-        &stored_messages,
-        incoming_messages,
-        context_token_budget,
-    );
+    let dispatch_evidence =
+        DispatchEvidence::from_history(&stored_messages, incoming_messages, context_token_budget);
     if prompt.is_empty() {
         return Err(Box::new(api_error(
             StatusCode::BAD_REQUEST,
@@ -1726,7 +1724,10 @@ fn compact_dispatch_matches_legacy_candidate_plan() {
         (history.clone(), extended),
         (history.clone(), vec![m("user", "next")]),
         (history.clone(), vec![history[0].clone()]),
-        (history.clone(), vec![history[1].clone(), m("user", "branch")]),
+        (
+            history.clone(),
+            vec![history[1].clone(), m("user", "branch")],
+        ),
         (history.clone(), vec![m("assistant", "next")]),
         (vec![m("user", "old")], vec![m("user", "next")]),
         (history.clone(), vec![m("user", &"🦀".repeat(100))]),
@@ -2855,11 +2856,7 @@ mod delta_admission_identity_tests {
                 admission_identity: identity,
                 provider: "chatgpt",
                 model: "chatgpt/fake-model",
-                dispatch_evidence: &DispatchEvidence::from_history(
-                    &old.context.3,
-                    &incoming,
-                    8000,
-                ),
+                dispatch_evidence: &DispatchEvidence::from_history(&old.context.3, &incoming, 8000),
                 token_budget: 8000,
                 replay_prompt: "synthetic replay",
                 policy: &policy,
@@ -2882,11 +2879,7 @@ mod delta_admission_identity_tests {
             admission_identity: &current.identity,
             provider: "chatgpt",
             model: "chatgpt/fake-model",
-            dispatch_evidence: &DispatchEvidence::from_history(
-                &current.context.3,
-                &incoming,
-                8000,
-            ),
+            dispatch_evidence: &DispatchEvidence::from_history(&current.context.3, &incoming, 8000),
             token_budget: 8000,
             replay_prompt: "synthetic replay",
             policy: &policy,
