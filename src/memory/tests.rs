@@ -959,18 +959,10 @@ fn transcript_materialization_baseline_distinguishes_context_and_commit() {
             &format!("seed {} {}", turns - 1, "é".repeat(32)),
         );
         let after_replay = memory.transcript_materialization_for_test();
-        // The bounded commit retains two prefix and two suffix rows, even
-        // when the two windows coincide. The full canonical scan still runs.
-        let window_bytes: usize = canonical[..2]
-            .iter()
-            .chain(&canonical[canonical.len() - 2..])
-            .map(|message| message.role.len() + message.content.len())
-            .sum();
-        assert_eq!(after_replay.turn_rows - after_context.turn_rows, 4);
-        assert_eq!(
-            after_replay.turn_bytes - after_context.turn_bytes,
-            window_bytes
-        );
+        // The streaming commit retains no historical comparison payloads.
+        // Canonical rows are still decoded and validated during the scan.
+        assert_eq!(after_replay.turn_rows, after_context.turn_rows);
+        assert_eq!(after_replay.turn_bytes, after_context.turn_bytes);
         assert_eq!(after_replay.context_rows, after_context.context_rows);
         assert_eq!(after_replay.context_bytes, after_context.context_bytes);
         assert_eq!(
@@ -978,6 +970,47 @@ fn transcript_materialization_baseline_distinguishes_context_and_commit() {
             canonical
         );
     }
+}
+
+#[test]
+fn streaming_commit_scan_preserves_marker_and_repeated_replay() {
+    let memory = UnifiedMemory::new(8000);
+    let id = "streaming-commit-repeated";
+    let incoming = vec![m("user", "repeat"), m("assistant", "中文 🦀")];
+    let assistant = m("assistant", "final");
+    let mut stored = vec![m("system", "different prefix")];
+    stored.extend(incoming.iter().cloned().cycle().take(300));
+    stored.push(assistant.clone());
+    let mut db = memory.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    sqlite::append(
+        &tx,
+        &Conversation {
+            id: id.into(),
+            messages: stored.clone(),
+            provider: None,
+            tab_id: None,
+        },
+        0,
+    )
+    .unwrap();
+    let replay = sqlite::scan_commit_evidence(&tx, id, &incoming, Some(&assistant), true).unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.count, stored.len());
+    assert_eq!(replay.marker, Some(transcript_marker(&stored)));
+    let different = m("assistant", "different");
+    let nonreplay =
+        sqlite::scan_commit_evidence(&tx, id, &incoming, Some(&different), false).unwrap();
+    assert!(!nonreplay.replay);
+    assert!(nonreplay.marker.is_none());
+    assert_eq!(
+        nonreplay.overlap,
+        incoming.len() - messages_after_overlap(&stored, &incoming).len()
+    );
+    let empty = sqlite::scan_commit_evidence(&tx, id, &[], Some(&assistant), true).unwrap();
+    assert!(!empty.replay);
+    assert_eq!(empty.marker, Some(transcript_marker(&stored)));
+    tx.commit().unwrap();
 }
 
 fn snapshot(fixture: &Fixture) -> Vec<u8> {
