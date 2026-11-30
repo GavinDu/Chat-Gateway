@@ -692,12 +692,50 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
 }
 
 #[tokio::test]
+async fn real_router_rejects_over_limit_before_admission() {
+    use crate::memory::StoreWorkCounts;
+
+    for stream in [false, true] {
+        let (app, state, backend) = fixture_with_backend(&["chatgpt"], Vec::new(), None);
+        let messages = vec![serde_json::json!({"role":"user","content":"over limit"}); 257];
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-Conversation-Id", "router_over_limit_001")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "chatgpt/fake-model",
+                            "stream": stream,
+                            "messages": messages,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], "too_many_messages");
+        assert!(backend.observed_requests().await.is_empty());
+        assert_eq!(
+            state.memory.work_counts_for_test(),
+            StoreWorkCounts::default()
+        );
+    }
+}
+
+#[tokio::test]
 async fn real_router_compact_boundary_preserves_dispatch_and_commit() {
     use crate::chat_backend::RemoteThreadObservation;
 
     let url = "https://chatgpt.com/c/synthetic-boundary";
     for stream in [false, true] {
-        for count in [128usize, 129] {
+        for count in [128usize, 129, 255, 256] {
             for switch_provider in [false, true] {
                 let seed = ScriptedSend::ObservedEvents(
                     vec![
@@ -797,7 +835,11 @@ async fn real_router_compact_boundary_preserves_dispatch_and_commit() {
                     .contains(&format!("BOUNDARY_MESSAGE_{}", count - 1)));
                 let work = state.memory.work_counts_for_test();
                 assert_eq!(work.context_transactions, 3);
-                assert_eq!(work.context_transcript_loads, usize::from(count > 128));
+                assert_eq!(work.context_transcript_loads, 0);
+                assert_eq!(
+                    state.memory.transcript_materialization_for_test().turn_rows,
+                    0
+                );
                 assert_eq!(work.turn_commits, 2);
                 messages.push(crate::memory::ChatMessage {
                     role: "assistant".into(),

@@ -12,6 +12,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+// Shared with HTTP validation; internal callers above this limit retain the legacy path.
+pub(crate) const MAX_COMPACT_CHAT_MESSAGES: usize = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: String,
@@ -1265,7 +1268,10 @@ impl UnifiedMemory {
         token_budget: usize,
         mut after_absent_read: impl FnMut(),
     ) -> anyhow::Result<CompactContextSnapshot> {
-        anyhow::ensure!(incoming.len() <= 128, "compact admission input too large");
+        anyhow::ensure!(
+            incoming.len() <= MAX_COMPACT_CHAT_MESSAGES,
+            "compact admission input too large"
+        );
         let empty = |identity| {
             let (prompt, selected) = ContextBuilder::build(&[], incoming, token_budget);
             CompactContextSnapshot {
@@ -1650,7 +1656,7 @@ impl UnifiedMemory {
             }
             None => true,
         };
-        let receipt = if user_msgs.len() <= 128 {
+        let receipt = if user_msgs.len() <= MAX_COMPACT_CHAT_MESSAGES {
             let history = sqlite::scan_commit_evidence(
                 &tx,
                 &conversation_id,

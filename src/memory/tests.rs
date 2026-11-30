@@ -380,7 +380,7 @@ fn streaming_turn_commit_matches_legacy_transcript_marker_and_summary() {
             m("assistant", "repeat"),
         ),
     ];
-    for size in [128, 129] {
+    for size in [128, 129, 255, 256, 257] {
         cases.push((
             seed.clone(),
             (0..size).map(|i| m("user", &format!("new {i}"))).collect(),
@@ -415,6 +415,8 @@ fn streaming_turn_commit_matches_legacy_transcript_marker_and_summary() {
             expected.extend(messages_after_overlap(&stored, &incoming));
             expected.push(assistant.clone());
         }
+        let before = memory.transcript_materialization_for_test();
+        let incoming_count = incoming.len();
         let marker = memory
             .store_turn_for_owner_with_tab_id_and_marker(
                 "local",
@@ -437,6 +439,15 @@ fn streaming_turn_commit_matches_legacy_transcript_marker_and_summary() {
                 .conversation_messages_for_owner("local", &id)
                 .unwrap(),
             expected
+        );
+        let after = memory.transcript_materialization_for_test();
+        assert_eq!(
+            after.turn_rows - before.turn_rows,
+            if incoming_count > MAX_COMPACT_CHAT_MESSAGES {
+                stored.len()
+            } else {
+                0
+            }
         );
         let db = memory.lock().unwrap();
         let identity_after = read_identity(&db, &id).unwrap();
@@ -706,8 +717,8 @@ fn compact_admission_matches_full_snapshot_and_exact_delta() {
             vec![m("user", "next")],
             vec![m("assistant", "next")],
             vec![m("user", "repeat <tag> 中文")],
-            history.iter().take(128).cloned().collect(),
-            extension.into_iter().take(128).collect(),
+            history.iter().take(256).cloned().collect(),
+            extension.into_iter().take(256).collect(),
             history.iter().take(3).cloned().collect(),
             history
                 .iter()
@@ -716,6 +727,8 @@ fn compact_admission_matches_full_snapshot_and_exact_delta() {
                 .collect(),
             vec![m("user", "🦀".repeat(100).as_str())],
             vec![m("user", "new"); 128],
+            vec![m("user", "new"); 129],
+            vec![m("user", "new"); 256],
         ];
         for budget in [0, 8, 32, 128, 8000] {
             for incoming in &cases {
@@ -775,7 +788,7 @@ fn compact_admission_matches_full_snapshot_and_exact_delta() {
         assert!(compact.delta_prompt.is_none());
     }
     assert!(memory
-        .build_compact_context_snapshot("local", None, &vec![m("user", "new"); 129], 8000)
+        .build_compact_context_snapshot("local", None, &vec![m("user", "new"); 257], 8000)
         .is_err());
 }
 
@@ -786,7 +799,7 @@ fn streaming_admission_scan_preserves_exact_marker_and_long_repeated_suffix() {
     let pattern = [m("user", "same"), m("assistant", "中文 🦀")];
     let mut stored = vec![m("system", "different prefix")];
     stored.extend(pattern.iter().cloned().cycle().take(300));
-    let incoming: Vec<_> = pattern.iter().cloned().cycle().take(128).collect();
+    let incoming: Vec<_> = pattern.iter().cloned().cycle().take(256).collect();
     {
         let mut db = memory.lock().unwrap();
         let tx = db.transaction().unwrap();
@@ -804,7 +817,7 @@ fn streaming_admission_scan_preserves_exact_marker_and_long_repeated_suffix() {
         let evidence = sqlite::scan_admission_history(&tx, id, &incoming).unwrap();
         assert_eq!(evidence.count, stored.len());
         assert_eq!(evidence.common_prefix, 0);
-        assert_eq!(evidence.overlap, 128);
+        assert_eq!(evidence.overlap, 256);
         assert!(evidence.last_is_assistant);
         assert_eq!(evidence.marker, transcript_marker(&stored));
         tx.commit().unwrap();
