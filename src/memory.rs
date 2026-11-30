@@ -2133,6 +2133,15 @@ impl UnifiedMemory {
         provider: &str,
     ) -> anyhow::Result<Option<ProviderThread>> {
         let connection = self.lock()?;
+        Self::read_provider_thread(&connection, owner_key_id, conversation_id, provider)
+    }
+
+    fn read_provider_thread(
+        connection: &Connection,
+        owner_key_id: &str,
+        conversation_id: &str,
+        provider: &str,
+    ) -> anyhow::Result<Option<ProviderThread>> {
         connection
             .query_row(
                 "SELECT pt.thread_url, pt.synced_through_message_id, pt.model, pt.updated_at
@@ -2280,6 +2289,24 @@ impl UnifiedMemory {
             return Ok(false);
         }
         Self::write_provider_thread(&tx, thread)?;
+        // Identity is necessary but not sufficient: a direct canonical edit
+        // need not advance generation. Verify the actual durable mapping and
+        // transcript after the upsert, including any SQLite trigger effects.
+        let persisted = Self::read_provider_thread(
+            &tx,
+            owner_key_id,
+            &thread.conversation_id,
+            &thread.provider,
+        )?;
+        if persisted.as_ref() != Some(thread)
+            || read_identity(&tx, &thread.conversation_id)? != receipt.identity
+        {
+            return Ok(false);
+        }
+        let evidence = sqlite::scan_commit_evidence(&tx, &thread.conversation_id, &[], None, true)?;
+        if evidence.marker.as_deref() != Some(receipt.marker()) {
+            return Ok(false);
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -3558,6 +3585,110 @@ mod provider_thread_map_isolation_tests {
             .publish_provider_thread_if_current_async("owner-a".to_owned(), current, recreated)
             .await
             .unwrap());
+    }
+
+    #[test]
+    fn publication_revalidates_canonical_bytes_and_actual_mapping() {
+        use super::TurnWrite;
+
+        for scenario in ["normal", "edit", "transcript-trigger", "mapping-trigger"] {
+            for existing_mapping in [false, true] {
+                let memory = UnifiedMemory::new(8000);
+                let id = "conversation-a";
+                let owner = "owner-a";
+                persist_conversation(&memory, id, owner);
+                let mut prior = thread(id, "chatgpt", "https://chatgpt.com/c/prior", "old");
+                prior.synced_through_message_id = None;
+                if existing_mapping {
+                    memory
+                        .upsert_provider_thread_for_owner(owner, &prior)
+                        .unwrap();
+                }
+                let receipt = memory
+                    .store_turn_for_owner_with_tab_id_internal(TurnWrite {
+                        owner_key_id: owner,
+                        conversation_id: id.into(),
+                        user_msgs: vec![ChatMessage {
+                            role: "user".into(),
+                            content: "new question".into(),
+                        }],
+                        assistant_msg: ChatMessage {
+                            role: "assistant".into(),
+                            content: "new answer".into(),
+                        },
+                        provider: "chatgpt".into(),
+                        tab_id: None,
+                        compute_marker: true,
+                        expected_marker: None,
+                        expected_identity: None,
+                    })
+                    .unwrap()
+                    .unwrap();
+                let candidate =
+                    thread(id, "chatgpt", "https://chatgpt.com/c/new", receipt.marker());
+                {
+                    let db = memory.lock().unwrap();
+                    let operation = if existing_mapping { "UPDATE" } else { "INSERT" };
+                    match scenario {
+                        "edit" => {
+                            db.execute(
+                                "UPDATE messages SET content='changed' WHERE conversation_id=?1 AND position=0",
+                                [id],
+                            )
+                            .unwrap();
+                        }
+                        "transcript-trigger" => {
+                            db.execute_batch(&format!(
+                                "CREATE TRIGGER publish_mutation AFTER {operation} ON provider_threads
+                                 BEGIN
+                                     UPDATE messages SET content='changed'
+                                     WHERE conversation_id=NEW.conversation_id AND position=0;
+                                 END;"
+                            ))
+                            .unwrap();
+                        }
+                        "mapping-trigger" => {
+                            db.execute_batch(&format!(
+                                "CREATE TRIGGER publish_mutation AFTER {operation} ON provider_threads
+                                 WHEN NEW.thread_url='https://chatgpt.com/c/new'
+                                 BEGIN
+                                     UPDATE provider_threads SET thread_url='https://chatgpt.com/c/wrong'
+                                     WHERE conversation_id=NEW.conversation_id AND provider=NEW.provider;
+                                 END;"
+                            ))
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(identity(&memory, id), receipt.identity);
+                let before = memory.conversation_messages_for_owner(owner, id).unwrap();
+                assert_eq!(
+                    memory
+                        .publish_provider_thread_if_current(owner, &candidate, &receipt)
+                        .unwrap(),
+                    scenario == "normal"
+                );
+                let expected = if scenario == "normal" {
+                    Some(candidate)
+                } else if existing_mapping {
+                    Some(prior)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    memory
+                        .get_provider_thread_for_owner(owner, id, "chatgpt")
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    memory.conversation_messages_for_owner(owner, id).unwrap(),
+                    before
+                );
+                assert_eq!(identity(&memory, id), receipt.identity);
+            }
+        }
     }
 
     #[tokio::test]
