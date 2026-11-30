@@ -1447,18 +1447,45 @@ async fn prepare_chat_context_with_policy(
         budget_versioned_memory_items(retrieved_memory, PERSONAL_MEMORY_BUDGET);
     let context_token_budget = CANONICAL_CONTEXT_BUDGET;
 
-    let snapshot = read_conversation_context_with_transcript_for_owner(
-        state.memory.clone(),
-        owner_key_id.to_owned(),
-        conversation_id.map(str::to_owned),
-        incoming_messages.to_vec(),
-        context_token_budget,
-    )
-    .await
-    .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
-    let (prompt, windowed, has_history, stored_messages) = snapshot.context;
-    let dispatch_evidence =
-        DispatchEvidence::from_history(&stored_messages, incoming_messages, context_token_budget);
+    let (prompt, windowed, has_history, dispatch_evidence, snapshot_identity) =
+        if incoming_messages.len() <= 128 {
+            let snapshot = state
+                .memory
+                .clone()
+                .build_compact_context_snapshot_async(
+                    owner_key_id.to_owned(),
+                    conversation_id.map(str::to_owned),
+                    incoming_messages.to_vec(),
+                    context_token_budget,
+                )
+                .await
+                .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
+            let (prompt, windowed, has_history) = snapshot.context;
+            (
+                prompt,
+                windowed,
+                has_history,
+                DispatchEvidence {
+                    marker: snapshot.marker,
+                    delta_prompt: snapshot.delta_prompt,
+                },
+                snapshot.identity,
+            )
+        } else {
+            let snapshot = read_conversation_context_with_transcript_for_owner(
+                state.memory.clone(),
+                owner_key_id.to_owned(),
+                conversation_id.map(str::to_owned),
+                incoming_messages.to_vec(),
+                context_token_budget,
+            )
+            .await
+            .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
+            let (prompt, windowed, has_history, stored_messages) = snapshot.context;
+            let evidence =
+                DispatchEvidence::from_history(&stored_messages, incoming_messages, context_token_budget);
+            (prompt, windowed, has_history, evidence, snapshot.identity)
+        };
     if prompt.is_empty() {
         return Err(Box::new(api_error(
             StatusCode::BAD_REQUEST,
@@ -1476,7 +1503,7 @@ async fn prepare_chat_context_with_policy(
         windowed,
         has_history,
         dispatch_evidence,
-        snapshot_identity: snapshot.identity,
+        snapshot_identity,
     })
 }
 

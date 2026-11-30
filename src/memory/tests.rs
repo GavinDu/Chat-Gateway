@@ -663,6 +663,116 @@ async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
 }
 
 #[test]
+fn compact_admission_matches_full_snapshot_and_exact_delta() {
+    let memory = UnifiedMemory::new(8000);
+    for size in [0, 2, 40] {
+        let id = format!("compact-admission-{size}");
+        let history: Vec<_> = (0..size)
+            .map(|i| {
+                if i % 2 == 0 {
+                    m("user", "repeat <tag> 中文")
+                } else {
+                    m("assistant", "answer 🦀")
+                }
+            })
+            .collect();
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.clone(),
+                    messages: history.clone(),
+                    provider: Some("chatgpt".into()),
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO conversation_summaries
+                 (conversation_id,summary,covered_through_position,updated_at)
+                 VALUES(?1,'Earlier <data> 中文',0,1)",
+                [&id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut extension = history.clone();
+        extension.push(m("user", "next & <new>"));
+        let cases = [
+            Vec::new(),
+            vec![m("user", "next")],
+            vec![m("assistant", "next")],
+            vec![m("user", "repeat <tag> 中文")],
+            history.clone(),
+            extension,
+            history.iter().take(3).cloned().collect(),
+            history.iter().skip(size.saturating_sub(3)).cloned().collect(),
+            vec![m("user", "🦀".repeat(100).as_str())],
+            vec![m("user", "new"); 128],
+        ];
+        for budget in [0, 8, 32, 128, 8000] {
+            for incoming in &cases {
+                let legacy = memory
+                    .build_context_snapshot("local", Some(&id), incoming, budget, true)
+                    .unwrap();
+                let before = memory.work_counts_for_test();
+                let compact = memory
+                    .build_compact_context_snapshot("local", Some(&id), incoming, budget)
+                    .unwrap();
+                let after = memory.work_counts_for_test();
+                let (prompt, selected, present, stored) = legacy.context;
+                assert_eq!(compact.context, (prompt, selected, present));
+                assert_eq!(compact.identity, legacy.identity);
+                assert_eq!(compact.marker, transcript_marker(&stored));
+                assert_eq!(
+                    compact.delta_prompt,
+                    crate::context::safe_delta(&stored, incoming, budget)
+                        .map(crate::context::render_prompt)
+                );
+                assert_eq!(after.context_transcript_loads, before.context_transcript_loads);
+                assert_eq!(after.context_transactions - before.context_transactions, 1);
+            }
+        }
+        assert!(memory
+            .build_compact_context_snapshot("other", Some(&id), &[], 8000)
+            .is_err());
+        if size == 40 {
+            memory
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=15",
+                    [&id],
+                )
+                .unwrap();
+            assert!(memory
+                .build_compact_context_snapshot("local", Some(&id), &[m("user", "next")], 8)
+                .is_err());
+        }
+    }
+    for id in [None, Some("compact-absent")] {
+        let incoming = [m("user", "next")];
+        let compact = memory
+            .build_compact_context_snapshot("local", id, &incoming, 8000)
+            .unwrap();
+        let legacy = memory
+            .build_context_snapshot("local", id, &incoming, 8000, true)
+            .unwrap();
+        let (prompt, selected, present, stored) = legacy.context;
+        assert_eq!(compact.context, (prompt, selected, present));
+        assert_eq!(compact.identity, legacy.identity);
+        assert_eq!(compact.marker, transcript_marker(&stored));
+        assert!(compact.delta_prompt.is_none());
+    }
+    assert!(memory
+        .build_compact_context_snapshot("local", None, &vec![m("user", "new"); 129], 8000)
+        .is_err());
+}
+
+#[test]
 fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
     for budget in [0, 8, 32, 128, 8_000] {
         let memory = UnifiedMemory::new(budget);
