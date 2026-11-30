@@ -367,6 +367,110 @@ mod tests {
         }
     }
 
+    // Prototype only. Persistent fingerprints must be validated against the
+    // same committed transcript before they can replace on-demand hashing.
+    fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut digest = Sha256::new();
+        digest.update(b"chat-gateway:message:v1\0");
+        for field in [&message.role, &message.content] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        digest.finalize().into()
+    }
+
+    fn fingerprint_overlap(
+        stored: &[ChatMessage],
+        incoming: &[ChatMessage],
+        fingerprint: impl Fn(&ChatMessage) -> [u8; 32],
+    ) -> usize {
+        let common = stored
+            .iter()
+            .zip(incoming)
+            .take_while(|(left, right)| left == right)
+            .count();
+        if common == stored.len() || common >= 2 {
+            return common;
+        }
+        let limit = stored.len().min(incoming.len());
+        let tail = &stored[stored.len() - limit..];
+        let pattern = &incoming[..limit];
+        let tail_keys: Vec<_> = tail.iter().map(&fingerprint).collect();
+        let pattern_keys: Vec<_> = pattern.iter().map(&fingerprint).collect();
+        let candidate = super::longest_suffix_prefix(&tail_keys, &pattern_keys);
+        if tail[limit - candidate..] == pattern[..candidate] {
+            candidate
+        } else {
+            // A collision can overestimate the overlap, never underestimate
+            // it for fingerprints computed from these exact message bytes.
+            // Retry the exact matcher rather than discard a valid shorter match.
+            super::longest_suffix_prefix(tail, pattern)
+        }
+    }
+
+    #[test]
+    fn fingerprint_overlap_preserves_exact_result_even_with_collisions() {
+        let alphabet = [
+            m("user", "same"),
+            m("assistant", "same"),
+            m("user", "中文 🦀"),
+        ];
+        let mut sequences = vec![Vec::new()];
+        for len in 1..=4usize {
+            for mut code in 0..alphabet.len().pow(len as u32) {
+                let mut sequence = Vec::new();
+                for _ in 0..len {
+                    sequence.push(alphabet[code % alphabet.len()].clone());
+                    code /= alphabet.len();
+                }
+                sequences.push(sequence);
+            }
+        }
+        for stored in &sequences {
+            for incoming in &sequences {
+                let expected =
+                    incoming.len() - super::incoming_after_overlap(stored, incoming).len();
+                assert_eq!(
+                    fingerprint_overlap(stored, incoming, message_fingerprint),
+                    expected
+                );
+                assert_eq!(fingerprint_overlap(stored, incoming, |_| [0; 32]), expected);
+                assert_eq!(
+                    fingerprint_overlap(stored, incoming, |message| {
+                        [u8::from(message.role == "user"); 32]
+                    }),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn message_fingerprint_frames_exact_fields_and_large_payloads() {
+        assert_ne!(
+            message_fingerprint(&m("ab", "c")),
+            message_fingerprint(&m("a", "bc"))
+        );
+        assert_ne!(
+            message_fingerprint(&m("user", "same")),
+            message_fingerprint(&m("assistant", "same"))
+        );
+        assert_ne!(
+            message_fingerprint(&m("user", "é")),
+            message_fingerprint(&m("user", "e\u{301}"))
+        );
+        let large = m("user", &"中文 🦀\0".repeat(4096));
+        let stored = vec![m("assistant", "start"), large.clone(), large.clone()];
+        let incoming = vec![large.clone(), large, m("assistant", "new")];
+        assert_eq!(
+            fingerprint_overlap(&stored, &incoming, message_fingerprint),
+            2
+        );
+        assert_eq!(fingerprint_overlap(&stored, &incoming, |_| [0; 32]), 2);
+    }
+
     #[test]
     fn exact_overlap_matches_legacy_prefix_and_suffix_priority() {
         fn legacy(stored: &[ChatMessage], incoming: &[ChatMessage]) -> usize {
