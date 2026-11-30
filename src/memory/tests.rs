@@ -352,6 +352,151 @@ async fn verified_fingerprint_window_async_checks_owner_and_exact_bytes() {
 }
 
 #[test]
+fn streaming_turn_commit_matches_legacy_transcript_marker_and_summary() {
+    let memory = UnifiedMemory::new(8_000);
+    let seed: Vec<_> = (0..40)
+        .map(|i| {
+            if i % 5 == 0 {
+                m("user", " \t\n")
+            } else {
+                m("assistant", &format!("中文 🦀 {i} {}", "word ".repeat(60)))
+            }
+        })
+        .collect();
+    let mut cases = vec![
+        (Vec::new(), Vec::new(), m("assistant", "empty")),
+        (
+            vec![m("user", "repeat")],
+            vec![m("user", "repeat")],
+            m("assistant", "answer"),
+        ),
+        (seed.clone(), seed[..3].to_vec(), seed[3].clone()),
+        (seed.clone(), seed[37..39].to_vec(), seed[39].clone()),
+        (seed.clone(), seed[38..].to_vec(), m("assistant", "suffix")),
+        (seed.clone(), seed[..2].to_vec(), m("assistant", "prefix")),
+        (seed.clone(), vec![seed[0].clone()], m("assistant", "repeat")),
+    ];
+    for size in [128, 129] {
+        cases.push((
+            seed.clone(),
+            (0..size).map(|i| m("user", &format!("new {i}"))).collect(),
+            m("assistant", "boundary"),
+        ));
+    }
+    for (index, (stored, incoming, assistant)) in cases.into_iter().enumerate() {
+        let id = format!("streaming-commit-{index}");
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.clone(),
+                    messages: stored.clone(),
+                    provider: None,
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let identity_before = read_identity(&memory.lock().unwrap(), &id).unwrap();
+        let mut completed = incoming.clone();
+        completed.push(assistant.clone());
+        let replay = !incoming.is_empty()
+            && (stored.starts_with(&completed) || stored.ends_with(&completed));
+        let mut expected = stored.clone();
+        if !replay {
+            expected.extend(messages_after_overlap(&stored, &incoming));
+            expected.push(assistant.clone());
+        }
+        let marker = memory
+            .store_turn_for_owner_with_tab_id_and_marker(
+                "local",
+                id.clone(),
+                incoming,
+                assistant,
+                "chatgpt".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            marker,
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&expected).unwrap())
+            )
+        );
+        assert_eq!(
+            memory
+                .conversation_messages_for_owner("local", &id)
+                .unwrap(),
+            expected
+        );
+        let db = memory.lock().unwrap();
+        let identity_after = read_identity(&db, &id).unwrap();
+        assert_eq!(identity_after.incarnation, identity_before.incarnation);
+        assert_eq!(identity_after.generation, identity_before.generation + 1);
+        let summary: Option<(String, i64)> = db
+            .query_row(
+                "SELECT summary,covered_through_position FROM conversation_summaries
+                 WHERE conversation_id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        let expected_summary = if expected.len() >= 16 {
+            let covered = expected.len() - 8;
+            let text = extractive_rolling_summary(&expected[..covered], 1200);
+            (!text.is_empty()).then_some((text, covered as i64))
+        } else {
+            None
+        };
+        assert_eq!(summary, expected_summary);
+    }
+}
+
+#[test]
+fn streaming_turn_commit_rejects_corruption_outside_comparison_windows() {
+    let memory = UnifiedMemory::new(8_000);
+    let id = "streaming-corrupt";
+    for i in 0..20 {
+        store(&memory, id, &format!("seed {i}"));
+    }
+    let identity = {
+        let db = memory.lock().unwrap();
+        db.execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=15",
+            [id],
+        )
+        .unwrap();
+        read_identity(&db, id).unwrap()
+    };
+    assert!(memory
+        .store_turn_for_owner_with_tab_id_and_marker(
+            "local",
+            id.into(),
+            vec![m("user", "next")],
+            m("assistant", "answer"),
+            "chatgpt".into(),
+            None,
+        )
+        .is_err());
+    let db = memory.lock().unwrap();
+    assert_eq!(read_identity(&db, id).unwrap(), identity);
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM messages WHERE conversation_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 40);
+}
+
+#[test]
 fn transcript_materialization_baseline_distinguishes_context_and_commit() {
     for turns in [1usize, 40] {
         let memory = UnifiedMemory::new(8_000);
