@@ -1540,6 +1540,175 @@ async fn real_router_attempt_observation_requires_matching_proof_and_terminal_co
     }
 }
 
+fn sync_proof_observed_answer() -> ScriptedSend {
+    use crate::chat_backend::RemoteThreadObservation;
+
+    ScriptedSend::ObservedEvents(
+        vec![
+            Ok(ChatEvent {
+                content: "SYNC_PROOF_SEED_ANSWER".into(),
+                done: false,
+            }),
+            Ok(ChatEvent {
+                content: String::new(),
+                done: true,
+            }),
+        ],
+        RemoteThreadObservation::new(
+            "chatgpt".into(),
+            "https://chatgpt.com/c/sync-proof-router".into(),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn real_router_publication_rejection_preserves_turn_and_replays() {
+    for stream in [false, true] {
+        for mapping in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &["chatgpt"],
+                vec![
+                    sync_proof_observed_answer(),
+                    response_events("replayed answer"),
+                ],
+                None,
+            );
+            let id = "router_sync_publication_001";
+            state
+                .memory
+                .inject_sync_proof_mutation_for_test(true, mapping)
+                .unwrap();
+            let response = send_prompt(app.clone(), stream, "chatgpt/fake-model", id, "seed").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("SYNC_PROOF_SEED_ANSWER"));
+            assert!(!body.contains("memory_persistence_failed"));
+            if stream {
+                assert!(body.contains(r#""finish_reason":"stop""#));
+                assert!(body.contains("data: [DONE]"));
+            }
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].content, "seed");
+            assert_eq!(history[1].content, "SYNC_PROOF_SEED_ANSWER");
+            assert!(state
+                .memory
+                .get_provider_thread_for_owner("local", id, "chatgpt")
+                .unwrap()
+                .is_none());
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+            state.memory.remove_sync_proof_mutation_for_test().unwrap();
+
+            let response = send_prompt(app, stream, "chatgpt/fake-model", id, "next").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("replayed answer"));
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].thread_url.is_none());
+            assert!(requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+            assert!(!requests[1].prompt.contains("SYNC_PROOF_MUTATED"));
+            let persisted = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(&persisted[..2], history.as_slice());
+            assert_eq!(persisted.len(), 4);
+            assert_eq!(persisted[2].content, "next");
+            assert_eq!(persisted[3].content, "replayed answer");
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_router_claim_rejection_prevents_dispatch_and_allows_safe_retry() {
+    for stream in [false, true] {
+        for mapping in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &["chatgpt", "metaai"],
+                vec![
+                    sync_proof_observed_answer(),
+                    response_events("safe retry answer"),
+                ],
+                None,
+            );
+            let id = "router_sync_claim_001";
+            let seed = send_prompt(app.clone(), false, "chatgpt/fake-model", id, "seed").await;
+            assert_eq!(seed.status(), StatusCode::OK);
+            to_bytes(seed.into_body(), 65_536).await.unwrap();
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            let prior = state
+                .memory
+                .get_provider_thread_for_owner("local", id, "chatgpt")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                prior.synced_through_message_id.as_deref(),
+                Some(transcript_marker(&history).as_str())
+            );
+            state
+                .memory
+                .inject_sync_proof_mutation_for_test(false, mapping)
+                .unwrap();
+
+            let response = send_prompt(app.clone(), stream, "chatgpt/fake-model", id, "next").await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["error"]["code"], "memory_persistence_failed");
+            assert_eq!(backend.observed_requests().await.len(), 1);
+            assert_eq!(
+                state
+                    .memory
+                    .conversation_messages_for_owner("local", id)
+                    .unwrap(),
+                history
+            );
+            assert_eq!(
+                state
+                    .memory
+                    .get_provider_thread_for_owner("local", id, "chatgpt")
+                    .unwrap(),
+                Some(prior.clone())
+            );
+            let work = state.memory.work_counts_for_test();
+            assert_eq!(work.turn_transactions, 1);
+            assert_eq!(work.turn_commits, 1);
+            state.memory.remove_sync_proof_mutation_for_test().unwrap();
+
+            let response = send_prompt(app, stream, "chatgpt/fake-model", id, "next").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("safe retry answer"));
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[1].thread_url.as_deref(),
+                Some(prior.thread_url.as_str())
+            );
+            assert!(!requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+            assert!(!requests[1].prompt.contains("SYNC_PROOF_MUTATED"));
+            let persisted = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(&persisted[..2], history.as_slice());
+            assert_eq!(persisted.len(), 4);
+            assert_eq!(persisted[2].content, "next");
+            assert_eq!(persisted[3].content, "safe retry answer");
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 2);
+        }
+    }
+}
+
 #[tokio::test]
 async fn real_router_receipt_mismatch_rolls_back_and_retry_replays() {
     use crate::chat_backend::RemoteThreadObservation;
