@@ -2082,19 +2082,56 @@ fn memory_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LongTermMem
     })
 }
 
+// Preserve the prefix of split_whitespace().join(" ") without materializing
+// the entire normalized message or a vector of all its words.
+fn normalized_summary_excerpt(content: &str, max_chars: usize) -> String {
+    let mut excerpt = String::new();
+    let mut remaining = max_chars;
+    for word in content.split_whitespace() {
+        if remaining == 0 {
+            break;
+        }
+        if !excerpt.is_empty() {
+            excerpt.push(' ');
+            remaining -= 1;
+        }
+        for ch in word.chars().take(remaining) {
+            excerpt.push(ch);
+            remaining -= 1;
+        }
+    }
+    excerpt
+}
+
+#[cfg(test)]
+#[test]
+fn summary_excerpt_matches_legacy_normalization_and_truncation() {
+    let inputs = [
+        String::new(),
+        " \t\n\u{2003}".to_owned(),
+        "  a\t b\n é\u{2003}🦀  ".to_owned(),
+        "a ".repeat(20_000),
+        "🦀".repeat(20_000),
+        format!("{} next word", "x".repeat(179)),
+        format!("{} next word", "x".repeat(180)),
+    ];
+    for input in &inputs {
+        let legacy = input.split_whitespace().collect::<Vec<_>>().join(" ");
+        for limit in [0, 1, 2, 3, 7, 179, 180, 181, 1200] {
+            let expected: String = legacy.chars().take(limit).collect();
+            assert_eq!(normalized_summary_excerpt(input, limit), expected);
+        }
+    }
+}
+
 fn extractive_rolling_summary(messages: &[ChatMessage], max_chars: usize) -> String {
     let mut lines = Vec::new();
     let mut used = 0usize;
     for message in messages.iter().rev() {
-        let normalized = message
-            .content
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if normalized.is_empty() {
+        let excerpt = normalized_summary_excerpt(&message.content, 180);
+        if excerpt.is_empty() {
             continue;
         }
-        let excerpt = normalized.chars().take(180).collect::<String>();
         let line = format!("{}: {}", message.role, excerpt);
         let cost = line.chars().count() + 1;
         if used + cost > max_chars && !lines.is_empty() {
