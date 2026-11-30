@@ -97,6 +97,7 @@ pub fn transcript_marker(messages: &[ChatMessage]) -> String {
     writer.finish()
 }
 
+#[derive(Clone)]
 struct TranscriptDigestWriter(Sha256);
 
 impl TranscriptDigestWriter {
@@ -666,6 +667,20 @@ impl UnifiedMemory {
     #[allow(dead_code)]
     pub(crate) fn drop_conversations_table_for_test(&self) -> anyhow::Result<()> {
         self.lock()?.execute_batch("DROP TABLE conversations")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // Used by the real-router receipt-integrity regression.
+    pub(crate) fn inject_receipt_mutation_for_test(&self) -> anyhow::Result<()> {
+        self.lock()?.execute_batch(
+            "CREATE TRIGGER mutate_router_receipt AFTER INSERT ON messages
+             WHEN NEW.content='RECEIPT_REJECTED_ANSWER'
+             BEGIN
+                 UPDATE messages SET content='RECEIPT_MUTATED_HISTORY'
+                 WHERE conversation_id=NEW.conversation_id AND position=0;
+             END;",
+        )?;
         Ok(())
     }
 
@@ -1662,7 +1677,7 @@ impl UnifiedMemory {
                 &conversation_id,
                 &user_msgs,
                 Some(&assistant_msg),
-                identity_current && expected_marker.is_some(),
+                identity_current && (compute_marker || expected_marker.is_some()),
             )?;
             let replay = history.replay;
             let sync_eligible = identity_current
@@ -1702,6 +1717,10 @@ impl UnifiedMemory {
                 let marker = sqlite::scan_commit_evidence(&tx, &conversation_id, &[], None, true)?
                     .marker
                     .ok_or_else(|| anyhow::anyhow!("committed transcript marker missing"))?;
+                anyhow::ensure!(
+                    history.planned_marker.as_deref() == Some(marker.as_str()),
+                    "persisted transcript differs from planned commit"
+                );
                 Some(CommitReceipt {
                     identity: read_identity(&tx, &conversation_id)?,
                     owner_key_id: owner_key_id.to_owned(),
@@ -1768,6 +1787,13 @@ impl UnifiedMemory {
                 write_rolling_summary(&tx, &conversation.id, covered, &summary)?;
             }
             if compute_marker && sync_eligible {
+                let marker = transcript_marker(&conversation.messages);
+                let persisted =
+                    sqlite::scan_commit_evidence(&tx, &conversation.id, &[], None, true)?;
+                anyhow::ensure!(
+                    persisted.marker.as_deref() == Some(marker.as_str()),
+                    "persisted transcript differs from planned commit"
+                );
                 Some(CommitReceipt {
                     identity: read_identity(&tx, &conversation.id)?,
                     owner_key_id: owner_key_id.to_owned(),
@@ -1775,7 +1801,7 @@ impl UnifiedMemory {
                     provider: conversation.provider.clone().ok_or_else(|| {
                         anyhow::anyhow!("committed conversation provider missing")
                     })?,
-                    marker: transcript_marker(&conversation.messages),
+                    marker,
                 })
             } else {
                 None

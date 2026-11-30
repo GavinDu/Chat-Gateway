@@ -474,6 +474,64 @@ fn streaming_turn_commit_matches_legacy_transcript_marker_and_summary() {
 }
 
 #[test]
+fn commit_receipt_rejects_valid_write_side_transcript_mutation() {
+    for size in [1usize, 256, 257] {
+        for position in ["0", "NEW.position"] {
+            let memory = UnifiedMemory::new(8_000);
+            let id = "receipt-byte-proof";
+            store(&memory, id, "original");
+            let original = memory.conversation(id).unwrap().unwrap();
+            let identity = {
+                let db = memory.lock().unwrap();
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER mutate_receipt AFTER INSERT ON messages
+                     WHEN NEW.content='candidate answer'
+                     BEGIN
+                         UPDATE messages SET content='different valid text'
+                         WHERE conversation_id=NEW.conversation_id AND position={position};
+                     END;"
+                ))
+                .unwrap();
+                read_identity(&db, id).unwrap()
+            };
+            let incoming: Vec<_> = (0..size)
+                .map(|index| m("user", &format!("next {index}")))
+                .collect();
+            let result = memory.store_turn_for_owner_with_tab_id_and_marker(
+                "local",
+                id.into(),
+                incoming.clone(),
+                m("assistant", "candidate answer"),
+                "chatgpt".into(),
+                None,
+            );
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("persisted transcript differs from planned commit"));
+            assert_eq!(memory.conversation(id).unwrap().unwrap(), original);
+            {
+                let db = memory.lock().unwrap();
+                assert_eq!(read_identity(&db, id).unwrap(), identity);
+                db.execute_batch("DROP TRIGGER mutate_receipt;").unwrap();
+            }
+            let marker = memory
+                .store_turn_for_owner_with_tab_id_and_marker(
+                    "local",
+                    id.into(),
+                    incoming,
+                    m("assistant", "candidate answer"),
+                    "chatgpt".into(),
+                    None,
+                )
+                .unwrap();
+            let persisted = memory.conversation(id).unwrap().unwrap();
+            assert_eq!(marker, transcript_marker(&persisted.messages));
+        }
+    }
+}
+
+#[test]
 fn streaming_turn_commit_rejects_corruption_outside_comparison_windows() {
     let memory = UnifiedMemory::new(8_000);
     let id = "streaming-corrupt";
