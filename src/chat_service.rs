@@ -1448,7 +1448,7 @@ async fn prepare_chat_context_with_policy(
     let context_token_budget = CANONICAL_CONTEXT_BUDGET;
 
     let (prompt, windowed, has_history, dispatch_evidence, snapshot_identity) =
-        if incoming_messages.len() <= 128 {
+        if incoming_messages.len() <= crate::memory::MAX_COMPACT_CHAT_MESSAGES {
             let snapshot = state
                 .memory
                 .clone()

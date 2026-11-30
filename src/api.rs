@@ -51,7 +51,7 @@ where
 /// Validate request semantics separately from JSON decoding so the contract
 /// can be exercised without initializing browser-backed providers.
 pub(crate) fn validate_chat_req(req: &ChatReq) -> Result<(), (&'static str, String)> {
-    const MAX_MESSAGES: usize = 256;
+    const MAX_MESSAGES: usize = crate::memory::MAX_COMPACT_CHAT_MESSAGES;
     const MAX_MESSAGE_BYTES: usize = 128 * 1024;
     const MAX_TOTAL_CONTENT_BYTES: usize = 512 * 1024;
     const MAX_MODEL_ID_BYTES: usize = 256;

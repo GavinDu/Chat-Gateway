@@ -666,7 +666,10 @@ pub(super) fn scan_commit_evidence(
     use serde::ser::SerializeSeq;
     use serde::Serializer;
 
-    anyhow::ensure!(incoming.len() <= 128, "compact commit input too large");
+    anyhow::ensure!(
+        incoming.len() <= super::MAX_COMPACT_CHAT_MESSAGES,
+        "compact commit input too large"
+    );
     // An absent conversation is valid before the first commit, but orphaned
     // messages and invalid provider metadata must still fail closed.
     let provider: Option<Option<String>> = connection
@@ -806,7 +809,10 @@ pub(super) fn scan_admission_history(
     use serde::ser::SerializeSeq;
     use serde::Serializer;
 
-    anyhow::ensure!(incoming.len() <= 128, "compact admission input too large");
+    anyhow::ensure!(
+        incoming.len() <= super::MAX_COMPACT_CHAT_MESSAGES,
+        "compact admission input too large"
+    );
     let _: Option<String> = connection.query_row(
         "SELECT provider FROM conversations WHERE id=?1",
         [id],
