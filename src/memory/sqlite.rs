@@ -712,6 +712,171 @@ pub(super) fn scan_commit_history(
     })
 }
 
+/// Exact streaming overlap evidence. Only the incoming pattern, a table of
+/// indices and scalar state survive a row visit; no historical payloads do.
+struct StreamingAdmissionMatch<'a> {
+    incoming: &'a [ChatMessage],
+    prefix: Vec<usize>,
+    count: usize,
+    common: usize,
+    matched: usize,
+    last_is_assistant: bool,
+}
+
+impl<'a> StreamingAdmissionMatch<'a> {
+    fn new(incoming: &'a [ChatMessage]) -> Self {
+        let mut prefix = vec![0; incoming.len()];
+        for index in 1..incoming.len() {
+            let mut matched = prefix[index - 1];
+            while matched > 0 && incoming[index] != incoming[matched] {
+                matched = prefix[matched - 1];
+            }
+            if incoming[index] == incoming[matched] {
+                matched += 1;
+            }
+            prefix[index] = matched;
+        }
+        Self {
+            incoming,
+            prefix,
+            count: 0,
+            common: 0,
+            matched: 0,
+            last_is_assistant: false,
+        }
+    }
+
+    fn observe(&mut self, message: &ChatMessage) -> Result<()> {
+        if self.common == self.count && self.incoming.get(self.count) == Some(message) {
+            self.common += 1;
+        }
+        if !self.incoming.is_empty() {
+            // A complete match at the previous row may have a proper border.
+            // Fall back before indexing the pattern on the next row.
+            if self.matched == self.incoming.len() {
+                self.matched = self.prefix[self.matched - 1];
+            }
+            while self.matched > 0 && self.incoming[self.matched] != *message {
+                self.matched = self.prefix[self.matched - 1];
+            }
+            if self.incoming[self.matched] == *message {
+                self.matched += 1;
+            }
+        }
+        self.last_is_assistant = message.role == "assistant";
+        self.count = self.count.checked_add(1).context("message count overflow")?;
+        Ok(())
+    }
+
+    fn overlap(&self) -> usize {
+        if self.common == self.count || self.common >= 2 {
+            self.common
+        } else {
+            self.matched
+        }
+    }
+}
+
+pub(super) struct AdmissionHistory {
+    pub(super) count: usize,
+    pub(super) common_prefix: usize,
+    pub(super) overlap: usize,
+    pub(super) last_is_assistant: bool,
+    pub(super) marker: String,
+}
+
+/// The caller establishes owner and snapshot identity in the same transaction.
+pub(super) fn scan_admission_history(
+    connection: &Connection,
+    id: &str,
+    incoming: &[ChatMessage],
+) -> Result<AdmissionHistory> {
+    use serde::ser::SerializeSeq;
+    use serde::Serializer;
+
+    anyhow::ensure!(incoming.len() <= 128, "compact admission input too large");
+    let _: Option<String> = connection.query_row(
+        "SELECT provider FROM conversations WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    let mut matcher = StreamingAdmissionMatch::new(incoming);
+    let mut writer = super::TranscriptDigestWriter::new();
+    let mut serializer = serde_json::Serializer::new(&mut writer);
+    let mut sequence = (&mut serializer).serialize_seq(None)?;
+    let count = visit_messages(connection, id, |message| {
+        sequence.serialize_element(&message)?;
+        matcher.observe(&message)
+    })?;
+    sequence.end()?;
+    anyhow::ensure!(usize::try_from(count)? == matcher.count, "message count mismatch");
+    Ok(AdmissionHistory {
+        count: matcher.count,
+        common_prefix: matcher.common,
+        overlap: matcher.overlap(),
+        last_is_assistant: matcher.last_is_assistant,
+        marker: writer.finish(),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_admission_match_agrees_with_legacy_exact_overlap() {
+    let alphabet = [
+        ChatMessage {
+            role: "user".into(),
+            content: "repeat".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "repeat".into(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: "中文 🦀".into(),
+        },
+    ];
+    let mut sequences = vec![Vec::new()];
+    for len in 1..=4usize {
+        for mut code in 0..alphabet.len().pow(len as u32) {
+            let mut sequence = Vec::new();
+            for _ in 0..len {
+                sequence.push(alphabet[code % alphabet.len()].clone());
+                code /= alphabet.len();
+            }
+            sequences.push(sequence);
+        }
+    }
+    for stored in &sequences {
+        for incoming in &sequences {
+            let mut matcher = StreamingAdmissionMatch::new(incoming);
+            for message in stored {
+                matcher.observe(message).unwrap();
+            }
+            let unseen = crate::context::messages_after_overlap(stored, incoming);
+            assert_eq!(matcher.overlap(), incoming.len() - unseen.len());
+            assert_eq!(matcher.count, stored.len());
+            assert_eq!(
+                matcher.last_is_assistant,
+                stored.last().is_some_and(|message| message.role == "assistant")
+            );
+            for budget in [0, 32, 8000] {
+                assert_eq!(
+                    crate::context::safe_delta_from_evidence(
+                        matcher.count,
+                        matcher.common,
+                        matcher.last_is_assistant,
+                        incoming,
+                        matcher.overlap(),
+                        budget,
+                    ),
+                    crate::context::safe_delta(stored, incoming, budget)
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn rolling_summary(
     connection: &Connection,
     id: &str,
