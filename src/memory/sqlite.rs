@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
-const VERSION: i64 = 12;
+const VERSION: i64 = 13;
 const APPLICATION_ID: i64 = 0x4347574d; // CGWM
 const PROVIDER_THREADS_SCHEMA: &str = "
     CREATE TABLE provider_threads (
@@ -103,6 +103,35 @@ const ADMISSION_SCHEMA: &str = "
     CREATE TRIGGER conversation_admission_on_insert AFTER INSERT ON conversations
     BEGIN
         DELETE FROM conversation_admissions WHERE conversation_id = NEW.id;
+    END;
+";
+// Derived data only; old rows may have no fingerprint. Never use this table
+// as authority for provider synchronization or exact transcript equality.
+const FINGERPRINT_SCHEMA: &str = "
+    CREATE TABLE message_fingerprints (
+        conversation_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        version INTEGER NOT NULL CHECK(typeof(version) = 'integer' AND version = 1),
+        digest BLOB NOT NULL CHECK(typeof(digest) = 'blob' AND length(digest) = 32),
+        PRIMARY KEY(conversation_id, position),
+        FOREIGN KEY(conversation_id, position)
+            REFERENCES messages(conversation_id, position) ON DELETE CASCADE
+    );
+    CREATE TRIGGER message_fingerprint_on_insert AFTER INSERT ON messages
+    BEGIN
+        DELETE FROM message_fingerprints
+        WHERE conversation_id = NEW.conversation_id AND position = NEW.position;
+    END;
+    CREATE TRIGGER message_fingerprint_on_update BEFORE UPDATE ON messages
+    BEGIN
+        DELETE FROM message_fingerprints
+        WHERE (conversation_id = OLD.conversation_id AND position = OLD.position)
+           OR (conversation_id = NEW.conversation_id AND position = NEW.position);
+    END;
+    CREATE TRIGGER message_fingerprint_on_delete BEFORE DELETE ON messages
+    BEGIN
+        DELETE FROM message_fingerprints
+        WHERE conversation_id = OLD.conversation_id AND position = OLD.position;
     END;
 ";
 const SCHEMA: &str = "
@@ -292,6 +321,8 @@ fn initialize(connection: &mut Connection, legacy: Option<&Path>) -> Result<()> 
         // Version 11 introduces bounded absent-ID admissions.
     } else if version == 11 && app == APPLICATION_ID {
         // Version 12 adds private memory consent and item revision counters.
+    } else if version == 12 && app == APPLICATION_ID {
+        // Version 13 adds optional derived message fingerprints.
     } else if version != VERSION || app != APPLICATION_ID {
         bail!("unsupported conversation schema version {version} (expected {VERSION}) or application id {app}");
     }
@@ -329,6 +360,9 @@ fn initialize(connection: &mut Connection, legacy: Option<&Path>) -> Result<()> 
     }
     if (0..12).contains(&version) {
         tx.execute_batch(MEMORY_REVISION_SCHEMA)?;
+    }
+    if (0..13).contains(&version) {
+        tx.execute_batch(FINGERPRINT_SCHEMA)?;
     }
     validate_schema(&tx)?;
     tx.execute(
@@ -423,6 +457,7 @@ fn validate_schema(connection: &Connection) -> Result<()> {
     expected.execute_batch(IDENTITY_SCHEMA)?;
     expected.execute_batch(ADMISSION_SCHEMA)?;
     expected.execute_batch(MEMORY_REVISION_SCHEMA)?;
+    expected.execute_batch(FINGERPRINT_SCHEMA)?;
     for table in [
         "conversations",
         "messages",
@@ -433,6 +468,7 @@ fn validate_schema(connection: &Connection) -> Result<()> {
         "memory_items",
         "conversation_identities",
         "conversation_admissions",
+        "message_fingerprints",
     ] {
         let sql = |database: &Connection| -> Result<String> {
             Ok(database.query_row(
@@ -452,6 +488,9 @@ fn validate_schema(connection: &Connection) -> Result<()> {
         "memory_consent_on_insert",
         "memory_consent_on_update",
         "memory_revision_on_update",
+        "message_fingerprint_on_insert",
+        "message_fingerprint_on_update",
+        "message_fingerprint_on_delete",
     ] {
         let trigger_sql = |database: &Connection| -> Result<String> {
             Ok(database.query_row(
@@ -524,6 +563,19 @@ fn visit_messages(
     Ok(count)
 }
 
+// Version 1: domain separation plus byte-length framing of exact fields.
+fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"chat-gateway:message:v1\0");
+    for field in [&message.role, &message.content] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.finalize().into()
+}
+
 pub(super) fn append(
     connection: &Connection,
     conversation: &Conversation,
@@ -566,6 +618,10 @@ pub(super) fn append_owned(
     let mut insert = connection.prepare(
         "INSERT INTO messages(conversation_id,position,role,content) VALUES(?1,?2,?3,?4)",
     )?;
+    let mut fingerprint = connection.prepare(
+        "INSERT INTO message_fingerprints(conversation_id,position,version,digest)
+         VALUES(?1,?2,1,?3)",
+    )?;
     for (position, message) in conversation.messages.iter().enumerate().skip(first) {
         insert.execute(params![
             conversation.id,
@@ -573,6 +629,8 @@ pub(super) fn append_owned(
             message.role,
             message.content
         ])?;
+        let digest = message_fingerprint(message);
+        fingerprint.execute(params![conversation.id, position as i64, digest.as_slice()])?;
     }
     let updated = connection.execute(
         "UPDATE conversation_identities SET generation = generation + 1
@@ -588,6 +646,142 @@ pub(super) fn append_owned(
 #[cfg(test)]
 #[allow(dead_code)] // This module is also compiled through the standalone SQLite benchmark.
 mod concurrency_configuration_tests {
+    #[test]
+    fn fingerprint_migration_append_rollback_and_invalidation() -> super::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "chat-gateway-fingerprint-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let mut writer = super::open(Some(&path), None)?;
+        let mut conversation = super::Conversation {
+            id: "fingerprint".into(),
+            messages: vec![super::ChatMessage {
+                role: "user".into(),
+                content: "中文 🦀".into(),
+            }],
+            provider: None,
+            tab_id: None,
+        };
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 0)?;
+        tx.commit()?;
+        writer.execute_batch(
+            "DROP TRIGGER message_fingerprint_on_insert;
+             DROP TRIGGER message_fingerprint_on_update;
+             DROP TRIGGER message_fingerprint_on_delete;
+             DROP TABLE message_fingerprints;
+             PRAGMA user_version=12;",
+        )?;
+        drop(writer);
+        let mut writer = super::open(Some(&path), None)?;
+        let reader = super::open(Some(&path), None)?;
+        assert_eq!(
+            super::load(&reader, &conversation.id)?,
+            Some(conversation.clone())
+        );
+        let count = |db: &rusqlite::Connection| -> super::Result<i64> {
+            Ok(
+                db.query_row("SELECT count(*) FROM message_fingerprints", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        };
+        assert_eq!(count(&reader)?, 0);
+        conversation.messages.push(super::ChatMessage {
+            role: "assistant".into(),
+            content: "answer".into(),
+        });
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 1)?;
+        assert_eq!(count(&tx)?, 1);
+        assert_eq!(count(&reader)?, 0);
+        tx.rollback()?;
+        assert_eq!(count(&reader)?, 0);
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 1)?;
+        tx.commit()?;
+        assert_eq!(count(&reader)?, 1);
+        let digest: Vec<u8> = reader.query_row(
+            "SELECT digest FROM message_fingerprints WHERE position=1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            digest,
+            super::message_fingerprint(&conversation.messages[1])
+        );
+        writer.execute(
+            "UPDATE messages SET content='changed' WHERE conversation_id=?1 AND position=1",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&reader)?, 0);
+        conversation.messages.push(super::ChatMessage {
+            role: "user".into(),
+            content: "again".into(),
+        });
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 2)?;
+        tx.commit()?;
+        assert_eq!(count(&reader)?, 1);
+        writer.execute(
+            "INSERT OR REPLACE INTO messages(conversation_id,position,role,content)
+             VALUES(?1,2,'user','replacement')",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&reader)?, 0);
+        conversation.messages.push(super::ChatMessage {
+            role: "assistant".into(),
+            content: "last".into(),
+        });
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 3)?;
+        tx.commit()?;
+        assert_eq!(count(&reader)?, 1);
+        let tx = writer.transaction()?;
+        tx.execute(
+            "UPDATE messages SET position=4 WHERE conversation_id=?1 AND position=3",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&tx)?, 0);
+        assert_eq!(count(&reader)?, 1);
+        tx.rollback()?;
+        assert_eq!(count(&reader)?, 1);
+        writer.execute(
+            "UPDATE messages SET position=4 WHERE conversation_id=?1 AND position=3",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&reader)?, 0);
+        writer.execute(
+            "UPDATE messages SET position=3 WHERE conversation_id=?1 AND position=4",
+            [&conversation.id],
+        )?;
+        conversation.messages.push(super::ChatMessage {
+            role: "user".into(),
+            content: "delete".into(),
+        });
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 4)?;
+        tx.commit()?;
+        assert_eq!(count(&reader)?, 1);
+        writer.execute(
+            "DELETE FROM messages WHERE conversation_id=?1 AND position=4",
+            [&conversation.id],
+        )?;
+        assert_eq!(count(&reader)?, 0);
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 4)?;
+        tx.commit()?;
+        assert_eq!(count(&reader)?, 1);
+        writer.execute("DELETE FROM conversations WHERE id=?1", [&conversation.id])?;
+        assert_eq!(count(&reader)?, 0);
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+        Ok(())
+    }
+
     // Prototype only: the descriptor is never cached or used for dispatch.
     // The legacy digest is calculated from the exact ordered JSON array
     // without a transcript-sized Vec or serialized buffer.
