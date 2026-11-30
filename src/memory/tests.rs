@@ -370,6 +370,33 @@ async fn indexed_exact_overlap_matches_legacy_and_ignores_derived_keys() {
     }
 }
 
+#[test]
+fn indexed_exact_overlap_uses_one_wal_snapshot() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    let writer = fixture.open();
+    store(&writer, "snapshot-overlap", "seed");
+    let incoming = vec![m("assistant", "answer seed"), m("user", "next")];
+    let mut db = reader.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(1)
+    );
+    store(&writer, "snapshot-overlap", "other");
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(1)
+    );
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(0)
+    );
+    tx.commit().unwrap();
+}
+
 #[tokio::test]
 async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
     let memory = Arc::new(UnifiedMemory::new(8_000));
