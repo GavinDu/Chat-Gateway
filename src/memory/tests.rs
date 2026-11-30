@@ -315,6 +315,43 @@ fn fingerprint_backfill_rolls_back_on_corrupt_row_or_gap() {
 }
 
 #[tokio::test]
+async fn verified_fingerprint_window_async_checks_owner_and_exact_bytes() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    store(&memory, "verified-async", "中文 🦀");
+    let window = memory
+        .clone()
+        .verified_fingerprint_window_async("local".into(), "verified-async".into(), 0, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut encoded = b"chat-gateway:message:v1\0".to_vec();
+    encoded.extend_from_slice(&4u64.to_be_bytes());
+    encoded.extend_from_slice(b"user");
+    encoded.extend_from_slice(&11u64.to_be_bytes());
+    encoded.extend_from_slice("中文 🦀".as_bytes());
+    let expected: [u8; 32] = Sha256::digest(encoded).into();
+    assert_eq!(window.keys, vec![expected]);
+    assert!(memory
+        .clone()
+        .verified_fingerprint_window_async("other".into(), "verified-async".into(), 0, 1)
+        .await
+        .is_err());
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM message_fingerprints WHERE conversation_id='verified-async'",
+            [],
+        )
+        .unwrap();
+    assert!(memory
+        .verified_fingerprint_window_async("local".into(), "verified-async".into(), 0, 1)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn indexed_exact_overlap_matches_legacy_and_ignores_derived_keys() {
     let memory = Arc::new(UnifiedMemory::new(8_000));
     let alphabet = [
