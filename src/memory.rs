@@ -964,8 +964,77 @@ impl UnifiedMemory {
         conversation_id: Option<&str>,
         new_messages: &[ChatMessage],
     ) -> anyhow::Result<(String, Vec<ChatMessage>, bool)> {
-        let (prompt, context, has_history, _history) = self
-            .build_context_for_owner_with_transcript(owner_key_id, conversation_id, new_messages)?;
+        // Callers of this API do not consume the full transcript.
+        // Preserve the old path for larger incoming sequences.
+        if new_messages.len() > 128 {
+            let (prompt, context, has_history, _) = self
+                .build_context_for_owner_with_transcript(
+                    owner_key_id,
+                    conversation_id,
+                    new_messages,
+                )?;
+            return Ok((prompt, context, has_history));
+        }
+        let Some(id) = conversation_id else {
+            let (prompt, context) = ContextBuilder::build(&[], new_messages, self.max_tokens);
+            return Ok((prompt, context, false));
+        };
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        #[cfg(test)]
+        self.work
+            .context_transactions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_key_id FROM conversations WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match owner {
+            Some(owner) if owner == owner_key_id => {}
+            Some(_) => anyhow::bail!("conversation belongs to another API key"),
+            None => {
+                tx.commit()?;
+                let (prompt, context) = ContextBuilder::build(&[], new_messages, self.max_tokens);
+                return Ok((prompt, context, false));
+            }
+        }
+        // Preserve the full snapshot's provider/identity and row validation.
+        let _: Option<String> = tx.query_row(
+            "SELECT provider FROM conversations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let _identity = read_identity(&tx, id)?;
+        let has_history = sqlite::validate_message_rows(&tx, id)? > 0;
+        let summary = tx
+            .query_row(
+                "SELECT summary,covered_through_position FROM conversation_summaries
+                 WHERE conversation_id=?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .map(|(summary, _covered)| ChatMessage {
+                role: "system".to_owned(),
+                content: format!("Conversation summary of earlier turns:\n{summary}"),
+            });
+        let budget = self.max_tokens.saturating_sub(
+            summary
+                .as_ref()
+                .map(|message| estimate_message_tokens(&message.content).saturating_add(8))
+                .unwrap_or(0),
+        );
+        let overlap = sqlite::indexed_exact_overlap(&tx, owner_key_id, id, new_messages)?
+            .ok_or_else(|| anyhow::anyhow!("indexed overlap unavailable for existing conversation"))?;
+        let mut context = sqlite::select_context_suffix(&tx, id, &new_messages[overlap..], budget)?;
+        if let Some(summary) = summary {
+            context.insert(0, summary);
+        }
+        tx.commit()?;
+        let prompt = crate::context::render_prompt(&context);
         Ok((prompt, context, has_history))
     }
 

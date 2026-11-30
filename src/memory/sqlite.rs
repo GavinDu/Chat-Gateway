@@ -733,6 +733,58 @@ pub(super) fn indexed_exact_overlap(
     )))
 }
 
+// Validate all canonical rows before a bounded context-only result is
+// returned. This is a streaming validation, not a bound on scanned rows.
+pub(super) fn validate_message_rows(connection: &Connection, id: &str) -> Result<i64> {
+    visit_messages(connection, id, |_| Ok(()))
+}
+
+// The caller has already validated every canonical row in this snapshot.
+// Select a chronological suffix of history plus unseen incoming messages.
+pub(super) fn select_context_suffix(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    unseen: &[ChatMessage],
+    budget: usize,
+) -> Result<Vec<ChatMessage>> {
+    let mut messages = Vec::new();
+    let mut tokens = 0usize;
+    let mut push = |message: &ChatMessage| {
+        let cost = crate::context::estimate_message_tokens(&message.content).saturating_add(8);
+        let next = tokens.saturating_add(cost);
+        if !messages.is_empty() && next > budget {
+            return false;
+        }
+        messages.push(message.clone());
+        tokens = next;
+        true
+    };
+    let mut all_incoming_fit = true;
+    for message in unseen.iter().rev() {
+        if !push(message) {
+            all_incoming_fit = false;
+            break;
+        }
+    }
+    if all_incoming_fit {
+        let mut statement = tx.prepare(
+            "SELECT role,content FROM messages WHERE conversation_id=?1 ORDER BY position DESC",
+        )?;
+        let mut rows = statement.query([id])?;
+        while let Some(row) = rows.next()? {
+            let message = ChatMessage {
+                role: row.get(0)?,
+                content: row.get(1)?,
+            };
+            if !push(&message) {
+                break;
+            }
+        }
+    }
+    messages.reverse();
+    Ok(messages)
+}
+
 pub(super) fn append(
     connection: &Connection,
     conversation: &Conversation,
