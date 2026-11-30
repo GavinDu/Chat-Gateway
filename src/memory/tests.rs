@@ -397,10 +397,17 @@ fn transcript_materialization_baseline_distinguishes_context_and_commit() {
             &format!("seed {} {}", turns - 1, "é".repeat(32)),
         );
         let after_replay = memory.transcript_materialization_for_test();
-        assert_eq!(after_replay.turn_rows - after_context.turn_rows, turns * 2);
+        // The bounded commit retains two prefix and two suffix rows, even
+        // when the two windows coincide. The full canonical scan still runs.
+        let window_bytes: usize = canonical[..2]
+            .iter()
+            .chain(&canonical[canonical.len() - 2..])
+            .map(|message| message.role.len() + message.content.len())
+            .sum();
+        assert_eq!(after_replay.turn_rows - after_context.turn_rows, 4);
         assert_eq!(
             after_replay.turn_bytes - after_context.turn_bytes,
-            expected_bytes
+            window_bytes
         );
         assert_eq!(after_replay.context_rows, after_context.context_rows);
         assert_eq!(after_replay.context_bytes, after_context.context_bytes);
