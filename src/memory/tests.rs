@@ -401,9 +401,7 @@ fn indexed_exact_overlap_uses_one_wal_snapshot() {
 async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
     let memory = Arc::new(UnifiedMemory::new(8_000));
     let id = "indexed-large";
-    let mut stored: Vec<_> = (0..512)
-        .map(|i| m("user", &format!("row {i}")))
-        .collect();
+    let mut stored: Vec<_> = (0..512).map(|i| m("user", &format!("row {i}"))).collect();
     stored.extend([m("user", "repeat"), m("assistant", "answer")]);
     {
         let mut db = memory.lock().unwrap();
