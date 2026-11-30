@@ -2292,8 +2292,12 @@ impl UnifiedMemory {
         // Identity is necessary but not sufficient: a direct canonical edit
         // need not advance generation. Verify the actual durable mapping and
         // transcript after the upsert, including any SQLite trigger effects.
-        let persisted =
-            Self::read_provider_thread(&tx, owner_key_id, &thread.conversation_id, &thread.provider)?;
+        let persisted = Self::read_provider_thread(
+            &tx,
+            owner_key_id,
+            &thread.conversation_id,
+            &thread.provider,
+        )?;
         if persisted.as_ref() != Some(thread)
             || read_identity(&tx, &thread.conversation_id)? != receipt.identity
         {
@@ -3620,12 +3624,8 @@ mod provider_thread_map_isolation_tests {
                     })
                     .unwrap()
                     .unwrap();
-                let candidate = thread(
-                    id,
-                    "chatgpt",
-                    "https://chatgpt.com/c/new",
-                    receipt.marker(),
-                );
+                let candidate =
+                    thread(id, "chatgpt", "https://chatgpt.com/c/new", receipt.marker());
                 {
                     let db = memory.lock().unwrap();
                     let operation = if existing_mapping { "UPDATE" } else { "INSERT" };
