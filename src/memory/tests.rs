@@ -496,6 +496,168 @@ fn streaming_turn_commit_rejects_corruption_outside_comparison_windows() {
     assert_eq!(count, 40);
 }
 
+#[tokio::test]
+async fn indexed_exact_overlap_matches_legacy_and_ignores_derived_keys() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let alphabet = [
+        m("user", "repeat"),
+        m("assistant", "repeat"),
+        m("user", "中文 🦀"),
+    ];
+    let mut sequences = vec![Vec::new()];
+    for len in 1..=3usize {
+        for mut code in 0..alphabet.len().pow(len as u32) {
+            let mut sequence = Vec::new();
+            for _ in 0..len {
+                sequence.push(alphabet[code % alphabet.len()].clone());
+                code /= alphabet.len();
+            }
+            sequences.push(sequence);
+        }
+    }
+    for (index, stored) in sequences.iter().enumerate() {
+        let id = format!("indexed-{index}");
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.clone(),
+                    messages: stored.clone(),
+                    provider: None,
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE message_fingerprints SET digest=zeroblob(32) WHERE conversation_id=?1",
+                [&id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for incoming in &sequences {
+            let expected = incoming.len() - messages_after_overlap(stored, incoming).len();
+            assert_eq!(
+                memory
+                    .clone()
+                    .indexed_exact_overlap_async("local".into(), id.clone(), incoming.clone())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_exact_overlap_uses_one_wal_snapshot() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    let writer = fixture.open();
+    store(&writer, "snapshot-overlap", "seed");
+    let incoming = vec![m("assistant", "answer seed"), m("user", "next")];
+    let mut db = reader.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(1)
+    );
+    store(&writer, "snapshot-overlap", "other");
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(1)
+    );
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(0)
+    );
+    tx.commit().unwrap();
+}
+
+#[tokio::test]
+async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let id = "indexed-large";
+    let mut stored: Vec<_> = (0..512).map(|i| m("user", &format!("row {i}"))).collect();
+    stored.extend([m("user", "repeat"), m("assistant", "answer")]);
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(
+            &tx,
+            &Conversation {
+                id: id.into(),
+                messages: stored.clone(),
+                provider: None,
+                tab_id: None,
+            },
+            0,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let incoming = vec![
+        m("user", "repeat"),
+        m("assistant", "answer"),
+        m("user", "next"),
+    ];
+    assert_eq!(
+        memory
+            .clone()
+            .indexed_exact_overlap_async("local".into(), id.into(), incoming.clone())
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("other".into(), id.into(), incoming.clone())
+        .await
+        .is_err());
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("local".into(), id.into(), vec![m("user", "x"); 129])
+        .await
+        .unwrap()
+        .is_none());
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("local".into(), "missing".into(), incoming.clone())
+        .await
+        .unwrap()
+        .is_none());
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=513",
+            [id],
+        )
+        .unwrap();
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("local".into(), id.into(), incoming.clone())
+        .await
+        .is_err());
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM messages WHERE conversation_id=?1 AND position=200",
+            [id],
+        )
+        .unwrap();
+    assert!(memory
+        .indexed_exact_overlap_async("local".into(), id.into(), incoming)
+        .await
+        .is_err());
+}
+
 #[test]
 fn transcript_materialization_baseline_distinguishes_context_and_commit() {
     for turns in [1usize, 40] {

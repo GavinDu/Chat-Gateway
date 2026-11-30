@@ -877,6 +877,28 @@ impl UnifiedMemory {
         .map_err(|error| anyhow::anyhow!("fingerprint window task failed: {error}"))?
     }
 
+    /// Exact indexed reconciliation for a bounded incoming sequence.
+    /// None means the optimized operation is unavailable; callers must use
+    /// canonical full-history reconciliation, never assume zero overlap.
+    #[allow(dead_code)] // Internal feature; context/commit integration follows.
+    pub(crate) async fn indexed_exact_overlap_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: String,
+        incoming: Vec<ChatMessage>,
+    ) -> anyhow::Result<Option<usize>> {
+        tokio::task::spawn_blocking(move || {
+            let mut connection = self.lock()?;
+            let tx = connection.transaction()?;
+            let overlap =
+                sqlite::indexed_exact_overlap(&tx, &owner_key_id, &conversation_id, &incoming)?;
+            tx.commit()?;
+            Ok(overlap)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("indexed overlap task failed: {error}"))?
+    }
+
     /// Read a bounded recent history window without loading the full transcript.
     /// The owner check and row selection share a transaction.
     #[allow(dead_code)] // Used by ConversationStore when bounded-history call sites migrate.
