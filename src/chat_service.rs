@@ -1711,6 +1711,83 @@ fn eligible_thread_state(
 
 #[cfg(test)]
 #[test]
+fn compact_dispatch_matches_legacy_candidate_plan() {
+    let m = |role: &str, content: &str| ChatMessage {
+        role: role.to_owned(),
+        content: content.to_owned(),
+    };
+    let history = vec![m("user", "old <question>"), m("assistant", "中文 🦀")];
+    let mut extended = history.clone();
+    extended.push(m("user", "next & <tag>"));
+    let cases = [
+        (Vec::new(), vec![m("user", "new")]),
+        (history.clone(), Vec::new()),
+        (history.clone(), history.clone()),
+        (history.clone(), extended),
+        (history.clone(), vec![m("user", "next")]),
+        (history.clone(), vec![history[0].clone()]),
+        (history.clone(), vec![history[1].clone(), m("user", "branch")]),
+        (history.clone(), vec![m("assistant", "next")]),
+        (vec![m("user", "old")], vec![m("user", "next")]),
+        (history.clone(), vec![m("user", &"🦀".repeat(100))]),
+    ];
+    for (history, incoming) in cases {
+        for budget in [0, 8, 32, 8000] {
+            let evidence = DispatchEvidence::from_history(&history, &incoming, budget);
+            assert_eq!(evidence.marker, transcript_marker(&history));
+            let valid = ProviderThread {
+                conversation_id: "compact-fixture".into(),
+                provider: "chatgpt".into(),
+                thread_url: "https://chatgpt.com/c/compact-fixture".into(),
+                synced_through_message_id: Some(evidence.marker.clone()),
+                model: Some("chatgpt/test".into()),
+                updated_at: 0,
+            };
+            let mut stale = valid.clone();
+            stale.synced_through_message_id = Some("stale".into());
+            let mut wrong_model = valid.clone();
+            wrong_model.model = Some("chatgpt/other".into());
+            let mut wrong_provider = valid.clone();
+            wrong_provider.provider = "metaai".into();
+            let mut wrong_url = valid.clone();
+            wrong_url.thread_url = "https://example.com/c/compact-fixture".into();
+            let mut missing = valid.clone();
+            missing.synced_through_message_id = None;
+            for mapping in [
+                None,
+                Some(valid),
+                Some(stale),
+                Some(wrong_model),
+                Some(wrong_provider),
+                Some(wrong_url),
+                Some(missing),
+            ] {
+                let expected = plan_provider_send(
+                    "chatgpt",
+                    "chatgpt/test",
+                    &history,
+                    &incoming,
+                    mapping.clone(),
+                    budget,
+                    "synthetic replay",
+                );
+                assert_eq!(
+                    plan_compact_provider_send(
+                        "chatgpt",
+                        "chatgpt/test",
+                        &evidence,
+                        mapping,
+                        "synthetic replay",
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn ineligible_thread_never_computes_transcript_marker() {
     let valid = ProviderThread {
         conversation_id: "marker-fixture".to_owned(),
@@ -2778,7 +2855,11 @@ mod delta_admission_identity_tests {
                 admission_identity: identity,
                 provider: "chatgpt",
                 model: "chatgpt/fake-model",
-                dispatch_evidence: &DispatchEvidence::from_history(&old.context.3, &incoming, 8000),
+                dispatch_evidence: &DispatchEvidence::from_history(
+                    &old.context.3,
+                    &incoming,
+                    8000,
+                ),
                 token_budget: 8000,
                 replay_prompt: "synthetic replay",
                 policy: &policy,
@@ -2801,7 +2882,11 @@ mod delta_admission_identity_tests {
             admission_identity: &current.identity,
             provider: "chatgpt",
             model: "chatgpt/fake-model",
-            dispatch_evidence: &DispatchEvidence::from_history(&current.context.3, &incoming, 8000),
+            dispatch_evidence: &DispatchEvidence::from_history(
+                &current.context.3,
+                &incoming,
+                8000,
+            ),
             token_budget: 8000,
             replay_prompt: "synthetic replay",
             policy: &policy,
@@ -3092,7 +3177,11 @@ mod optional_memory_context_priority_tests {
             admission_identity: &crate::memory::AdmissionIdentity::Generated,
             provider: "chatgpt",
             model: "fake-model",
-            dispatch_evidence: &DispatchEvidence::from_history(&[], &incoming, with_memory.context_token_budget),
+            dispatch_evidence: &DispatchEvidence::from_history(
+                &[],
+                &incoming,
+                with_memory.context_token_budget,
+            ),
             token_budget: with_memory.context_token_budget,
             replay_prompt: &with_memory.prompt,
             policy: &allowed,
