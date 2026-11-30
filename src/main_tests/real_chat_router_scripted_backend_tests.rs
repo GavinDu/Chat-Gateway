@@ -718,9 +718,14 @@ async fn real_router_compact_boundary_preserves_dispatch_and_commit() {
                     None,
                 );
                 let id = "router_compact_boundary_001";
-                let first =
-                    send_prompt(app.clone(), stream, "chatgpt/fake-model", id, "BOUNDARY_SEED")
-                        .await;
+                let first = send_prompt(
+                    app.clone(),
+                    stream,
+                    "chatgpt/fake-model",
+                    id,
+                    "BOUNDARY_SEED",
+                )
+                .await;
                 assert_eq!(first.status(), StatusCode::OK);
                 to_bytes(first.into_body(), 65_536).await.unwrap();
                 let mut messages = state
