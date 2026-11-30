@@ -1837,13 +1837,8 @@ fn compact_dispatch_isolates_provider_switch_and_stale_retry() {
     assert!(switched.ends_with(replay));
     let mut stale = thread.clone();
     stale.synced_through_message_id = Some("newer-transcript-marker".into());
-    let (retried, target) = plan_compact_provider_send(
-        "chatgpt",
-        "chatgpt/test",
-        &evidence,
-        Some(stale),
-        replay,
-    );
+    let (retried, target) =
+        plan_compact_provider_send("chatgpt", "chatgpt/test", &evidence, Some(stale), replay);
     assert_eq!(target, None);
     assert!(retried.contains("Provider: chatgpt"));
     assert!(retried.ends_with(replay));
