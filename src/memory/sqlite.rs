@@ -479,6 +479,27 @@ pub(super) fn load(connection: &Connection, id: &str) -> Result<Option<Conversat
     let Some(provider) = provider else {
         return Ok(None);
     };
+    let mut messages = Vec::new();
+    visit_messages(connection, id, |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(Some(Conversation {
+        id: id.to_owned(),
+        messages,
+        provider,
+        // Compatibility field only; browser tab identifiers are no longer persisted.
+        tab_id: None,
+    }))
+}
+
+// Callers that combine this scan with metadata must hold a single read or
+// write transaction. Only publish an accumulated result after the scan succeeds.
+fn visit_messages(
+    connection: &Connection,
+    id: &str,
+    mut visit: impl FnMut(ChatMessage) -> Result<()>,
+) -> Result<i64> {
     let mut statement = connection.prepare(
         "SELECT position, role, content FROM messages WHERE conversation_id=?1 ORDER BY position",
     )?;
@@ -491,21 +512,16 @@ pub(super) fn load(connection: &Connection, id: &str) -> Result<Option<Conversat
             },
         ))
     })?;
-    let mut messages = Vec::new();
+    let mut count = 0i64;
     for row in rows {
         let (position, message) = row?;
-        if position != messages.len() as i64 {
+        if position != count {
             bail!("invalid message ordering in conversation '{id}' at position {position}");
         }
-        messages.push(message);
+        visit(message)?;
+        count = count.checked_add(1).context("message count overflow")?;
     }
-    Ok(Some(Conversation {
-        id: id.to_owned(),
-        messages,
-        provider,
-        // Compatibility field only; browser tab identifiers are no longer persisted.
-        tab_id: None,
-    }))
+    Ok(count)
 }
 
 pub(super) fn append(
@@ -572,6 +588,180 @@ pub(super) fn append_owned(
 #[cfg(test)]
 #[allow(dead_code)] // This module is also compiled through the standalone SQLite benchmark.
 mod concurrency_configuration_tests {
+    // Prototype only: the descriptor is never cached or used for dispatch.
+    // The legacy digest is calculated from the exact ordered JSON array
+    // without a transcript-sized Vec or serialized buffer.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Descriptor {
+        identity: super::super::ConversationIdentity,
+        count: i64,
+        marker: String,
+    }
+
+    fn scan_descriptor(
+        tx: &rusqlite::Transaction<'_>,
+        owner: &str,
+        id: &str,
+    ) -> super::Result<Option<Descriptor>> {
+        use rusqlite::OptionalExtension;
+        use serde::ser::SerializeSeq;
+        use serde::Serializer;
+        use sha2::{Digest, Sha256};
+
+        struct DigestWriter(Sha256);
+        impl std::io::Write for DigestWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let actual_owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_key_id FROM conversations WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match actual_owner.as_deref() {
+            None => return Ok(None),
+            Some(actual) if actual != owner => anyhow::bail!("wrong owner"),
+            Some(_) => {}
+        }
+        let identity = super::super::read_identity(tx, id)?;
+        let mut writer = DigestWriter(Sha256::new());
+        let mut serializer = serde_json::Serializer::new(&mut writer);
+        let mut sequence = serializer.serialize_seq(None)?;
+        let count = super::visit_messages(tx, id, |message| {
+            sequence.serialize_element(&message)?;
+            Ok(())
+        })?;
+        sequence.end()?;
+        Ok(Some(Descriptor {
+            identity,
+            count,
+            marker: format!("{:x}", writer.0.finalize()),
+        }))
+    }
+
+    #[test]
+    fn streamed_descriptor_matches_legacy_digest_and_rejects_corruption() -> super::Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let mut connection = super::open(None, None)?;
+        let tx = connection.transaction()?;
+        assert!(scan_descriptor(&tx, "local", "missing")?.is_none());
+        let mut conversation = super::Conversation {
+            id: "descriptor".into(),
+            messages: Vec::new(),
+            provider: None,
+            tab_id: None,
+        };
+        super::append(&tx, &conversation, 0)?;
+        assert!(scan_descriptor(&tx, "other", "descriptor").is_err());
+        let empty = scan_descriptor(&tx, "local", "descriptor")?.unwrap();
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.marker, format!("{:x}", Sha256::digest(b"[]")));
+        conversation.messages = vec![
+            super::ChatMessage {
+                role: "user".into(),
+                content: "Unicode 中文 🦀 \" \\ \n \0".into(),
+            },
+            super::ChatMessage {
+                role: "assistant".into(),
+                content: "same".repeat(4096),
+            },
+            super::ChatMessage {
+                role: "user".into(),
+                content: String::new(),
+            },
+        ];
+        conversation.messages.push(conversation.messages[0].clone());
+        super::append(&tx, &conversation, 0)?;
+        let descriptor = scan_descriptor(&tx, "local", "descriptor")?.unwrap();
+        let legacy = serde_json::to_vec(&conversation.messages)?;
+        assert_eq!(descriptor.count, 4);
+        assert_eq!(descriptor.marker, format!("{:x}", Sha256::digest(legacy)));
+        assert_ne!(descriptor.identity, empty.identity);
+        assert_eq!(super::load(&tx, "descriptor")?, Some(conversation));
+
+        tx.execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id='descriptor' AND position=1",
+            [],
+        )?;
+        assert!(scan_descriptor(&tx, "local", "descriptor").is_err());
+        assert!(super::load(&tx, "descriptor").is_err());
+        tx.execute(
+            "DELETE FROM messages WHERE conversation_id='descriptor' AND position=1",
+            [],
+        )?;
+        assert!(scan_descriptor(&tx, "local", "descriptor").is_err());
+        assert!(super::load(&tx, "descriptor").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_descriptor_is_snapshot_consistent_across_wal_append_and_restart(
+    ) -> super::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "chat-gateway-descriptor-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let mut writer = super::open(Some(&path), None)?;
+        let mut reader = super::open(Some(&path), None)?;
+        let mut conversation = super::Conversation {
+            id: "wal-descriptor".into(),
+            messages: vec![super::ChatMessage {
+                role: "user".into(),
+                content: "before".into(),
+            }],
+            provider: None,
+            tab_id: None,
+        };
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 0)?;
+        tx.commit()?;
+        let snapshot = reader.transaction()?;
+        let before = scan_descriptor(&snapshot, "local", &conversation.id)?.unwrap();
+        conversation.messages.push(super::ChatMessage {
+            role: "assistant".into(),
+            content: "after".into(),
+        });
+        let tx = writer.transaction()?;
+        super::append(&tx, &conversation, 1)?;
+        tx.commit()?;
+        assert_eq!(
+            scan_descriptor(&snapshot, "local", &conversation.id)?,
+            Some(before.clone())
+        );
+        snapshot.commit()?;
+        let tx = reader.transaction()?;
+        let after = scan_descriptor(&tx, "local", &conversation.id)?.unwrap();
+        assert_eq!(after.count, 2);
+        assert_ne!(after.identity, before.identity);
+        assert_ne!(after.marker, before.marker);
+        tx.commit()?;
+        drop(reader);
+        drop(writer);
+
+        let mut restarted = super::open(Some(&path), None)?;
+        let tx = restarted.transaction()?;
+        assert_eq!(
+            scan_descriptor(&tx, "local", &conversation.id)?,
+            Some(after)
+        );
+        tx.commit()?;
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+        Ok(())
+    }
+
     #[test]
     fn file_backed_database_enforces_expected_concurrency_pragmas() -> super::Result<()> {
         let path = std::env::temp_dir().join(format!(
