@@ -712,6 +712,33 @@ impl UnifiedMemory {
         .map_err(|error| anyhow::anyhow!("conversation transcript task failed: {error}"))?
     }
 
+    /// Check one owner-scoped fingerprint window against exact canonical
+    /// bytes in a read transaction, off the asynchronous request worker.
+    #[allow(dead_code)] // Internal read feature; not used for dispatch yet.
+    pub(crate) async fn verified_fingerprint_window_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: String,
+        start: i64,
+        count: usize,
+    ) -> anyhow::Result<Option<sqlite::VerifiedFingerprintWindow>> {
+        tokio::task::spawn_blocking(move || {
+            let mut connection = self.lock()?;
+            let tx = connection.transaction()?;
+            let window = sqlite::verified_fingerprint_window(
+                &tx,
+                &owner_key_id,
+                &conversation_id,
+                start,
+                count,
+            )?;
+            tx.commit()?;
+            Ok(window)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("fingerprint window task failed: {error}"))?
+    }
+
     /// Read a bounded recent history window without loading the full transcript.
     /// The owner check and row selection share a transaction.
     #[allow(dead_code)] // Used by ConversationStore when bounded-history call sites migrate.

@@ -583,6 +583,83 @@ fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
     digest.finalize().into()
 }
 
+/// Verified only for this positional window and read snapshot. Not a
+/// completeness certificate or remote synchronization proof.
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Internal read feature; exact matcher integration follows.
+pub(crate) struct VerifiedFingerprintWindow {
+    pub(crate) identity: super::ConversationIdentity,
+    pub(crate) start: i64,
+    pub(crate) keys: Vec<[u8; 32]>,
+}
+
+pub(super) fn verified_fingerprint_window(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    id: &str,
+    start: i64,
+    count: usize,
+) -> Result<Option<VerifiedFingerprintWindow>> {
+    use rusqlite::types::ValueRef;
+
+    const MAX_ROWS: usize = 128;
+    anyhow::ensure!(
+        start >= 0 && (1..=MAX_ROWS).contains(&count),
+        "invalid fingerprint window"
+    );
+    let end = start
+        .checked_add(count as i64)
+        .context("fingerprint window position overflow")?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT owner_key_id FROM conversations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(existing) if existing == owner => {}
+        Some(_) => bail!("conversation belongs to another API key"),
+        None => return Ok(None),
+    }
+    let identity = super::read_identity(tx, id)?;
+    let mut statement = tx.prepare(
+        "SELECT m.position,m.role,m.content,f.version,f.digest
+         FROM messages m LEFT JOIN message_fingerprints f
+         ON f.conversation_id=m.conversation_id AND f.position=m.position
+         WHERE m.conversation_id=?1 AND m.position>=?2 AND m.position<?3
+         ORDER BY m.position",
+    )?;
+    let mut rows = statement.query(params![id, start, end])?;
+    let mut keys = Vec::with_capacity(count);
+    let mut valid = true;
+    let mut position = start;
+    while let Some(row) = rows.next()? {
+        let actual: i64 = row.get(0)?;
+        if actual != position {
+            valid = false;
+        }
+        let message = ChatMessage {
+            role: row.get(1)?,
+            content: row.get(2)?,
+        };
+        let expected = message_fingerprint(&message);
+        let matches = matches!(row.get_ref(3)?, ValueRef::Integer(1))
+            && matches!(row.get_ref(4)?, ValueRef::Blob(bytes) if bytes == expected.as_slice());
+        valid &= matches;
+        keys.push(expected);
+        position = actual.checked_add(1).context("message position overflow")?;
+    }
+    if !valid || keys.len() != count || position != end {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedFingerprintWindow {
+        identity,
+        start,
+        keys,
+    }))
+}
+
 pub(super) fn append(
     connection: &Connection,
     conversation: &Conversation,
@@ -653,6 +730,103 @@ pub(super) fn append_owned(
 #[cfg(test)]
 #[allow(dead_code)] // This module is also compiled through the standalone SQLite benchmark.
 mod concurrency_configuration_tests {
+    #[test]
+    fn verified_window_rejects_bad_keys_and_preserves_snapshot() -> super::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "chat-gateway-verified-window-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let mut writer = super::open(Some(&path), None)?;
+        let mut reader = super::open(Some(&path), None)?;
+        let conversation = super::Conversation {
+            id: "window".into(),
+            messages: vec![
+                super::ChatMessage {
+                    role: "user".into(),
+                    content: "中文 🦀".into(),
+                },
+                super::ChatMessage {
+                    role: "assistant".into(),
+                    content: "answer".into(),
+                },
+            ],
+            provider: None,
+            tab_id: None,
+        };
+        let tx = writer.transaction()?;
+        super::append_owned(&tx, &conversation, 0, "owner")?;
+        tx.commit()?;
+        let tx = reader.transaction()?;
+        let read = |start, count| {
+            super::verified_fingerprint_window(&tx, "owner", "window", start, count)
+        };
+        let verified = read(0, 2)?.unwrap();
+        assert_eq!(verified.start, 0);
+        assert_eq!(
+            verified.keys,
+            conversation
+                .messages
+                .iter()
+                .map(super::message_fingerprint)
+                .collect::<Vec<_>>()
+        );
+        assert!(read(0, 0).is_err());
+        assert!(read(0, 129).is_err());
+        assert!(read(-1, 1).is_err());
+        assert!(read(i64::MAX, 1).is_err());
+        assert!(read(1, 2)?.is_none());
+        assert!(super::verified_fingerprint_window(&tx, "other", "window", 0, 1).is_err());
+        assert!(super::verified_fingerprint_window(&tx, "owner", "missing", 0, 1)?.is_none());
+        writer.execute(
+            "UPDATE message_fingerprints SET digest=zeroblob(32)
+             WHERE conversation_id='window' AND position=1",
+            [],
+        )?;
+        assert_eq!(read(0, 2)?, Some(verified));
+        tx.commit()?;
+        let tx = reader.transaction()?;
+        assert!(super::verified_fingerprint_window(&tx, "owner", "window", 0, 2)?.is_none());
+        assert!(super::verified_fingerprint_window(&tx, "owner", "window", 0, 1)?.is_some());
+        tx.commit()?;
+        writer.execute(
+            "DELETE FROM message_fingerprints WHERE conversation_id='window' AND position=0",
+            [],
+        )?;
+        let tx = reader.transaction()?;
+        assert!(super::verified_fingerprint_window(&tx, "owner", "window", 0, 1)?.is_none());
+        tx.commit()?;
+        writer.execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id='window' AND position=1",
+            [],
+        )?;
+        let tx = reader.transaction()?;
+        assert!(super::verified_fingerprint_window(&tx, "owner", "window", 0, 2).is_err());
+        tx.commit()?;
+        writer.execute(
+            "UPDATE messages SET content='answer',position=2
+             WHERE conversation_id='window' AND position=1",
+            [],
+        )?;
+        let tx = reader.transaction()?;
+        assert!(super::verified_fingerprint_window(&tx, "owner", "window", 0, 3)?.is_none());
+        tx.commit()?;
+        writer.execute(
+            "UPDATE messages SET position=1 WHERE conversation_id='window' AND position=2",
+            [],
+        )?;
+        drop(reader);
+        let mut reader = super::open(Some(&path), None)?;
+        let tx = reader.transaction()?;
+        assert!(super::verified_fingerprint_window(&tx, "owner", "window", 0, 2)?.is_none());
+        tx.commit()?;
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+        Ok(())
+    }
+
     #[test]
     fn startup_streaming_validation_preserves_corruption_checks() -> super::Result<()> {
         let path = std::env::temp_dir().join(format!(
