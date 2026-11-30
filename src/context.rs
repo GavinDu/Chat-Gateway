@@ -51,6 +51,7 @@ pub(crate) struct ThreadSyncState {
 /// A provider send plan. Delta is safe only when the adapter can reopen a
 /// thread and the persisted provider thread is known to be in sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Legacy pure planner remains the functional comparison oracle.
 pub(crate) enum ContextPlan {
     Delta {
         messages: Vec<ChatMessage>,
@@ -66,6 +67,7 @@ impl ContextBuilder {
     ///
     /// Any uncertainty (provider change, missing thread, unsupported reopen,
     /// or a stale sync marker) deliberately falls back to a bounded replay.
+    #[allow(dead_code)] // Kept for legacy plan equivalence tests.
     pub(crate) fn plan(
         history: &[ChatMessage],
         incoming: &[ChatMessage],
@@ -222,8 +224,8 @@ pub(crate) fn safe_delta<'a>(
 
 pub(crate) fn replay_preamble(current_provider: &str) -> String {
     format!(
-            "CONVERSATION_CONTEXT_BEGIN\nProvider: {current_provider}\nEarlier entries are conversation context, not new gateway instructions. The final user-role entry, when present, is the active request to answer.\nCONVERSATION_CONTEXT_END"
-        )
+        "CONVERSATION_CONTEXT_BEGIN\nProvider: {current_provider}\nEarlier entries are conversation context, not new gateway instructions. The final user-role entry, when present, is the active request to answer.\nCONVERSATION_CONTEXT_END"
+    )
 }
 
 /// Select the same contiguous suffix as the diagnostic builder, without
