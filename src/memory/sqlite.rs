@@ -404,14 +404,21 @@ fn initialize(connection: &mut Connection, legacy: Option<&Path>) -> Result<()> 
     if foreign_key_failure {
         bail!("conversation database has invalid foreign keys");
     }
-    let ids = tx
-        .prepare("SELECT id FROM conversations")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        load(&tx, &id)?;
-    }
+    validate_transcripts(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+// Startup needs validation, not a retained conversation or transcript.
+// The outer cursor and each ordered message scan share the startup transaction.
+fn validate_transcripts(connection: &Connection) -> Result<()> {
+    let mut statement = connection.prepare("SELECT id, provider FROM conversations")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let _: Option<String> = row.get(1)?;
+        visit_messages(connection, &id, |_| Ok(()))?;
+    }
     Ok(())
 }
 
@@ -588,6 +595,82 @@ pub(super) fn append_owned(
 #[cfg(test)]
 #[allow(dead_code)] // This module is also compiled through the standalone SQLite benchmark.
 mod concurrency_configuration_tests {
+    #[test]
+    fn startup_streaming_validation_preserves_corruption_checks() -> super::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "chat-gateway-stream-validation-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let mut connection = super::open(Some(&path), None)?;
+        let tx = connection.transaction()?;
+        for index in 0..24 {
+            let conversation = super::Conversation {
+                id: format!("history-{index}"),
+                messages: if index == 0 {
+                    Vec::new()
+                } else {
+                    vec![
+                        super::ChatMessage {
+                            role: "user".into(),
+                            content: "中文 🦀".repeat(4096),
+                        },
+                        super::ChatMessage {
+                            role: "assistant".into(),
+                            content: "answer".into(),
+                        },
+                    ]
+                },
+                provider: None,
+                tab_id: None,
+            };
+            super::append(&tx, &conversation, 0)?;
+        }
+        tx.commit()?;
+        drop(connection);
+        let connection = super::open(Some(&path), None)?;
+        assert_eq!(
+            super::load(&connection, "history-23")?
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        connection.execute(
+            "UPDATE conversations SET provider=x'80' WHERE id='history-0'",
+            [],
+        )?;
+        assert!(super::open(Some(&path), None).is_err());
+        connection.execute(
+            "UPDATE conversations SET provider=NULL WHERE id='history-0'",
+            [],
+        )?;
+        connection.execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id='history-1' AND position=1",
+            [],
+        )?;
+        assert!(super::open(Some(&path), None).is_err());
+        connection.execute(
+            "UPDATE messages SET content='answer' WHERE conversation_id='history-1' AND position=1",
+            [],
+        )?;
+        connection.execute(
+            "UPDATE messages SET position=2 WHERE conversation_id='history-1' AND position=1",
+            [],
+        )?;
+        let error = super::open(Some(&path), None).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid message ordering"));
+        connection.execute(
+            "UPDATE messages SET position=1 WHERE conversation_id='history-1' AND position=2",
+            [],
+        )?;
+        assert!(super::open(Some(&path), None).is_ok());
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+        Ok(())
+    }
+
     // Prototype only: the descriptor is never cached or used for dispatch.
     // The legacy digest is calculated from the exact ordered JSON array
     // without a transcript-sized Vec or serialized buffer.
