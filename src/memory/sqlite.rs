@@ -594,14 +594,13 @@ pub(super) fn indexed_exact_overlap(
     if incoming.len() > MAX_INCOMING {
         return Ok(None);
     }
-    let (count, minimum, maximum, invalid): (i64, Option<i64>, Option<i64>, bool) =
-        tx.query_row(
-            "SELECT count(*),min(position),max(position),
+    let (count, minimum, maximum, invalid): (i64, Option<i64>, Option<i64>, bool) = tx.query_row(
+        "SELECT count(*),min(position),max(position),
                     coalesce(max(typeof(position)!='integer'),0)
              FROM messages WHERE conversation_id=?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
     if invalid
         || (count == 0 && (minimum.is_some() || maximum.is_some()))
         || (count > 0 && (minimum != Some(0) || maximum != Some(count - 1)))
@@ -652,7 +651,9 @@ pub(super) fn indexed_exact_overlap(
         drop(prefix);
         read(count - limit)?
     };
-    Ok(Some(crate::context::longest_suffix_prefix(&suffix, incoming)))
+    Ok(Some(crate::context::longest_suffix_prefix(
+        &suffix, incoming,
+    )))
 }
 
 pub(super) fn append(
