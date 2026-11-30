@@ -1316,33 +1316,19 @@ impl UnifiedMemory {
                     return Ok(empty(AdmissionIdentity::Absent(token)));
                 }
             }
-            let history = sqlite::scan_commit_history(&tx, id, incoming.len().max(1), true)?;
+            let history = sqlite::scan_admission_history(&tx, id, incoming)?;
             let identity = AdmissionIdentity::Existing(read_identity(&tx, id)?);
-            let common = history
-                .prefix
-                .iter()
-                .zip(incoming)
-                .take_while(|(left, right)| left == right)
-                .count();
-            let overlap = if common == history.count || common >= 2 {
-                common
-            } else {
-                crate::context::longest_suffix_prefix(&history.suffix, incoming)
-            };
-            // A full extension can only exist if all historical rows fit in
-            // the prefix window. Otherwise only a single-user followup can
-            // qualify; its last-row and overlap evidence is in the suffix.
-            let delta = if history.count == history.prefix.len() {
-                crate::context::safe_delta(&history.prefix, incoming, token_budget)
-            } else if incoming.len() == 1 {
-                crate::context::safe_delta(&history.suffix, incoming, token_budget)
-            } else {
-                None
-            };
-            let delta_prompt = delta.map(crate::context::render_prompt);
-            let marker = history
-                .marker
-                .ok_or_else(|| anyhow::anyhow!("admission transcript marker missing"))?;
+            let overlap = history.overlap;
+            let delta_prompt = crate::context::safe_delta_from_evidence(
+                history.count,
+                history.common_prefix,
+                history.last_is_assistant,
+                incoming,
+                overlap,
+                token_budget,
+            )
+            .map(crate::context::render_prompt);
+            let marker = history.marker;
             let summary = tx
                 .query_row(
                     "SELECT summary,covered_through_position FROM conversation_summaries

@@ -665,7 +665,7 @@ async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
 #[test]
 fn compact_admission_matches_full_snapshot_and_exact_delta() {
     let memory = UnifiedMemory::new(8000);
-    for size in [0usize, 2, 40] {
+    for size in [0usize, 2, 40, 300] {
         let id = format!("compact-admission-{size}");
         let history: Vec<_> = (0..size)
             .map(|i| {
@@ -706,8 +706,8 @@ fn compact_admission_matches_full_snapshot_and_exact_delta() {
             vec![m("user", "next")],
             vec![m("assistant", "next")],
             vec![m("user", "repeat <tag> 中文")],
-            history.clone(),
-            extension,
+            history.iter().take(128).cloned().collect(),
+            extension.into_iter().take(128).collect(),
             history.iter().take(3).cloned().collect(),
             history
                 .iter()
@@ -777,6 +777,48 @@ fn compact_admission_matches_full_snapshot_and_exact_delta() {
     assert!(memory
         .build_compact_context_snapshot("local", None, &vec![m("user", "new"); 129], 8000)
         .is_err());
+}
+
+#[test]
+fn streaming_admission_scan_preserves_exact_marker_and_long_repeated_suffix() {
+    let memory = UnifiedMemory::new(8000);
+    let id = "streaming-admission-long";
+    let pattern = [m("user", "same"), m("assistant", "中文 🦀")];
+    let mut stored = vec![m("system", "different prefix")];
+    stored.extend(pattern.iter().cloned().cycle().take(300));
+    let incoming: Vec<_> = pattern.iter().cloned().cycle().take(128).collect();
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(
+            &tx,
+            &Conversation {
+                id: id.into(),
+                messages: stored.clone(),
+                provider: None,
+                tab_id: None,
+            },
+            0,
+        )
+        .unwrap();
+        let evidence = sqlite::scan_admission_history(&tx, id, &incoming).unwrap();
+        assert_eq!(evidence.count, stored.len());
+        assert_eq!(evidence.common_prefix, 0);
+        assert_eq!(evidence.overlap, 128);
+        assert!(evidence.last_is_assistant);
+        assert_eq!(evidence.marker, transcript_marker(&stored));
+        tx.commit().unwrap();
+    }
+    let legacy = memory
+        .build_context_snapshot("local", Some(id), &incoming, 32, true)
+        .unwrap();
+    let compact = memory
+        .build_compact_context_snapshot("local", Some(id), &incoming, 32)
+        .unwrap();
+    let (prompt, selected, present, _) = legacy.context;
+    assert_eq!(compact.context, (prompt, selected, present));
+    assert_eq!(compact.identity, legacy.identity);
+    assert!(compact.delta_prompt.is_none());
 }
 
 #[test]

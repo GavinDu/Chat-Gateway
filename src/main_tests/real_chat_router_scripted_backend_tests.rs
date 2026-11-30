@@ -692,6 +692,128 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
 }
 
 #[tokio::test]
+async fn real_router_compact_boundary_preserves_dispatch_and_commit() {
+    use crate::chat_backend::RemoteThreadObservation;
+
+    let url = "https://chatgpt.com/c/synthetic-boundary";
+    for stream in [false, true] {
+        for count in [128usize, 129] {
+            for switch_provider in [false, true] {
+                let seed = ScriptedSend::ObservedEvents(
+                    vec![
+                        Ok(ChatEvent {
+                            content: "BOUNDARY_SEED_ANSWER".into(),
+                            done: false,
+                        }),
+                        Ok(ChatEvent {
+                            content: String::new(),
+                            done: true,
+                        }),
+                    ],
+                    RemoteThreadObservation::new("chatgpt".into(), url.into()),
+                );
+                let (app, state, backend) = fixture_with_backend(
+                    &["chatgpt", "metaai"],
+                    vec![seed, response_events("BOUNDARY_FINAL_ANSWER")],
+                    None,
+                );
+                let id = "router_compact_boundary_001";
+                let first = send_prompt(
+                    app.clone(),
+                    stream,
+                    "chatgpt/fake-model",
+                    id,
+                    "BOUNDARY_SEED",
+                )
+                .await;
+                assert_eq!(first.status(), StatusCode::OK);
+                to_bytes(first.into_body(), 65_536).await.unwrap();
+                let mut messages = state
+                    .memory
+                    .conversation_messages_for_owner("local", id)
+                    .unwrap();
+                assert_eq!(messages.len(), 2);
+                for index in 2..count {
+                    let role = if index + 1 == count || index % 2 == 0 {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    messages.push(crate::memory::ChatMessage {
+                        role: role.into(),
+                        content: format!("BOUNDARY_MESSAGE_{index}"),
+                    });
+                }
+                let model = if switch_provider {
+                    "metaai/fake-model"
+                } else {
+                    "chatgpt/fake-model"
+                };
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("X-Conversation-Id", id)
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "model": model,
+                                    "stream": stream,
+                                    "messages": &messages,
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+                if stream {
+                    let wire = String::from_utf8_lossy(&body);
+                    assert!(wire.contains("BOUNDARY_FINAL_ANSWER"));
+                    assert!(wire.contains("data: [DONE]"));
+                    assert!(!wire.contains("stream_failed"));
+                } else {
+                    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        payload["choices"][0]["message"]["content"],
+                        "BOUNDARY_FINAL_ANSWER"
+                    );
+                }
+                let requests = backend.observed_requests().await;
+                assert_eq!(requests.len(), 2);
+                assert_eq!(
+                    requests[1].thread_url.as_deref(),
+                    if switch_provider { None } else { Some(url) }
+                );
+                assert_eq!(
+                    requests[1].prompt.contains("BOUNDARY_SEED_ANSWER"),
+                    switch_provider
+                );
+                assert!(requests[1]
+                    .prompt
+                    .contains(&format!("BOUNDARY_MESSAGE_{}", count - 1)));
+                let work = state.memory.work_counts_for_test();
+                assert_eq!(work.context_transactions, 3);
+                assert_eq!(work.context_transcript_loads, usize::from(count > 128));
+                assert_eq!(work.turn_commits, 2);
+                messages.push(crate::memory::ChatMessage {
+                    role: "assistant".into(),
+                    content: "BOUNDARY_FINAL_ANSWER".into(),
+                });
+                let persisted = state
+                    .memory
+                    .conversation_messages_for_owner("local", id)
+                    .unwrap();
+                assert_eq!(persisted, messages);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
     use crate::memory::StoreWorkCounts;
     use std::time::Duration;

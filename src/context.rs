@@ -195,14 +195,41 @@ fn safe_append(history: &[ChatMessage], incoming: &[ChatMessage]) -> bool {
         .zip(incoming)
         .take_while(|(stored, incoming)| stored == incoming)
         .count();
-    let full_transcript_extension =
-        !history.is_empty() && common_prefix == history.len() && incoming.len() > history.len();
-    let single_user_followup = incoming.len() == 1
-        && incoming[0].role == "user"
-        && history
+    safe_append_from_evidence(
+        history.len(),
+        common_prefix,
+        history
             .last()
-            .is_some_and(|message| message.role == "assistant");
+            .is_some_and(|message| message.role == "assistant"),
+        incoming,
+    )
+}
+
+fn safe_append_from_evidence(
+    count: usize,
+    common_prefix: usize,
+    last_is_assistant: bool,
+    incoming: &[ChatMessage],
+) -> bool {
+    let full_transcript_extension = count != 0 && common_prefix == count && incoming.len() > count;
+    let single_user_followup =
+        incoming.len() == 1 && incoming[0].role == "user" && last_is_assistant;
     full_transcript_extension || single_user_followup
+}
+
+/// The evidence must come from the same exact canonical scan as overlap.
+pub(crate) fn safe_delta_from_evidence(
+    count: usize,
+    common_prefix: usize,
+    last_is_assistant: bool,
+    incoming: &[ChatMessage],
+    overlap: usize,
+    budget: usize,
+) -> Option<&[ChatMessage]> {
+    let delta = incoming.get(overlap..)?;
+    (safe_append_from_evidence(count, common_prefix, last_is_assistant, incoming)
+        && delta_fits(delta, budget))
+    .then_some(delta)
 }
 
 fn delta_fits(delta: &[ChatMessage], budget: usize) -> bool {
