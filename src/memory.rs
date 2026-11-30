@@ -1342,7 +1342,8 @@ impl UnifiedMemory {
                     .map(|message| estimate_message_tokens(&message.content).saturating_add(8))
                     .unwrap_or(0),
             );
-            let mut selected = sqlite::select_context_suffix(&tx, id, &incoming[overlap..], budget)?;
+            let mut selected =
+                sqlite::select_context_suffix(&tx, id, &incoming[overlap..], budget)?;
             if let Some(summary) = summary {
                 selected.insert(0, summary);
             }
