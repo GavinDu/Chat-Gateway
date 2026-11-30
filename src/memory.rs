@@ -127,6 +127,72 @@ fn transcript_marker_matches_legacy_json_digest() {
     assert_ne!(transcript_marker(&mixed), transcript_marker(&reversed));
 }
 
+// Compare the completed turn without cloning any incoming message payload.
+// Preserve the historical prefix-or-suffix rule and the nonempty input gate.
+fn completed_turn_replayed(
+    stored: &[ChatMessage],
+    incoming: &[ChatMessage],
+    assistant: &ChatMessage,
+) -> bool {
+    if incoming.is_empty() || incoming.len() >= stored.len() {
+        return false;
+    }
+    let matches = |candidate: &[ChatMessage]| {
+        candidate
+            .split_last()
+            .is_some_and(|(last, prefix)| last == assistant && prefix == incoming)
+    };
+    let length = incoming.len() + 1;
+    matches(&stored[..length]) || matches(&stored[stored.len() - length..])
+}
+
+#[cfg(test)]
+#[test]
+fn completed_turn_replay_matches_legacy_exact_prefix_and_suffix() {
+    let alphabet = [
+        ChatMessage {
+            role: "user".into(),
+            content: "repeat".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "repeat".into(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: "é 🦀".into(),
+        },
+    ];
+    let mut sequences = vec![Vec::new()];
+    for len in 1..=4usize {
+        for mut code in 0..alphabet.len().pow(len as u32) {
+            let mut sequence = Vec::new();
+            for _ in 0..len {
+                sequence.push(alphabet[code % alphabet.len()].clone());
+                code /= alphabet.len();
+            }
+            sequences.push(sequence);
+        }
+    }
+    for stored in &sequences {
+        for incoming in &sequences {
+            for assistant in &alphabet {
+                let completed: Vec<_> = incoming
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(assistant.clone()))
+                    .collect();
+                let expected = !incoming.is_empty()
+                    && (stored.starts_with(&completed) || stored.ends_with(&completed));
+                assert_eq!(
+                    completed_turn_replayed(stored, incoming, assistant),
+                    expected
+                );
+            }
+        }
+    }
+}
+
 /// SQLite is authoritative: there is no mutable conversation cache to diverge
 /// from disk. The mutex protects this connection; IMMEDIATE transactions protect
 /// read/reconcile/write across independent connections and gateway processes.
@@ -1188,14 +1254,7 @@ impl UnifiedMemory {
             &self.work.turn_loaded_rows,
             &self.work.turn_loaded_bytes,
         );
-        let completed: Vec<_> = user_msgs
-            .iter()
-            .cloned()
-            .chain(std::iter::once(assistant_msg.clone()))
-            .collect();
-        let replay = !user_msgs.is_empty()
-            && (conversation.messages.starts_with(&completed)
-                || conversation.messages.ends_with(&completed));
+        let replay = completed_turn_replayed(&conversation.messages, &user_msgs, &assistant_msg);
         let sync_eligible = identity_current
             && expected_marker.is_none_or(|expected| {
                 !replay && transcript_marker(&conversation.messages) == expected
@@ -1209,9 +1268,9 @@ impl UnifiedMemory {
                 rusqlite::params![conversation.id, provider],
             )?;
         }
-        let unseen = messages_after_overlap(&conversation.messages, &user_msgs);
         let first = conversation.messages.len();
         if !replay {
+            let unseen = messages_after_overlap(&conversation.messages, &user_msgs);
             conversation.messages.extend(unseen);
             conversation.messages.push(assistant_msg);
         }
