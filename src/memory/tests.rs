@@ -994,8 +994,7 @@ fn streaming_commit_scan_preserves_marker_and_repeated_replay() {
         0,
     )
     .unwrap();
-    let replay =
-        sqlite::scan_commit_evidence(&tx, id, &incoming, Some(&assistant), true).unwrap();
+    let replay = sqlite::scan_commit_evidence(&tx, id, &incoming, Some(&assistant), true).unwrap();
     assert!(replay.replay);
     assert_eq!(replay.count, stored.len());
     assert_eq!(replay.marker, Some(transcript_marker(&stored)));
