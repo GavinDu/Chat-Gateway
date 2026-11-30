@@ -717,7 +717,9 @@ pub(super) fn scan_commit_evidence(
     let mut completed = assistant
         .filter(|_| !incoming.is_empty())
         .map(|message| StreamingAdmissionMatch::with_tail(incoming, Some(message)));
-    let mut digest = compute_marker.then(TranscriptArrayDigest::new).transpose()?;
+    let mut digest = compute_marker
+        .then(TranscriptArrayDigest::new)
+        .transpose()?;
     let count = visit_messages(connection, id, |message| {
         if let Some(digest) = digest.as_mut() {
             digest.push(&message)?;

@@ -1774,13 +1774,8 @@ impl UnifiedMemory {
             }
             if compute_marker && sync_eligible {
                 let marker = transcript_marker(&conversation.messages);
-                let persisted = sqlite::scan_commit_evidence(
-                    &tx,
-                    &conversation.id,
-                    &[],
-                    None,
-                    true,
-                )?;
+                let persisted =
+                    sqlite::scan_commit_evidence(&tx, &conversation.id, &[], None, true)?;
                 anyhow::ensure!(
                     persisted.marker.as_deref() == Some(marker.as_str()),
                     "persisted transcript differs from planned commit"
