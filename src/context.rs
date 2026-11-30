@@ -430,8 +430,8 @@ mod tests {
         }
         for stored in &sequences {
             for incoming in &sequences {
-                let expected = incoming.len()
-                    - super::incoming_after_overlap(stored, incoming).len();
+                let expected =
+                    incoming.len() - super::incoming_after_overlap(stored, incoming).len();
                 assert_eq!(
                     fingerprint_overlap(stored, incoming, message_fingerprint),
                     expected
