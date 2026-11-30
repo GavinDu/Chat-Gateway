@@ -1698,10 +1698,12 @@ fn ineligible_thread_never_computes_transcript_marker() {
         Some(&missing_marker),
         Some(&empty_marker),
     ] {
-        assert!(eligible_thread_state("chatgpt", "chatgpt/test", thread, || {
-            panic!("ineligible candidate must not hash history")
-        })
-        .is_none());
+        assert!(
+            eligible_thread_state("chatgpt", "chatgpt/test", thread, || {
+                panic!("ineligible candidate must not hash history")
+            })
+            .is_none()
+        );
     }
     let state = eligible_thread_state("chatgpt", "chatgpt/test", Some(&valid), || {
         "computed".to_owned()
