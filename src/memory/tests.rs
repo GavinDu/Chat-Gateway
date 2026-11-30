@@ -248,7 +248,7 @@ fn json_import_clears_synthetic_tab_ids_but_preserves_real_thread_urls() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 }
 
 #[test]
@@ -570,7 +570,11 @@ fn schema_v5_migrates_to_v6_with_long_term_memory_disabled_by_default() {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TRIGGER conversation_admission_on_insert;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER conversation_admission_on_insert;
                   DROP TABLE conversation_admissions;
                   DROP TRIGGER conversation_identity_on_insert;
                  DROP TABLE conversation_identities;
@@ -589,7 +593,7 @@ fn schema_v5_migrates_to_v6_with_long_term_memory_disabled_by_default() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     assert!(!memory.long_term_memory_enabled("owner-a").unwrap());
     let item_count: i64 = memory
         .lock()
@@ -1379,7 +1383,7 @@ fn schema_v1_database_migrates_provider_thread_map_without_losing_conversations(
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -1798,7 +1802,7 @@ fn schema_v3_migration_assigns_existing_conversations_to_local_owner() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -1946,7 +1950,7 @@ fn schema_v4_migration_adds_summary_table_without_losing_tenant_data() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -2174,7 +2178,11 @@ fn schema_v6_migration_clears_synthetic_tabs_and_preserves_real_metadata_and_his
         let connection = memory.lock().unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER memory_consent_on_insert;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
                   DROP TRIGGER memory_consent_on_update;
                   DROP TRIGGER memory_revision_on_update;
                   ALTER TABLE memory_settings DROP COLUMN consent_epoch;
@@ -2228,7 +2236,7 @@ fn schema_v6_migration_clears_synthetic_tabs_and_preserves_real_metadata_and_his
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 }
 
 #[test]
@@ -2430,7 +2438,11 @@ fn version_seven_migration_clears_synthetic_tab_id_and_preserves_history() {
         let connection = rusqlite::Connection::open(fixture.db()).unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER memory_consent_on_insert;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
                   DROP TRIGGER memory_consent_on_update;
                   DROP TRIGGER memory_revision_on_update;
                   ALTER TABLE memory_settings DROP COLUMN consent_epoch;
@@ -2479,7 +2491,7 @@ fn version_seven_migration_clears_synthetic_tab_id_and_preserves_history() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     let columns: Vec<String> = migrated
         .lock()
         .unwrap()
@@ -2683,7 +2695,11 @@ fn v9_upgrade_allocates_durable_identity_and_recreation_changes_it() {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TRIGGER memory_consent_on_insert;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
                   DROP TRIGGER memory_consent_on_update;
                   DROP TRIGGER memory_revision_on_update;
                   ALTER TABLE memory_settings DROP COLUMN consent_epoch;
@@ -2757,7 +2773,11 @@ async fn v10_upgrade_preserves_identities_and_admissions_expire() {
         .lock()
         .unwrap()
         .execute_batch(
-            "DROP TRIGGER memory_consent_on_insert;
+            "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
                   DROP TRIGGER memory_consent_on_update;
                   DROP TRIGGER memory_revision_on_update;
                   ALTER TABLE memory_settings DROP COLUMN consent_epoch;
@@ -3166,7 +3186,11 @@ fn v8_upgrade_invalidates_legacy_sync_once_and_preserves_history() {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TRIGGER memory_consent_on_insert;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
                   DROP TRIGGER memory_consent_on_update;
                   DROP TRIGGER memory_revision_on_update;
                   ALTER TABLE memory_settings DROP COLUMN consent_epoch;
@@ -3225,7 +3249,11 @@ fn failed_v8_migration_rolls_back_schema_and_history() {
         let connection = Connection::open(fixture.db()).unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER memory_consent_on_insert;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
                   DROP TRIGGER memory_consent_on_update;
                   DROP TRIGGER memory_revision_on_update;
                   ALTER TABLE memory_settings DROP COLUMN consent_epoch;
@@ -4133,7 +4161,11 @@ fn v12_memory_revisions_migrate_and_survive_reopen() {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TRIGGER memory_consent_on_insert;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
                  DROP TRIGGER memory_consent_on_update;
                  DROP TRIGGER memory_revision_on_update;
                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
