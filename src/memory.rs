@@ -1247,6 +1247,24 @@ impl UnifiedMemory {
         incoming: &[ChatMessage],
         token_budget: usize,
     ) -> anyhow::Result<CompactContextSnapshot> {
+        self.build_compact_context_snapshot_with_admission_boundary(
+            owner_key_id,
+            conversation_id,
+            incoming,
+            token_budget,
+            || {},
+        )
+    }
+
+    // The callback must not reenter this connection while its mutex is held.
+    fn build_compact_context_snapshot_with_admission_boundary(
+        &self,
+        owner_key_id: &str,
+        conversation_id: Option<&str>,
+        incoming: &[ChatMessage],
+        token_budget: usize,
+        mut after_absent_read: impl FnMut(),
+    ) -> anyhow::Result<CompactContextSnapshot> {
         anyhow::ensure!(incoming.len() <= 128, "compact admission input too large");
         let empty = |identity| {
             let (prompt, selected) = ContextBuilder::build(&[], incoming, token_budget);
@@ -1284,6 +1302,7 @@ impl UnifiedMemory {
                 Some(_) => anyhow::bail!("conversation belongs to another API key"),
                 None if !write_admission => {
                     tx.commit()?;
+                    after_absent_read();
                     write_admission = true;
                     continue;
                 }

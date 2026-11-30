@@ -3718,6 +3718,83 @@ fn admission_escalation_rechecks_competing_creator_and_owner() {
 }
 
 #[test]
+fn compact_admission_rechecks_competing_creator_and_owner() {
+    for creator in [Some("local"), Some("foreign"), None] {
+        let fixture = Fixture::new();
+        let reader = fixture.open();
+        let writer = fixture.open();
+        let id = "compact-competing-creator";
+        let incoming = [m("user", "new prompt")];
+        let mut boundary_calls = 0;
+        let result = reader.build_compact_context_snapshot_with_admission_boundary(
+            "local",
+            Some(id),
+            &incoming,
+            8000,
+            || {
+                boundary_calls += 1;
+                if let Some(owner) = creator {
+                    writer
+                        .store_turn_for_owner(
+                            owner,
+                            id.to_owned(),
+                            vec![m("user", "committed competing prompt")],
+                            m("assistant", "committed competing answer"),
+                            "chatgpt".to_owned(),
+                            "tab".to_owned(),
+                        )
+                        .unwrap();
+                }
+            },
+        );
+        assert_eq!(boundary_calls, 1);
+        match creator {
+            Some("local") => {
+                let snapshot = result.unwrap();
+                let current = writer.conversation(id).unwrap().unwrap();
+                let (prompt, selected) =
+                    ContextBuilder::build(&current.messages, &incoming, 8000);
+                assert_eq!(snapshot.context, (prompt, selected, true));
+                assert_eq!(snapshot.marker, transcript_marker(&current.messages));
+                assert_eq!(
+                    snapshot.delta_prompt,
+                    Some(crate::context::render_prompt(&incoming))
+                );
+                assert_eq!(
+                    snapshot.identity,
+                    AdmissionIdentity::Existing(
+                        read_identity(&writer.lock().unwrap(), id).unwrap()
+                    )
+                );
+            }
+            Some("foreign") => {
+                let error = result.err().expect("foreign creator must be denied");
+                assert!(error.to_string().contains("another API key"));
+            }
+            None => {
+                let snapshot = result.unwrap();
+                assert!(!snapshot.context.2);
+                assert_eq!(snapshot.marker, transcript_marker(&[]));
+                assert!(snapshot.delta_prompt.is_none());
+                assert!(matches!(snapshot.identity, AdmissionIdentity::Absent(_)));
+            }
+            Some(_) => unreachable!(),
+        }
+        let leases: i64 = reader
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM conversation_admissions WHERE conversation_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leases, if creator.is_none() { 1 } else { 0 });
+        assert_eq!(reader.work_counts_for_test().context_transcript_loads, 0);
+    }
+}
+
+#[test]
 fn absent_admission_capacity_is_owner_scoped_and_read_only_context_does_not_reserve() {
     let fixture = Fixture::new();
     let memory = fixture.open();
