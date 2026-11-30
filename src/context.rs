@@ -211,8 +211,7 @@ fn safe_append_from_evidence(
     last_is_assistant: bool,
     incoming: &[ChatMessage],
 ) -> bool {
-    let full_transcript_extension =
-        count != 0 && common_prefix == count && incoming.len() > count;
+    let full_transcript_extension = count != 0 && common_prefix == count && incoming.len() > count;
     let single_user_followup =
         incoming.len() == 1 && incoming[0].role == "user" && last_is_assistant;
     full_transcript_extension || single_user_followup

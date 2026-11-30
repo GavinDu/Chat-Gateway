@@ -764,7 +764,10 @@ impl<'a> StreamingAdmissionMatch<'a> {
             }
         }
         self.last_is_assistant = message.role == "assistant";
-        self.count = self.count.checked_add(1).context("message count overflow")?;
+        self.count = self
+            .count
+            .checked_add(1)
+            .context("message count overflow")?;
         Ok(())
     }
 
@@ -809,7 +812,10 @@ pub(super) fn scan_admission_history(
         matcher.observe(&message)
     })?;
     sequence.end()?;
-    anyhow::ensure!(usize::try_from(count)? == matcher.count, "message count mismatch");
+    anyhow::ensure!(
+        usize::try_from(count)? == matcher.count,
+        "message count mismatch"
+    );
     Ok(AdmissionHistory {
         count: matcher.count,
         common_prefix: matcher.common,
@@ -858,7 +864,9 @@ fn streaming_admission_match_agrees_with_legacy_exact_overlap() {
             assert_eq!(matcher.count, stored.len());
             assert_eq!(
                 matcher.last_is_assistant,
-                stored.last().is_some_and(|message| message.role == "assistant")
+                stored
+                    .last()
+                    .is_some_and(|message| message.role == "assistant")
             );
             for budget in [0, 32, 8000] {
                 assert_eq!(
