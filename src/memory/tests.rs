@@ -663,6 +663,98 @@ async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
 }
 
 #[test]
+fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
+    for budget in [0, 8, 32, 128, 8_000] {
+        let memory = UnifiedMemory::new(budget);
+        let id = "bounded-context";
+        let stored: Vec<_> = (0..40)
+            .map(|i| {
+                if i % 2 == 0 {
+                    m("user", &format!("repeat <tag> 中文 {i}"))
+                } else {
+                    m("assistant", &format!("answer 🦀 {i}"))
+                }
+            })
+            .collect();
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.into(),
+                    messages: stored.clone(),
+                    provider: Some("chatgpt".into()),
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO conversation_summaries
+                 (conversation_id,summary,covered_through_position,updated_at)
+                 VALUES(?1,'Earlier <data> 中文',12,1)",
+                [id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let cases = [
+            Vec::new(),
+            vec![m("user", "next & <new>")],
+            vec![stored[0].clone()],
+            stored[..3].to_vec(),
+            stored[38..].to_vec(),
+            stored.clone(),
+            vec![m("user", "🦀".repeat(100).as_str())],
+            vec![m("user", "new"); 128],
+            vec![m("user", "new"); 129],
+        ];
+        for incoming in cases {
+            let (prompt, selected, present, _) = memory
+                .build_context_for_owner_with_transcript("local", Some(id), &incoming)
+                .unwrap();
+            let before = memory.work_counts_for_test();
+            let actual = memory
+                .build_context_for_owner_with_history("local", Some(id), &incoming)
+                .unwrap();
+            assert_eq!(actual, (prompt, selected, present));
+            let after = memory.work_counts_for_test();
+            assert_eq!(
+                after.context_transcript_loads - before.context_transcript_loads,
+                usize::from(incoming.len() > 128)
+            );
+        }
+        for missing in [None, Some("missing")] {
+            let incoming = [m("user", "next")];
+            let (prompt, selected, present, _) = memory
+                .build_context_for_owner_with_transcript("local", missing, &incoming)
+                .unwrap();
+            assert_eq!(
+                memory
+                    .build_context_for_owner_with_history("local", missing, &incoming)
+                    .unwrap(),
+                (prompt, selected, present)
+            );
+        }
+        assert!(memory
+            .build_context_for_owner_with_history("other", Some(id), &[])
+            .is_err());
+        memory
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=15",
+                [id],
+            )
+            .unwrap();
+        assert!(memory
+            .build_context_for_owner_with_history("local", Some(id), &[m("user", "next")])
+            .is_err());
+    }
+}
+
+#[test]
 fn transcript_materialization_baseline_distinguishes_context_and_commit() {
     for turns in [1usize, 40] {
         let memory = UnifiedMemory::new(8_000);
