@@ -1651,27 +1651,14 @@ impl UnifiedMemory {
             None => true,
         };
         let receipt = if user_msgs.len() <= 128 {
-            let history = sqlite::scan_commit_history(
+            let history = sqlite::scan_commit_evidence(
                 &tx,
                 &conversation_id,
-                user_msgs.len() + 1,
+                &user_msgs,
+                Some(&assistant_msg),
                 identity_current && expected_marker.is_some(),
             )?;
-            #[cfg(test)]
-            {
-                record_materialized_transcript(
-                    &history.prefix,
-                    &self.work.turn_loaded_rows,
-                    &self.work.turn_loaded_bytes,
-                );
-                record_materialized_transcript(
-                    &history.suffix,
-                    &self.work.turn_loaded_rows,
-                    &self.work.turn_loaded_bytes,
-                );
-            }
-            let replay = completed_turn_replayed(&history.prefix, &user_msgs, &assistant_msg)
-                || completed_turn_replayed(&history.suffix, &user_msgs, &assistant_msg);
+            let replay = history.replay;
             let sync_eligible = identity_current
                 && expected_marker
                     .is_none_or(|expected| !replay && history.marker.as_deref() == Some(expected));
@@ -1684,18 +1671,7 @@ impl UnifiedMemory {
             }
             let mut appended = Vec::new();
             if !replay {
-                let common = history
-                    .prefix
-                    .iter()
-                    .zip(&user_msgs)
-                    .take_while(|(left, right)| left == right)
-                    .count();
-                let overlap = if common == history.count || common >= 2 {
-                    common
-                } else {
-                    crate::context::longest_suffix_prefix(&history.suffix, &user_msgs)
-                };
-                appended.extend(user_msgs.into_iter().skip(overlap));
+                appended.extend(user_msgs.into_iter().skip(history.overlap));
                 appended.push(assistant_msg);
             }
             let count = history
@@ -1717,7 +1693,7 @@ impl UnifiedMemory {
                 write_rolling_summary(&tx, &conversation_id, covered, &summary)?;
             }
             if compute_marker && sync_eligible {
-                let marker = sqlite::scan_commit_history(&tx, &conversation_id, 0, true)?
+                let marker = sqlite::scan_commit_evidence(&tx, &conversation_id, &[], None, true)?
                     .marker
                     .ok_or_else(|| anyhow::anyhow!("committed transcript marker missing"))?;
                 Some(CommitReceipt {

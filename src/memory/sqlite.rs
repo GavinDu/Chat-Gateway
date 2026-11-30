@@ -649,24 +649,26 @@ pub(super) fn verified_fingerprint_window(
 
 // Validate the full canonical transcript but retain only exact comparison
 // windows, not all message payloads. No fingerprint metadata is trusted.
-pub(super) struct CommitHistory {
+pub(super) struct CommitEvidence {
     pub(super) count: usize,
-    pub(super) prefix: Vec<ChatMessage>,
-    pub(super) suffix: Vec<ChatMessage>,
+    pub(super) overlap: usize,
+    pub(super) replay: bool,
     pub(super) marker: Option<String>,
 }
 
-pub(super) fn scan_commit_history(
+pub(super) fn scan_commit_evidence(
     connection: &Connection,
     id: &str,
-    window: usize,
+    incoming: &[ChatMessage],
+    assistant: Option<&ChatMessage>,
     compute_marker: bool,
-) -> Result<CommitHistory> {
+) -> Result<CommitEvidence> {
     use serde::ser::SerializeSeq;
     use serde::Serializer;
-    use std::collections::VecDeque;
 
-    // Match load(): decode provider even though the caller will overwrite it.
+    anyhow::ensure!(incoming.len() <= 128, "compact commit input too large");
+    // An absent conversation is valid before the first commit, but orphaned
+    // messages and invalid provider metadata must still fail closed.
     let provider: Option<Option<String>> = connection
         .query_row(
             "SELECT provider FROM conversations WHERE id=?1",
@@ -674,8 +676,10 @@ pub(super) fn scan_commit_history(
             |row| row.get(0),
         )
         .optional()?;
-    let mut prefix = Vec::with_capacity(window);
-    let mut suffix = VecDeque::with_capacity(window);
+    let mut overlap = StreamingAdmissionMatch::new(incoming);
+    let mut completed = assistant
+        .filter(|_| !incoming.is_empty())
+        .map(|message| StreamingAdmissionMatch::with_tail(incoming, Some(message)));
     let mut writer = super::TranscriptDigestWriter::new();
     let mut serializer = serde_json::Serializer::new(&mut writer);
     let mut sequence = if compute_marker {
@@ -687,14 +691,9 @@ pub(super) fn scan_commit_history(
         if let Some(sequence) = sequence.as_mut() {
             sequence.serialize_element(&message)?;
         }
-        if prefix.len() < window {
-            prefix.push(message.clone());
-        }
-        if window > 0 {
-            if suffix.len() == window {
-                suffix.pop_front();
-            }
-            suffix.push_back(message);
+        overlap.observe(&message)?;
+        if let Some(completed) = completed.as_mut() {
+            completed.observe(&message)?;
         }
         Ok(())
     })?;
@@ -704,10 +703,10 @@ pub(super) fn scan_commit_history(
     if provider.is_none() && count != 0 {
         bail!("orphaned messages in conversation '{id}'");
     }
-    Ok(CommitHistory {
+    Ok(CommitEvidence {
         count: usize::try_from(count)?,
-        prefix,
-        suffix: suffix.into_iter().collect(),
+        overlap: overlap.overlap(),
+        replay: completed.is_some_and(|matcher| matcher.full_prefix_or_suffix()),
         marker: compute_marker.then(|| writer.finish()),
     })
 }
@@ -715,7 +714,7 @@ pub(super) fn scan_commit_history(
 /// Exact streaming overlap evidence. Only the incoming pattern, a table of
 /// indices and scalar state survive a row visit; no historical payloads do.
 struct StreamingAdmissionMatch<'a> {
-    incoming: &'a [ChatMessage],
+    incoming: Vec<&'a ChatMessage>,
     prefix: Vec<usize>,
     count: usize,
     common: usize,
@@ -725,6 +724,11 @@ struct StreamingAdmissionMatch<'a> {
 
 impl<'a> StreamingAdmissionMatch<'a> {
     fn new(incoming: &'a [ChatMessage]) -> Self {
+        Self::with_tail(incoming, None)
+    }
+
+    fn with_tail(incoming: &'a [ChatMessage], tail: Option<&'a ChatMessage>) -> Self {
+        let incoming: Vec<_> = incoming.iter().chain(tail).collect();
         let mut prefix = vec![0; incoming.len()];
         for index in 1..incoming.len() {
             let mut matched = prefix[index - 1];
@@ -747,7 +751,7 @@ impl<'a> StreamingAdmissionMatch<'a> {
     }
 
     fn observe(&mut self, message: &ChatMessage) -> Result<()> {
-        if self.common == self.count && self.incoming.get(self.count) == Some(message) {
+        if self.common == self.count && self.incoming.get(self.count).copied() == Some(message) {
             self.common += 1;
         }
         if !self.incoming.is_empty() {
@@ -756,10 +760,10 @@ impl<'a> StreamingAdmissionMatch<'a> {
             if self.matched == self.incoming.len() {
                 self.matched = self.prefix[self.matched - 1];
             }
-            while self.matched > 0 && self.incoming[self.matched] != *message {
+            while self.matched > 0 && self.incoming[self.matched] != message {
                 self.matched = self.prefix[self.matched - 1];
             }
-            if self.incoming[self.matched] == *message {
+            if self.incoming[self.matched] == message {
                 self.matched += 1;
             }
         }
@@ -769,6 +773,11 @@ impl<'a> StreamingAdmissionMatch<'a> {
             .checked_add(1)
             .context("message count overflow")?;
         Ok(())
+    }
+
+    fn full_prefix_or_suffix(&self) -> bool {
+        !self.incoming.is_empty()
+            && (self.common == self.incoming.len() || self.matched == self.incoming.len())
     }
 
     fn overlap(&self) -> usize {
@@ -879,6 +888,50 @@ fn streaming_admission_match_agrees_with_legacy_exact_overlap() {
                         budget,
                     ),
                     crate::context::safe_delta(stored, incoming, budget)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_commit_replay_agrees_with_legacy_exact_completed_turn() {
+    let alphabet = [
+        ChatMessage {
+            role: "user".into(),
+            content: "repeat".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "repeat".into(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: "中文 🦀".into(),
+        },
+    ];
+    let mut sequences = vec![Vec::new()];
+    for len in 1..=4usize {
+        for mut code in 0..alphabet.len().pow(len as u32) {
+            let mut sequence = Vec::new();
+            for _ in 0..len {
+                sequence.push(alphabet[code % alphabet.len()].clone());
+                code /= alphabet.len();
+            }
+            sequences.push(sequence);
+        }
+    }
+    for stored in &sequences {
+        for incoming in &sequences {
+            for assistant in &alphabet {
+                let mut matcher = StreamingAdmissionMatch::with_tail(incoming, Some(assistant));
+                for message in stored {
+                    matcher.observe(message).unwrap();
+                }
+                assert_eq!(
+                    !incoming.is_empty() && matcher.full_prefix_or_suffix(),
+                    super::completed_turn_replayed(stored, incoming, assistant)
                 );
             }
         }
