@@ -111,6 +111,209 @@ fn store(memory: &UnifiedMemory, id: &str, text: &str) {
         .unwrap();
 }
 
+#[test]
+fn fingerprint_backfill_batches_fence_identity_and_repair_invalidated_rows() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    let id = "backfill";
+    let mut conversation = Conversation {
+        id: id.into(),
+        messages: (0..260)
+            .map(|i| m("user", &format!("中文 🦀 {i}")))
+            .collect(),
+        provider: None,
+        tab_id: None,
+    };
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(&tx, &conversation, 0).unwrap();
+        tx.execute("DELETE FROM message_fingerprints", []).unwrap();
+        tx.commit().unwrap();
+    }
+    let count = |memory: &UnifiedMemory| -> i64 {
+        memory
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM message_fingerprints", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert!(memory
+        .backfill_fingerprints_batch("other", id, None, 1)
+        .is_err());
+    assert!(memory
+        .backfill_fingerprints_batch("local", id, None, 0)
+        .is_err());
+    let first = memory
+        .backfill_fingerprints_batch("local", id, None, usize::MAX)
+        .unwrap();
+    assert_eq!(first.visited, 128);
+    assert_eq!(count(&memory), 128);
+    let cursor = first.next.unwrap();
+    drop(memory);
+    let memory = fixture.open();
+    let other = fixture.open();
+    // Direct edits invalidate earlier derived rows without turn generation.
+    other
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE messages SET content='changed' WHERE conversation_id=?1 AND position=0",
+            [id],
+        )
+        .unwrap();
+    let second = memory
+        .backfill_fingerprints_batch("local", id, Some(cursor.clone()), 128)
+        .unwrap();
+    assert_eq!(second.visited, 128);
+    let end = memory
+        .backfill_fingerprints_batch("local", id, second.next, 128)
+        .unwrap();
+    assert_eq!(end.visited, 4);
+    assert!(end.next.is_none());
+    assert_eq!(count(&memory), 259, "end of scan is not coverage");
+    memory
+        .backfill_fingerprints_batch("local", id, None, 1)
+        .unwrap();
+    assert_eq!(count(&memory), 260);
+    let digest: Vec<u8> = memory
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT digest FROM message_fingerprints WHERE conversation_id=?1 AND position=0",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, message_fingerprint(&m("user", "changed")));
+    conversation.messages.push(m("assistant", "append"));
+    {
+        let mut db = other.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(&tx, &conversation, 260).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(memory
+        .backfill_fingerprints_batch("local", id, Some(cursor), 128)
+        .is_err());
+    let fresh = memory
+        .backfill_fingerprints_batch("local", id, None, 1)
+        .unwrap()
+        .next
+        .unwrap();
+    {
+        let mut db = other.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("DELETE FROM conversations WHERE id=?1", [id])
+            .unwrap();
+        sqlite::append(&tx, &conversation, 0).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(memory
+        .backfill_fingerprints_batch("local", id, Some(fresh), 128)
+        .is_err());
+}
+
+#[tokio::test]
+async fn fingerprint_backfill_async_repairs_digest_and_rejects_wrong_cursor() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    store(&memory, "async-a", "seed");
+    store(&memory, "async-b", "other");
+    {
+        let db = memory.lock().unwrap();
+        db.execute(
+            "UPDATE message_fingerprints SET digest=zeroblob(32)
+             WHERE conversation_id='async-a' AND position=0",
+            [],
+        )
+        .unwrap();
+    }
+    let first = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.visited, 1);
+    let cursor = first.next.unwrap();
+    assert!(memory
+        .clone()
+        .backfill_fingerprints_batch_async(
+            "local".into(),
+            "async-b".into(),
+            Some(cursor.clone()),
+            1,
+        )
+        .await
+        .is_err());
+    let second = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), Some(cursor), 1)
+        .await
+        .unwrap();
+    assert_eq!(second.visited, 1);
+    let end = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), second.next, 1)
+        .await
+        .unwrap();
+    assert_eq!(end.visited, 0);
+    assert!(end.next.is_none());
+    let digest: Vec<u8> = memory
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT digest FROM message_fingerprints
+             WHERE conversation_id='async-a' AND position=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, message_fingerprint(&m("user", "seed")));
+}
+
+#[test]
+fn fingerprint_backfill_rolls_back_on_corrupt_row_or_gap() {
+    let memory = UnifiedMemory::new(8_000);
+    store(&memory, "backfill-corrupt", "seed");
+    {
+        let db = memory.lock().unwrap();
+        db.execute("DELETE FROM message_fingerprints", []).unwrap();
+        db.execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id='backfill-corrupt' AND position=1",
+            [],
+        )
+        .unwrap();
+    }
+    let count = || -> i64 {
+        memory
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM message_fingerprints", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert!(memory
+        .backfill_fingerprints_batch("local", "backfill-corrupt", None, 128)
+        .is_err());
+    assert_eq!(count(), 0);
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE messages SET content='restored', position=2
+             WHERE conversation_id='backfill-corrupt' AND position=1",
+            [],
+        )
+        .unwrap();
+    assert!(memory
+        .backfill_fingerprints_batch("local", "backfill-corrupt", None, 128)
+        .is_err());
+    assert_eq!(count(), 0);
+}
+
 #[tokio::test]
 async fn verified_fingerprint_window_async_checks_owner_and_exact_bytes() {
     let memory = Arc::new(UnifiedMemory::new(8_000));

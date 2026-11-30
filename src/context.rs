@@ -367,19 +367,7 @@ mod tests {
         }
     }
 
-    // Prototype only. Persistent fingerprints must be validated against the
-    // same committed transcript before they can replace on-demand hashing.
-    fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-
-        let mut digest = Sha256::new();
-        digest.update(b"chat-gateway:message:v1\0");
-        for field in [&message.role, &message.content] {
-            digest.update((field.len() as u64).to_be_bytes());
-            digest.update(field.as_bytes());
-        }
-        digest.finalize().into()
-    }
+    use crate::memory::message_fingerprint;
 
     fn fingerprint_overlap(
         stored: &[ChatMessage],
