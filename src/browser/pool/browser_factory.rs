@@ -868,6 +868,117 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn pinned_chatgpt_fetch_reader_preserves_split_http_sse_payload() {
+        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use std::{convert::Infallible, time::Duration};
+
+        async fn events() -> impl IntoResponse {
+            // A finite local HTTP stream splits an SSE frame across writes.
+            // The pinned engine may buffer it; this test asserts the complete
+            // reader payload, not incremental upstream delivery or timing.
+            let parts = ["data: fir", "st\n\ndata: second\n\n", "data: [DONE]\n\n"];
+            let stream = futures_util::stream::unfold(0, move |index| async move {
+                let part = parts.get(index)?;
+                if index > 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Some((Ok::<_, Infallible>(*part), index + 1))
+            });
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(stream),
+            )
+        }
+
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>fixture</body>") }),
+            )
+            .route("/events", get(events));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Opt in only for this disposable fixture context. Never change
+        // process-wide SSRF environment variables or production builders.
+        let context =
+            std::sync::Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+                "chatgpt-loopback-fixture".to_owned(),
+                None,
+                false,
+                None,
+                None,
+                true,
+            ));
+        let mut page = obscura_browser::Page::new("fixture-page".to_owned(), context);
+        // Test-only scope substitution for the exact ephemeral loopback origin.
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'http:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
+            .replace("['', '443']", &format!("['{}']", address.port()));
+        page.add_preload_script(&script);
+        let url = format!("http://{address}/");
+        tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+            .await
+            .expect("loopback navigation must finish")
+            .unwrap();
+        assert_eq!(
+            page.evaluate("ReadableStream.__chatGatewayPullCompat === true")
+                .as_bool(),
+            Some(true)
+        );
+        page.evaluate(
+            r#"(() => {
+                (async () => {
+                    const response = await fetch('/events');
+                    const stream = response.body;
+                    const reader = stream.getReader();
+                    let text = '';
+                    let done = false;
+                    for (let i = 0; i < 32; i++) {
+                        const part = await reader.read();
+                        if (part.done) { done = true; break; }
+                        text += new TextDecoder().decode(part.value);
+                    }
+                    let consumedRejected = false;
+                    try { await response.text(); }
+                    catch (_) { consumedRejected = true; }
+                    globalThis.__cgFetchResult = {
+                        status: response.status,
+                        text,
+                        done,
+                        same: response.body === stream,
+                        consumedRejected
+                    };
+                })().catch(() => { globalThis.__cgFetchResult = {error: true}; });
+            })()"#,
+        );
+        let mut result = serde_json::Value::Null;
+        for _ in 0..40 {
+            page.settle(50).await;
+            result = page.evaluate("globalThis.__cgFetchResult ?? null");
+            if !result.is_null() {
+                break;
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "status": 200,
+                "text": "data: first\n\ndata: second\n\ndata: [DONE]\n\n",
+                "done": true,
+                "same": true,
+                "consumedRejected": true
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn pinned_meta_response_body_keeps_the_original_consumed_stream() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
