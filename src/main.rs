@@ -295,11 +295,13 @@ async fn main() -> anyhow::Result<()> {
     } else {
         println!("Browser relay: connect from the extension and approve locally.");
     }
+    let memory = Arc::new(UnifiedMemory::from_env(cfg.memory.max_tokens)?);
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool: pool.clone(),
         chat_service: ChatService::new(pool.clone()),
-        memory: Arc::new(UnifiedMemory::from_env(cfg.memory.max_tokens)?),
+        chat_store: memory.clone(),
+        memory,
         router: ProviderRouter::new(cfg.clone()),
         models_cache: Arc::new(RwLock::new(HashMap::new())),
         relay: Arc::new(relay_state),
@@ -1729,7 +1731,7 @@ async fn persist_provider_thread(
         updated_at: chrono::Utc::now().timestamp(),
     };
     match state
-        .memory
+        .chat_store
         .clone()
         .publish_provider_thread_if_current_async(owner_key_id.to_owned(), thread, receipt)
         .await
@@ -1753,7 +1755,7 @@ async fn persist_completed_turn(
     let conversation_id = turn.conversation_id.clone();
     let provider = turn.provider.clone();
     let receipt = state
-        .memory
+        .chat_store
         .clone()
         .persist_turn_from_snapshot(turn)
         .await?;
@@ -2164,7 +2166,7 @@ fn read_conversation_context(
 }
 
 async fn read_conversation_context_with_transcript_for_owner(
-    memory: Arc<UnifiedMemory>,
+    memory: Arc<dyn ChatConversationStore>,
     owner_key_id: String,
     conversation_id: Option<String>,
     messages: Vec<ChatMessage>,

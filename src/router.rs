@@ -71,7 +71,7 @@ impl ProviderRouter {
         memory: std::sync::Arc<T>,
     ) -> anyhow::Result<Vec<String>>
     where
-        T: ConversationStore + 'static,
+        T: ConversationStore + ?Sized + 'static,
     {
         let candidates = self.resolve_without_affinity(model);
         self.with_affinity_async(owner_key_id, candidates, conversation_id, memory)
@@ -116,7 +116,7 @@ impl ProviderRouter {
         memory: std::sync::Arc<T>,
     ) -> anyhow::Result<Vec<String>>
     where
-        T: ConversationStore + 'static,
+        T: ConversationStore + ?Sized + 'static,
     {
         if let Some(conversation_id) = conversation_id {
             if let Some(previous_provider) = memory
