@@ -61,9 +61,9 @@ use chat_service::{completed_chat_outcome, FirstEvent};
 use chat_service::{first_event, record_attempt_error, ChatService};
 use cli::Cli;
 use config::AppConfig;
-use memory::{
-    ChatConversationStore, ChatMessage, ConversationStore, ProviderThread, UnifiedMemory,
-};
+#[cfg(test)]
+use memory::ConversationStore;
+use memory::{ChatConversationStore, ChatMessage, ProviderThread, UnifiedMemory};
 use request_security::{
     local_request_authority_is_safe, login_origin_is_same_authority, remote_gateway_origin,
     remote_request_is_allowed, validate_remote_gateway_config, RemoteProxyTrust,
