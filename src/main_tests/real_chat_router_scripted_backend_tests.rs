@@ -591,6 +591,49 @@ async fn real_router_json_success_commits_one_canonical_turn() {
 }
 
 #[tokio::test]
+async fn real_router_metaai_marks_current_request_outside_quoted_agent_context() {
+    let (app, _, backend) = fixture_with_backend(
+        &["metaai"],
+        vec![response_events("ACTIVE_META_REQUEST")],
+        None,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Conversation-Id", "metaai_agent_current_request")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "metaai/fake-model",
+                        "messages": [
+                            {"role": "system", "content": "SYNTHETIC_AGENT_CONTEXT"},
+                            {"role": "user", "content": "Print ACTIVE_META_REQUEST"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 1);
+    let (history, current) = requests[0]
+        .prompt
+        .split_once("<current_user_request>\n")
+        .expect("the actual dispatch must distinguish the current user request");
+    assert!(history.contains("SYNTHETIC_AGENT_CONTEXT"));
+    assert!(!history.contains("ACTIVE_META_REQUEST"));
+    assert!(current.contains("ACTIVE_META_REQUEST"));
+    assert!(!current.contains("SYNTHETIC_AGENT_CONTEXT"));
+    assert!(current.ends_with("</current_user_request>"));
+}
+
+#[tokio::test]
 async fn real_router_reuses_one_context_snapshot_across_failover() {
     use crate::memory::StoreWorkCounts;
 
