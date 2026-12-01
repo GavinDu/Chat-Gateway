@@ -14,10 +14,7 @@ use crate::{
     budget_personal_memory_items,
     context::{self, ThreadSyncState},
     conversation_context_read_error, is_reopenable_provider_thread_url,
-    memory::{
-        ChatConversationStore, ChatMessage, ConversationStore, ProviderThread,
-        VersionedLongTermMemoryItem,
-    },
+    memory::{ChatMessage, ProviderThread, VersionedLongTermMemoryItem},
     memory_egress, persist_completed_turn, providers,
     read_conversation_context_with_transcript_for_owner, transcript_marker,
 };
@@ -1262,7 +1259,7 @@ pub(crate) async fn resolve_chat_candidates(
 ) -> Result<(Vec<String>, String), Box<Response>> {
     let mut candidates = state
         .router
-        .resolve_for_owner_async(owner_key_id, model, conversation_id, state.memory.clone())
+        .resolve_for_owner_async(owner_key_id, model, conversation_id, state.chat_store.clone())
         .await
         .map_err(|_| {
             tracing::error!("provider affinity read failed");
@@ -1453,7 +1450,7 @@ async fn prepare_chat_context_with_policy(
     let (prompt, windowed, has_history, dispatch_evidence, snapshot_identity) =
         if incoming_messages.len() <= crate::memory::MAX_COMPACT_CHAT_MESSAGES {
             let snapshot = state
-                .memory
+                .chat_store
                 .clone()
                 .build_compact_context_snapshot_async(
                     owner_key_id.to_owned(),
@@ -1476,7 +1473,7 @@ async fn prepare_chat_context_with_policy(
             )
         } else {
             let snapshot = read_conversation_context_with_transcript_for_owner(
-                state.memory.clone(),
+                state.chat_store.clone(),
                 owner_key_id.to_owned(),
                 conversation_id.map(str::to_owned),
                 incoming_messages.to_vec(),
@@ -1570,7 +1567,7 @@ pub(crate) async fn prepare_candidate_prompt(
     let saved_thread = match request.conversation_id {
         Some(id) => request
             .state
-            .memory
+            .chat_store
             .clone()
             .get_provider_thread_async(
                 request.owner_key_id.to_owned(),
@@ -1599,7 +1596,7 @@ pub(crate) async fn prepare_candidate_prompt(
         };
         let claimed = request
             .state
-            .memory
+            .chat_store
             .clone()
             .claim_provider_thread_sync_async(
                 request.owner_key_id.to_owned(),
@@ -2919,7 +2916,7 @@ mod delta_admission_identity_tests {
         };
         seed();
         let old = state
-            .memory
+            .chat_store
             .clone()
             .build_context_snapshot_async("local".to_owned(), Some(id.to_owned()), vec![], 8000)
             .await
@@ -2930,7 +2927,7 @@ mod delta_admission_identity_tests {
             .unwrap());
         seed();
         let current = state
-            .memory
+            .chat_store
             .clone()
             .build_context_snapshot_async("local".to_owned(), Some(id.to_owned()), vec![], 8000)
             .await
