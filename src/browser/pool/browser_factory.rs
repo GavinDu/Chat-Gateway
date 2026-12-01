@@ -627,11 +627,10 @@ mod engine_regression_tests {
         );
     }
 
-    // Characterization of the pinned engine, not the desired browser contract.
-    // A changed outcome means the narrow compatibility decision must be
-    // revisited; do not mistake this fixture for live ChatGPT recovery.
+    // Compare the untouched pinned engine with the ChatGPT compatibility
+    // preload. This fixture does not establish live provider causality.
     #[tokio::test]
-    async fn pinned_chatgpt_pull_preload_body_getter_characterization() {
+    async fn pinned_chatgpt_pull_preload_preserves_observed_body_identity() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
             .build()
@@ -650,6 +649,13 @@ mod engine_regression_tests {
                     )
                     .replace("['chatgpt.com', 'www.chatgpt.com']", "['']");
                 page.evaluate(&script);
+                page.evaluate("globalThis.__firstBodyGetter = Object.getOwnPropertyDescriptor(Response.prototype, 'body').get");
+                page.evaluate(&script);
+                assert_eq!(
+                    page.evaluate("Object.getOwnPropertyDescriptor(Response.prototype, 'body').get === globalThis.__firstBodyGetter")
+                        .as_bool(),
+                    Some(true)
+                );
                 assert_eq!(
                     page.evaluate("ReadableStream.__chatGatewayPullCompat === true")
                         .as_bool(),
@@ -662,6 +668,7 @@ mod engine_regression_tests {
                     const stream = response.body;
                     const before = response.body === stream;
                     stream.getReader();
+                    const used = response.bodyUsed;
                     let after = 'different';
                     try {
                         if (response.body === stream) after = 'same';
@@ -672,12 +679,19 @@ mod engine_regression_tests {
                     return {
                         before,
                         after,
+                        used,
+                        nullBody: new Response(null).body === null,
                         fresh: fresh.body !== stream && !fresh.bodyUsed
                     };
                 })()"#,
             );
             assert_eq!(result["before"].as_bool(), Some(true));
-            assert_eq!(result["after"].as_str(), Some("throws"));
+            assert_eq!(
+                result["after"].as_str(),
+                Some(if install_pull_preload { "same" } else { "throws" })
+            );
+            assert_eq!(result["used"].as_bool(), Some(true));
+            assert_eq!(result["nullBody"].as_bool(), Some(true));
             assert_eq!(result["fresh"].as_bool(), Some(true));
         }
     }
