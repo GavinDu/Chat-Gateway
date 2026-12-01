@@ -136,4 +136,36 @@
   Object.defineProperty(PullReadableStream, 'name', {value: 'ReadableStream'});
   Object.defineProperty(PullReadableStream, '__chatGatewayPullCompat', {value: true});
   globalThis.ReadableStream = PullReadableStream;
+
+  // The pinned Response getter rejects once its reader is acquired. Recover
+  // only an identical stream previously returned by the original getter for
+  // this response. Never create a stream, reset consumption, or replay bytes.
+  const ResponseCtor = globalThis.Response;
+  const proto = ResponseCtor?.prototype;
+  const descriptor = proto && Object.getOwnPropertyDescriptor(proto, 'body');
+  if (!descriptor?.get || !descriptor.configurable || descriptor.get.__cgChatGPTBody) return;
+  let responseProbe;
+  try { responseProbe = new ResponseCtor(''); } catch (_) { return; }
+  const pinnedResponse = value => Object.hasOwn(value, '_bodyBytes') &&
+    Object.hasOwn(value, '_bodyStream') && Object.hasOwn(value, '_bodyUsed') &&
+    Object.hasOwn(value, '_bodyNull');
+  if (!pinnedResponse(responseProbe)) return;
+  const observed = new WeakMap();
+  const get = function body() {
+    try {
+      const stream = descriptor.get.call(this);
+      if (stream && Object.prototype.isPrototypeOf.call(proto, this) &&
+          pinnedResponse(this) && this._bodyStream === stream) {
+        observed.set(this, stream);
+      }
+      return stream;
+    } catch (error) {
+      const stream = observed.get(this);
+      if (stream && this._bodyUsed === true && this._bodyNull === false &&
+          this._bodyStream === stream) return stream;
+      throw error;
+    }
+  };
+  Object.defineProperty(get, '__cgChatGPTBody', {value: true});
+  Object.defineProperty(proto, 'body', {...descriptor, get});
 })();
