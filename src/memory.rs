@@ -2362,8 +2362,9 @@ impl UnifiedMemory {
         let Some(marker) = expected.synced_through_message_id.as_deref() else {
             return Ok(false);
         };
-        let connection = self.lock()?;
-        let updated = connection.execute(
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE provider_threads SET synced_through_message_id = NULL
              WHERE conversation_id = ?1 AND provider = ?2
                AND thread_url = ?3 AND synced_through_message_id = ?4
@@ -2385,7 +2386,30 @@ impl UnifiedMemory {
                 identity.generation,
             ],
         )?;
-        Ok(updated == 1)
+        if updated != 1 {
+            return Ok(false);
+        }
+        let persisted = Self::read_provider_thread(
+            &tx,
+            owner_key_id,
+            &expected.conversation_id,
+            &expected.provider,
+        )?;
+        if !persisted.is_some_and(|thread| {
+            thread.thread_url == expected.thread_url
+                && thread.model == expected.model
+                && thread.synced_through_message_id.is_none()
+        }) || read_identity(&tx, &expected.conversation_id)? != *identity
+        {
+            return Ok(false);
+        }
+        let evidence =
+            sqlite::scan_commit_evidence(&tx, &expected.conversation_id, &[], None, true)?;
+        if evidence.marker.as_deref() != Some(marker) {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Long-term memory is opt-in. Missing settings deliberately mean disabled.
@@ -3208,7 +3232,11 @@ mod provider_thread_map_isolation_tests {
             "conversation-a",
             "chatgpt",
             "https://chatgpt.com/c/a",
-            "marker-a",
+            &super::transcript_marker(
+                &memory
+                    .conversation_messages_for_owner("owner-a", "conversation-a")
+                    .unwrap(),
+            ),
         );
         memory
             .upsert_provider_thread_for_owner("owner-a", &a)
@@ -3276,7 +3304,11 @@ mod provider_thread_map_isolation_tests {
             "conversation-a",
             "chatgpt",
             "https://chatgpt.com/c/a",
-            "marker-a",
+            &super::transcript_marker(
+                &memory
+                    .conversation_messages_for_owner("owner-a", "conversation-a")
+                    .unwrap(),
+            ),
         );
         let b = thread(
             "conversation-b",
@@ -3330,6 +3362,101 @@ mod provider_thread_map_isolation_tests {
                     .as_ref(),
                 Some(entry)
             );
+        }
+    }
+
+    #[test]
+    fn claim_revalidates_canonical_bytes_and_consumed_mapping() {
+        for scenario in [
+            "normal",
+            "edit",
+            "transcript-trigger",
+            "mapping-trigger",
+            "corrupt",
+        ] {
+            let memory = UnifiedMemory::new(8000);
+            let id = "conversation-a";
+            let owner = "owner-a";
+            persist_conversation(&memory, id, owner);
+            let history = memory.conversation_messages_for_owner(owner, id).unwrap();
+            let admission = identity(&memory, id);
+            let expected = thread(
+                id,
+                "chatgpt",
+                "https://chatgpt.com/c/a",
+                &super::transcript_marker(&history),
+            );
+            memory
+                .upsert_provider_thread_for_owner(owner, &expected)
+                .unwrap();
+            {
+                let db = memory.lock().unwrap();
+                match scenario {
+                    "edit" => {
+                        db.execute(
+                            "UPDATE messages SET content='edited' WHERE conversation_id=?1 AND position=0",
+                            [id],
+                        )
+                        .unwrap();
+                    }
+                    "corrupt" => {
+                        db.execute(
+                            "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=0",
+                            [id],
+                        )
+                        .unwrap();
+                    }
+                    "transcript-trigger" => {
+                        db.execute_batch(
+                            "CREATE TRIGGER claim_mutation AFTER UPDATE ON provider_threads
+                             WHEN NEW.synced_through_message_id IS NULL
+                             BEGIN
+                                 UPDATE messages SET content='mutated'
+                                 WHERE conversation_id=NEW.conversation_id AND position=0;
+                             END;",
+                        )
+                        .unwrap();
+                    }
+                    "mapping-trigger" => {
+                        db.execute_batch(
+                            "CREATE TRIGGER claim_mutation AFTER UPDATE ON provider_threads
+                             WHEN NEW.synced_through_message_id IS NULL
+                             BEGIN
+                                 UPDATE provider_threads SET thread_url='https://chatgpt.com/c/other'
+                                 WHERE conversation_id=NEW.conversation_id AND provider=NEW.provider;
+                             END;",
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            let result = memory.claim_provider_thread_sync(owner, &expected, &admission);
+            if scenario == "corrupt" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), scenario == "normal");
+            }
+            let mut actual = expected.clone();
+            if scenario == "normal" {
+                actual.synced_through_message_id = None;
+                assert!(!memory
+                    .claim_provider_thread_sync(owner, &expected, &admission)
+                    .unwrap());
+            }
+            assert_eq!(
+                memory
+                    .get_provider_thread_for_owner(owner, id, "chatgpt")
+                    .unwrap(),
+                Some(actual)
+            );
+            assert_eq!(identity(&memory, id), admission);
+            if scenario != "edit" && scenario != "corrupt" {
+                assert_eq!(
+                    memory.conversation_messages_for_owner(owner, id).unwrap(),
+                    history
+                );
+            }
         }
     }
 
@@ -3802,7 +3929,11 @@ mod provider_thread_map_isolation_tests {
             "conversation-a",
             "chatgpt",
             "https://chatgpt.com/c/a",
-            "marker-a",
+            &super::transcript_marker(
+                &memory
+                    .conversation_messages_for_owner("owner-a", "conversation-a")
+                    .unwrap(),
+            ),
         );
         memory
             .upsert_provider_thread_for_owner("owner-a", &a)
