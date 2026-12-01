@@ -3,10 +3,14 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
 
 use crate::{
-    browser::pool::ObscuraPool, chat_service::ChatService, config::AppConfig,
+    browser::pool::ObscuraPool,
+    chat_service::ChatService,
+    config::AppConfig,
     memory::{ChatConversationStore, UnifiedMemory},
-    provider_guard::ProviderGuard, provider_state::ProviderSessionRegistry,
-    relay::RelayState, router::ProviderRouter,
+    provider_guard::ProviderGuard,
+    provider_state::ProviderSessionRegistry,
+    relay::RelayState,
+    router::ProviderRouter,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

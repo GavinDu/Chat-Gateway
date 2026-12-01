@@ -1259,7 +1259,12 @@ pub(crate) async fn resolve_chat_candidates(
 ) -> Result<(Vec<String>, String), Box<Response>> {
     let mut candidates = state
         .router
-        .resolve_for_owner_async(owner_key_id, model, conversation_id, state.chat_store.clone())
+        .resolve_for_owner_async(
+            owner_key_id,
+            model,
+            conversation_id,
+            state.chat_store.clone(),
+        )
         .await
         .map_err(|_| {
             tracing::error!("provider affinity read failed");
