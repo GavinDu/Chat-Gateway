@@ -5069,9 +5069,11 @@ async fn fenced_store_cancelled_commit_and_claim_are_durable() {
     };
     cancel_submitted_store_operation(
         memory.clone(),
-        store
-            .clone()
-            .claim_provider_thread_sync_async(owner.into(), mapping.clone(), identity.clone()),
+        store.clone().claim_provider_thread_sync_async(
+            owner.into(),
+            mapping.clone(),
+            identity.clone(),
+        ),
     )
     .await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
