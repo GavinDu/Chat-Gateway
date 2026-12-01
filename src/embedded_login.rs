@@ -504,6 +504,8 @@ async fn run_browser(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The supported native login runtime stores profiles in Linux tmpfs.
+    #[cfg(target_os = "linux")]
     #[test]
     fn ephemeral_profile_is_private_and_removed_on_failure_drop() {
         use std::os::unix::fs::PermissionsExt;

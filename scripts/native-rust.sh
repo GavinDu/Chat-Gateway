@@ -7,7 +7,9 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/cg-native-rust.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 umask 077
 mkdir -p "$WORK/home" "$WORK/tmp"
-BUILD_ENV=()
+# Keep this array nonempty: macOS Bash 3.2 treats an empty array expansion as
+# unset under `set -u`, so an empty list would abort before invoking Cargo.
+BUILD_ENV=(CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0)
 # Replit/Nix static-TLS and bindgen workarounds; absent on standard Ubuntu.
 GCC=/nix/store/2ga5nd1m56n5cx2wh8vbf6nrdhqk2f0q-gcc-15.3.0-lib/lib
 CLANG=/nix/store/mmk6s6mc9kvz8czjfg9lh9m4sbc0wc8k-clang-21.1.7-lib/lib
@@ -25,5 +27,4 @@ env -i PATH="$PATH" HOME="$WORK/home" TMPDIR="$WORK/tmp" \
   RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
   RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}" \
   CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}" \
-  CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
   "${BUILD_ENV[@]}" "$@"
