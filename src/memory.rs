@@ -1037,7 +1037,7 @@ impl UnifiedMemory {
     ) -> anyhow::Result<(String, Vec<ChatMessage>, bool)> {
         // Callers of this API do not consume the full transcript.
         // Preserve the old path for larger incoming sequences.
-        if new_messages.len() > 128 {
+        if new_messages.len() > MAX_COMPACT_CHAT_MESSAGES {
             let (prompt, context, has_history, _) = self.build_context_for_owner_with_transcript(
                 owner_key_id,
                 conversation_id,
@@ -1072,13 +1072,9 @@ impl UnifiedMemory {
             }
         }
         // Preserve the full snapshot's provider/identity and row validation.
-        let _: Option<String> = tx.query_row(
-            "SELECT provider FROM conversations WHERE id=?1",
-            [id],
-            |row| row.get(0),
-        )?;
         let _identity = read_identity(&tx, id)?;
-        let has_history = sqlite::validate_message_rows(&tx, id)? > 0;
+        let evidence = sqlite::scan_commit_evidence(&tx, id, new_messages, None, false)?;
+        let has_history = evidence.count > 0;
         let summary = tx
             .query_row(
                 "SELECT summary,covered_through_position FROM conversation_summaries
@@ -1097,11 +1093,8 @@ impl UnifiedMemory {
                 .map(|message| estimate_message_tokens(&message.content).saturating_add(8))
                 .unwrap_or(0),
         );
-        let overlap = sqlite::indexed_exact_overlap(&tx, owner_key_id, id, new_messages)?
-            .ok_or_else(|| {
-                anyhow::anyhow!("indexed overlap unavailable for existing conversation")
-            })?;
-        let mut context = sqlite::select_context_suffix(&tx, id, &new_messages[overlap..], budget)?;
+        let mut context =
+            sqlite::select_context_suffix(&tx, id, &new_messages[evidence.overlap..], budget)?;
         if let Some(summary) = summary {
             context.insert(0, summary);
         }

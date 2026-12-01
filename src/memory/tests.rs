@@ -897,7 +897,7 @@ fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
     for budget in [0, 8, 32, 128, 8_000] {
         let memory = UnifiedMemory::new(budget);
         let id = "bounded-context";
-        let stored: Vec<_> = (0..40)
+        let stored: Vec<_> = (0..300)
             .map(|i| {
                 if i % 2 == 0 {
                     m("user", &format!("repeat <tag> 中文 {i}"))
@@ -929,22 +929,36 @@ fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
             .unwrap();
             tx.commit().unwrap();
         }
+        memory
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE message_fingerprints SET digest=zeroblob(32) WHERE conversation_id=?1",
+                [id],
+            )
+            .unwrap();
         let cases = [
             Vec::new(),
             vec![m("user", "next & <new>")],
             vec![stored[0].clone()],
             stored[..3].to_vec(),
-            stored[38..].to_vec(),
+            stored[298..].to_vec(),
+            stored[44..].to_vec(),
+            stored[45..].to_vec(),
             stored.clone(),
             vec![m("user", "🦀".repeat(100).as_str())],
             vec![m("user", "new"); 128],
             vec![m("user", "new"); 129],
+            vec![m("user", "new"); 255],
+            vec![m("user", "new"); 256],
+            vec![m("user", "new"); 257],
         ];
         for incoming in cases {
             let (prompt, selected, present, _) = memory
                 .build_context_for_owner_with_transcript("local", Some(id), &incoming)
                 .unwrap();
             let before = memory.work_counts_for_test();
+            let retained_before = memory.transcript_materialization_for_test();
             let actual = memory
                 .build_context_for_owner_with_history("local", Some(id), &incoming)
                 .unwrap();
@@ -952,7 +966,18 @@ fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
             let after = memory.work_counts_for_test();
             assert_eq!(
                 after.context_transcript_loads - before.context_transcript_loads,
-                usize::from(incoming.len() > 128)
+                usize::from(incoming.len() > MAX_COMPACT_CHAT_MESSAGES)
+            );
+            assert_eq!(after.context_transactions - before.context_transactions, 1);
+            assert_eq!(after.absent_reservations, before.absent_reservations);
+            let retained_after = memory.transcript_materialization_for_test();
+            assert_eq!(
+                retained_after.context_rows - retained_before.context_rows,
+                if incoming.len() > MAX_COMPACT_CHAT_MESSAGES {
+                    stored.len()
+                } else {
+                    0
+                }
             );
         }
         for missing in [None, Some("missing")] {
@@ -982,6 +1007,61 @@ fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
             .build_context_for_owner_with_history("local", Some(id), &[m("user", "next")])
             .is_err());
     }
+}
+
+#[test]
+fn readonly_streaming_context_preserves_repeated_suffix_without_reservation() {
+    let memory = UnifiedMemory::new(8_000);
+    let id = "readonly-repeated-suffix";
+    let pattern = [m("user", "repeat 中文"), m("assistant", "repeat 🦀")];
+    let mut stored = vec![m("system", "different prefix")];
+    stored.extend(pattern.iter().cloned().cycle().take(300));
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(
+            &tx,
+            &Conversation {
+                id: id.into(),
+                messages: stored.clone(),
+                provider: Some("chatgpt".into()),
+                tab_id: None,
+            },
+            0,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    for length in [128usize, 129, 255, 256, 257] {
+        let incoming = stored[stored.len() - length..].to_vec();
+        let (prompt, selected, present, _) = memory
+            .build_context_for_owner_with_transcript("local", Some(id), &incoming)
+            .unwrap();
+        assert_eq!(selected, stored);
+        assert!(present);
+        let before = memory.work_counts_for_test();
+        let actual = memory
+            .build_context_for_owner_with_history("local", Some(id), &incoming)
+            .unwrap();
+        assert_eq!(actual, (prompt, selected, present));
+        let after = memory.work_counts_for_test();
+        assert_eq!(
+            after.context_transcript_loads - before.context_transcript_loads,
+            usize::from(length > MAX_COMPACT_CHAT_MESSAGES)
+        );
+        assert_eq!(after.absent_reservations, before.absent_reservations);
+    }
+    let before = memory.work_counts_for_test();
+    let incoming = vec![m("user", "new"); 256];
+    assert!(!memory
+        .build_context_for_owner_with_history("local", Some("absent-readonly"), &incoming)
+        .unwrap()
+        .2);
+    assert_eq!(
+        memory.work_counts_for_test().absent_reservations,
+        before.absent_reservations
+    );
+    assert!(memory.conversation("absent-readonly").unwrap().is_none());
 }
 
 #[test]
