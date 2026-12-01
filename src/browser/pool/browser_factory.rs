@@ -688,7 +688,11 @@ mod engine_regression_tests {
             assert_eq!(result["before"].as_bool(), Some(true));
             assert_eq!(
                 result["after"].as_str(),
-                Some(if install_pull_preload { "same" } else { "throws" })
+                Some(if install_pull_preload {
+                    "same"
+                } else {
+                    "throws"
+                })
             );
             assert_eq!(result["used"].as_bool(), Some(true));
             assert_eq!(result["nullBody"].as_bool(), Some(true));
