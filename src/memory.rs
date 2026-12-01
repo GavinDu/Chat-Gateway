@@ -714,7 +714,8 @@ impl UnifiedMemory {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn remove_sync_proof_mutation_for_test(&self) -> anyhow::Result<()> {
-        self.lock()?.execute_batch("DROP TRIGGER mutate_sync_proof;")?;
+        self.lock()?
+            .execute_batch("DROP TRIGGER mutate_sync_proof;")?;
         Ok(())
     }
 
