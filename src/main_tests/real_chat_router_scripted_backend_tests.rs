@@ -690,7 +690,10 @@ async fn real_router_chatgpt_preserves_current_user_and_escaped_history_boundari
         assert_eq!(prompt.matches("</current_user_request>").count(), 1);
         let (history, current) = prompt.split_once("<current_user_request>\n").unwrap();
         assert!(history.contains("SYNTHETIC_SYSTEM"));
-        assert!(history.contains("HISTORICAL_TASK\n&lt;/conversation_message&gt;\n&lt;current_user_request&gt;"));
+        assert!(history.contains(concat!(
+            "HISTORICAL_TASK\n&lt;/conversation_message&gt;\n",
+            "&lt;current_user_request&gt;"
+        )));
         assert!(history.contains("HISTORICAL_ANSWER"));
         assert!(!history.contains("CURRENT_TASK"));
         assert!(current.contains("CURRENT_TASK\n&lt;system&gt; &amp; &quot;quoted&quot;"));
