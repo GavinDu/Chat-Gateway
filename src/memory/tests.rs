@@ -4974,6 +4974,182 @@ async fn fenced_store_trait_preserves_admission_receipt_and_single_use_claim() {
     assert_eq!(memory.work_counts_for_test().turn_commits, 1);
 }
 
+// Polling once submits the actual spawn_blocking closure. The independent
+// lock holder prevents it from finishing before the caller drops the future.
+// A bounded watchdog releases the lock even if a regression blocks the runtime.
+async fn cancel_submitted_store_operation<F: std::future::Future>(
+    memory: Arc<UnifiedMemory>,
+    future: F,
+) {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let lock = memory.lock().unwrap();
+        ready_tx.send(()).unwrap();
+        let released = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(lock);
+        released
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), ready_rx)
+        .await
+        .expect("lock holder must start")
+        .unwrap();
+    let mut future = Box::pin(future);
+    let pending = {
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        future.as_mut().poll(&mut cx).is_pending()
+    };
+    // The test uses the current-thread runtime. A competing task must run
+    // before the lock is released; no database lock is held by a Tokio task.
+    let sentinel = tokio::spawn(async { 42 });
+    let progress = tokio::time::timeout(std::time::Duration::from_secs(2), sentinel).await;
+    drop(future);
+    let released = release_tx.send(());
+    let holder_result = tokio::task::spawn_blocking(move || holder.join().unwrap())
+        .await
+        .unwrap();
+    assert!(pending, "store operation must yield while SQLite is locked");
+    assert_eq!(progress.unwrap().unwrap(), 42);
+    assert!(released.is_ok() && holder_result.is_ok());
+}
+
+#[tokio::test]
+async fn fenced_store_cancelled_commit_and_claim_are_durable() {
+    let fixture = Fixture::new();
+    let memory = Arc::new(fixture.open());
+    let store: Arc<dyn ChatConversationStore> = memory.clone();
+    let owner = "cancel-fenced-owner";
+    let id = "cancel-fenced-conversation";
+    let first = vec![m("user", "seed question")];
+    let admission = store
+        .clone()
+        .build_compact_context_snapshot_async(owner.into(), Some(id.into()), first.clone(), 8_000)
+        .await
+        .unwrap();
+    let receipt = store
+        .clone()
+        .persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: owner.into(),
+            conversation_id: id.into(),
+            user_msgs: first,
+            assistant_msg: m("assistant", "seed answer"),
+            provider: "chatgpt".into(),
+            expected_marker: admission.marker,
+            expected_identity: admission.identity,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let mapping = ProviderThread {
+        conversation_id: id.into(),
+        provider: "chatgpt".into(),
+        thread_url: "https://chatgpt.com/c/cancel-fenced".into(),
+        synced_through_message_id: Some(receipt.marker().into()),
+        model: Some("fake-model".into()),
+        updated_at: 1,
+    };
+    assert!(store
+        .clone()
+        .publish_provider_thread_if_current_async(owner.into(), mapping.clone(), receipt)
+        .await
+        .unwrap());
+    let incoming = vec![m("user", "cancelled question")];
+    let admission = store
+        .clone()
+        .build_compact_context_snapshot_async(
+            owner.into(),
+            Some(id.into()),
+            incoming.clone(),
+            8_000,
+        )
+        .await
+        .unwrap();
+    let AdmissionIdentity::Existing(identity) = admission.identity.clone() else {
+        panic!("seed must exist");
+    };
+    cancel_submitted_store_operation(
+        memory.clone(),
+        store
+            .clone()
+            .claim_provider_thread_sync_async(owner.into(), mapping.clone(), identity.clone()),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let current = store
+                .clone()
+                .get_provider_thread_async(owner.into(), id.into(), "chatgpt".into())
+                .await
+                .unwrap()
+                .unwrap();
+            if current.synced_through_message_id.is_none() {
+                assert_eq!(current.thread_url, mapping.thread_url);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("submitted claim must finish");
+    assert!(!store
+        .clone()
+        .claim_provider_thread_sync_async(owner.into(), mapping, identity)
+        .await
+        .unwrap());
+
+    cancel_submitted_store_operation(
+        memory.clone(),
+        store.clone().persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: owner.into(),
+            conversation_id: id.into(),
+            user_msgs: incoming,
+            assistant_msg: m("assistant", "cancelled answer"),
+            provider: "chatgpt".into(),
+            expected_marker: admission.marker,
+            expected_identity: admission.identity,
+        }),
+    )
+    .await;
+    let expected = vec![
+        m("user", "seed question"),
+        m("assistant", "seed answer"),
+        m("user", "cancelled question"),
+        m("assistant", "cancelled answer"),
+    ];
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let conversation = store
+                .clone()
+                .export_conversation_async(owner.into(), id.into())
+                .await
+                .unwrap()
+                .unwrap();
+            if conversation.messages.len() != 2 {
+                assert_eq!(conversation.messages, expected);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("submitted commit must finish");
+    assert_eq!(memory.work_counts_for_test().turn_commits, 2);
+    drop(store);
+    drop(memory);
+
+    let reopened = fixture.open();
+    assert_eq!(
+        reopened.conversation_messages_for_owner(owner, id).unwrap(),
+        expected
+    );
+    assert!(reopened
+        .get_provider_thread_for_owner(owner, id, "chatgpt")
+        .unwrap()
+        .unwrap()
+        .synced_through_message_id
+        .is_none());
+}
+
 #[tokio::test]
 async fn conversation_store_counts_one_context_build_and_one_persist_call() {
     let memory = Arc::new(UnifiedMemory::new(8000));
