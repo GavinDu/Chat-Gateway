@@ -701,6 +701,97 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn pinned_chatgpt_body_reader_lifecycle_survives_navigation() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        // Fixture-only origin substitution; run the actual production preload
+        // before author scripts on each independent document.
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'data:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['']");
+        page.add_preload_script(&script);
+        for url in [
+            "data:text/html,<body>first lifecycle document</body>",
+            "data:text/html,<body>second lifecycle document</body>",
+        ] {
+            page.goto(url).await.unwrap();
+            assert_eq!(
+                page.evaluate("globalThis.__cgLifecycleResult === undefined")
+                    .as_bool(),
+                Some(true)
+            );
+            page.evaluate(
+                r#"(() => {
+                    (async () => {
+                        const response = new Response('first');
+                        const stream = response.body;
+                        const reader = stream.getReader();
+                        const first = await reader.read();
+                        const terminal = await reader.read();
+                        let consumedRejected = false;
+                        try { await response.text(); }
+                        catch (_) { consumedRejected = true; }
+                        const cancelled = new Response('discard');
+                        const cancelledStream = cancelled.body;
+                        const cancelledReader = cancelledStream.getReader();
+                        await cancelledReader.cancel('fixture cancellation');
+                        const cancelledTerminal = await cancelledReader.read();
+                        const fresh = new Response('fresh');
+                        const freshReader = fresh.body.getReader();
+                        const freshChunk = await freshReader.read();
+                        const freshTerminal = await freshReader.read();
+                        globalThis.__cgLifecycleResult = {
+                            first: !first.done && new TextDecoder().decode(first.value) === 'first',
+                            terminal: terminal.done === true,
+                            same: response.body === stream,
+                            used: response.bodyUsed === true,
+                            consumedRejected,
+                            cancelled: cancelledTerminal.done === true &&
+                                cancelled.body === cancelledStream,
+                            fresh: !freshChunk.done &&
+                                new TextDecoder().decode(freshChunk.value) === 'fresh' &&
+                                freshTerminal.done === true &&
+                                fresh.body !== cancelledStream && fresh.body !== stream
+                        };
+                    })().catch(() => {
+                        globalThis.__cgLifecycleResult = {error: true};
+                    });
+                })()"#,
+            );
+            let mut result = serde_json::Value::Null;
+            for _ in 0..20 {
+                crate::providers::common::drive_page(
+                    &mut page,
+                    std::time::Duration::from_millis(50),
+                )
+                .await;
+                result = page.evaluate("globalThis.__cgLifecycleResult ?? null");
+                if !result.is_null() {
+                    break;
+                }
+            }
+            assert_eq!(
+                result,
+                serde_json::json!({
+                    "first": true,
+                    "terminal": true,
+                    "same": true,
+                    "used": true,
+                    "consumedRejected": true,
+                    "cancelled": true,
+                    "fresh": true
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn pinned_chatgpt_consumed_body_getter_and_clone_cannot_replay() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
@@ -755,11 +846,8 @@ mod engine_regression_tests {
         );
         let mut result = serde_json::Value::Null;
         for _ in 0..20 {
-            crate::providers::common::drive_page(
-                &mut page,
-                std::time::Duration::from_millis(50),
-            )
-            .await;
+            crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(50))
+                .await;
             result = page.evaluate("globalThis.__cgConsumedResult ?? null");
             if !result.is_null() {
                 break;
