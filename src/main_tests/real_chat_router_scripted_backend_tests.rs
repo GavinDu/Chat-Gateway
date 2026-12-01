@@ -50,6 +50,16 @@ pub(super) fn fixture_with_memory(
     allowed: Option<Vec<String>>,
     memory: Arc<UnifiedMemory>,
 ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+    fixture_with_chat_store(providers, scripted, allowed, memory.clone(), memory)
+}
+
+fn fixture_with_chat_store(
+    providers: &[&str],
+    scripted: Vec<ScriptedSend>,
+    allowed: Option<Vec<String>>,
+    memory: Arc<UnifiedMemory>,
+    chat_store: Arc<dyn crate::memory::ChatConversationStore>,
+) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
     let cfg = Arc::new(AppConfig {
         server: config::ServerConfig::default(),
         memory: config::MemoryConfig::default(),
@@ -71,6 +81,7 @@ pub(super) fn fixture_with_memory(
         cfg: cfg.clone(),
         pool: pool.clone(),
         chat_service: ChatService::new(backend.clone()),
+        chat_store,
         memory,
         router: ProviderRouter::new(cfg),
         models_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -1559,6 +1570,67 @@ fn sync_proof_observed_answer() -> ScriptedSend {
             "https://chatgpt.com/c/sync-proof-router".into(),
         ),
     )
+}
+
+#[tokio::test]
+async fn real_router_uses_injected_fenced_store_for_json_and_sse() {
+    for stream in [false, true] {
+        let compatibility = Arc::new(UnifiedMemory::new(8_000));
+        compatibility.drop_conversations_table_for_test().unwrap();
+        let injected = Arc::new(UnifiedMemory::new(8_000));
+        let (app, state, backend) = fixture_with_chat_store(
+            &["chatgpt", "metaai"],
+            vec![
+                sync_proof_observed_answer(),
+                response_events("injected answer"),
+            ],
+            None,
+            compatibility,
+            injected.clone(),
+        );
+        let id = "router_injected_store_001";
+        let seed = send_prompt(app.clone(), stream, "chatgpt/fake-model", id, "seed").await;
+        assert_eq!(seed.status(), StatusCode::OK);
+        let body = to_bytes(seed.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("SYNC_PROOF_SEED_ANSWER"));
+        let history = injected
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        let mapping = injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            mapping.synced_through_message_id.as_deref(),
+            Some(transcript_marker(&history).as_str())
+        );
+        let next = send_prompt(app, stream, "chatgpt/fake-model", id, "next").await;
+        assert_eq!(next.status(), StatusCode::OK);
+        let body = to_bytes(next.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("injected answer"));
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].thread_url.as_deref(),
+            Some(mapping.thread_url.as_str())
+        );
+        assert!(!requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+        let persisted = injected
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        assert_eq!(&persisted[..2], history.as_slice());
+        assert_eq!(persisted.len(), 4);
+        assert_eq!(persisted[2].content, "next");
+        assert_eq!(persisted[3].content, "injected answer");
+        assert!(injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap()
+            .synced_through_message_id
+            .is_none());
+        assert_eq!(injected.work_counts_for_test().turn_commits, 2);
+        assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+    }
 }
 
 #[tokio::test]

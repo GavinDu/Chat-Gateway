@@ -3,9 +3,14 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
 
 use crate::{
-    browser::pool::ObscuraPool, chat_service::ChatService, config::AppConfig,
-    memory::UnifiedMemory, provider_guard::ProviderGuard, provider_state::ProviderSessionRegistry,
-    relay::RelayState, router::ProviderRouter,
+    browser::pool::ObscuraPool,
+    chat_service::ChatService,
+    config::AppConfig,
+    memory::{ChatConversationStore, UnifiedMemory},
+    provider_guard::ProviderGuard,
+    provider_state::ProviderSessionRegistry,
+    relay::RelayState,
+    router::ProviderRouter,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +24,8 @@ pub(crate) struct AppState {
     pub(crate) cfg: Arc<AppConfig>,
     pub(crate) pool: Arc<ObscuraPool>,
     pub(crate) chat_service: ChatService,
+    /// Fenced conversation operations; production uses the same allocation as memory.
+    pub(crate) chat_store: Arc<dyn ChatConversationStore>,
     pub(crate) memory: Arc<UnifiedMemory>,
     pub(crate) router: ProviderRouter,
     pub(crate) models_cache: Arc<RwLock<HashMap<String, Vec<String>>>>,
