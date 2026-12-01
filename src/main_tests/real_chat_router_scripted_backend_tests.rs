@@ -1634,6 +1634,199 @@ async fn real_router_uses_injected_fenced_store_for_json_and_sse() {
 }
 
 #[tokio::test]
+async fn real_router_admin_operations_share_injected_conversation_store() {
+    let compatibility = Arc::new(UnifiedMemory::new(8_000));
+    compatibility.drop_conversations_table_for_test().unwrap();
+    let injected = Arc::new(UnifiedMemory::new(8_000));
+    let (chat_app, state, backend) = fixture_with_chat_store(
+        &["chatgpt", "metaai"],
+        vec![
+            sync_proof_observed_answer(),
+            response_events("admin replay answer"),
+        ],
+        None,
+        compatibility,
+        injected.clone(),
+    );
+    let admin = axum::Router::new()
+        .route("/v1/conversations", axum::routing::get(list_conversations))
+        .route(
+            "/v1/conversations/:conversation_id/provider-threads/:provider",
+            axum::routing::get(get_provider_thread).put(upsert_provider_thread),
+        )
+        .route(
+            "/v1/conversations/:conversation_id/export.md",
+            axum::routing::get(export_conversation_markdown),
+        )
+        .route(
+            "/v1/conversations/:conversation_id",
+            axum::routing::get(export_conversation).delete(delete_conversation),
+        )
+        .with_state(state.clone());
+    let id = "router_admin_injected_001";
+    let uri = format!("/v1/conversations/{id}");
+    let mapping_uri = format!("{uri}/provider-threads/chatgpt");
+    let seed = send_prompt(chat_app.clone(), false, "chatgpt/fake-model", id, "seed").await;
+    assert_eq!(seed.status(), StatusCode::OK);
+    let _ = to_bytes(seed.into_body(), 65_536).await.unwrap();
+
+    let request = |method: &str, path: &str, owner: &str, body: axum::body::Body| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        request.extensions_mut().insert(AuthKeyContext {
+            key_id: owner.into(),
+            provider_allowlist: None,
+        });
+        request
+    };
+    let response = admin
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v1/conversations",
+            "local",
+            axum::body::Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], id);
+
+    for path in [&uri, &format!("{uri}/export.md")] {
+        let response = admin
+            .clone()
+            .oneshot(request("GET", path, "local", axum::body::Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("SYNC_PROOF_SEED_ANSWER"));
+    }
+
+    let response = admin
+        .clone()
+        .oneshot(request(
+            "GET",
+            &mapping_uri,
+            "local",
+            axum::body::Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut mapping: ProviderThread =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert!(mapping.synced_through_message_id.is_some());
+    mapping.synced_through_message_id = Some("untrusted-import".into());
+    let response = admin
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &mapping_uri,
+            "local",
+            axum::body::Body::from(serde_json::to_vec(&mapping).unwrap()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let imported: ProviderThread =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert!(imported.synced_through_message_id.is_none());
+    assert_eq!(
+        injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap(),
+        imported
+    );
+
+    // Preserve the existing fail-closed export contract: owner mismatch is
+    // an explicit scoped-read error, whereas mapping lookup and delete filter
+    // by owner and return not found. Never expose the foreign transcript.
+    let markdown_uri = format!("{uri}/export.md");
+    for (method, path, status, code) in [
+        (
+            "GET",
+            &uri,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "memory_persistence_failed",
+        ),
+        (
+            "GET",
+            &markdown_uri,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "memory_persistence_failed",
+        ),
+        (
+            "GET",
+            &mapping_uri,
+            StatusCode::NOT_FOUND,
+            "provider_thread_not_found",
+        ),
+        (
+            "DELETE",
+            &uri,
+            StatusCode::NOT_FOUND,
+            "conversation_not_found",
+        ),
+    ] {
+        let response = admin
+            .clone()
+            .oneshot(request(
+                method,
+                path,
+                "foreign-owner",
+                axum::body::Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {path}");
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], code);
+        assert!(!String::from_utf8_lossy(&body).contains("SYNC_PROOF_SEED_ANSWER"));
+    }
+    assert_eq!(
+        injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap(),
+        imported
+    );
+
+    let next = send_prompt(chat_app, false, "chatgpt/fake-model", id, "next").await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let _ = to_bytes(next.into_body(), 65_536).await.unwrap();
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].thread_url.is_none());
+    assert!(requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+
+    let response = admin
+        .clone()
+        .oneshot(request("DELETE", &uri, "local", axum::body::Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(injected
+        .conversation_messages_for_owner("local", id)
+        .unwrap()
+        .is_empty());
+    assert!(injected
+        .get_provider_thread_for_owner("local", id, "chatgpt")
+        .unwrap()
+        .is_none());
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+}
+
+#[tokio::test]
 async fn real_router_publication_rejection_preserves_turn_and_replays() {
     for stream in [false, true] {
         for mapping in [false, true] {

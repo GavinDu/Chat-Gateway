@@ -61,9 +61,9 @@ use chat_service::{completed_chat_outcome, FirstEvent};
 use chat_service::{first_event, record_attempt_error, ChatService};
 use cli::Cli;
 use config::AppConfig;
-use memory::{
-    ChatConversationStore, ChatMessage, ConversationStore, ProviderThread, UnifiedMemory,
-};
+#[cfg(test)]
+use memory::ConversationStore;
+use memory::{ChatConversationStore, ChatMessage, ProviderThread, UnifiedMemory};
 use request_security::{
     local_request_authority_is_safe, login_origin_is_same_authority, remote_gateway_origin,
     remote_request_is_allowed, validate_remote_gateway_config, RemoteProxyTrust,
@@ -1542,7 +1542,7 @@ async fn list_conversations(
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = query.offset.unwrap_or(0);
     match state
-        .memory
+        .chat_store
         .clone()
         .list_conversations_async(owner_key_id.to_owned(), limit, offset)
         .await
@@ -1611,7 +1611,7 @@ async fn get_provider_thread(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .get_provider_thread_async(
             owner_key_id.to_owned(),
@@ -1682,7 +1682,7 @@ async fn upsert_provider_thread(
         .as_secs()
         .min(i64::MAX as u64) as i64;
     match state
-        .memory
+        .chat_store
         .clone()
         .upsert_provider_thread_async(owner_key_id.to_owned(), thread.clone())
         .await
@@ -1949,7 +1949,7 @@ async fn export_conversation(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .export_conversation_async(owner_key_id.to_owned(), conversation_id.clone())
         .await
@@ -1991,7 +1991,7 @@ async fn export_conversation_markdown(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .export_conversation_async(owner_key_id.to_owned(), conversation_id.clone())
         .await
@@ -2119,7 +2119,7 @@ async fn delete_conversation(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .delete_conversation_async(owner_key_id.to_owned(), conversation_id.clone())
         .await
