@@ -2367,6 +2367,196 @@ async fn real_router_drop_after_content_cancels_before_independent_retry() {
 }
 
 #[tokio::test]
+async fn real_http_repeated_stream_failures_recover_without_process_restart() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request(
+        address: std::net::SocketAddr,
+        conversation: &str,
+        prompt: &str,
+        stream: bool,
+    ) -> tokio::net::TcpStream {
+        let payload = serde_json::json!({
+            "model": "chatgpt/fake-model",
+            "stream": stream,
+            "messages": [{"role": "user", "content": prompt}],
+        })
+        .to_string();
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Conversation-Id: {conversation}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len(),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket
+    }
+
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    let partial = || ChatEvent {
+        content: "UNCOMMITTED_NETWORK_PARTIAL".into(),
+        done: false,
+    };
+    let (app, state, backend) = fixture_with_backend(
+        &["chatgpt"],
+        vec![
+            ScriptedSend::PartialThenHold(partial(), cancelled_tx),
+            response_events("recovered-0"),
+            ScriptedSend::Events(vec![
+                Ok(partial()),
+                Err(GatewayError::provider_failure("synthetic failure")),
+            ]),
+            response_events("recovered-1"),
+            ScriptedSend::Events(vec![Ok(partial())]),
+            response_events("recovered-2"),
+        ],
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let conversation = "network_repeated_recovery";
+    let mut cancelled_rx = Some(cancelled_rx);
+    for cycle in 0..3 {
+        let history = state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap();
+        if !history.is_empty() {
+            state
+                .memory
+                .upsert_provider_thread_for_owner(
+                    "local",
+                    &ProviderThread {
+                        conversation_id: conversation.into(),
+                        provider: "chatgpt".into(),
+                        thread_url: "https://chatgpt.com/c/network-recovery".into(),
+                        synced_through_message_id: Some(transcript_marker(&history)),
+                        model: Some("chatgpt/fake-model".into()),
+                        updated_at: 1,
+                    },
+                )
+                .unwrap();
+        }
+        let mut socket = request(address, conversation, "FAILED_NETWORK_PROMPT", true).await;
+        let received = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut received = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let count = socket.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..count]);
+                if cycle == 0
+                    && String::from_utf8_lossy(&received).contains("UNCOMMITTED_NETWORK_PARTIAL")
+                {
+                    break;
+                }
+            }
+            String::from_utf8(received).unwrap()
+        })
+        .await
+        .expect("failure must reach the network client within the deadline");
+        assert!(received.starts_with("HTTP/1.1 200"));
+        assert!(received.contains("UNCOMMITTED_NETWORK_PARTIAL"));
+        drop(socket);
+        if cycle == 0 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                cancelled_rx.take().unwrap(),
+            )
+            .await
+            .expect("TCP disconnect must cancel the backend")
+            .unwrap();
+        } else {
+            assert!(received.contains("stream_failed"));
+            assert!(!received.contains("\"finish_reason\":\"stop\""));
+            // Provider errors deliberately open the circuit breaker. An
+            // immediate retry must not dispatch again; recovery is expected
+            // after its advertised cooldown, without resetting the registry.
+            let mut blocked = request(address, conversation, "BLOCKED_RETRY", false).await;
+            let mut bytes = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                blocked.read_to_end(&mut bytes),
+            )
+            .await
+            .expect("cooldown rejection must be bounded")
+            .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("provider_unavailable"));
+            assert_eq!(backend.observed_requests().await.len(), cycle * 2 + 1);
+            let retry_after = state
+                .provider_sessions
+                .status("chatgpt")
+                .retry_after
+                .unwrap();
+            tokio::time::sleep(
+                retry_after
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default()
+                    + std::time::Duration::from_millis(25),
+            )
+            .await;
+        }
+        assert_eq!(
+            state
+                .memory
+                .conversation_messages_for_owner("local", conversation)
+                .unwrap(),
+            history,
+        );
+
+        // The same server, provider pool and conversation must recover without
+        // process restart, while retrying through both response transports.
+        let retry_prompt = format!("RECOVERY_NETWORK_PROMPT_{cycle}");
+        let mut retry = request(address, conversation, &retry_prompt, cycle % 2 == 0).await;
+        let mut bytes = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            retry.read_to_end(&mut bytes),
+        )
+        .await
+        .expect("retry must reacquire the provider slot and complete")
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"), "cycle {cycle}: {text}");
+        assert!(text.contains(&format!("recovered-{cycle}")));
+        assert!(!text.contains("UNCOMMITTED_NETWORK_PARTIAL"));
+        assert!(!text.contains("stream_failed"));
+        let requests = backend.observed_requests().await;
+        let recovered = requests.last().unwrap();
+        assert!(recovered.thread_url.is_none());
+        assert!(!recovered.prompt.contains("FAILED_NETWORK_PROMPT"));
+        assert!(!recovered.prompt.contains("UNCOMMITTED_NETWORK_PARTIAL"));
+        if cycle > 0 {
+            assert!(requests[cycle * 2].thread_url.is_some());
+            assert!(recovered.prompt.contains("RECOVERY_NETWORK_PROMPT_0"));
+        }
+        let persisted = state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap();
+        assert_eq!(persisted.len(), (cycle + 1) * 2);
+        assert_eq!(
+            persisted.last().unwrap().content,
+            format!("recovered-{cycle}")
+        );
+        assert!(persisted.iter().all(|message| {
+            !message.content.contains("UNCOMMITTED_NETWORK_PARTIAL")
+                && !message.content.contains("FAILED_NETWORK_PROMPT")
+        }));
+    }
+    assert_eq!(backend.observed_requests().await.len(), 6);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
 async fn real_router_dropped_delta_invalidates_sync_and_retries_with_replay() {
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
     let (app, state, backend) = fixture_with_backend(
