@@ -3252,7 +3252,9 @@ mod retrieval_ranking_tests {
 
 #[cfg(test)]
 mod provider_thread_map_isolation_tests {
-    use super::{ChatConversationStore, ChatMessage, ProviderThread, UnifiedMemory};
+    #[cfg(test)]
+    use super::ChatConversationStore;
+    use super::{ChatMessage, ProviderThread, UnifiedMemory};
 
     fn persist_conversation(memory: &UnifiedMemory, id: &str, owner: &str) {
         memory
