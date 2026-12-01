@@ -662,7 +662,6 @@ impl ChatConversationStore for UnifiedMemory {
         .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
     }
 
-
     async fn build_context_snapshot_async(
         self: Arc<Self>,
         owner_key_id: String,
@@ -682,7 +681,6 @@ impl ChatConversationStore for UnifiedMemory {
         .await
         .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
     }
-
 
     async fn persist_turn_from_snapshot(
         self: Arc<Self>,
@@ -705,7 +703,6 @@ impl ChatConversationStore for UnifiedMemory {
         .map_err(|_| anyhow::anyhow!("conversation persistence task failed"))?
     }
 
-
     async fn publish_provider_thread_if_current_async(
         self: Arc<Self>,
         owner_key_id: String,
@@ -719,7 +716,6 @@ impl ChatConversationStore for UnifiedMemory {
         .map_err(|_| anyhow::anyhow!("provider thread publication task failed"))?
     }
 
-
     async fn claim_provider_thread_sync_async(
         self: Arc<Self>,
         owner_key_id: String,
@@ -732,7 +728,6 @@ impl ChatConversationStore for UnifiedMemory {
         .await
         .map_err(|_| anyhow::anyhow!("provider thread claim task failed"))?
     }
-
 }
 
 fn is_sqlite_lock_contention(error: &rusqlite::Error) -> bool {
