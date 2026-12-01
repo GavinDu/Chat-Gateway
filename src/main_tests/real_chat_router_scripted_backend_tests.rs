@@ -1604,7 +1604,7 @@ async fn real_router_uses_injected_fenced_store_for_json_and_sse() {
             mapping.synced_through_message_id.as_deref(),
             Some(transcript_marker(&history).as_str())
         );
-        let next = send_prompt(app, stream, "auto", id, "next").await;
+        let next = send_prompt(app, stream, "chatgpt/fake-model", id, "next").await;
         assert_eq!(next.status(), StatusCode::OK);
         let body = to_bytes(next.into_body(), 65_536).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("injected answer"));
