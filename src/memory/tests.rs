@@ -4885,6 +4885,96 @@ impl ConversationStore for CountingStore {
 }
 
 #[tokio::test]
+async fn fenced_store_trait_preserves_admission_receipt_and_single_use_claim() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let store: Arc<dyn ChatConversationStore> = memory.clone();
+    let owner = "trait-owner";
+    let id = "trait-conversation";
+    let incoming = vec![m("user", "trait question")];
+    let admission = store
+        .clone()
+        .build_compact_context_snapshot_async(
+            owner.into(),
+            Some(id.into()),
+            incoming.clone(),
+            8_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(admission.identity, AdmissionIdentity::Absent(_)));
+    assert_eq!(admission.marker, transcript_marker(&[]));
+    let assistant = m("assistant", "trait answer");
+    let receipt = store
+        .clone()
+        .persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: owner.into(),
+            conversation_id: id.into(),
+            user_msgs: incoming.clone(),
+            assistant_msg: assistant.clone(),
+            provider: "chatgpt".into(),
+            expected_marker: admission.marker,
+            expected_identity: admission.identity,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt.marker(),
+        transcript_marker(&[incoming[0].clone(), assistant])
+    );
+    assert!(store
+        .clone()
+        .build_compact_context_snapshot_async(
+            "other-owner".into(),
+            Some(id.into()),
+            incoming.clone(),
+            8_000,
+        )
+        .await
+        .is_err());
+    let full = store
+        .clone()
+        .build_context_snapshot_async(owner.into(), Some(id.into()), incoming, 8_000)
+        .await
+        .unwrap();
+    let AdmissionIdentity::Existing(identity) = full.identity else {
+        panic!("committed conversation must have an identity");
+    };
+    assert_eq!(receipt.marker(), transcript_marker(&full.context.3));
+    let mapping = ProviderThread {
+        conversation_id: id.into(),
+        provider: "chatgpt".into(),
+        thread_url: "https://chatgpt.com/c/trait".into(),
+        synced_through_message_id: Some(receipt.marker().into()),
+        model: Some("fake-model".into()),
+        updated_at: 1,
+    };
+    assert!(store
+        .clone()
+        .publish_provider_thread_if_current_async(owner.into(), mapping.clone(), receipt)
+        .await
+        .unwrap());
+    assert!(store
+        .clone()
+        .claim_provider_thread_sync_async(owner.into(), mapping.clone(), identity.clone())
+        .await
+        .unwrap());
+    assert!(!store
+        .clone()
+        .claim_provider_thread_sync_async(owner.into(), mapping, identity)
+        .await
+        .unwrap());
+    assert!(store
+        .get_provider_thread_async(owner.into(), id.into(), "chatgpt".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .synced_through_message_id
+        .is_none());
+    assert_eq!(memory.work_counts_for_test().turn_commits, 1);
+}
+
+#[tokio::test]
 async fn conversation_store_counts_one_context_build_and_one_persist_call() {
     let memory = Arc::new(UnifiedMemory::new(8000));
     let counting = Arc::new(CountingStore::new(memory));

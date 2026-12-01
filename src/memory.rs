@@ -600,6 +600,136 @@ impl ConversationStore for UnifiedMemory {
     }
 }
 
+/// Internal request-path contract: admission identity and commit receipts
+/// must travel together with the canonical transcript evidence.
+#[async_trait::async_trait]
+#[allow(dead_code)] // Also compiled by standalone SQLite benchmark targets.
+pub(crate) trait ChatConversationStore: ConversationStore {
+    async fn build_compact_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        incoming: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<CompactContextSnapshot>;
+
+    async fn build_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        new_messages: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<ContextSnapshot>;
+
+    async fn persist_turn_from_snapshot(
+        self: Arc<Self>,
+        turn: SnapshotTurn,
+    ) -> anyhow::Result<Option<CommitReceipt>>;
+
+    async fn publish_provider_thread_if_current_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        thread: ProviderThread,
+        receipt: CommitReceipt,
+    ) -> anyhow::Result<bool>;
+
+    async fn claim_provider_thread_sync_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        expected: ProviderThread,
+        identity: ConversationIdentity,
+    ) -> anyhow::Result<bool>;
+}
+
+#[async_trait::async_trait]
+impl ChatConversationStore for UnifiedMemory {
+    async fn build_compact_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        incoming: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<CompactContextSnapshot> {
+        tokio::task::spawn_blocking(move || {
+            self.build_compact_context_snapshot(
+                &owner_key_id,
+                conversation_id.as_deref(),
+                &incoming,
+                token_budget,
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
+    }
+
+    async fn build_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        new_messages: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<ContextSnapshot> {
+        tokio::task::spawn_blocking(move || {
+            self.build_context_snapshot(
+                &owner_key_id,
+                conversation_id.as_deref(),
+                &new_messages,
+                token_budget,
+                true,
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
+    }
+
+    async fn persist_turn_from_snapshot(
+        self: Arc<Self>,
+        turn: SnapshotTurn,
+    ) -> anyhow::Result<Option<CommitReceipt>> {
+        tokio::task::spawn_blocking(move || {
+            self.store_turn_for_owner_with_tab_id_internal(TurnWrite {
+                owner_key_id: &turn.owner_key_id,
+                conversation_id: turn.conversation_id,
+                user_msgs: turn.user_msgs,
+                assistant_msg: turn.assistant_msg,
+                provider: turn.provider,
+                tab_id: None,
+                compute_marker: true,
+                expected_marker: Some(&turn.expected_marker),
+                expected_identity: Some(&turn.expected_identity),
+            })
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("conversation persistence task failed"))?
+    }
+
+    async fn publish_provider_thread_if_current_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        thread: ProviderThread,
+        receipt: CommitReceipt,
+    ) -> anyhow::Result<bool> {
+        tokio::task::spawn_blocking(move || {
+            self.publish_provider_thread_if_current(&owner_key_id, &thread, &receipt)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("provider thread publication task failed"))?
+    }
+
+    async fn claim_provider_thread_sync_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        expected: ProviderThread,
+        identity: ConversationIdentity,
+    ) -> anyhow::Result<bool> {
+        tokio::task::spawn_blocking(move || {
+            self.claim_provider_thread_sync(&owner_key_id, &expected, &identity)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("provider thread claim task failed"))?
+    }
+}
+
 fn is_sqlite_lock_contention(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -1412,45 +1542,6 @@ impl UnifiedMemory {
         }
     }
 
-    pub(crate) async fn build_compact_context_snapshot_async(
-        self: Arc<Self>,
-        owner_key_id: String,
-        conversation_id: Option<String>,
-        incoming: Vec<ChatMessage>,
-        token_budget: usize,
-    ) -> anyhow::Result<CompactContextSnapshot> {
-        tokio::task::spawn_blocking(move || {
-            self.build_compact_context_snapshot(
-                &owner_key_id,
-                conversation_id.as_deref(),
-                &incoming,
-                token_budget,
-            )
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
-    }
-
-    pub(crate) async fn build_context_snapshot_async(
-        self: Arc<Self>,
-        owner_key_id: String,
-        conversation_id: Option<String>,
-        new_messages: Vec<ChatMessage>,
-        token_budget: usize,
-    ) -> anyhow::Result<ContextSnapshot> {
-        tokio::task::spawn_blocking(move || {
-            self.build_context_snapshot(
-                &owner_key_id,
-                conversation_id.as_deref(),
-                &new_messages,
-                token_budget,
-                true,
-            )
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
-    }
-
     pub async fn build_context_for_owner_with_transcript_budget_blocking(
         self: Arc<Self>,
         owner_key_id: String,
@@ -1601,29 +1692,6 @@ impl UnifiedMemory {
         })?
         .map(|receipt| receipt.marker)
         .ok_or_else(|| anyhow::anyhow!("transcript marker was not computed"))
-    }
-
-    /// Preserve the local turn but withhold synchronization evidence when
-    /// another request has advanced the transcript since admission.
-    pub(crate) async fn persist_turn_from_snapshot(
-        self: Arc<Self>,
-        turn: SnapshotTurn,
-    ) -> anyhow::Result<Option<CommitReceipt>> {
-        tokio::task::spawn_blocking(move || {
-            self.store_turn_for_owner_with_tab_id_internal(TurnWrite {
-                owner_key_id: &turn.owner_key_id,
-                conversation_id: turn.conversation_id,
-                user_msgs: turn.user_msgs,
-                assistant_msg: turn.assistant_msg,
-                provider: turn.provider,
-                tab_id: None,
-                compute_marker: true,
-                expected_marker: Some(&turn.expected_marker),
-                expected_identity: Some(&turn.expected_identity),
-            })
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("conversation persistence task failed"))?
     }
 
     fn store_turn_for_owner_with_tab_id_internal(
@@ -2273,21 +2341,6 @@ impl UnifiedMemory {
         Ok(())
     }
 
-    /// Publish only a receipt for the exact committed incarnation and generation.
-    /// The indexed identity comparison and write share a SQLite transaction.
-    pub(crate) async fn publish_provider_thread_if_current_async(
-        self: Arc<Self>,
-        owner_key_id: String,
-        thread: ProviderThread,
-        receipt: CommitReceipt,
-    ) -> anyhow::Result<bool> {
-        tokio::task::spawn_blocking(move || {
-            self.publish_provider_thread_if_current(&owner_key_id, &thread, &receipt)
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("provider thread publication task failed"))?
-    }
-
     fn publish_provider_thread_if_current(
         &self,
         owner_key_id: &str,
@@ -2362,23 +2415,6 @@ impl UnifiedMemory {
             ],
         )?;
         Ok(())
-    }
-
-    /// Consume a verified synchronization marker before a remote Delta send.
-    /// An interrupted send may mutate the remote thread without committing a
-    /// local turn. Persisting the invalidation first makes retries and restarts
-    /// conservatively replay instead of trusting the old marker.
-    pub(crate) async fn claim_provider_thread_sync_async(
-        self: Arc<Self>,
-        owner_key_id: String,
-        expected: ProviderThread,
-        identity: ConversationIdentity,
-    ) -> anyhow::Result<bool> {
-        tokio::task::spawn_blocking(move || {
-            self.claim_provider_thread_sync(&owner_key_id, &expected, &identity)
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("provider thread claim task failed"))?
     }
 
     fn claim_provider_thread_sync(
@@ -3254,6 +3290,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_admission_cannot_consume_republished_identical_delta_marker() {
+        use super::ChatConversationStore;
+
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
         persist_conversation(&memory, "conversation-a", "owner-a");
         let a = thread(
@@ -3325,6 +3363,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn claiming_delta_consumes_only_exact_owned_thread_marker() {
+        use super::ChatConversationStore;
+
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
         persist_conversation(&memory, "conversation-a", "owner-a");
         persist_conversation(&memory, "conversation-b", "owner-a");
@@ -3490,6 +3530,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_cross_provider_snapshot_cannot_certify_combined_history() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
@@ -3567,6 +3609,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_incarnation_cannot_resurrect_or_modify_recreated_conversation() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         for recreate in [false, true] {
@@ -3621,6 +3665,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn delayed_mapping_publication_cannot_overwrite_current_mapping() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
@@ -3848,6 +3894,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn external_mapping_import_invalidates_pending_snapshots_and_receipts() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         for import_before_commit in [true, false] {
@@ -3938,6 +3986,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn consumed_delta_marker_stays_invalidated_after_database_reopen() {
+        use super::ChatConversationStore;
+
         struct TestDirectory(std::path::PathBuf);
         impl Drop for TestDirectory {
             fn drop(&mut self) {

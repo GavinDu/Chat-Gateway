@@ -14,7 +14,10 @@ use crate::{
     budget_personal_memory_items,
     context::{self, ThreadSyncState},
     conversation_context_read_error, is_reopenable_provider_thread_url,
-    memory::{ChatMessage, ConversationStore, ProviderThread, VersionedLongTermMemoryItem},
+    memory::{
+        ChatConversationStore, ChatMessage, ConversationStore, ProviderThread,
+        VersionedLongTermMemoryItem,
+    },
     memory_egress, persist_completed_turn, providers,
     read_conversation_context_with_transcript_for_owner, transcript_marker,
 };
