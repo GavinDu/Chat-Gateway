@@ -685,6 +685,41 @@ impl UnifiedMemory {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Used by the real-router synchronization proof regressions.
+    pub(crate) fn inject_sync_proof_mutation_for_test(
+        &self,
+        publication: bool,
+        mapping: bool,
+    ) -> anyhow::Result<()> {
+        let (operation, condition) = if publication {
+            ("INSERT", "NEW.synced_through_message_id IS NOT NULL")
+        } else {
+            ("UPDATE", "NEW.synced_through_message_id IS NULL")
+        };
+        let mutation = if mapping {
+            "UPDATE provider_threads SET thread_url='https://chatgpt.com/c/changed'
+             WHERE conversation_id=NEW.conversation_id AND provider=NEW.provider;"
+        } else {
+            "UPDATE messages SET content='SYNC_PROOF_MUTATED'
+             WHERE conversation_id=NEW.conversation_id AND position=0;"
+        };
+        self.lock()?.execute_batch(&format!(
+            "CREATE TRIGGER mutate_sync_proof AFTER {operation} ON provider_threads
+             WHEN {condition}
+             BEGIN {mutation} END;"
+        ))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn remove_sync_proof_mutation_for_test(&self) -> anyhow::Result<()> {
+        self.lock()?
+            .execute_batch("DROP TRIGGER mutate_sync_proof;")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     #[allow(dead_code)] // The real-router test target reads these counters.
     pub(crate) fn work_counts_for_test(&self) -> StoreWorkCounts {
         use std::sync::atomic::Ordering::Relaxed;
