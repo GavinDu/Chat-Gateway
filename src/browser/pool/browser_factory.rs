@@ -701,6 +701,85 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn pinned_chatgpt_consumed_body_getter_and_clone_cannot_replay() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'data:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['']");
+        page.add_preload_script(&script);
+        page.goto("data:text/html,<body>consumed response fixture</body>")
+            .await
+            .unwrap();
+        page.evaluate(
+            r#"(() => {
+                (async () => {
+                    const rejects = action => {
+                        try { action(); return false; }
+                        catch (error) { return error instanceof TypeError; }
+                    };
+                    const original = new Response('fixture');
+                    const copy = original.clone();
+                    const stream = original.body;
+                    const reader = stream.getReader();
+                    const lockedCloneRejected = rejects(() => original.clone());
+                    await reader.read();
+                    await reader.read();
+                    const consumedCloneRejected = rejects(() => original.clone());
+                    const same = original.body === stream;
+                    const independent = await copy.text() === 'fixture';
+                    const textResponse = new Response('text');
+                    const textStream = textResponse.body;
+                    const text = await textResponse.text();
+                    const jsonResponse = new Response('{"ok":true}');
+                    const jsonStream = jsonResponse.body;
+                    const json = await jsonResponse.json();
+                    globalThis.__cgConsumedResult = {
+                        lockedCloneRejected, consumedCloneRejected, same, independent,
+                        text: text === 'text' && !!textStream &&
+                            rejects(() => textResponse.body) &&
+                            rejects(() => textResponse.clone()),
+                        json: json.ok === true && !!jsonStream &&
+                            rejects(() => jsonResponse.body) &&
+                            rejects(() => jsonResponse.clone()),
+                        nullClone: new Response(null).clone().body === null
+                    };
+                })().catch(() => { globalThis.__cgConsumedResult = {error: true}; });
+            })()"#,
+        );
+        let mut result = serde_json::Value::Null;
+        for _ in 0..20 {
+            crate::providers::common::drive_page(
+                &mut page,
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+            result = page.evaluate("globalThis.__cgConsumedResult ?? null");
+            if !result.is_null() {
+                break;
+            }
+        }
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "lockedCloneRejected": true,
+                "consumedCloneRejected": true,
+                "same": true,
+                "independent": true,
+                "text": true,
+                "json": true,
+                "nullClone": true
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn pinned_meta_response_body_keeps_the_original_consumed_stream() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)

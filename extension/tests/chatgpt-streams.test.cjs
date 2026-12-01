@@ -489,10 +489,20 @@ function responseFixture(hostname = 'chatgpt.com', protocol = 'https:', port = '
         }
         return this._bodyStream;
       }
-      async text() {
+      _consumeBody() {
         if (this._bodyUsed) throw new TypeError('Body is already consumed');
         this._bodyUsed = true;
+      }
+      async text() {
+        this._consumeBody();
         return this._bodyBytes;
+      }
+      async json() {
+        this._consumeBody();
+        return JSON.parse(this._bodyBytes);
+      }
+      clone() {
+        return new Response(this._bodyNull ? null : this._bodyBytes);
       }
     };
   `, context);
@@ -571,4 +581,39 @@ test('ChatGPT body correction is idempotent and leaves unrelated origins and nat
     location: {hostname: 'chatgpt.com', protocol: 'https:', port: ''},
   });
   assert.equal(Object.getOwnPropertyDescriptor(Response.prototype, 'body').get, nativeGet);
+});
+
+test('ChatGPT getter does not reopen observed bodies consumed by text or json', async () => {
+  const {context} = responseFixture();
+  for (const method of ['text', 'json']) {
+    const response = new context.Response('{"value":"fixture"}');
+    const stream = response.body;
+    assert.equal(response.body, stream);
+    await response[method]();
+    assert.equal(response.bodyUsed, true);
+    assert.throws(() => response.body, /already consumed/);
+    assert.throws(() => response.clone(), /already consumed/);
+  }
+});
+
+test('ChatGPT clone delegates fresh bodies but rejects locked and consumed ones', async () => {
+  const {context} = responseFixture();
+  const response = new context.Response('original');
+  const clone = response.clone();
+  assert.notEqual(clone.body, response.body);
+  const reader = response.body.getReader();
+  assert.throws(() => response.clone(), /already consumed/);
+  await reader.read();
+  await reader.read();
+  reader.releaseLock();
+  assert.throws(() => response.clone(), /already consumed/);
+  assert.equal(await clone.text(), 'original');
+  assert.throws(() => clone.clone(), /already consumed/);
+  assert.equal(new context.Response(null).clone().body, null);
+  const nativeClone = Response.prototype.clone;
+  vm.runInNewContext(script, {
+    Response, ReadableStream: PinnedReadableStream,
+    location: {hostname: 'chatgpt.com', protocol: 'https:', port: ''},
+  });
+  assert.equal(Response.prototype.clone, nativeClone);
 });
