@@ -979,6 +979,181 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page() {
+        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use futures_util::StreamExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::{convert::Infallible, time::Duration};
+
+        // Keep the first response open indefinitely. Only the actual abort
+        // may terminate the client attempt; EOF cannot masquerade as abort.
+        let started = Arc::new(AtomicBool::new(false));
+        let observed = started.clone();
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>abort fixture</body>") }),
+            )
+            .route(
+                "/held",
+                get(move || {
+                    let observed = observed.clone();
+                    async move {
+                        let first = futures_util::stream::once(async move {
+                            observed.store(true, Ordering::SeqCst);
+                            Ok::<_, Infallible>("data: interrupted\n\n")
+                        });
+                        let held = first.chain(
+                            futures_util::stream::pending::<Result<&'static str, Infallible>>(),
+                        );
+                        (
+                            [("content-type", "text/event-stream")],
+                            Body::from_stream(held),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/fresh",
+                get(|| async { "data: fresh\n\ndata: [DONE]\n\n" }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Local-network permission belongs only to this disposable context.
+        let context = Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+            "chatgpt-abort-fixture".to_owned(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = obscura_browser::Page::new("abort-fixture-page".to_owned(), context);
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'http:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
+            .replace("['', '443']", &format!("['{}']", address.port()));
+        page.add_preload_script(&script);
+        let url = format!("http://{address}/");
+        tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+            .await
+            .expect("loopback navigation must finish")
+            .unwrap();
+        assert_eq!(
+            page.evaluate("ReadableStream.__chatGatewayPullCompat === true")
+                .as_bool(),
+            Some(true)
+        );
+        page.evaluate(
+            r#"(() => {
+                globalThis.__cgAbortController = new AbortController();
+                globalThis.__cgAbortPhase = 'fetch';
+                (async () => {
+                    try {
+                        const response = await fetch('/held', {
+                            signal: __cgAbortController.signal
+                        });
+                        const stream = response.body;
+                        const reader = stream.getReader();
+                        globalThis.__cgAbortPhase = 'reader';
+                        // The pinned engine may resolve fetch before buffering
+                        // the body. Read until error or EOF, not just one chunk.
+                        for (let i = 0; i < 32; i++) {
+                            if ((await reader.read()).done) break;
+                        }
+                        globalThis.__cgAbortResult = {completed: true};
+                    } catch (error) {
+                        globalThis.__cgAbortResult = {
+                            aborted: error.name === 'AbortError',
+                            phase: __cgAbortPhase
+                        };
+                    }
+                })();
+            })()"#,
+        );
+        for _ in 0..40 {
+            page.settle(50).await;
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "server must begin delivering the held body before abort"
+        );
+        assert_eq!(
+            page.evaluate("globalThis.__cgAbortResult === undefined")
+                .as_bool(),
+            Some(true),
+            "held request must still be pending"
+        );
+        page.evaluate("__cgAbortController.abort()");
+        let mut aborted = serde_json::Value::Null;
+        for _ in 0..40 {
+            page.settle(50).await;
+            aborted = page.evaluate("globalThis.__cgAbortResult ?? null");
+            if !aborted.is_null() {
+                break;
+            }
+        }
+        assert_eq!(aborted["aborted"].as_bool(), Some(true), "{aborted}");
+        assert!(matches!(
+            aborted["phase"].as_str(),
+            Some("fetch" | "reader")
+        ));
+
+        page.evaluate(
+            r#"(() => {
+                (async () => {
+                    const response = await fetch('/fresh');
+                    const stream = response.body;
+                    const reader = stream.getReader();
+                    let text = '';
+                    let done = false;
+                    for (let i = 0; i < 32; i++) {
+                        const part = await reader.read();
+                        if (part.done) { done = true; break; }
+                        text += new TextDecoder().decode(part.value);
+                    }
+                    globalThis.__cgRecovery = {
+                        status: response.status,
+                        text, done, same: response.body === stream
+                    };
+                })().catch(() => { globalThis.__cgRecovery = {error: true}; });
+            })()"#,
+        );
+        let mut recovery = serde_json::Value::Null;
+        for _ in 0..40 {
+            page.settle(50).await;
+            recovery = page.evaluate("globalThis.__cgRecovery ?? null");
+            if !recovery.is_null() {
+                break;
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            recovery,
+            serde_json::json!({
+                "status": 200,
+                "text": "data: fresh\n\ndata: [DONE]\n\n",
+                "done": true,
+                "same": true
+            })
+        );
+        // Do not claim transport teardown: this proves the browser-facing
+        // abort and independent fresh request while the first body lacks EOF.
+    }
+
+    #[tokio::test]
     async fn pinned_meta_response_body_keeps_the_original_consumed_stream() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
