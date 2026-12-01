@@ -1138,12 +1138,6 @@ pub(super) fn indexed_exact_overlap(
     )))
 }
 
-// Validate all canonical rows before a bounded context-only result is
-// returned. This is a streaming validation, not a bound on scanned rows.
-pub(super) fn validate_message_rows(connection: &Connection, id: &str) -> Result<i64> {
-    visit_messages(connection, id, |_| Ok(()))
-}
-
 // The caller has already validated every canonical row in this snapshot.
 // Select a chronological suffix of history plus unseen incoming messages.
 pub(super) fn select_context_suffix(
