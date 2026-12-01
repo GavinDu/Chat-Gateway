@@ -3252,8 +3252,6 @@ mod retrieval_ranking_tests {
 
 #[cfg(test)]
 mod provider_thread_map_isolation_tests {
-    #[cfg(test)]
-    use super::ChatConversationStore;
     use super::{ChatMessage, ProviderThread, UnifiedMemory};
 
     fn persist_conversation(memory: &UnifiedMemory, id: &str, owner: &str) {
@@ -3292,6 +3290,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_admission_cannot_consume_republished_identical_delta_marker() {
+        use super::ChatConversationStore;
+
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
         persist_conversation(&memory, "conversation-a", "owner-a");
         let a = thread(
@@ -3363,6 +3363,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn claiming_delta_consumes_only_exact_owned_thread_marker() {
+        use super::ChatConversationStore;
+
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
         persist_conversation(&memory, "conversation-a", "owner-a");
         persist_conversation(&memory, "conversation-b", "owner-a");
@@ -3528,6 +3530,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_cross_provider_snapshot_cannot_certify_combined_history() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
@@ -3605,6 +3609,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_incarnation_cannot_resurrect_or_modify_recreated_conversation() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         for recreate in [false, true] {
@@ -3659,6 +3665,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn delayed_mapping_publication_cannot_overwrite_current_mapping() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
@@ -3886,6 +3894,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn external_mapping_import_invalidates_pending_snapshots_and_receipts() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         for import_before_commit in [true, false] {
@@ -3976,6 +3986,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn consumed_delta_marker_stays_invalidated_after_database_reopen() {
+        use super::ChatConversationStore;
+
         struct TestDirectory(std::path::PathBuf);
         impl Drop for TestDirectory {
             fn drop(&mut self) {
