@@ -1053,10 +1053,12 @@ fn readonly_streaming_context_preserves_repeated_suffix_without_reservation() {
     }
     let before = memory.work_counts_for_test();
     let incoming = vec![m("user", "new"); 256];
-    assert!(!memory
-        .build_context_for_owner_with_history("local", Some("absent-readonly"), &incoming)
-        .unwrap()
-        .2);
+    assert!(
+        !memory
+            .build_context_for_owner_with_history("local", Some("absent-readonly"), &incoming)
+            .unwrap()
+            .2
+    );
     assert_eq!(
         memory.work_counts_for_test().absent_reservations,
         before.absent_reservations
