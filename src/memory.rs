@@ -12,6 +12,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+// Shared with HTTP validation; internal callers above this limit retain the legacy path.
+pub(crate) const MAX_COMPACT_CHAT_MESSAGES: usize = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: String,
@@ -69,31 +72,53 @@ pub struct Conversation {
     pub tab_id: Option<String>,
 }
 
+// Version 1: domain separation plus byte-length framing of exact fields.
+pub(crate) fn message_fingerprint(message: &ChatMessage) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"chat-gateway:message:v1\0");
+    for field in [&message.role, &message.content] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.finalize().into()
+}
+
 /// Stable fingerprint for the canonical, ordered transcript.
 ///
 /// Stream the existing JSON representation into SHA-256 instead of retaining
 /// a second transcript-sized serialized buffer. The marker format is unchanged.
 pub fn transcript_marker(messages: &[ChatMessage]) -> String {
-    struct DigestWriter(Sha256);
-
-    impl std::io::Write for DigestWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = DigestWriter(Sha256::new());
+    let mut writer = TranscriptDigestWriter::new();
     if serde_json::to_writer(&mut writer, messages).is_err() {
         // Preserve the previous serializer-error fallback. ChatMessage
         // contains only strings, and the digest writer itself cannot fail.
         return format!("{:x}", Sha256::digest([]));
     }
-    format!("{:x}", writer.0.finalize())
+    writer.finish()
+}
+
+#[derive(Clone)]
+struct TranscriptDigestWriter(Sha256);
+
+impl TranscriptDigestWriter {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
+impl std::io::Write for TranscriptDigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +299,21 @@ pub(crate) struct ConversationIdentity {
     generation: i64,
 }
 
+/// Internal maintenance cursor. Never interpreted as evidence of complete
+/// fingerprint coverage or remote synchronization.
+#[derive(Clone, Debug)]
+pub(crate) struct FingerprintBackfillCursor {
+    conversation_id: String,
+    identity: ConversationIdentity,
+    next_position: i64,
+}
+
+#[allow(dead_code)] // Internal maintenance API; no automatic scheduler yet.
+pub(crate) struct FingerprintBackfillBatch {
+    pub(crate) visited: usize,
+    pub(crate) next: Option<FingerprintBackfillCursor>,
+}
+
 /// Gateway-owned evidence emitted only by a successful canonical commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommitReceipt {
@@ -350,6 +390,14 @@ fn reserve_absent_admission(
 pub(crate) struct ContextSnapshot {
     pub(crate) context: (String, Vec<ChatMessage>, bool, Vec<ChatMessage>),
     pub(crate) identity: AdmissionIdentity,
+}
+
+/// Compact canonical evidence from a single admission snapshot.
+pub(crate) struct CompactContextSnapshot {
+    pub(crate) context: (String, Vec<ChatMessage>, bool),
+    pub(crate) identity: AdmissionIdentity,
+    pub(crate) marker: String,
+    pub(crate) delta_prompt: Option<String>,
 }
 
 fn read_identity(connection: &Connection, id: &str) -> anyhow::Result<ConversationIdentity> {
@@ -552,6 +600,136 @@ impl ConversationStore for UnifiedMemory {
     }
 }
 
+/// Internal request-path contract: admission identity and commit receipts
+/// must travel together with the canonical transcript evidence.
+#[async_trait::async_trait]
+#[allow(dead_code)] // Also compiled by standalone SQLite benchmark targets.
+pub(crate) trait ChatConversationStore: ConversationStore {
+    async fn build_compact_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        incoming: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<CompactContextSnapshot>;
+
+    async fn build_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        new_messages: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<ContextSnapshot>;
+
+    async fn persist_turn_from_snapshot(
+        self: Arc<Self>,
+        turn: SnapshotTurn,
+    ) -> anyhow::Result<Option<CommitReceipt>>;
+
+    async fn publish_provider_thread_if_current_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        thread: ProviderThread,
+        receipt: CommitReceipt,
+    ) -> anyhow::Result<bool>;
+
+    async fn claim_provider_thread_sync_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        expected: ProviderThread,
+        identity: ConversationIdentity,
+    ) -> anyhow::Result<bool>;
+}
+
+#[async_trait::async_trait]
+impl ChatConversationStore for UnifiedMemory {
+    async fn build_compact_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        incoming: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<CompactContextSnapshot> {
+        tokio::task::spawn_blocking(move || {
+            self.build_compact_context_snapshot(
+                &owner_key_id,
+                conversation_id.as_deref(),
+                &incoming,
+                token_budget,
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
+    }
+
+    async fn build_context_snapshot_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: Option<String>,
+        new_messages: Vec<ChatMessage>,
+        token_budget: usize,
+    ) -> anyhow::Result<ContextSnapshot> {
+        tokio::task::spawn_blocking(move || {
+            self.build_context_snapshot(
+                &owner_key_id,
+                conversation_id.as_deref(),
+                &new_messages,
+                token_budget,
+                true,
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
+    }
+
+    async fn persist_turn_from_snapshot(
+        self: Arc<Self>,
+        turn: SnapshotTurn,
+    ) -> anyhow::Result<Option<CommitReceipt>> {
+        tokio::task::spawn_blocking(move || {
+            self.store_turn_for_owner_with_tab_id_internal(TurnWrite {
+                owner_key_id: &turn.owner_key_id,
+                conversation_id: turn.conversation_id,
+                user_msgs: turn.user_msgs,
+                assistant_msg: turn.assistant_msg,
+                provider: turn.provider,
+                tab_id: None,
+                compute_marker: true,
+                expected_marker: Some(&turn.expected_marker),
+                expected_identity: Some(&turn.expected_identity),
+            })
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("conversation persistence task failed"))?
+    }
+
+    async fn publish_provider_thread_if_current_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        thread: ProviderThread,
+        receipt: CommitReceipt,
+    ) -> anyhow::Result<bool> {
+        tokio::task::spawn_blocking(move || {
+            self.publish_provider_thread_if_current(&owner_key_id, &thread, &receipt)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("provider thread publication task failed"))?
+    }
+
+    async fn claim_provider_thread_sync_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        expected: ProviderThread,
+        identity: ConversationIdentity,
+    ) -> anyhow::Result<bool> {
+        tokio::task::spawn_blocking(move || {
+            self.claim_provider_thread_sync(&owner_key_id, &expected, &identity)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("provider thread claim task failed"))?
+    }
+}
+
 fn is_sqlite_lock_contention(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -623,6 +801,55 @@ impl UnifiedMemory {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Used by the real-router receipt-integrity regression.
+    pub(crate) fn inject_receipt_mutation_for_test(&self) -> anyhow::Result<()> {
+        self.lock()?.execute_batch(
+            "CREATE TRIGGER mutate_router_receipt AFTER INSERT ON messages
+             WHEN NEW.content='RECEIPT_REJECTED_ANSWER'
+             BEGIN
+                 UPDATE messages SET content='RECEIPT_MUTATED_HISTORY'
+                 WHERE conversation_id=NEW.conversation_id AND position=0;
+             END;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // Used by the real-router synchronization proof regressions.
+    pub(crate) fn inject_sync_proof_mutation_for_test(
+        &self,
+        publication: bool,
+        mapping: bool,
+    ) -> anyhow::Result<()> {
+        let (operation, condition) = if publication {
+            ("INSERT", "NEW.synced_through_message_id IS NOT NULL")
+        } else {
+            ("UPDATE", "NEW.synced_through_message_id IS NULL")
+        };
+        let mutation = if mapping {
+            "UPDATE provider_threads SET thread_url='https://chatgpt.com/c/changed'
+             WHERE conversation_id=NEW.conversation_id AND provider=NEW.provider;"
+        } else {
+            "UPDATE messages SET content='SYNC_PROOF_MUTATED'
+             WHERE conversation_id=NEW.conversation_id AND position=0;"
+        };
+        self.lock()?.execute_batch(&format!(
+            "CREATE TRIGGER mutate_sync_proof AFTER {operation} ON provider_threads
+             WHEN {condition}
+             BEGIN {mutation} END;"
+        ))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn remove_sync_proof_mutation_for_test(&self) -> anyhow::Result<()> {
+        self.lock()?
+            .execute_batch("DROP TRIGGER mutate_sync_proof;")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     #[allow(dead_code)] // The real-router test target reads these counters.
     pub(crate) fn work_counts_for_test(&self) -> StoreWorkCounts {
         use std::sync::atomic::Ordering::Relaxed;
@@ -651,6 +878,108 @@ impl UnifiedMemory {
         self.connection
             .lock()
             .map_err(|error| anyhow::anyhow!("conversation database lock poisoned: {error}"))
+    }
+
+    /// Explicit maintenance operation, separate from admission/commit.
+    /// A completed scan is not proof of coverage: direct canonical edits
+    /// may invalidate an earlier row without advancing the turn generation.
+    #[allow(dead_code)] // No automatic scheduler or production fast path yet.
+    pub(crate) async fn backfill_fingerprints_batch_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: String,
+        cursor: Option<FingerprintBackfillCursor>,
+        requested_rows: usize,
+    ) -> anyhow::Result<FingerprintBackfillBatch> {
+        tokio::task::spawn_blocking(move || {
+            self.backfill_fingerprints_batch(
+                &owner_key_id,
+                &conversation_id,
+                cursor,
+                requested_rows,
+            )
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("fingerprint backfill task failed: {error}"))?
+    }
+
+    fn backfill_fingerprints_batch(
+        &self,
+        owner_key_id: &str,
+        conversation_id: &str,
+        cursor: Option<FingerprintBackfillCursor>,
+        requested_rows: usize,
+    ) -> anyhow::Result<FingerprintBackfillBatch> {
+        const MAX_ROWS: usize = 128;
+        anyhow::ensure!(requested_rows > 0, "fingerprint batch must not be empty");
+        let limit = requested_rows.min(MAX_ROWS);
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_key_id FROM conversations WHERE id=?1",
+                [conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        anyhow::ensure!(
+            owner.as_deref() == Some(owner_key_id),
+            "conversation unavailable for fingerprint backfill"
+        );
+        let identity = read_identity(&tx, conversation_id)?;
+        let mut position = match cursor {
+            Some(cursor) => {
+                anyhow::ensure!(
+                    cursor.conversation_id == conversation_id && cursor.identity == identity,
+                    "stale fingerprint backfill cursor"
+                );
+                cursor.next_position
+            }
+            None => 0,
+        };
+        let mut visited = 0;
+        {
+            let mut select = tx.prepare(
+                "SELECT position,role,content FROM messages
+                 WHERE conversation_id=?1 AND position>=?2 ORDER BY position LIMIT ?3",
+            )?;
+            let mut rows =
+                select.query(rusqlite::params![conversation_id, position, limit as i64])?;
+            let mut write = tx.prepare(
+                "INSERT INTO message_fingerprints(conversation_id,position,version,digest)
+                 VALUES(?1,?2,1,?3)
+                 ON CONFLICT(conversation_id,position) DO UPDATE
+                 SET version=excluded.version,digest=excluded.digest",
+            )?;
+            while let Some(row) = rows.next()? {
+                let actual: i64 = row.get(0)?;
+                anyhow::ensure!(
+                    actual == position,
+                    "invalid message ordering during backfill"
+                );
+                let message = ChatMessage {
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                };
+                let digest = message_fingerprint(&message);
+                write.execute(rusqlite::params![
+                    conversation_id,
+                    position,
+                    digest.as_slice()
+                ])?;
+                position = position
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("fingerprint backfill position overflow"))?;
+                visited += 1;
+            }
+        }
+        tx.commit()?;
+        let next = (visited == limit).then(|| FingerprintBackfillCursor {
+            conversation_id: conversation_id.to_owned(),
+            identity,
+            next_position: position,
+        });
+        Ok(FingerprintBackfillBatch { visited, next })
     }
 
     /// Read a conversation without converting database errors into missing history.
@@ -710,6 +1039,55 @@ impl UnifiedMemory {
         })
         .await
         .map_err(|error| anyhow::anyhow!("conversation transcript task failed: {error}"))?
+    }
+
+    /// Check one owner-scoped fingerprint window against exact canonical
+    /// bytes in a read transaction, off the asynchronous request worker.
+    #[allow(dead_code)] // Internal read feature; not used for dispatch yet.
+    pub(crate) async fn verified_fingerprint_window_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: String,
+        start: i64,
+        count: usize,
+    ) -> anyhow::Result<Option<sqlite::VerifiedFingerprintWindow>> {
+        tokio::task::spawn_blocking(move || {
+            let mut connection = self.lock()?;
+            let tx = connection.transaction()?;
+            let window = sqlite::verified_fingerprint_window(
+                &tx,
+                &owner_key_id,
+                &conversation_id,
+                start,
+                count,
+            )?;
+            tx.commit()?;
+            Ok(window)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("fingerprint window task failed: {error}"))?
+    }
+
+    /// Exact indexed reconciliation for a bounded incoming sequence.
+    /// None means the optimized operation is unavailable; callers must use
+    /// canonical full-history reconciliation, never assume zero overlap.
+    #[allow(dead_code)] // Internal feature; context/commit integration follows.
+    pub(crate) async fn indexed_exact_overlap_async(
+        self: Arc<Self>,
+        owner_key_id: String,
+        conversation_id: String,
+        incoming: Vec<ChatMessage>,
+    ) -> anyhow::Result<Option<usize>> {
+        tokio::task::spawn_blocking(move || {
+            let mut connection = self.lock()?;
+            let tx = connection.transaction()?;
+            let overlap =
+                sqlite::indexed_exact_overlap(&tx, &owner_key_id, &conversation_id, &incoming)?;
+            tx.commit()?;
+            Ok(overlap)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("indexed overlap task failed: {error}"))?
     }
 
     /// Read a bounded recent history window without loading the full transcript.
@@ -787,8 +1165,71 @@ impl UnifiedMemory {
         conversation_id: Option<&str>,
         new_messages: &[ChatMessage],
     ) -> anyhow::Result<(String, Vec<ChatMessage>, bool)> {
-        let (prompt, context, has_history, _history) = self
-            .build_context_for_owner_with_transcript(owner_key_id, conversation_id, new_messages)?;
+        // Callers of this API do not consume the full transcript.
+        // Preserve the old path for larger incoming sequences.
+        if new_messages.len() > MAX_COMPACT_CHAT_MESSAGES {
+            let (prompt, context, has_history, _) = self.build_context_for_owner_with_transcript(
+                owner_key_id,
+                conversation_id,
+                new_messages,
+            )?;
+            return Ok((prompt, context, has_history));
+        }
+        let Some(id) = conversation_id else {
+            let (prompt, context) = ContextBuilder::build(&[], new_messages, self.max_tokens);
+            return Ok((prompt, context, false));
+        };
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        #[cfg(test)]
+        self.work
+            .context_transactions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_key_id FROM conversations WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match owner {
+            Some(owner) if owner == owner_key_id => {}
+            Some(_) => anyhow::bail!("conversation belongs to another API key"),
+            None => {
+                tx.commit()?;
+                let (prompt, context) = ContextBuilder::build(&[], new_messages, self.max_tokens);
+                return Ok((prompt, context, false));
+            }
+        }
+        // Preserve the full snapshot's provider/identity and row validation.
+        let _identity = read_identity(&tx, id)?;
+        let evidence = sqlite::scan_commit_evidence(&tx, id, new_messages, None, false)?;
+        let has_history = evidence.count > 0;
+        let summary = tx
+            .query_row(
+                "SELECT summary,covered_through_position FROM conversation_summaries
+                 WHERE conversation_id=?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .map(|(summary, _covered)| ChatMessage {
+                role: "system".to_owned(),
+                content: format!("Conversation summary of earlier turns:\n{summary}"),
+            });
+        let budget = self.max_tokens.saturating_sub(
+            summary
+                .as_ref()
+                .map(|message| estimate_message_tokens(&message.content).saturating_add(8))
+                .unwrap_or(0),
+        );
+        let mut context =
+            sqlite::select_context_suffix(&tx, id, &new_messages[evidence.overlap..], budget)?;
+        if let Some(summary) = summary {
+            context.insert(0, summary);
+        }
+        tx.commit()?;
+        let prompt = crate::context::render_prompt(&context);
         Ok((prompt, context, has_history))
     }
 
@@ -973,24 +1414,132 @@ impl UnifiedMemory {
         })
     }
 
-    pub(crate) async fn build_context_snapshot_async(
-        self: Arc<Self>,
-        owner_key_id: String,
-        conversation_id: Option<String>,
-        new_messages: Vec<ChatMessage>,
+    // Keep the canonical marker, replay window and safe delta in one read
+    // transaction. No derived fingerprint or remote mapping is trusted here.
+    fn build_compact_context_snapshot(
+        &self,
+        owner_key_id: &str,
+        conversation_id: Option<&str>,
+        incoming: &[ChatMessage],
         token_budget: usize,
-    ) -> anyhow::Result<ContextSnapshot> {
-        tokio::task::spawn_blocking(move || {
-            self.build_context_snapshot(
-                &owner_key_id,
-                conversation_id.as_deref(),
-                &new_messages,
+    ) -> anyhow::Result<CompactContextSnapshot> {
+        self.build_compact_context_snapshot_with_admission_boundary(
+            owner_key_id,
+            conversation_id,
+            incoming,
+            token_budget,
+            || {},
+        )
+    }
+
+    // The callback must not reenter this connection while its mutex is held.
+    fn build_compact_context_snapshot_with_admission_boundary(
+        &self,
+        owner_key_id: &str,
+        conversation_id: Option<&str>,
+        incoming: &[ChatMessage],
+        token_budget: usize,
+        mut after_absent_read: impl FnMut(),
+    ) -> anyhow::Result<CompactContextSnapshot> {
+        anyhow::ensure!(
+            incoming.len() <= MAX_COMPACT_CHAT_MESSAGES,
+            "compact admission input too large"
+        );
+        let empty = |identity| {
+            let (prompt, selected) = ContextBuilder::build(&[], incoming, token_budget);
+            CompactContextSnapshot {
+                context: (prompt, selected, false),
+                identity,
+                marker: transcript_marker(&[]),
+                delta_prompt: None,
+            }
+        };
+        let Some(id) = conversation_id else {
+            return Ok(empty(AdmissionIdentity::Generated));
+        };
+        let mut connection = self.lock()?;
+        let mut write_admission = false;
+        loop {
+            let tx = if write_admission {
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+            } else {
+                connection.transaction()?
+            };
+            #[cfg(test)]
+            self.work
+                .context_transactions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner_key_id FROM conversations WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match owner {
+                Some(owner) if owner == owner_key_id => {}
+                Some(_) => anyhow::bail!("conversation belongs to another API key"),
+                None if !write_admission => {
+                    tx.commit()?;
+                    after_absent_read();
+                    write_admission = true;
+                    continue;
+                }
+                None => {
+                    let token = reserve_absent_admission(&tx, owner_key_id, id)?;
+                    #[cfg(test)]
+                    self.work
+                        .absent_reservations
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tx.commit()?;
+                    return Ok(empty(AdmissionIdentity::Absent(token)));
+                }
+            }
+            let history = sqlite::scan_admission_history(&tx, id, incoming)?;
+            let identity = AdmissionIdentity::Existing(read_identity(&tx, id)?);
+            let overlap = history.overlap;
+            let delta_prompt = crate::context::safe_delta_from_evidence(
+                history.count,
+                history.common_prefix,
+                history.last_is_assistant,
+                incoming,
+                overlap,
                 token_budget,
-                true,
             )
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("conversation snapshot task failed"))?
+            .map(crate::context::render_prompt);
+            let marker = history.marker;
+            let summary = tx
+                .query_row(
+                    "SELECT summary,covered_through_position FROM conversation_summaries
+                     WHERE conversation_id=?1",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+                .map(|(summary, _covered)| ChatMessage {
+                    role: "system".to_owned(),
+                    content: format!("Conversation summary of earlier turns:\n{summary}"),
+                });
+            let budget = token_budget.saturating_sub(
+                summary
+                    .as_ref()
+                    .map(|message| estimate_message_tokens(&message.content).saturating_add(8))
+                    .unwrap_or(0),
+            );
+            let mut selected =
+                sqlite::select_context_suffix(&tx, id, &incoming[overlap..], budget)?;
+            if let Some(summary) = summary {
+                selected.insert(0, summary);
+            }
+            tx.commit()?;
+            let prompt = crate::context::render_prompt(&selected);
+            return Ok(CompactContextSnapshot {
+                context: (prompt, selected, history.count != 0),
+                identity,
+                marker,
+                delta_prompt,
+            });
+        }
     }
 
     pub async fn build_context_for_owner_with_transcript_budget_blocking(
@@ -1145,29 +1694,6 @@ impl UnifiedMemory {
         .ok_or_else(|| anyhow::anyhow!("transcript marker was not computed"))
     }
 
-    /// Preserve the local turn but withhold synchronization evidence when
-    /// another request has advanced the transcript since admission.
-    pub(crate) async fn persist_turn_from_snapshot(
-        self: Arc<Self>,
-        turn: SnapshotTurn,
-    ) -> anyhow::Result<Option<CommitReceipt>> {
-        tokio::task::spawn_blocking(move || {
-            self.store_turn_for_owner_with_tab_id_internal(TurnWrite {
-                owner_key_id: &turn.owner_key_id,
-                conversation_id: turn.conversation_id,
-                user_msgs: turn.user_msgs,
-                assistant_msg: turn.assistant_msg,
-                provider: turn.provider,
-                tab_id: None,
-                compute_marker: true,
-                expected_marker: Some(&turn.expected_marker),
-                expected_identity: Some(&turn.expected_identity),
-            })
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("conversation persistence task failed"))?
-    }
-
     fn store_turn_for_owner_with_tab_id_internal(
         &self,
         write: TurnWrite<'_>,
@@ -1241,87 +1767,141 @@ impl UnifiedMemory {
             }
             None => true,
         };
-        let mut conversation =
-            sqlite::load(&tx, &conversation_id)?.unwrap_or_else(|| Conversation {
-                id: conversation_id,
-                messages: Vec::new(),
-                provider: None,
-                tab_id: None,
-            });
-        #[cfg(test)]
-        record_materialized_transcript(
-            &conversation.messages,
-            &self.work.turn_loaded_rows,
-            &self.work.turn_loaded_bytes,
-        );
-        let replay = completed_turn_replayed(&conversation.messages, &user_msgs, &assistant_msg);
-        let sync_eligible = identity_current
-            && expected_marker.is_none_or(|expected| {
-                !replay && transcript_marker(&conversation.messages) == expected
-            });
-        if !sync_eligible {
-            // Do not certify a prefix this attempt did not observe, or a
-            // duplicate completion that was deduplicated locally.
-            tx.execute(
-                "UPDATE provider_threads SET synced_through_message_id = NULL
-                 WHERE conversation_id = ?1 AND provider = ?2",
-                rusqlite::params![conversation.id, provider],
+        let receipt = if user_msgs.len() <= MAX_COMPACT_CHAT_MESSAGES {
+            let history = sqlite::scan_commit_evidence(
+                &tx,
+                &conversation_id,
+                &user_msgs,
+                Some(&assistant_msg),
+                identity_current && (compute_marker || expected_marker.is_some()),
             )?;
-        }
-        let first = conversation.messages.len();
-        if !replay {
-            let unseen = messages_after_overlap(&conversation.messages, &user_msgs);
-            conversation.messages.extend(unseen);
-            conversation.messages.push(assistant_msg);
-        }
-        conversation.provider = Some(provider);
-        if let Some(tab_id) = tab_id {
-            conversation.tab_id = Some(tab_id);
-        } else if conversation
-            .tab_id
-            .as_deref()
-            .is_some_and(|tab_id| tab_id.starts_with("tab-"))
-        {
-            // Remove legacy synthetic identifiers without erasing real tab metadata.
-            conversation.tab_id = None;
-        }
-        sqlite::append_owned(&tx, &conversation, first, owner_key_id)?;
-        // Maintain a bounded deterministic summary in the same transaction as the turn.
-        const RECENT_MESSAGES_TO_KEEP: usize = 8;
-        const SUMMARY_START_THRESHOLD: usize = 16;
-        if conversation.messages.len() >= SUMMARY_START_THRESHOLD {
-            let covered = conversation.messages.len() - RECENT_MESSAGES_TO_KEEP;
-            let summary = extractive_rolling_summary(&conversation.messages[..covered], 1200);
-            if !summary.is_empty() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    .min(i64::MAX as u64) as i64;
+            let replay = history.replay;
+            let sync_eligible = identity_current
+                && expected_marker
+                    .is_none_or(|expected| !replay && history.marker.as_deref() == Some(expected));
+            if !sync_eligible {
                 tx.execute(
-                    "INSERT INTO conversation_summaries(conversation_id,summary,covered_through_position,updated_at)
-                     VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(conversation_id) DO UPDATE SET
-                        summary=excluded.summary,
-                        covered_through_position=excluded.covered_through_position,
-                        updated_at=excluded.updated_at",
-                    rusqlite::params![conversation.id, summary, covered as i64, now],
+                    "UPDATE provider_threads SET synced_through_message_id = NULL
+                     WHERE conversation_id = ?1 AND provider = ?2",
+                    rusqlite::params![conversation_id, provider],
                 )?;
             }
-        }
-        let receipt = if compute_marker && sync_eligible {
-            Some(CommitReceipt {
-                identity: read_identity(&tx, &conversation.id)?,
-                owner_key_id: owner_key_id.to_owned(),
-                conversation_id: conversation.id.clone(),
-                provider: conversation
-                    .provider
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("committed conversation provider missing"))?,
-                marker: transcript_marker(&conversation.messages),
-            })
+            let mut appended = Vec::new();
+            if !replay {
+                appended.extend(user_msgs.into_iter().skip(history.overlap));
+                appended.push(assistant_msg);
+            }
+            let count = history
+                .count
+                .checked_add(appended.len())
+                .ok_or_else(|| anyhow::anyhow!("message count overflow"))?;
+            // tab_id was a compatibility-only field; SQLite never persists it.
+            sqlite::append_messages_owned(
+                &tx,
+                &conversation_id,
+                Some(&provider),
+                history.count,
+                &appended,
+                owner_key_id,
+            )?;
+            if count >= 16 {
+                let covered = count - 8;
+                let summary = sqlite::rolling_summary(&tx, &conversation_id, covered, 1200)?;
+                write_rolling_summary(&tx, &conversation_id, covered, &summary)?;
+            }
+            if compute_marker && sync_eligible {
+                let marker = sqlite::scan_commit_evidence(&tx, &conversation_id, &[], None, true)?
+                    .marker
+                    .ok_or_else(|| anyhow::anyhow!("committed transcript marker missing"))?;
+                anyhow::ensure!(
+                    history.planned_marker.as_deref() == Some(marker.as_str()),
+                    "persisted transcript differs from planned commit"
+                );
+                Some(CommitReceipt {
+                    identity: read_identity(&tx, &conversation_id)?,
+                    owner_key_id: owner_key_id.to_owned(),
+                    conversation_id,
+                    provider,
+                    marker,
+                })
+            } else {
+                None
+            }
         } else {
-            None
+            let mut conversation =
+                sqlite::load(&tx, &conversation_id)?.unwrap_or_else(|| Conversation {
+                    id: conversation_id,
+                    messages: Vec::new(),
+                    provider: None,
+                    tab_id: None,
+                });
+            #[cfg(test)]
+            record_materialized_transcript(
+                &conversation.messages,
+                &self.work.turn_loaded_rows,
+                &self.work.turn_loaded_bytes,
+            );
+            let replay =
+                completed_turn_replayed(&conversation.messages, &user_msgs, &assistant_msg);
+            let sync_eligible = identity_current
+                && expected_marker.is_none_or(|expected| {
+                    !replay && transcript_marker(&conversation.messages) == expected
+                });
+            if !sync_eligible {
+                // Do not certify a prefix this attempt did not observe, or a
+                // duplicate completion that was deduplicated locally.
+                tx.execute(
+                    "UPDATE provider_threads SET synced_through_message_id = NULL
+                     WHERE conversation_id = ?1 AND provider = ?2",
+                    rusqlite::params![conversation.id, provider],
+                )?;
+            }
+            let first = conversation.messages.len();
+            if !replay {
+                let unseen = messages_after_overlap(&conversation.messages, &user_msgs);
+                conversation.messages.extend(unseen);
+                conversation.messages.push(assistant_msg);
+            }
+            conversation.provider = Some(provider);
+            if let Some(tab_id) = tab_id {
+                conversation.tab_id = Some(tab_id);
+            } else if conversation
+                .tab_id
+                .as_deref()
+                .is_some_and(|tab_id| tab_id.starts_with("tab-"))
+            {
+                // Remove legacy synthetic identifiers without erasing real tab metadata.
+                conversation.tab_id = None;
+            }
+            sqlite::append_owned(&tx, &conversation, first, owner_key_id)?;
+            // Maintain a bounded deterministic summary in the same transaction as the turn.
+            const RECENT_MESSAGES_TO_KEEP: usize = 8;
+            const SUMMARY_START_THRESHOLD: usize = 16;
+            if conversation.messages.len() >= SUMMARY_START_THRESHOLD {
+                let covered = conversation.messages.len() - RECENT_MESSAGES_TO_KEEP;
+                let summary = extractive_rolling_summary(&conversation.messages[..covered], 1200);
+                write_rolling_summary(&tx, &conversation.id, covered, &summary)?;
+            }
+            if compute_marker && sync_eligible {
+                let marker = transcript_marker(&conversation.messages);
+                let persisted =
+                    sqlite::scan_commit_evidence(&tx, &conversation.id, &[], None, true)?;
+                anyhow::ensure!(
+                    persisted.marker.as_deref() == Some(marker.as_str()),
+                    "persisted transcript differs from planned commit"
+                );
+                Some(CommitReceipt {
+                    identity: read_identity(&tx, &conversation.id)?,
+                    owner_key_id: owner_key_id.to_owned(),
+                    conversation_id: conversation.id.clone(),
+                    provider: conversation.provider.clone().ok_or_else(|| {
+                        anyhow::anyhow!("committed conversation provider missing")
+                    })?,
+                    marker,
+                })
+            } else {
+                None
+            }
         };
         tx.commit()
             .map_err(|error| anyhow::anyhow!("committing conversation turn: {error}"))?;
@@ -1649,6 +2229,15 @@ impl UnifiedMemory {
         provider: &str,
     ) -> anyhow::Result<Option<ProviderThread>> {
         let connection = self.lock()?;
+        Self::read_provider_thread(&connection, owner_key_id, conversation_id, provider)
+    }
+
+    fn read_provider_thread(
+        connection: &Connection,
+        owner_key_id: &str,
+        conversation_id: &str,
+        provider: &str,
+    ) -> anyhow::Result<Option<ProviderThread>> {
         connection
             .query_row(
                 "SELECT pt.thread_url, pt.synced_through_message_id, pt.model, pt.updated_at
@@ -1752,21 +2341,6 @@ impl UnifiedMemory {
         Ok(())
     }
 
-    /// Publish only a receipt for the exact committed incarnation and generation.
-    /// The indexed identity comparison and write share a SQLite transaction.
-    pub(crate) async fn publish_provider_thread_if_current_async(
-        self: Arc<Self>,
-        owner_key_id: String,
-        thread: ProviderThread,
-        receipt: CommitReceipt,
-    ) -> anyhow::Result<bool> {
-        tokio::task::spawn_blocking(move || {
-            self.publish_provider_thread_if_current(&owner_key_id, &thread, &receipt)
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("provider thread publication task failed"))?
-    }
-
     fn publish_provider_thread_if_current(
         &self,
         owner_key_id: &str,
@@ -1796,6 +2370,24 @@ impl UnifiedMemory {
             return Ok(false);
         }
         Self::write_provider_thread(&tx, thread)?;
+        // Identity is necessary but not sufficient: a direct canonical edit
+        // need not advance generation. Verify the actual durable mapping and
+        // transcript after the upsert, including any SQLite trigger effects.
+        let persisted = Self::read_provider_thread(
+            &tx,
+            owner_key_id,
+            &thread.conversation_id,
+            &thread.provider,
+        )?;
+        if persisted.as_ref() != Some(thread)
+            || read_identity(&tx, &thread.conversation_id)? != receipt.identity
+        {
+            return Ok(false);
+        }
+        let evidence = sqlite::scan_commit_evidence(&tx, &thread.conversation_id, &[], None, true)?;
+        if evidence.marker.as_deref() != Some(receipt.marker()) {
+            return Ok(false);
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -1825,23 +2417,6 @@ impl UnifiedMemory {
         Ok(())
     }
 
-    /// Consume a verified synchronization marker before a remote Delta send.
-    /// An interrupted send may mutate the remote thread without committing a
-    /// local turn. Persisting the invalidation first makes retries and restarts
-    /// conservatively replay instead of trusting the old marker.
-    pub(crate) async fn claim_provider_thread_sync_async(
-        self: Arc<Self>,
-        owner_key_id: String,
-        expected: ProviderThread,
-        identity: ConversationIdentity,
-    ) -> anyhow::Result<bool> {
-        tokio::task::spawn_blocking(move || {
-            self.claim_provider_thread_sync(&owner_key_id, &expected, &identity)
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("provider thread claim task failed"))?
-    }
-
     fn claim_provider_thread_sync(
         &self,
         owner_key_id: &str,
@@ -1851,8 +2426,9 @@ impl UnifiedMemory {
         let Some(marker) = expected.synced_through_message_id.as_deref() else {
             return Ok(false);
         };
-        let connection = self.lock()?;
-        let updated = connection.execute(
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE provider_threads SET synced_through_message_id = NULL
              WHERE conversation_id = ?1 AND provider = ?2
                AND thread_url = ?3 AND synced_through_message_id = ?4
@@ -1874,7 +2450,30 @@ impl UnifiedMemory {
                 identity.generation,
             ],
         )?;
-        Ok(updated == 1)
+        if updated != 1 {
+            return Ok(false);
+        }
+        let persisted = Self::read_provider_thread(
+            &tx,
+            owner_key_id,
+            &expected.conversation_id,
+            &expected.provider,
+        )?;
+        if !persisted.is_some_and(|thread| {
+            thread.thread_url == expected.thread_url
+                && thread.model == expected.model
+                && thread.synced_through_message_id.is_none()
+        }) || read_identity(&tx, &expected.conversation_id)? != *identity
+        {
+            return Ok(false);
+        }
+        let evidence =
+            sqlite::scan_commit_evidence(&tx, &expected.conversation_id, &[], None, true)?;
+        if evidence.marker.as_deref() != Some(marker) {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Long-term memory is opt-in. Missing settings deliberately mean disabled.
@@ -2183,24 +2782,62 @@ fn summary_excerpt_matches_legacy_normalization_and_truncation() {
     }
 }
 
+fn push_summary_line(
+    lines: &mut Vec<String>,
+    used: &mut usize,
+    message: &ChatMessage,
+    max_chars: usize,
+) -> bool {
+    let excerpt = normalized_summary_excerpt(&message.content, 180);
+    if excerpt.is_empty() {
+        return true;
+    }
+    let line = format!("{}: {}", message.role, excerpt);
+    let cost = line.chars().count() + 1;
+    if *used + cost > max_chars && !lines.is_empty() {
+        return false;
+    }
+    *used += cost;
+    lines.push(line);
+    true
+}
+
 fn extractive_rolling_summary(messages: &[ChatMessage], max_chars: usize) -> String {
     let mut lines = Vec::new();
     let mut used = 0usize;
     for message in messages.iter().rev() {
-        let excerpt = normalized_summary_excerpt(&message.content, 180);
-        if excerpt.is_empty() {
-            continue;
-        }
-        let line = format!("{}: {}", message.role, excerpt);
-        let cost = line.chars().count() + 1;
-        if used + cost > max_chars && !lines.is_empty() {
+        if !push_summary_line(&mut lines, &mut used, message, max_chars) {
             break;
         }
-        used += cost;
-        lines.push(line);
     }
     lines.reverse();
     lines.join("\n")
+}
+
+fn write_rolling_summary(
+    connection: &Connection,
+    id: &str,
+    covered: usize,
+    summary: &str,
+) -> anyhow::Result<()> {
+    if summary.is_empty() {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    connection.execute(
+        "INSERT INTO conversation_summaries(conversation_id,summary,covered_through_position,updated_at)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(conversation_id) DO UPDATE SET
+            summary=excluded.summary,
+            covered_through_position=excluded.covered_through_position,
+            updated_at=excluded.updated_at",
+        rusqlite::params![id, summary, i64::try_from(covered)?, now],
+    )?;
+    Ok(())
 }
 
 /// Async operations for opt-in cross-conversation memory controls and items.
@@ -2653,13 +3290,19 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_admission_cannot_consume_republished_identical_delta_marker() {
+        use super::ChatConversationStore;
+
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
         persist_conversation(&memory, "conversation-a", "owner-a");
         let a = thread(
             "conversation-a",
             "chatgpt",
             "https://chatgpt.com/c/a",
-            "marker-a",
+            &super::transcript_marker(
+                &memory
+                    .conversation_messages_for_owner("owner-a", "conversation-a")
+                    .unwrap(),
+            ),
         );
         memory
             .upsert_provider_thread_for_owner("owner-a", &a)
@@ -2720,6 +3363,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn claiming_delta_consumes_only_exact_owned_thread_marker() {
+        use super::ChatConversationStore;
+
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
         persist_conversation(&memory, "conversation-a", "owner-a");
         persist_conversation(&memory, "conversation-b", "owner-a");
@@ -2727,7 +3372,11 @@ mod provider_thread_map_isolation_tests {
             "conversation-a",
             "chatgpt",
             "https://chatgpt.com/c/a",
-            "marker-a",
+            &super::transcript_marker(
+                &memory
+                    .conversation_messages_for_owner("owner-a", "conversation-a")
+                    .unwrap(),
+            ),
         );
         let b = thread(
             "conversation-b",
@@ -2784,8 +3433,105 @@ mod provider_thread_map_isolation_tests {
         }
     }
 
+    #[test]
+    fn claim_revalidates_canonical_bytes_and_consumed_mapping() {
+        for scenario in [
+            "normal",
+            "edit",
+            "transcript-trigger",
+            "mapping-trigger",
+            "corrupt",
+        ] {
+            let memory = UnifiedMemory::new(8000);
+            let id = "conversation-a";
+            let owner = "owner-a";
+            persist_conversation(&memory, id, owner);
+            let history = memory.conversation_messages_for_owner(owner, id).unwrap();
+            let admission = identity(&memory, id);
+            let expected = thread(
+                id,
+                "chatgpt",
+                "https://chatgpt.com/c/a",
+                &super::transcript_marker(&history),
+            );
+            memory
+                .upsert_provider_thread_for_owner(owner, &expected)
+                .unwrap();
+            {
+                let db = memory.lock().unwrap();
+                match scenario {
+                    "edit" => {
+                        db.execute(
+                            "UPDATE messages SET content='edited' WHERE conversation_id=?1 AND position=0",
+                            [id],
+                        )
+                        .unwrap();
+                    }
+                    "corrupt" => {
+                        db.execute(
+                            "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=0",
+                            [id],
+                        )
+                        .unwrap();
+                    }
+                    "transcript-trigger" => {
+                        db.execute_batch(
+                            "CREATE TRIGGER claim_mutation AFTER UPDATE ON provider_threads
+                             WHEN NEW.synced_through_message_id IS NULL
+                             BEGIN
+                                 UPDATE messages SET content='mutated'
+                                 WHERE conversation_id=NEW.conversation_id AND position=0;
+                             END;",
+                        )
+                        .unwrap();
+                    }
+                    "mapping-trigger" => {
+                        db.execute_batch(
+                            "CREATE TRIGGER claim_mutation AFTER UPDATE ON provider_threads
+                             WHEN NEW.synced_through_message_id IS NULL
+                             BEGIN
+                                 UPDATE provider_threads SET thread_url='https://chatgpt.com/c/other'
+                                 WHERE conversation_id=NEW.conversation_id AND provider=NEW.provider;
+                             END;",
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            let result = memory.claim_provider_thread_sync(owner, &expected, &admission);
+            if scenario == "corrupt" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), scenario == "normal");
+            }
+            let mut actual = expected.clone();
+            if scenario == "normal" {
+                actual.synced_through_message_id = None;
+                assert!(!memory
+                    .claim_provider_thread_sync(owner, &expected, &admission)
+                    .unwrap());
+            }
+            assert_eq!(
+                memory
+                    .get_provider_thread_for_owner(owner, id, "chatgpt")
+                    .unwrap(),
+                Some(actual)
+            );
+            assert_eq!(identity(&memory, id), admission);
+            if scenario != "edit" && scenario != "corrupt" {
+                assert_eq!(
+                    memory.conversation_messages_for_owner(owner, id).unwrap(),
+                    history
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn stale_cross_provider_snapshot_cannot_certify_combined_history() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
@@ -2863,6 +3609,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn stale_incarnation_cannot_resurrect_or_modify_recreated_conversation() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         for recreate in [false, true] {
@@ -2917,6 +3665,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn delayed_mapping_publication_cannot_overwrite_current_mapping() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         let memory = std::sync::Arc::new(UnifiedMemory::new(8000));
@@ -3038,8 +3788,114 @@ mod provider_thread_map_isolation_tests {
             .unwrap());
     }
 
+    #[test]
+    fn publication_revalidates_canonical_bytes_and_actual_mapping() {
+        use super::TurnWrite;
+
+        for scenario in ["normal", "edit", "transcript-trigger", "mapping-trigger"] {
+            for existing_mapping in [false, true] {
+                let memory = UnifiedMemory::new(8000);
+                let id = "conversation-a";
+                let owner = "owner-a";
+                persist_conversation(&memory, id, owner);
+                let mut prior = thread(id, "chatgpt", "https://chatgpt.com/c/prior", "old");
+                prior.synced_through_message_id = None;
+                if existing_mapping {
+                    memory
+                        .upsert_provider_thread_for_owner(owner, &prior)
+                        .unwrap();
+                }
+                let receipt = memory
+                    .store_turn_for_owner_with_tab_id_internal(TurnWrite {
+                        owner_key_id: owner,
+                        conversation_id: id.into(),
+                        user_msgs: vec![ChatMessage {
+                            role: "user".into(),
+                            content: "new question".into(),
+                        }],
+                        assistant_msg: ChatMessage {
+                            role: "assistant".into(),
+                            content: "new answer".into(),
+                        },
+                        provider: "chatgpt".into(),
+                        tab_id: None,
+                        compute_marker: true,
+                        expected_marker: None,
+                        expected_identity: None,
+                    })
+                    .unwrap()
+                    .unwrap();
+                let candidate =
+                    thread(id, "chatgpt", "https://chatgpt.com/c/new", receipt.marker());
+                {
+                    let db = memory.lock().unwrap();
+                    let operation = if existing_mapping { "UPDATE" } else { "INSERT" };
+                    match scenario {
+                        "edit" => {
+                            db.execute(
+                                "UPDATE messages SET content='changed' WHERE conversation_id=?1 AND position=0",
+                                [id],
+                            )
+                            .unwrap();
+                        }
+                        "transcript-trigger" => {
+                            db.execute_batch(&format!(
+                                "CREATE TRIGGER publish_mutation AFTER {operation} ON provider_threads
+                                 BEGIN
+                                     UPDATE messages SET content='changed'
+                                     WHERE conversation_id=NEW.conversation_id AND position=0;
+                                 END;"
+                            ))
+                            .unwrap();
+                        }
+                        "mapping-trigger" => {
+                            db.execute_batch(&format!(
+                                "CREATE TRIGGER publish_mutation AFTER {operation} ON provider_threads
+                                 WHEN NEW.thread_url='https://chatgpt.com/c/new'
+                                 BEGIN
+                                     UPDATE provider_threads SET thread_url='https://chatgpt.com/c/wrong'
+                                     WHERE conversation_id=NEW.conversation_id AND provider=NEW.provider;
+                                 END;"
+                            ))
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(identity(&memory, id), receipt.identity);
+                let before = memory.conversation_messages_for_owner(owner, id).unwrap();
+                assert_eq!(
+                    memory
+                        .publish_provider_thread_if_current(owner, &candidate, &receipt)
+                        .unwrap(),
+                    scenario == "normal"
+                );
+                let expected = if scenario == "normal" {
+                    Some(candidate)
+                } else if existing_mapping {
+                    Some(prior)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    memory
+                        .get_provider_thread_for_owner(owner, id, "chatgpt")
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    memory.conversation_messages_for_owner(owner, id).unwrap(),
+                    before
+                );
+                assert_eq!(identity(&memory, id), receipt.identity);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn external_mapping_import_invalidates_pending_snapshots_and_receipts() {
+        use super::ChatConversationStore;
+
         use super::{transcript_marker, SnapshotTurn};
 
         for import_before_commit in [true, false] {
@@ -3130,6 +3986,8 @@ mod provider_thread_map_isolation_tests {
 
     #[tokio::test]
     async fn consumed_delta_marker_stays_invalidated_after_database_reopen() {
+        use super::ChatConversationStore;
+
         struct TestDirectory(std::path::PathBuf);
         impl Drop for TestDirectory {
             fn drop(&mut self) {
@@ -3149,7 +4007,11 @@ mod provider_thread_map_isolation_tests {
             "conversation-a",
             "chatgpt",
             "https://chatgpt.com/c/a",
-            "marker-a",
+            &super::transcript_marker(
+                &memory
+                    .conversation_messages_for_owner("owner-a", "conversation-a")
+                    .unwrap(),
+            ),
         );
         memory
             .upsert_provider_thread_for_owner("owner-a", &a)

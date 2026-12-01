@@ -221,7 +221,7 @@ pub(super) async fn run(
         prompt,
         windowed,
         has_history,
-        stored_messages,
+        dispatch_evidence,
         snapshot_identity,
     } = match chat_service::prepare_chat_context(
         &state,
@@ -235,7 +235,7 @@ pub(super) async fn run(
         Err(response) => return *response,
     };
 
-    let snapshot_marker = transcript_marker(&stored_messages);
+    let snapshot_marker = dispatch_evidence.marker.clone();
     let (candidates, provider_model) = match chat_service::resolve_chat_candidates(
         &state,
         &owner_key_id,
@@ -273,8 +273,7 @@ pub(super) async fn run(
             conversation_id: conversation_id.as_deref(),
             admission_identity: &snapshot_identity,
             model: &req.model,
-            stored_messages: &stored_messages,
-            incoming_messages: &req.messages,
+            dispatch_evidence: &dispatch_evidence,
             token_budget: context_token_budget,
             replay_prompt: &prompt,
             policy: &memory_egress_policy,

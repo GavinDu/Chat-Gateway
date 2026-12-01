@@ -50,6 +50,16 @@ pub(super) fn fixture_with_memory(
     allowed: Option<Vec<String>>,
     memory: Arc<UnifiedMemory>,
 ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+    fixture_with_chat_store(providers, scripted, allowed, memory.clone(), memory)
+}
+
+fn fixture_with_chat_store(
+    providers: &[&str],
+    scripted: Vec<ScriptedSend>,
+    allowed: Option<Vec<String>>,
+    memory: Arc<UnifiedMemory>,
+    chat_store: Arc<dyn crate::memory::ChatConversationStore>,
+) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
     let cfg = Arc::new(AppConfig {
         server: config::ServerConfig::default(),
         memory: config::MemoryConfig::default(),
@@ -71,6 +81,7 @@ pub(super) fn fixture_with_memory(
         cfg: cfg.clone(),
         pool: pool.clone(),
         chat_service: ChatService::new(backend.clone()),
+        chat_store,
         memory,
         router: ProviderRouter::new(cfg),
         models_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -580,6 +591,49 @@ async fn real_router_json_success_commits_one_canonical_turn() {
 }
 
 #[tokio::test]
+async fn real_router_metaai_marks_current_request_outside_quoted_agent_context() {
+    let (app, _, backend) = fixture_with_backend(
+        &["metaai"],
+        vec![response_events("ACTIVE_META_REQUEST")],
+        None,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Conversation-Id", "metaai_agent_current_request")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "metaai/fake-model",
+                        "messages": [
+                            {"role": "system", "content": "SYNTHETIC_AGENT_CONTEXT"},
+                            {"role": "user", "content": "Print ACTIVE_META_REQUEST"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 1);
+    let (history, current) = requests[0]
+        .prompt
+        .split_once("<current_user_request>\n")
+        .expect("the actual dispatch must distinguish the current user request");
+    assert!(history.contains("SYNTHETIC_AGENT_CONTEXT"));
+    assert!(!history.contains("ACTIVE_META_REQUEST"));
+    assert!(current.contains("ACTIVE_META_REQUEST"));
+    assert!(!current.contains("SYNTHETIC_AGENT_CONTEXT"));
+    assert!(current.ends_with("</current_user_request>"));
+}
+
+#[tokio::test]
 async fn real_router_reuses_one_context_snapshot_across_failover() {
     use crate::memory::StoreWorkCounts;
 
@@ -643,13 +697,13 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
         assert_eq!(requests[1].provider.as_str(), "chatgpt");
         assert_eq!(requests[2].provider.as_str(), "metaai");
         assert!(requests[2].prompt.contains("seed answer"));
-        // Both attempts reuse the same request context snapshot. The turn
+        // Both attempts reuse the compact request snapshot without a full load. The turn
         // write reconciles current history inside its own transaction.
         assert_eq!(
             state.memory.work_counts_for_test(),
             StoreWorkCounts {
                 context_transactions: 3,
-                context_transcript_loads: 1,
+                context_transcript_loads: 0,
                 absent_reservations: 1,
                 turn_transactions: 2,
                 turn_commits: 2,
@@ -673,7 +727,7 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
             state.memory.work_counts_for_test(),
             StoreWorkCounts {
                 context_transactions: 4,
-                context_transcript_loads: 2,
+                context_transcript_loads: 0,
                 absent_reservations: 1,
                 turn_transactions: 2,
                 turn_commits: 2,
@@ -688,6 +742,170 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
         assert_eq!(messages[1].content, "seed answer");
         assert_eq!(messages[2].content, "synthetic prompt");
         assert_eq!(messages[3].content, "fallback answer");
+    }
+}
+
+#[tokio::test]
+async fn real_router_rejects_over_limit_before_admission() {
+    use crate::memory::StoreWorkCounts;
+
+    for stream in [false, true] {
+        let (app, state, backend) = fixture_with_backend(&["chatgpt"], Vec::new(), None);
+        let messages = vec![serde_json::json!({"role":"user","content":"over limit"}); 257];
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-Conversation-Id", "router_over_limit_001")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "chatgpt/fake-model",
+                            "stream": stream,
+                            "messages": messages,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], "too_many_messages");
+        assert!(backend.observed_requests().await.is_empty());
+        assert_eq!(
+            state.memory.work_counts_for_test(),
+            StoreWorkCounts::default()
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_router_compact_boundary_preserves_dispatch_and_commit() {
+    use crate::chat_backend::RemoteThreadObservation;
+
+    let url = "https://chatgpt.com/c/synthetic-boundary";
+    for stream in [false, true] {
+        for count in [128usize, 129, 255, 256] {
+            for switch_provider in [false, true] {
+                let seed = ScriptedSend::ObservedEvents(
+                    vec![
+                        Ok(ChatEvent {
+                            content: "BOUNDARY_SEED_ANSWER".into(),
+                            done: false,
+                        }),
+                        Ok(ChatEvent {
+                            content: String::new(),
+                            done: true,
+                        }),
+                    ],
+                    RemoteThreadObservation::new("chatgpt".into(), url.into()),
+                );
+                let (app, state, backend) = fixture_with_backend(
+                    &["chatgpt", "metaai"],
+                    vec![seed, response_events("BOUNDARY_FINAL_ANSWER")],
+                    None,
+                );
+                let id = "router_compact_boundary_001";
+                let first = send_prompt(
+                    app.clone(),
+                    stream,
+                    "chatgpt/fake-model",
+                    id,
+                    "BOUNDARY_SEED",
+                )
+                .await;
+                assert_eq!(first.status(), StatusCode::OK);
+                to_bytes(first.into_body(), 65_536).await.unwrap();
+                let mut messages = state
+                    .memory
+                    .conversation_messages_for_owner("local", id)
+                    .unwrap();
+                assert_eq!(messages.len(), 2);
+                for index in 2..count {
+                    let role = if index + 1 == count || index % 2 == 0 {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    messages.push(crate::memory::ChatMessage {
+                        role: role.into(),
+                        content: format!("BOUNDARY_MESSAGE_{index}"),
+                    });
+                }
+                let model = if switch_provider {
+                    "metaai/fake-model"
+                } else {
+                    "chatgpt/fake-model"
+                };
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("X-Conversation-Id", id)
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "model": model,
+                                    "stream": stream,
+                                    "messages": &messages,
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+                if stream {
+                    let wire = String::from_utf8_lossy(&body);
+                    assert!(wire.contains("BOUNDARY_FINAL_ANSWER"));
+                    assert!(wire.contains("data: [DONE]"));
+                    assert!(!wire.contains("stream_failed"));
+                } else {
+                    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        payload["choices"][0]["message"]["content"],
+                        "BOUNDARY_FINAL_ANSWER"
+                    );
+                }
+                let requests = backend.observed_requests().await;
+                assert_eq!(requests.len(), 2);
+                assert_eq!(
+                    requests[1].thread_url.as_deref(),
+                    if switch_provider { None } else { Some(url) }
+                );
+                assert_eq!(
+                    requests[1].prompt.contains("BOUNDARY_SEED_ANSWER"),
+                    switch_provider
+                );
+                assert!(requests[1]
+                    .prompt
+                    .contains(&format!("BOUNDARY_MESSAGE_{}", count - 1)));
+                let work = state.memory.work_counts_for_test();
+                assert_eq!(work.context_transactions, 3);
+                assert_eq!(work.context_transcript_loads, 0);
+                assert_eq!(
+                    state.memory.transcript_materialization_for_test().turn_rows,
+                    0
+                );
+                assert_eq!(work.turn_commits, 2);
+                messages.push(crate::memory::ChatMessage {
+                    role: "assistant".into(),
+                    content: "BOUNDARY_FINAL_ANSWER".into(),
+                });
+                let persisted = state
+                    .memory
+                    .conversation_messages_for_owner("local", id)
+                    .unwrap();
+                assert_eq!(persisted, messages);
+            }
+        }
     }
 }
 
@@ -766,13 +984,13 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
         .expect("second provider must start while first is held")
         .unwrap();
 
-    // Both context loads have completed; neither terminal can arrive until
+    // Both compact snapshots have completed; neither terminal can arrive until
     // explicitly released. Observe counters only at these stable boundaries.
     assert_eq!(
         state.memory.work_counts_for_test(),
         StoreWorkCounts {
             context_transactions: 6,
-            context_transcript_loads: 2,
+            context_transcript_loads: 0,
             absent_reservations: 2,
             turn_transactions: 2,
             turn_commits: 2,
@@ -819,7 +1037,7 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
         state.memory.work_counts_for_test(),
         StoreWorkCounts {
             context_transactions: 6,
-            context_transcript_loads: 2,
+            context_transcript_loads: 0,
             absent_reservations: 2,
             turn_transactions: 4,
             turn_commits: 4,
@@ -1376,6 +1594,560 @@ async fn real_router_attempt_observation_requires_matching_proof_and_terminal_co
     }
 }
 
+fn sync_proof_observed_answer() -> ScriptedSend {
+    use crate::chat_backend::RemoteThreadObservation;
+
+    ScriptedSend::ObservedEvents(
+        vec![
+            Ok(ChatEvent {
+                content: "SYNC_PROOF_SEED_ANSWER".into(),
+                done: false,
+            }),
+            Ok(ChatEvent {
+                content: String::new(),
+                done: true,
+            }),
+        ],
+        RemoteThreadObservation::new(
+            "chatgpt".into(),
+            "https://chatgpt.com/c/sync-proof-router".into(),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn real_router_uses_injected_fenced_store_for_json_and_sse() {
+    for stream in [false, true] {
+        let compatibility = Arc::new(UnifiedMemory::new(8_000));
+        compatibility.drop_conversations_table_for_test().unwrap();
+        let injected = Arc::new(UnifiedMemory::new(8_000));
+        let (app, state, backend) = fixture_with_chat_store(
+            &["chatgpt", "metaai"],
+            vec![
+                sync_proof_observed_answer(),
+                response_events("injected answer"),
+            ],
+            None,
+            compatibility,
+            injected.clone(),
+        );
+        let id = "router_injected_store_001";
+        let seed = send_prompt(app.clone(), stream, "chatgpt/fake-model", id, "seed").await;
+        assert_eq!(seed.status(), StatusCode::OK);
+        let body = to_bytes(seed.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("SYNC_PROOF_SEED_ANSWER"));
+        let history = injected
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        let mapping = injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            mapping.synced_through_message_id.as_deref(),
+            Some(transcript_marker(&history).as_str())
+        );
+        let next = send_prompt(app, stream, "chatgpt/fake-model", id, "next").await;
+        assert_eq!(next.status(), StatusCode::OK);
+        let body = to_bytes(next.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("injected answer"));
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].thread_url.as_deref(),
+            Some(mapping.thread_url.as_str())
+        );
+        assert!(!requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+        let persisted = injected
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        assert_eq!(&persisted[..2], history.as_slice());
+        assert_eq!(persisted.len(), 4);
+        assert_eq!(persisted[2].content, "next");
+        assert_eq!(persisted[3].content, "injected answer");
+        assert!(injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap()
+            .synced_through_message_id
+            .is_none());
+        assert_eq!(injected.work_counts_for_test().turn_commits, 2);
+        assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+    }
+}
+
+#[tokio::test]
+async fn real_router_admin_operations_share_injected_conversation_store() {
+    let compatibility = Arc::new(UnifiedMemory::new(8_000));
+    compatibility.drop_conversations_table_for_test().unwrap();
+    let injected = Arc::new(UnifiedMemory::new(8_000));
+    let (chat_app, state, backend) = fixture_with_chat_store(
+        &["chatgpt", "metaai"],
+        vec![
+            sync_proof_observed_answer(),
+            response_events("admin replay answer"),
+        ],
+        None,
+        compatibility,
+        injected.clone(),
+    );
+    let admin = axum::Router::new()
+        .route("/v1/conversations", axum::routing::get(list_conversations))
+        .route(
+            "/v1/conversations/:conversation_id/provider-threads/:provider",
+            axum::routing::get(get_provider_thread).put(upsert_provider_thread),
+        )
+        .route(
+            "/v1/conversations/:conversation_id/export.md",
+            axum::routing::get(export_conversation_markdown),
+        )
+        .route(
+            "/v1/conversations/:conversation_id",
+            axum::routing::get(export_conversation).delete(delete_conversation),
+        )
+        .with_state(state.clone());
+    let id = "router_admin_injected_001";
+    let uri = format!("/v1/conversations/{id}");
+    let mapping_uri = format!("{uri}/provider-threads/chatgpt");
+    let seed = send_prompt(chat_app.clone(), false, "chatgpt/fake-model", id, "seed").await;
+    assert_eq!(seed.status(), StatusCode::OK);
+    let _ = to_bytes(seed.into_body(), 65_536).await.unwrap();
+
+    let request = |method: &str, path: &str, owner: &str, body: axum::body::Body| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        request.extensions_mut().insert(AuthKeyContext {
+            key_id: owner.into(),
+            provider_allowlist: None,
+        });
+        request
+    };
+    let response = admin
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v1/conversations",
+            "local",
+            axum::body::Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], id);
+
+    for path in [&uri, &format!("{uri}/export.md")] {
+        let response = admin
+            .clone()
+            .oneshot(request("GET", path, "local", axum::body::Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("SYNC_PROOF_SEED_ANSWER"));
+    }
+
+    let response = admin
+        .clone()
+        .oneshot(request(
+            "GET",
+            &mapping_uri,
+            "local",
+            axum::body::Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut mapping: ProviderThread =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert!(mapping.synced_through_message_id.is_some());
+    mapping.synced_through_message_id = Some("untrusted-import".into());
+    let response = admin
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &mapping_uri,
+            "local",
+            axum::body::Body::from(serde_json::to_vec(&mapping).unwrap()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let imported: ProviderThread =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert!(imported.synced_through_message_id.is_none());
+    assert_eq!(
+        injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap(),
+        imported
+    );
+
+    // Preserve the existing fail-closed export contract: owner mismatch is
+    // an explicit scoped-read error, whereas mapping lookup and delete filter
+    // by owner and return not found. Never expose the foreign transcript.
+    let markdown_uri = format!("{uri}/export.md");
+    for (method, path, status, code) in [
+        (
+            "GET",
+            &uri,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "memory_persistence_failed",
+        ),
+        (
+            "GET",
+            &markdown_uri,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "memory_persistence_failed",
+        ),
+        (
+            "GET",
+            &mapping_uri,
+            StatusCode::NOT_FOUND,
+            "provider_thread_not_found",
+        ),
+        (
+            "DELETE",
+            &uri,
+            StatusCode::NOT_FOUND,
+            "conversation_not_found",
+        ),
+    ] {
+        let response = admin
+            .clone()
+            .oneshot(request(
+                method,
+                path,
+                "foreign-owner",
+                axum::body::Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {path}");
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], code);
+        assert!(!String::from_utf8_lossy(&body).contains("SYNC_PROOF_SEED_ANSWER"));
+    }
+    assert_eq!(
+        injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap(),
+        imported
+    );
+
+    let next = send_prompt(chat_app, false, "chatgpt/fake-model", id, "next").await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let _ = to_bytes(next.into_body(), 65_536).await.unwrap();
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].thread_url.is_none());
+    assert!(requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+
+    let response = admin
+        .clone()
+        .oneshot(request("DELETE", &uri, "local", axum::body::Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(injected
+        .conversation_messages_for_owner("local", id)
+        .unwrap()
+        .is_empty());
+    assert!(injected
+        .get_provider_thread_for_owner("local", id, "chatgpt")
+        .unwrap()
+        .is_none());
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+}
+
+#[tokio::test]
+async fn real_router_publication_rejection_preserves_turn_and_replays() {
+    for stream in [false, true] {
+        for mapping in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &["chatgpt"],
+                vec![
+                    sync_proof_observed_answer(),
+                    response_events("replayed answer"),
+                ],
+                None,
+            );
+            let id = "router_sync_publication_001";
+            state
+                .memory
+                .inject_sync_proof_mutation_for_test(true, mapping)
+                .unwrap();
+            let response = send_prompt(app.clone(), stream, "chatgpt/fake-model", id, "seed").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("SYNC_PROOF_SEED_ANSWER"));
+            assert!(!body.contains("memory_persistence_failed"));
+            if stream {
+                assert!(body.contains(r#""finish_reason":"stop""#));
+                assert!(body.contains("data: [DONE]"));
+            }
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].content, "seed");
+            assert_eq!(history[1].content, "SYNC_PROOF_SEED_ANSWER");
+            assert!(state
+                .memory
+                .get_provider_thread_for_owner("local", id, "chatgpt")
+                .unwrap()
+                .is_none());
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+            state.memory.remove_sync_proof_mutation_for_test().unwrap();
+
+            let response = send_prompt(app, stream, "chatgpt/fake-model", id, "next").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("replayed answer"));
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].thread_url.is_none());
+            assert!(requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+            assert!(!requests[1].prompt.contains("SYNC_PROOF_MUTATED"));
+            let persisted = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(&persisted[..2], history.as_slice());
+            assert_eq!(persisted.len(), 4);
+            assert_eq!(persisted[2].content, "next");
+            assert_eq!(persisted[3].content, "replayed answer");
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_router_claim_rejection_prevents_dispatch_and_allows_safe_retry() {
+    for stream in [false, true] {
+        for mapping in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &["chatgpt", "metaai"],
+                vec![
+                    sync_proof_observed_answer(),
+                    response_events("safe retry answer"),
+                ],
+                None,
+            );
+            let id = "router_sync_claim_001";
+            let seed = send_prompt(app.clone(), false, "chatgpt/fake-model", id, "seed").await;
+            assert_eq!(seed.status(), StatusCode::OK);
+            to_bytes(seed.into_body(), 65_536).await.unwrap();
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            let prior = state
+                .memory
+                .get_provider_thread_for_owner("local", id, "chatgpt")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                prior.synced_through_message_id.as_deref(),
+                Some(transcript_marker(&history).as_str())
+            );
+            state
+                .memory
+                .inject_sync_proof_mutation_for_test(false, mapping)
+                .unwrap();
+
+            let response = send_prompt(app.clone(), stream, "chatgpt/fake-model", id, "next").await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["error"]["code"], "memory_persistence_failed");
+            assert_eq!(backend.observed_requests().await.len(), 1);
+            assert_eq!(
+                state
+                    .memory
+                    .conversation_messages_for_owner("local", id)
+                    .unwrap(),
+                history
+            );
+            assert_eq!(
+                state
+                    .memory
+                    .get_provider_thread_for_owner("local", id, "chatgpt")
+                    .unwrap(),
+                Some(prior.clone())
+            );
+            let work = state.memory.work_counts_for_test();
+            assert_eq!(work.turn_transactions, 1);
+            assert_eq!(work.turn_commits, 1);
+            state.memory.remove_sync_proof_mutation_for_test().unwrap();
+
+            let response = send_prompt(app, stream, "chatgpt/fake-model", id, "next").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("safe retry answer"));
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[1].thread_url.as_deref(),
+                Some(prior.thread_url.as_str())
+            );
+            assert!(!requests[1].prompt.contains("SYNC_PROOF_SEED_ANSWER"));
+            assert!(!requests[1].prompt.contains("SYNC_PROOF_MUTATED"));
+            let persisted = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(&persisted[..2], history.as_slice());
+            assert_eq!(persisted.len(), 4);
+            assert_eq!(persisted[2].content, "next");
+            assert_eq!(persisted[3].content, "safe retry answer");
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_router_receipt_mismatch_rolls_back_and_retry_replays() {
+    use crate::chat_backend::RemoteThreadObservation;
+
+    let url = "https://chatgpt.com/c/receipt-mutation-test";
+    for stream in [false, true] {
+        let observed_answer = |content: &str| {
+            ScriptedSend::ObservedEvents(
+                vec![
+                    Ok(ChatEvent {
+                        content: content.into(),
+                        done: false,
+                    }),
+                    Ok(ChatEvent {
+                        content: String::new(),
+                        done: true,
+                    }),
+                ],
+                RemoteThreadObservation::new("chatgpt".into(), url.into()),
+            )
+        };
+        let (app, state, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                observed_answer("RECEIPT_SEED_ANSWER"),
+                observed_answer("RECEIPT_REJECTED_ANSWER"),
+                response_events("RECEIPT_RECOVERED_ANSWER"),
+            ],
+            None,
+        );
+        let id = "router_receipt_mutation_001";
+        let seed = send_prompt(app.clone(), false, "chatgpt/fake-model", id, "seed").await;
+        assert_eq!(seed.status(), StatusCode::OK);
+        to_bytes(seed.into_body(), 65_536).await.unwrap();
+        let history = state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        let mapping = state
+            .memory
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            mapping.synced_through_message_id.as_deref(),
+            Some(transcript_marker(&history).as_str())
+        );
+        state.memory.inject_receipt_mutation_for_test().unwrap();
+
+        let failed = send_prompt(
+            app.clone(),
+            stream,
+            "chatgpt/fake-model",
+            id,
+            "RECEIPT_REJECTED_TURN",
+        )
+        .await;
+        assert_eq!(
+            failed.status(),
+            if stream {
+                StatusCode::OK
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        );
+        let bytes = to_bytes(failed.into_body(), 65_536).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("memory_persistence_failed"));
+        assert!(!body.contains("RECEIPT_MUTATED_HISTORY"));
+        if stream {
+            assert!(body.contains("data: [DONE]"));
+            assert!(!body.contains(r#""finish_reason":"stop""#));
+        } else {
+            assert!(!body.contains("RECEIPT_REJECTED_ANSWER"));
+        }
+        assert_eq!(
+            state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap(),
+            history
+        );
+        assert!(state
+            .memory
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap()
+            .synced_through_message_id
+            .is_none());
+        let work = state.memory.work_counts_for_test();
+        assert_eq!(work.turn_transactions, 2);
+        assert_eq!(work.turn_commits, 1);
+
+        let retry = send_prompt(
+            app,
+            stream,
+            "chatgpt/fake-model",
+            id,
+            "RECEIPT_REJECTED_TURN",
+        )
+        .await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let bytes = to_bytes(retry.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("RECEIPT_RECOVERED_ANSWER"));
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].thread_url.as_deref(), Some(url));
+        assert!(requests[2].thread_url.is_none());
+        assert!(requests[2].prompt.contains("RECEIPT_SEED_ANSWER"));
+        assert!(!requests[2].prompt.contains("RECEIPT_REJECTED_ANSWER"));
+        assert!(!requests[2].prompt.contains("RECEIPT_MUTATED_HISTORY"));
+        let mut expected = history;
+        expected.push(ChatMessage {
+            role: "user".into(),
+            content: "RECEIPT_REJECTED_TURN".into(),
+        });
+        expected.push(ChatMessage {
+            role: "assistant".into(),
+            content: "RECEIPT_RECOVERED_ANSWER".into(),
+        });
+        assert_eq!(
+            state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(state.memory.work_counts_for_test().turn_commits, 2);
+    }
+}
+
 #[tokio::test]
 async fn real_router_persistence_failure_is_an_error_for_json_and_sse() {
     for stream in [false, true] {
@@ -1635,6 +2407,196 @@ async fn real_router_drop_after_content_cancels_before_independent_retry() {
     let completed_work = state.memory.work_counts_for_test();
     assert_eq!(completed_work.turn_transactions, 1);
     assert_eq!(completed_work.turn_commits, 1);
+}
+
+#[tokio::test]
+async fn real_http_repeated_stream_failures_recover_without_process_restart() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request(
+        address: std::net::SocketAddr,
+        conversation: &str,
+        prompt: &str,
+        stream: bool,
+    ) -> tokio::net::TcpStream {
+        let payload = serde_json::json!({
+            "model": "chatgpt/fake-model",
+            "stream": stream,
+            "messages": [{"role": "user", "content": prompt}],
+        })
+        .to_string();
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Conversation-Id: {conversation}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len(),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket
+    }
+
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    let partial = || ChatEvent {
+        content: "UNCOMMITTED_NETWORK_PARTIAL".into(),
+        done: false,
+    };
+    let (app, state, backend) = fixture_with_backend(
+        &["chatgpt"],
+        vec![
+            ScriptedSend::PartialThenHold(partial(), cancelled_tx),
+            response_events("recovered-0"),
+            ScriptedSend::Events(vec![
+                Ok(partial()),
+                Err(GatewayError::provider_failure("synthetic failure")),
+            ]),
+            response_events("recovered-1"),
+            ScriptedSend::Events(vec![Ok(partial())]),
+            response_events("recovered-2"),
+        ],
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let conversation = "network_repeated_recovery";
+    let mut cancelled_rx = Some(cancelled_rx);
+    for cycle in 0..3 {
+        let history = state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap();
+        if !history.is_empty() {
+            state
+                .memory
+                .upsert_provider_thread_for_owner(
+                    "local",
+                    &ProviderThread {
+                        conversation_id: conversation.into(),
+                        provider: "chatgpt".into(),
+                        thread_url: "https://chatgpt.com/c/network-recovery".into(),
+                        synced_through_message_id: Some(transcript_marker(&history)),
+                        model: Some("chatgpt/fake-model".into()),
+                        updated_at: 1,
+                    },
+                )
+                .unwrap();
+        }
+        let mut socket = request(address, conversation, "FAILED_NETWORK_PROMPT", true).await;
+        let received = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut received = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let count = socket.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..count]);
+                if cycle == 0
+                    && String::from_utf8_lossy(&received).contains("UNCOMMITTED_NETWORK_PARTIAL")
+                {
+                    break;
+                }
+            }
+            String::from_utf8(received).unwrap()
+        })
+        .await
+        .expect("failure must reach the network client within the deadline");
+        assert!(received.starts_with("HTTP/1.1 200"));
+        assert!(received.contains("UNCOMMITTED_NETWORK_PARTIAL"));
+        drop(socket);
+        if cycle == 0 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                cancelled_rx.take().unwrap(),
+            )
+            .await
+            .expect("TCP disconnect must cancel the backend")
+            .unwrap();
+        } else {
+            assert!(received.contains("stream_failed"));
+            assert!(!received.contains("\"finish_reason\":\"stop\""));
+            // Provider errors deliberately open the circuit breaker. An
+            // immediate retry must not dispatch again; recovery is expected
+            // after its advertised cooldown, without resetting the registry.
+            let mut blocked = request(address, conversation, "BLOCKED_RETRY", false).await;
+            let mut bytes = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                blocked.read_to_end(&mut bytes),
+            )
+            .await
+            .expect("cooldown rejection must be bounded")
+            .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("provider_unavailable"));
+            assert_eq!(backend.observed_requests().await.len(), cycle * 2 + 1);
+            let retry_after = state
+                .provider_sessions
+                .status("chatgpt")
+                .retry_after
+                .unwrap();
+            tokio::time::sleep(
+                retry_after
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default()
+                    + std::time::Duration::from_millis(25),
+            )
+            .await;
+        }
+        assert_eq!(
+            state
+                .memory
+                .conversation_messages_for_owner("local", conversation)
+                .unwrap(),
+            history,
+        );
+
+        // The same server, provider pool and conversation must recover without
+        // process restart, while retrying through both response transports.
+        let retry_prompt = format!("RECOVERY_NETWORK_PROMPT_{cycle}");
+        let mut retry = request(address, conversation, &retry_prompt, cycle % 2 == 0).await;
+        let mut bytes = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            retry.read_to_end(&mut bytes),
+        )
+        .await
+        .expect("retry must reacquire the provider slot and complete")
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"), "cycle {cycle}: {text}");
+        assert!(text.contains(&format!("recovered-{cycle}")));
+        assert!(!text.contains("UNCOMMITTED_NETWORK_PARTIAL"));
+        assert!(!text.contains("stream_failed"));
+        let requests = backend.observed_requests().await;
+        let recovered = requests.last().unwrap();
+        assert!(recovered.thread_url.is_none());
+        assert!(!recovered.prompt.contains("FAILED_NETWORK_PROMPT"));
+        assert!(!recovered.prompt.contains("UNCOMMITTED_NETWORK_PARTIAL"));
+        if cycle > 0 {
+            assert!(requests[cycle * 2].thread_url.is_some());
+            assert!(recovered.prompt.contains("RECOVERY_NETWORK_PROMPT_0"));
+        }
+        let persisted = state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap();
+        assert_eq!(persisted.len(), (cycle + 1) * 2);
+        assert_eq!(
+            persisted.last().unwrap().content,
+            format!("recovered-{cycle}")
+        );
+        assert!(persisted.iter().all(|message| {
+            !message.content.contains("UNCOMMITTED_NETWORK_PARTIAL")
+                && !message.content.contains("FAILED_NETWORK_PROMPT")
+        }));
+    }
+    assert_eq!(backend.observed_requests().await.len(), 6);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]

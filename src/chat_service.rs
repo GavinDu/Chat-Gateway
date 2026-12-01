@@ -6,13 +6,15 @@ use crate::chat_backend::{
     BackendRequest, ChatBackend, ChatEvent, GatewayError, ObservedChatStream,
     RemoteThreadObservation,
 };
+#[cfg(test)]
+use crate::context::{ContextBuilder, ContextPlan};
 use crate::{
     api::api_error,
     app_state::{AppState, AuthKeyContext},
     budget_personal_memory_items,
-    context::{self, ContextBuilder, ContextPlan, ThreadSyncState},
+    context::{self, ThreadSyncState},
     conversation_context_read_error, is_reopenable_provider_thread_url,
-    memory::{ChatMessage, ConversationStore, ProviderThread, VersionedLongTermMemoryItem},
+    memory::{ChatMessage, ProviderThread, VersionedLongTermMemoryItem},
     memory_egress, persist_completed_turn, providers,
     read_conversation_context_with_transcript_for_owner, transcript_marker,
 };
@@ -980,8 +982,7 @@ pub(crate) struct CandidateAttemptRequest<'a> {
     pub(crate) conversation_id: Option<&'a str>,
     pub(crate) admission_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) model: &'a str,
-    pub(crate) stored_messages: &'a [ChatMessage],
-    pub(crate) incoming_messages: &'a [ChatMessage],
+    pub(crate) dispatch_evidence: &'a DispatchEvidence,
     pub(crate) token_budget: usize,
     pub(crate) replay_prompt: &'a str,
     pub(crate) policy: &'a memory_egress::MemoryEgressPolicy,
@@ -1011,8 +1012,7 @@ pub(crate) async fn prepare_candidate_attempt(
         conversation_id,
         admission_identity,
         model,
-        stored_messages,
-        incoming_messages,
+        dispatch_evidence,
         token_budget,
         replay_prompt,
         policy,
@@ -1067,8 +1067,7 @@ pub(crate) async fn prepare_candidate_attempt(
         admission_identity,
         provider,
         model,
-        stored_messages,
-        incoming_messages,
+        dispatch_evidence,
         token_budget,
         replay_prompt,
         policy,
@@ -1260,7 +1259,12 @@ pub(crate) async fn resolve_chat_candidates(
 ) -> Result<(Vec<String>, String), Box<Response>> {
     let mut candidates = state
         .router
-        .resolve_for_owner_async(owner_key_id, model, conversation_id, state.memory.clone())
+        .resolve_for_owner_async(
+            owner_key_id,
+            model,
+            conversation_id,
+            state.chat_store.clone(),
+        )
         .await
         .map_err(|_| {
             tracing::error!("provider affinity read failed");
@@ -1334,6 +1338,45 @@ fn budget_versioned_memory_items(
     (cached, used)
 }
 
+/// Immutable, provider-independent admission evidence. Retain only the
+/// canonical marker and the optional exact, budgeted delta prompt during
+/// provider routing/retries; never retain the full stored transcript.
+pub(crate) struct DispatchEvidence {
+    pub(crate) marker: String,
+    delta_prompt: Option<String>,
+}
+
+impl DispatchEvidence {
+    fn from_history(history: &[ChatMessage], incoming: &[ChatMessage], budget: usize) -> Self {
+        Self {
+            marker: transcript_marker(history),
+            delta_prompt: context::safe_delta(history, incoming, budget)
+                .map(context::render_prompt),
+        }
+    }
+}
+
+fn plan_compact_provider_send(
+    provider: &str,
+    model: &str,
+    evidence: &DispatchEvidence,
+    saved_thread: Option<ProviderThread>,
+    replay_prompt: &str,
+) -> (String, Option<String>) {
+    if let Some(delta) = &evidence.delta_prompt {
+        let thread = eligible_thread_state(provider, model, saved_thread.as_ref(), || {
+            evidence.marker.clone()
+        });
+        if let Some(thread) = thread {
+            if thread.synced_through_message_id == thread.last_stored_message_id {
+                return (delta.clone(), Some(thread.thread_url));
+            }
+        }
+    }
+    let preamble = context::replay_preamble(provider);
+    (format!("{preamble}\n{replay_prompt}"), None)
+}
+
 pub(crate) struct PreparedChatContext {
     pub(crate) memory_egress_policy: memory_egress::MemoryEgressPolicy,
     pub(crate) personal_memory_items: Vec<CachedPersonalMemoryItem>,
@@ -1341,7 +1384,7 @@ pub(crate) struct PreparedChatContext {
     pub(crate) prompt: String,
     pub(crate) windowed: Vec<ChatMessage>,
     pub(crate) has_history: bool,
-    pub(crate) stored_messages: Vec<ChatMessage>,
+    pub(crate) dispatch_evidence: DispatchEvidence,
     pub(crate) snapshot_identity: crate::memory::AdmissionIdentity,
 }
 
@@ -1409,16 +1452,48 @@ async fn prepare_chat_context_with_policy(
         budget_versioned_memory_items(retrieved_memory, PERSONAL_MEMORY_BUDGET);
     let context_token_budget = CANONICAL_CONTEXT_BUDGET;
 
-    let snapshot = read_conversation_context_with_transcript_for_owner(
-        state.memory.clone(),
-        owner_key_id.to_owned(),
-        conversation_id.map(str::to_owned),
-        incoming_messages.to_vec(),
-        context_token_budget,
-    )
-    .await
-    .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
-    let (prompt, windowed, has_history, stored_messages) = snapshot.context;
+    let (prompt, windowed, has_history, dispatch_evidence, snapshot_identity) =
+        if incoming_messages.len() <= crate::memory::MAX_COMPACT_CHAT_MESSAGES {
+            let snapshot = state
+                .chat_store
+                .clone()
+                .build_compact_context_snapshot_async(
+                    owner_key_id.to_owned(),
+                    conversation_id.map(str::to_owned),
+                    incoming_messages.to_vec(),
+                    context_token_budget,
+                )
+                .await
+                .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
+            let (prompt, windowed, has_history) = snapshot.context;
+            (
+                prompt,
+                windowed,
+                has_history,
+                DispatchEvidence {
+                    marker: snapshot.marker,
+                    delta_prompt: snapshot.delta_prompt,
+                },
+                snapshot.identity,
+            )
+        } else {
+            let snapshot = read_conversation_context_with_transcript_for_owner(
+                state.chat_store.clone(),
+                owner_key_id.to_owned(),
+                conversation_id.map(str::to_owned),
+                incoming_messages.to_vec(),
+                context_token_budget,
+            )
+            .await
+            .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
+            let (prompt, windowed, has_history, stored_messages) = snapshot.context;
+            let evidence = DispatchEvidence::from_history(
+                &stored_messages,
+                incoming_messages,
+                context_token_budget,
+            );
+            (prompt, windowed, has_history, evidence, snapshot.identity)
+        };
     if prompt.is_empty() {
         return Err(Box::new(api_error(
             StatusCode::BAD_REQUEST,
@@ -1435,8 +1510,8 @@ async fn prepare_chat_context_with_policy(
         prompt,
         windowed,
         has_history,
-        stored_messages,
-        snapshot_identity: snapshot.identity,
+        dispatch_evidence,
+        snapshot_identity,
     })
 }
 
@@ -1472,8 +1547,7 @@ pub(crate) struct CandidatePromptRequest<'a> {
     pub(crate) admission_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) provider: &'a str,
     pub(crate) model: &'a str,
-    pub(crate) stored_messages: &'a [ChatMessage],
-    pub(crate) incoming_messages: &'a [ChatMessage],
+    pub(crate) dispatch_evidence: &'a DispatchEvidence,
     pub(crate) token_budget: usize,
     pub(crate) replay_prompt: &'a str,
     pub(crate) policy: &'a memory_egress::MemoryEgressPolicy,
@@ -1498,7 +1572,7 @@ pub(crate) async fn prepare_candidate_prompt(
     let saved_thread = match request.conversation_id {
         Some(id) => request
             .state
-            .memory
+            .chat_store
             .clone()
             .get_provider_thread_async(
                 request.owner_key_id.to_owned(),
@@ -1509,13 +1583,11 @@ pub(crate) async fn prepare_candidate_prompt(
             .map_err(|_| CandidatePromptError::UnreadableThreadState)?,
         None => None,
     };
-    let (mut prompt, thread_url) = plan_provider_send(
+    let (mut prompt, thread_url) = plan_compact_provider_send(
         request.provider,
         request.model,
-        request.stored_messages,
-        request.incoming_messages,
+        request.dispatch_evidence,
         saved_thread.clone(),
-        request.token_budget,
         request.replay_prompt,
     );
     // Do not trust this marker again once the remote thread may be mutated.
@@ -1529,7 +1601,7 @@ pub(crate) async fn prepare_candidate_prompt(
         };
         let claimed = request
             .state
-            .memory
+            .chat_store
             .clone()
             .claim_provider_thread_sync_async(
                 request.owner_key_id.to_owned(),
@@ -1610,6 +1682,7 @@ pub(crate) async fn prepare_candidate_prompt(
 /// A delta is allowed only for a validated, reopenable thread whose exact
 /// provider, model and durable transcript marker still match. Otherwise
 /// return an isolated bounded replay and never navigate the old thread.
+#[cfg(test)]
 pub(crate) fn plan_provider_send(
     provider: &str,
     model: &str,
@@ -1667,6 +1740,153 @@ fn eligible_thread_state(
         synced_through_message_id: thread.synced_through_message_id.clone(),
         last_stored_message_id: Some(marker()),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn compact_dispatch_matches_legacy_candidate_plan() {
+    let m = |role: &str, content: &str| ChatMessage {
+        role: role.to_owned(),
+        content: content.to_owned(),
+    };
+    let history = vec![m("user", "old <question>"), m("assistant", "中文 🦀")];
+    let mut extended = history.clone();
+    extended.push(m("user", "next & <tag>"));
+    let cases = [
+        (Vec::new(), vec![m("user", "new")]),
+        (history.clone(), Vec::new()),
+        (history.clone(), history.clone()),
+        (history.clone(), extended),
+        (history.clone(), vec![m("user", "next")]),
+        (history.clone(), vec![history[0].clone()]),
+        (
+            history.clone(),
+            vec![history[1].clone(), m("user", "branch")],
+        ),
+        (history.clone(), vec![m("assistant", "next")]),
+        (vec![m("user", "old")], vec![m("user", "next")]),
+        (history.clone(), vec![m("user", &"🦀".repeat(100))]),
+    ];
+    for (history, incoming) in cases {
+        for budget in [0, 8, 32, 8000] {
+            let evidence = DispatchEvidence::from_history(&history, &incoming, budget);
+            assert_eq!(evidence.marker, transcript_marker(&history));
+            let valid = ProviderThread {
+                conversation_id: "compact-fixture".into(),
+                provider: "chatgpt".into(),
+                thread_url: "https://chatgpt.com/c/compact-fixture".into(),
+                synced_through_message_id: Some(evidence.marker.clone()),
+                model: Some("chatgpt/test".into()),
+                updated_at: 0,
+            };
+            let mut stale = valid.clone();
+            stale.synced_through_message_id = Some("stale".into());
+            let mut wrong_model = valid.clone();
+            wrong_model.model = Some("chatgpt/other".into());
+            let mut wrong_provider = valid.clone();
+            wrong_provider.provider = "metaai".into();
+            let mut wrong_url = valid.clone();
+            wrong_url.thread_url = "https://example.com/c/compact-fixture".into();
+            let mut missing = valid.clone();
+            missing.synced_through_message_id = None;
+            for mapping in [
+                None,
+                Some(valid),
+                Some(stale),
+                Some(wrong_model),
+                Some(wrong_provider),
+                Some(wrong_url),
+                Some(missing),
+            ] {
+                let expected = plan_provider_send(
+                    "chatgpt",
+                    "chatgpt/test",
+                    &history,
+                    &incoming,
+                    mapping.clone(),
+                    budget,
+                    "synthetic replay",
+                );
+                assert_eq!(
+                    plan_compact_provider_send(
+                        "chatgpt",
+                        "chatgpt/test",
+                        &evidence,
+                        mapping,
+                        "synthetic replay",
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_dispatch_isolates_provider_switch_and_stale_retry() {
+    let history = [
+        ChatMessage {
+            role: "user".into(),
+            content: "old-private-history".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "old-private-answer".into(),
+        },
+    ];
+    let incoming = [ChatMessage {
+        role: "user".into(),
+        content: "new-turn".into(),
+    }];
+    let evidence = DispatchEvidence::from_history(&history, &incoming, 8000);
+    let url = "https://chatgpt.com/c/compact-fixture";
+    let thread = ProviderThread {
+        conversation_id: "compact-fixture".into(),
+        provider: "chatgpt".into(),
+        thread_url: url.into(),
+        synced_through_message_id: Some(evidence.marker.clone()),
+        model: Some("chatgpt/test".into()),
+        updated_at: 0,
+    };
+    let replay = "synthetic bounded replay";
+    let (delta, target) = plan_compact_provider_send(
+        "chatgpt",
+        "chatgpt/test",
+        &evidence,
+        Some(thread.clone()),
+        replay,
+    );
+    assert_eq!(target.as_deref(), Some(url));
+    assert_eq!(delta, context::render_prompt(&incoming));
+    assert!(!delta.contains("old-private"));
+    let (switched, target) = plan_compact_provider_send(
+        "metaai",
+        "metaai/test",
+        &evidence,
+        Some(thread.clone()),
+        replay,
+    );
+    assert_eq!(target, None);
+    assert!(switched.contains("Provider: metaai"));
+    assert!(switched.ends_with(replay));
+    let mut stale = thread.clone();
+    stale.synced_through_message_id = Some("newer-transcript-marker".into());
+    let (retried, target) =
+        plan_compact_provider_send("chatgpt", "chatgpt/test", &evidence, Some(stale), replay);
+    assert_eq!(target, None);
+    assert!(retried.contains("Provider: chatgpt"));
+    assert!(retried.ends_with(replay));
+    let over_budget = DispatchEvidence::from_history(&history, &incoming, 0);
+    let (bounded, target) = plan_compact_provider_send(
+        "chatgpt",
+        "chatgpt/test",
+        &over_budget,
+        Some(thread),
+        replay,
+    );
+    assert_eq!(target, None);
+    assert_eq!(bounded, retried);
 }
 
 #[cfg(test)]
@@ -2701,7 +2921,7 @@ mod delta_admission_identity_tests {
         };
         seed();
         let old = state
-            .memory
+            .chat_store
             .clone()
             .build_context_snapshot_async("local".to_owned(), Some(id.to_owned()), vec![], 8000)
             .await
@@ -2712,7 +2932,7 @@ mod delta_admission_identity_tests {
             .unwrap());
         seed();
         let current = state
-            .memory
+            .chat_store
             .clone()
             .build_context_snapshot_async("local".to_owned(), Some(id.to_owned()), vec![], 8000)
             .await
@@ -2738,8 +2958,7 @@ mod delta_admission_identity_tests {
                 admission_identity: identity,
                 provider: "chatgpt",
                 model: "chatgpt/fake-model",
-                stored_messages: &old.context.3,
-                incoming_messages: &incoming,
+                dispatch_evidence: &DispatchEvidence::from_history(&old.context.3, &incoming, 8000),
                 token_budget: 8000,
                 replay_prompt: "synthetic replay",
                 policy: &policy,
@@ -2762,8 +2981,7 @@ mod delta_admission_identity_tests {
             admission_identity: &current.identity,
             provider: "chatgpt",
             model: "chatgpt/fake-model",
-            stored_messages: &current.context.3,
-            incoming_messages: &incoming,
+            dispatch_evidence: &DispatchEvidence::from_history(&current.context.3, &incoming, 8000),
             token_budget: 8000,
             replay_prompt: "synthetic replay",
             policy: &policy,
@@ -2801,8 +3019,7 @@ mod dispatch_memory_revalidation_tests {
             admission_identity: &crate::memory::AdmissionIdentity::Generated,
             provider,
             model: "fake-model",
-            stored_messages: &[],
-            incoming_messages: &[],
+            dispatch_evidence: &DispatchEvidence::from_history(&[], &[], 7500),
             token_budget: 7500,
             replay_prompt: "synthetic current request",
             policy,
@@ -3055,8 +3272,11 @@ mod optional_memory_context_priority_tests {
             admission_identity: &crate::memory::AdmissionIdentity::Generated,
             provider: "chatgpt",
             model: "fake-model",
-            stored_messages: &[],
-            incoming_messages: &incoming,
+            dispatch_evidence: &DispatchEvidence::from_history(
+                &[],
+                &incoming,
+                with_memory.context_token_budget,
+            ),
             token_budget: with_memory.context_token_budget,
             replay_prompt: &with_memory.prompt,
             policy: &allowed,
