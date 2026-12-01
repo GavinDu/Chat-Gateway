@@ -2670,6 +2670,138 @@ async fn real_http_repeated_stream_failures_recover_without_process_restart() {
 }
 
 #[tokio::test]
+async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recovers() {
+    use futures_util::StreamExt;
+
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (app, state, backend) = fixture_with_backend(
+        &["chatgpt"],
+        vec![
+            response_events("A_SEED_ANSWER"),
+            response_events("B_SEED_ANSWER"),
+            ScriptedSend::PartialThenHold(
+                ChatEvent {
+                    content: "A_DISCARDED_PARTIAL".to_owned(),
+                    done: false,
+                },
+                closed_tx,
+            ),
+            response_events("B_FOLLOWUP_ANSWER"),
+            response_events("A_RECOVERY_ANSWER"),
+        ],
+        None,
+    );
+    let a = "router_cancel_isolation_a";
+    let b = "router_cancel_isolation_b";
+    for (id, prompt) in [(a, "A_PRIVATE_SEED"), (b, "B_PRIVATE_SEED")] {
+        let response = send_prompt(app.clone(), false, "chatgpt/fake-model", id, prompt).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 65_536).await.unwrap();
+    }
+    let a_before = state
+        .memory
+        .conversation_messages_for_owner("local", a)
+        .unwrap();
+    let b_before = state
+        .memory
+        .conversation_messages_for_owner("local", b)
+        .unwrap();
+    let interrupted = send_prompt(
+        app.clone(),
+        true,
+        "chatgpt/fake-model",
+        a,
+        "A_CANCELLED_TASK",
+    )
+    .await;
+    assert_eq!(interrupted.status(), StatusCode::OK);
+    let mut body = interrupted.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut received = Vec::new();
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+            if String::from_utf8_lossy(&received).contains("A_DISCARDED_PARTIAL") {
+                return;
+            }
+        }
+        panic!("expected first content before cancellation");
+    })
+    .await
+    .expect("first content must be observable");
+    drop(body);
+    tokio::time::timeout(std::time::Duration::from_secs(2), closed_rx)
+        .await
+        .expect("backend must observe receiver closure")
+        .unwrap();
+    assert_eq!(
+        state
+            .memory
+            .conversation_messages_for_owner("local", a)
+            .unwrap(),
+        a_before
+    );
+    assert_eq!(
+        state
+            .memory
+            .conversation_messages_for_owner("local", b)
+            .unwrap(),
+        b_before
+    );
+    assert!(state
+        .memory
+        .get_provider_thread_for_owner("local", a, "chatgpt")
+        .unwrap()
+        .is_none());
+
+    for (id, prompt, answer) in [
+        (b, "B_FOLLOWUP_TASK", "B_FOLLOWUP_ANSWER"),
+        (a, "A_RECOVERY_TASK", "A_RECOVERY_ANSWER"),
+    ] {
+        let response = send_prompt(app.clone(), true, "chatgpt/fake-model", id, prompt).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(wire.contains(answer));
+        assert!(wire.contains("data: [DONE]"));
+        assert!(!wire.contains("stream_failed"));
+        assert!(!wire.contains("A_DISCARDED_PARTIAL"));
+    }
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 5);
+    for (index, own_seed, foreign_seed, task) in [
+        (3, "B_PRIVATE_SEED", "A_PRIVATE_SEED", "B_FOLLOWUP_TASK"),
+        (4, "A_PRIVATE_SEED", "B_PRIVATE_SEED", "A_RECOVERY_TASK"),
+    ] {
+        let request = &requests[index];
+        assert_eq!(request.provider.as_str(), "chatgpt");
+        assert!(request.thread_url.is_none());
+        assert!(request.prompt.contains(own_seed));
+        assert!(!request.prompt.contains(foreign_seed));
+        assert!(!request.prompt.contains("A_CANCELLED_TASK"));
+        assert!(!request.prompt.contains("A_DISCARDED_PARTIAL"));
+        let (_, current) = request
+            .prompt
+            .split_once("<current_user_request>\n")
+            .unwrap();
+        assert!(current.contains(task));
+        assert!(!current.contains(own_seed));
+    }
+    for (id, before, prompt, answer) in [
+        (a, a_before, "A_RECOVERY_TASK", "A_RECOVERY_ANSWER"),
+        (b, b_before, "B_FOLLOWUP_TASK", "B_FOLLOWUP_ANSWER"),
+    ] {
+        let after = state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        assert_eq!(after.len(), before.len() + 2);
+        assert_eq!(&after[..before.len()], before.as_slice());
+        assert_eq!(after[before.len()].content, prompt);
+        assert_eq!(after[before.len() + 1].content, answer);
+    }
+}
+
+#[tokio::test]
 async fn real_router_dropped_delta_invalidates_sync_and_retries_with_replay() {
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
     let (app, state, backend) = fixture_with_backend(
