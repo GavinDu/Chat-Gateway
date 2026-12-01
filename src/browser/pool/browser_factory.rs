@@ -627,6 +627,79 @@ mod engine_regression_tests {
         );
     }
 
+    // Compare the untouched pinned engine with the ChatGPT compatibility
+    // preload. This fixture does not establish live provider causality.
+    #[tokio::test]
+    async fn pinned_chatgpt_pull_preload_preserves_observed_body_identity() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        for install_pull_preload in [false, true] {
+            let mut page = browser.new_page().await.unwrap();
+            page.goto("data:text/html,<body>synthetic response fixture</body>")
+                .await
+                .unwrap();
+            if install_pull_preload {
+                // Rewrite only the fixture origin; production scope is unchanged.
+                let script = include_str!("chatgpt_streams.js")
+                    .replace(
+                        "location.protocol !== 'https:'",
+                        "location.protocol !== 'data:'",
+                    )
+                    .replace("['chatgpt.com', 'www.chatgpt.com']", "['']");
+                page.evaluate(&script);
+                page.evaluate("globalThis.__firstBodyGetter = Object.getOwnPropertyDescriptor(Response.prototype, 'body').get");
+                page.evaluate(&script);
+                assert_eq!(
+                    page.evaluate("Object.getOwnPropertyDescriptor(Response.prototype, 'body').get === globalThis.__firstBodyGetter")
+                        .as_bool(),
+                    Some(true)
+                );
+                assert_eq!(
+                    page.evaluate("ReadableStream.__chatGatewayPullCompat === true")
+                        .as_bool(),
+                    Some(true)
+                );
+            }
+            let result = page.evaluate(
+                r#"(() => {
+                    const response = new Response('synthetic first attempt');
+                    const stream = response.body;
+                    const before = response.body === stream;
+                    stream.getReader();
+                    const used = response.bodyUsed;
+                    let after = 'different';
+                    try {
+                        if (response.body === stream) after = 'same';
+                    } catch (_) {
+                        after = 'throws';
+                    }
+                    const fresh = new Response('synthetic second attempt');
+                    return {
+                        before,
+                        after,
+                        used,
+                        nullBody: new Response(null).body === null,
+                        fresh: fresh.body !== stream && !fresh.bodyUsed
+                    };
+                })()"#,
+            );
+            assert_eq!(result["before"].as_bool(), Some(true));
+            assert_eq!(
+                result["after"].as_str(),
+                Some(if install_pull_preload {
+                    "same"
+                } else {
+                    "throws"
+                })
+            );
+            assert_eq!(result["used"].as_bool(), Some(true));
+            assert_eq!(result["nullBody"].as_bool(), Some(true));
+            assert_eq!(result["fresh"].as_bool(), Some(true));
+        }
+    }
+
     #[tokio::test]
     async fn pinned_meta_response_body_keeps_the_original_consumed_stream() {
         let browser = obscura_core::Browser::builder()

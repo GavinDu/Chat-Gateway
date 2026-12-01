@@ -452,3 +452,123 @@ test('start rejection before close still errors reader, cancellation blocks late
   assert.deepEqual(await settled(reader.read()), {value:undefined,done:true});
   assert.equal(cancellations, 1);
 });
+
+
+// Response stand-in for the confirmed pinned getter boundary. The Rust
+// regression separately exercises the real pinned engine.
+function responseFixture(hostname = 'chatgpt.com', protocol = 'https:', port = '') {
+  const context = vm.createContext({
+    ReadableStream: PinnedReadableStream, location: {hostname, protocol, port},
+  });
+  vm.runInContext(`
+    const branded = new WeakSet();
+    globalThis.Response = class Response {
+      constructor(body) {
+        branded.add(this);
+        this._bodyBytes = body;
+        this._bodyNull = body == null;
+        this._bodyUsed = false;
+        this._bodyStream = null;
+      }
+      get bodyUsed() { return this._bodyUsed; }
+      get body() {
+        if (!branded.has(this)) throw new TypeError('invalid receiver');
+        if (this._bodyNull) return null;
+        if (this._bodyUsed) throw new TypeError('Body is already consumed');
+        if (!this._bodyStream) {
+          const bytes = this._bodyBytes;
+          const stream = this._bodyStream = new ReadableStream({
+            start(c) { c.enqueue(bytes); c.close(); },
+          });
+          const original = stream.getReader.bind(stream);
+          stream.getReader = (...args) => {
+            const reader = original(...args);
+            this._bodyUsed = true;
+            return reader;
+          };
+        }
+        return this._bodyStream;
+      }
+      async text() {
+        if (this._bodyUsed) throw new TypeError('Body is already consumed');
+        this._bodyUsed = true;
+        return this._bodyBytes;
+      }
+    };
+  `, context);
+  const before = Object.getOwnPropertyDescriptor(context.Response.prototype, 'body').get;
+  vm.runInContext(script, context);
+  return {context, before};
+}
+
+test('ChatGPT observed body is the same locked stream and cannot replay consumed bytes', async () => {
+  const {context} = responseFixture();
+  const response = new context.Response('first');
+  const stream = response.body;
+  const reader = stream.getReader();
+  assert.equal(response.body, stream);
+  assert.equal(response.bodyUsed, true);
+  assert.throws(() => response.body.getReader(), /locked/);
+  assert.equal((await settled(reader.read())).value, 'first');
+  assert.equal((await settled(reader.read())).done, true);
+  assert.equal(response.body, stream);
+  await assert.rejects(response.text(), /already consumed/);
+  reader.releaseLock();
+  assert.equal((await settled(response.body.getReader().read())).done, true);
+  assert.equal(new context.Response(null).body, null);
+});
+
+test('ChatGPT cancelling an observed response never contaminates a fresh attempt', async () => {
+  const {context} = responseFixture();
+  const response = new context.Response('cancelled');
+  const stream = response.body;
+  const reader = stream.getReader();
+  await reader.cancel('synthetic cancellation');
+  assert.equal((await settled(reader.read())).done, true);
+  assert.equal(response.body, stream);
+  assert.equal(response.bodyUsed, true);
+  const fresh = new context.Response('new attempt');
+  assert.notEqual(fresh.body, stream);
+  assert.equal(fresh.bodyUsed, false);
+  const freshReader = fresh.body.getReader();
+  assert.equal((await settled(freshReader.read())).value, 'new attempt');
+  assert.equal((await settled(freshReader.read())).done, true);
+});
+
+test('ChatGPT correction never fabricates an unobserved or substituted stream', async () => {
+  const {context} = responseFixture();
+  const response = new context.Response('unobserved');
+  await response.text();
+  assert.throws(() => response.body, /already consumed/);
+  const observed = new context.Response('observed');
+  observed.body.getReader();
+  observed._bodyStream = new context.ReadableStream({start(c) { c.close(); }});
+  assert.throws(() => observed.body, /already consumed/);
+  const accessor = Object.getOwnPropertyDescriptor(context.Response.prototype, 'body').get;
+  assert.throws(() => accessor.call(Object.create(context.Response.prototype)), /invalid receiver/);
+});
+
+test('ChatGPT body correction is idempotent and leaves unrelated origins and native Response intact', () => {
+  for (const host of ['chatgpt.com', 'www.chatgpt.com']) {
+    const {context, before} = responseFixture(host);
+    const get = Object.getOwnPropertyDescriptor(context.Response.prototype, 'body').get;
+    assert.notEqual(get, before);
+    vm.runInContext(script, context);
+    assert.equal(Object.getOwnPropertyDescriptor(context.Response.prototype, 'body').get, get);
+  }
+  for (const [host, protocol, port] of [
+    ['meta.ai', 'https:', ''],
+    ['chatgpt.com.attacker.invalid', 'https:', ''],
+    ['chatgpt.com', 'http:', ''],
+    ['chatgpt.com', 'https:', '8443'],
+  ]) {
+    const {context, before} = responseFixture(host, protocol, port);
+    assert.equal(Object.getOwnPropertyDescriptor(context.Response.prototype, 'body').get, before);
+  }
+  const nativeGet = Object.getOwnPropertyDescriptor(Response.prototype, 'body').get;
+  vm.runInNewContext(script, {
+    Response, ReadableStream: PinnedReadableStream,
+    location: {hostname: 'chatgpt.com', protocol: 'https:', port: ''},
+  });
+  assert.equal(Object.getOwnPropertyDescriptor(Response.prototype, 'body').get, nativeGet);
+});
