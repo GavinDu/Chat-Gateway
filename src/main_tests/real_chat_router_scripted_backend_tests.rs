@@ -1747,7 +1747,36 @@ async fn real_router_admin_operations_share_injected_conversation_store() {
         imported
     );
 
-    for (method, path) in [("GET", &uri), ("GET", &mapping_uri), ("DELETE", &uri)] {
+    // Preserve the existing fail-closed export contract: owner mismatch is
+    // an explicit scoped-read error, whereas mapping lookup and delete filter
+    // by owner and return not found. Never expose the foreign transcript.
+    let markdown_uri = format!("{uri}/export.md");
+    for (method, path, status, code) in [
+        (
+            "GET",
+            &uri,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "memory_persistence_failed",
+        ),
+        (
+            "GET",
+            &markdown_uri,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "memory_persistence_failed",
+        ),
+        (
+            "GET",
+            &mapping_uri,
+            StatusCode::NOT_FOUND,
+            "provider_thread_not_found",
+        ),
+        (
+            "DELETE",
+            &uri,
+            StatusCode::NOT_FOUND,
+            "conversation_not_found",
+        ),
+    ] {
         let response = admin
             .clone()
             .oneshot(request(
@@ -1758,8 +1787,19 @@ async fn real_router_admin_operations_share_injected_conversation_store() {
             ))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), status, "{method} {path}");
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], code);
+        assert!(!String::from_utf8_lossy(&body).contains("SYNC_PROOF_SEED_ANSWER"));
     }
+    assert_eq!(
+        injected
+            .get_provider_thread_for_owner("local", id, "chatgpt")
+            .unwrap()
+            .unwrap(),
+        imported
+    );
 
     let next = send_prompt(chat_app, false, "chatgpt/fake-model", id, "next").await;
     assert_eq!(next.status(), StatusCode::OK);
