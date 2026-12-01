@@ -825,16 +825,15 @@ mod engine_regression_tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         // Opt in only for this disposable fixture context. Never change
         // process-wide SSRF environment variables or production builders.
-        let context = std::sync::Arc::new(
-            obscura_browser::BrowserContext::with_storage_and_network(
+        let context =
+            std::sync::Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
                 "chatgpt-loopback-fixture".to_owned(),
                 None,
                 false,
                 None,
                 None,
                 true,
-            ),
-        );
+            ));
         let mut page = obscura_browser::Page::new("fixture-page".to_owned(), context);
         // Test-only scope substitution for the exact ephemeral loopback origin.
         let script = include_str!("chatgpt_streams.js")
