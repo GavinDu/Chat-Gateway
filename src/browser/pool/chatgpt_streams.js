@@ -150,7 +150,41 @@
     Object.hasOwn(value, '_bodyStream') && Object.hasOwn(value, '_bodyUsed') &&
     Object.hasOwn(value, '_bodyNull');
   if (!pinnedResponse(responseProbe)) return;
+  // The exact pinned implementation marks both reader acquisition and
+  // text/json/arrayBuffer/blob consumption with the same _bodyUsed flag.
+  // Only reader-path consumption may recover a previously observed stream:
+  // a prior body getter followed by text() can otherwise expose queued bytes
+  // a second time. Keep the original getter's rejection for that case.
+  const consume = Object.getOwnPropertyDescriptor(proto, '_consumeBody');
+  const clone = Object.getOwnPropertyDescriptor(proto, 'clone');
+  if (typeof consume?.value !== 'function' || !consume.configurable ||
+      typeof clone?.value !== 'function' || !clone.configurable) return;
   const observed = new WeakMap();
+  const consumedByMethod = new WeakSet();
+  Object.defineProperty(proto, '_consumeBody', {
+    ...consume,
+    value: function _consumeBody(...args) {
+      const track = observed.has(this) && this._bodyUsed === false;
+      try {
+        return consume.value.apply(this, args);
+      } finally {
+        if (track && this._bodyUsed === true) consumedByMethod.add(this);
+      }
+    }
+  });
+  // The pinned clone implementation omits the unusable-body check and can
+  // copy already-consumed bytes. Delegate all fresh and non-pinned receivers.
+  Object.defineProperty(proto, 'clone', {
+    ...clone,
+    value: function cloneResponse(...args) {
+      if (Object.prototype.isPrototypeOf.call(proto, this) &&
+          pinnedResponse(this) &&
+          (this._bodyUsed === true || this._bodyStream?.locked === true)) {
+        throw new TypeError('Body is already consumed');
+      }
+      return clone.value.apply(this, args);
+    }
+  });
   const get = function body() {
     try {
       const stream = descriptor.get.call(this);
@@ -161,7 +195,8 @@
       return stream;
     } catch (error) {
       const stream = observed.get(this);
-      if (stream && this._bodyUsed === true && this._bodyNull === false &&
+      if (stream && !consumedByMethod.has(this) &&
+          this._bodyUsed === true && this._bodyNull === false &&
           this._bodyStream === stream) return stream;
       throw error;
     }
