@@ -203,6 +203,95 @@ pub struct StealthResponseHeaders {
     pub body: futures_util::future::BoxFuture<'static, Result<Vec<u8>, ObscuraNetError>>,
 }
 
+/// Pull-driven body ownership for scripted fetch. No producer task or
+/// unbounded queue: transport is polled only by the consumer's read.
+#[cfg(feature = "stealth")]
+pub struct StealthBodyReader {
+    stream: Option<futures_util::stream::BoxStream<'static, Result<Vec<u8>, ObscuraNetError>>>,
+    failed: bool,
+}
+
+#[cfg(feature = "stealth")]
+impl StealthBodyReader {
+    fn empty() -> Self {
+        Self { stream: None, failed: false }
+    }
+
+    fn from_response(
+        response: wreq::Response,
+        url: Url,
+        limit: usize,
+        in_flight: InFlightGuard,
+    ) -> Self {
+        let oversized = response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > limit as u64);
+        if oversized {
+            return Self {
+                stream: Some(Box::pin(futures_util::stream::once(async move {
+                    let _in_flight = in_flight;
+                    Err(response_too_large(&url, limit))
+                }))),
+                failed: false,
+            };
+        }
+        let mut remaining = limit;
+        let stream = response.bytes_stream().map(move |chunk| {
+            // The guard lives with the response stream, including while idle.
+            let _guard = &in_flight;
+            let chunk = chunk.map_err(|error| {
+                ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error)))
+            })?;
+            if chunk.len() > remaining {
+                return Err(response_too_large(&url, limit));
+            }
+            remaining -= chunk.len();
+            Ok(chunk.to_vec())
+        });
+        Self { stream: Some(Box::pin(stream)), failed: false }
+    }
+
+    /// Return one transport chunk, clean EOF, or a terminal error. Once an
+    /// error/cancel occurs, subsequent reads never manufacture successful EOF.
+    pub async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, ObscuraNetError> {
+        if self.failed {
+            return Err(ObscuraNetError::Network("Response body failed or was cancelled".into()));
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(None);
+        };
+        match stream.next().await {
+            Some(Ok(bytes)) => Ok(Some(bytes)),
+            Some(Err(error)) => {
+                self.cancel();
+                Err(error)
+            }
+            None => {
+                self.stream = None;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Release transport ownership immediately; also happens on drop.
+    pub fn cancel(&mut self) {
+        if self.stream.take().is_some() {
+            self.failed = true;
+        }
+    }
+}
+
+/// Header metadata with an independently owned, bounded pull reader.
+#[cfg(feature = "stealth")]
+pub struct StealthStreamingResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: StealthBodyReader,
+}
+
 #[cfg(feature = "stealth")]
 impl StealthHttpClient {
     pub fn new(cookie_jar: Arc<CookieJar>) -> Self {
@@ -516,7 +605,7 @@ impl StealthHttpClient {
         })
     }
 
-    /// Preserve request policy and cookie handling while deferring body reads.
+    /// Preserve the buffered API used by the pinned JavaScript fetch op.
     pub async fn send_single_headers_with_context(
         &self,
         method: &str,
@@ -527,12 +616,42 @@ impl StealthHttpClient {
         store_cookies: bool,
         max_body_bytes: usize,
     ) -> Result<StealthResponseHeaders, ObscuraNetError> {
+        let response = self.send_single_stream_headers_with_context(
+            method, url, headers, body, cookie_context, store_cookies, max_body_bytes,
+        ).await?;
+        let mut reader = response.body;
+        Ok(StealthResponseHeaders {
+            status: response.status,
+            headers: response.headers,
+            body: Box::pin(async move {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = reader.read_chunk().await? {
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(bytes)
+            }),
+        })
+    }
+
+    /// One redirect hop, with identical request/cookie policy and pull-based
+    /// response consumption. The caller retains responsibility for per-hop
+    /// SSRF and CORS decisions, just as for the buffered interface.
+    pub async fn send_single_stream_headers_with_context(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        cookie_context: Option<SameSiteContext>,
+        store_cookies: bool,
+        max_body_bytes: usize,
+    ) -> Result<StealthStreamingResponse, ObscuraNetError> {
         if is_tracker_blocked(url, self.block_trackers) {
             tracing::debug!("Blocked tracker: {}", url);
-            return Ok(StealthResponseHeaders {
+            return Ok(StealthStreamingResponse {
                 status: 0,
                 headers: HashMap::new(),
-                body: Box::pin(async { Ok(Vec::new()) }),
+                body: StealthBodyReader::empty(),
             });
         }
 
@@ -575,14 +694,10 @@ impl StealthHttpClient {
             .iter()
             .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body_url = url.clone();
-        Ok(StealthResponseHeaders {
+        Ok(StealthStreamingResponse {
             status: status.as_u16(),
             headers: response_headers,
-            body: Box::pin(async move {
-                let _in_flight = in_flight;
-                read_wreq_body_limited(resp, &body_url, max_body_bytes).await
-            }),
+            body: StealthBodyReader::from_response(resp, url.clone(), max_body_bytes, in_flight),
         })
     }
 
