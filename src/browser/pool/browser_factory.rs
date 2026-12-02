@@ -1129,11 +1129,13 @@ mod engine_regression_tests {
 
         // Observe ownership release while the page, browser context and
         // server are still alive. Neither EOF nor fixture teardown can pass.
-        for _ in 0..40 {
-            if released.load(Ordering::SeqCst) {
-                break;
-            }
+        // settle() may return immediately at JS quiescence; allow the server
+        // task to observe transport closure within the original 2s budget.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !released.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            let next = (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline);
             page.settle(50).await;
+            tokio::time::sleep_until(next).await;
         }
         assert!(
             released.load(Ordering::SeqCst),
