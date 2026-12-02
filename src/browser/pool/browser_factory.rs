@@ -979,6 +979,141 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn pinned_chatgpt_truncated_http_body_is_error_not_clean_eof() {
+        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use std::{convert::Infallible, time::Duration};
+
+        async fn truncated() -> impl IntoResponse {
+            // Send a valid prefix, then fail the HTTP body instead of emitting
+            // a terminal chunk. A successful fetch header is not completion.
+            let first = futures_util::stream::once(async {
+                Ok::<_, std::io::Error>("data: incomplete\n\n")
+            });
+            let failure = futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err::<&'static str, _>(std::io::Error::other("fixture body failure"))
+            });
+            let stream = futures_util::StreamExt::chain(first, failure);
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(stream),
+            )
+        }
+
+        async fn fresh() -> impl IntoResponse {
+            let body = futures_util::stream::once(async {
+                Ok::<_, Infallible>("data: fresh\n\ndata: [DONE]\n\n")
+            });
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(body),
+            )
+        }
+
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>error fixture</body>") }),
+            )
+            .route("/truncated", get(truncated))
+            .route("/fresh", get(fresh));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let context =
+            std::sync::Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+                "chatgpt-truncated-fixture".to_owned(),
+                None,
+                false,
+                None,
+                None,
+                true,
+            ));
+        let mut page = obscura_browser::Page::new("error-fixture-page".to_owned(), context);
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'http:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
+            .replace("['', '443']", &format!("['{}']", address.port()));
+        page.add_preload_script(&script);
+        let url = format!("http://{address}/");
+        tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+            .await
+            .expect("loopback navigation must finish")
+            .unwrap();
+        assert_eq!(
+            page.evaluate("ReadableStream.__chatGatewayPullCompat === true")
+                .as_bool(),
+            Some(true)
+        );
+        page.evaluate(
+            r#"(() => {
+                (async () => {
+                    let phase = 'fetch';
+                    let failed = false;
+                    let terminal = false;
+                    try {
+                        const response = await fetch('/truncated');
+                        const reader = response.body.getReader();
+                        phase = 'reader';
+                        for (let i = 0; i < 32; i++) {
+                            const part = await reader.read();
+                            if (part.done) { terminal = true; break; }
+                        }
+                    } catch (_) { failed = true; }
+                    globalThis.__cgTruncated = {failed, terminal, phase};
+                    if (!failed || terminal) return;
+                    const response = await fetch('/fresh');
+                    const stream = response.body;
+                    const reader = stream.getReader();
+                    let text = '';
+                    let done = false;
+                    for (let i = 0; i < 32; i++) {
+                        const part = await reader.read();
+                        if (part.done) { done = true; break; }
+                        text += new TextDecoder().decode(part.value);
+                    }
+                    globalThis.__cgFreshAfterError = {
+                        status: response.status, text, done,
+                        same: response.body === stream
+                    };
+                })().catch(() => { globalThis.__cgFreshAfterError = {error: true}; });
+            })()"#,
+        );
+        let mut failed = serde_json::Value::Null;
+        let mut recovery = serde_json::Value::Null;
+        for _ in 0..40 {
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            page.settle(50).await;
+            failed = page.evaluate("globalThis.__cgTruncated ?? null");
+            recovery = page.evaluate("globalThis.__cgFreshAfterError ?? null");
+            if !recovery.is_null() || failed["terminal"].as_bool() == Some(true) {
+                break;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(failed["failed"].as_bool(), Some(true), "{failed}");
+        assert_eq!(failed["terminal"].as_bool(), Some(false), "{failed}");
+        assert!(matches!(
+            failed["phase"].as_str(),
+            Some("fetch" | "reader")
+        ));
+        assert_eq!(
+            recovery,
+            serde_json::json!({
+                "status": 200,
+                "text": "data: fresh\n\ndata: [DONE]\n\n",
+                "done": true,
+                "same": true
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page() {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
