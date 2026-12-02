@@ -1140,7 +1140,8 @@ mod engine_regression_tests {
             .route(
                 "/broken",
                 get(|| async {
-                    let first = futures_util::stream::once(async { Ok::<_, std::io::Error>("abc") });
+                    let first =
+                        futures_util::stream::once(async { Ok::<_, std::io::Error>("abc") });
                     let last = futures_util::stream::once(async {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         Err::<&'static str, _>(std::io::Error::other("fixture failure"))
@@ -1167,9 +1168,11 @@ mod engine_regression_tests {
             .unwrap()
             .unwrap();
         assert_eq!(first, b"first");
-        assert!(tokio::time::timeout(Duration::from_millis(50), reader.read_chunk())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), reader.read_chunk())
+                .await
+                .is_err()
+        );
         gate.notify_one();
         let last = tokio::time::timeout(Duration::from_secs(2), reader.read_chunk())
             .await
@@ -1188,10 +1191,12 @@ mod engine_regression_tests {
 
         let response = client.get(&url).send().await.unwrap();
         let mut limited = ReqwestBodyReader::new(response, 4).unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(2), limited.read_chunk())
-            .await
-            .unwrap()
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), limited.read_chunk())
+                .await
+                .unwrap()
+                .is_err()
+        );
         assert!(limited.read_chunk().await.is_err());
 
         let finite = format!("http://{address}/finite");
