@@ -1065,6 +1065,85 @@ async fn op_fetch_body(
     result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
 }
 
+// One outstanding read owns the transport outside the RefCell borrow.
+// A dropped/failed read cannot restore a partially consumed body.
+struct FetchChunkBody {
+    reader: obscura_net::client::ReqwestBodyReader,
+    bytes: Vec<u8>,
+    finish: Box<dyn FnOnce(Vec<u8>) -> AsyncResult<Vec<u8>>>,
+}
+
+struct FetchChunkResource {
+    body: RefCell<Option<FetchChunkBody>>,
+    cancel: Rc<CancelHandle>,
+}
+
+impl Resource for FetchChunkResource {
+    fn close(self: Rc<Self>) {
+        self.cancel.cancel();
+        self.body.borrow_mut().take();
+    }
+}
+
+impl FetchChunkBody {
+    async fn read(&mut self) -> Result<Option<Vec<u8>>, deno_error::JsErrorBox> {
+        loop {
+            match self.reader.read_chunk().await
+                .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))? {
+                Some(bytes) if bytes.is_empty() => continue,
+                Some(bytes) => {
+                    // The transport enforces the cumulative decoded-byte cap.
+                    // Preserve bounded whole-body diagnostics and callbacks.
+                    self.bytes.extend_from_slice(&bytes);
+                    return Ok(Some(bytes));
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+// A nonempty byte vector is one chunk; only clean EOF returns an empty vector.
+// The caller cannot read the same resource concurrently or after terminal close.
+#[op2]
+#[buffer]
+async fn op_fetch_body_chunk(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let resource = state.borrow().resource_table.get::<FetchChunkResource>(rid)
+        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+    let mut body = resource.body.borrow_mut().take()
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("Response body read already pending"))?;
+    let result = body.read().or_cancel(resource.cancel.clone()).await;
+    let result = match result {
+        Ok(Ok(Some(bytes))) if !resource.cancel.is_canceled() => {
+            *resource.body.borrow_mut() = Some(body);
+            return Ok(bytes);
+        }
+        Ok(Ok(None)) => {
+            let FetchChunkBody { reader, bytes, finish } = body;
+            drop(reader);
+            // Keep request guards alive through terminal callbacks.
+            finish(bytes).or_cancel(resource.cancel.clone()).await
+                .map_err(|_| deno_error::JsErrorBox::generic("Response body was cancelled"))
+                .and_then(|result| result).map(|_| Vec::new())
+        }
+        Ok(Err(error)) => {
+            drop(body);
+            Err(error)
+        }
+        _ => {
+            drop(body);
+            Err(deno_error::JsErrorBox::generic("Response body was cancelled"))
+        }
+    };
+    if let Ok(closed) = state.borrow_mut().resource_table.take_any(rid) {
+        closed.close();
+    }
+    result
+}
+
 async fn fetch_body_result(
     state: &RefCell<OpState>,
     mut metadata: serde_json::Value,
@@ -4542,7 +4621,7 @@ async fn fetch_url_inner(
         visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
     };
 
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "status": if opaque { 0 } else { status },
         "requestId": request_id,
         "url": current_url,
@@ -4550,39 +4629,72 @@ async fn fetch_url_inner(
         "opaque": opaque,
         "headers": script_headers,
     });
+    // Expose the native chunk resource only for policy-checked, nonopaque
+    // scripted SSE fetches. Keep navigation, XHR and other bodies buffered.
+    let chunked = !internal_load && !opaque && resource_type_name == "Fetch"
+        && resp_headers.get("content-type").is_some_and(|value|
+            value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
     // A resource must not form an ownership cycle with its OpState table.
     let body_state = Rc::downgrade(&state);
-    let body = Box::pin(async move {
-        let _page_in_flight = _page_in_flight;
-        let mut network_guard = network_guard;
-        let resp_bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
-        if let Some(ref cbs) = callbacks {
-            if cbs.has_response_callbacks().await {
-                let resp = fetch_response(
-                    current_url.as_str(), status, resp_headers.clone(),
-                    resp_bytes.to_vec(), redirected_from,
-                );
-                let info = RequestInfo {
-                    url: resp.url.clone(), method: current_method.as_str().to_string(),
-                    headers: resp_headers.clone(), resource_type,
-                };
-                cbs.fire_response(&info, &resp).await;
+    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
+        Box::pin(async move {
+            let _page_in_flight = _page_in_flight;
+            let mut network_guard = network_guard;
+            if let Some(ref cbs) = callbacks {
+                if cbs.has_response_callbacks().await {
+                    let resp = fetch_response(
+                        current_url.as_str(), status, resp_headers.clone(),
+                        resp_bytes.to_vec(), redirected_from,
+                    );
+                    let info = RequestInfo {
+                        url: resp.url.clone(), method: current_method.as_str().to_string(),
+                        headers: resp_headers.clone(), resource_type,
+                    };
+                    cbs.fire_response(&info, &resp).await;
+                }
+            }
+            if let Some(state) = body_state.upgrade() {
+                record_js_network_completion(&state, JsNetworkEvent {
+                    request_id, intercepted: was_intercepted,
+                    error_text: None,
+                    url: current_url, method: current_method.as_str().to_string(), status,
+                    resource_type: resource_type_name.to_string(),
+                    response_headers: resp_headers, body_size: resp_bytes.len(),
+                    timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default().as_secs_f64(),
+                }, &String::from_utf8_lossy(&resp_bytes), false);
+            }
+            network_guard.event = None;
+            tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
+            Ok(resp_bytes)
+        })
+    };
+    if chunked {
+        match obscura_net::client::ReqwestBodyReader::new(response, fetch_max_body_bytes()) {
+            Ok(reader) => {
+                let rid = state.borrow_mut().resource_table.add(FetchChunkResource {
+                    body: RefCell::new(Some(FetchChunkBody {
+                        reader, bytes: Vec::new(), finish: Box::new(finish),
+                    })),
+                    cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
+                });
+                metadata["bodyRid"] = serde_json::json!(rid);
+                metadata["chunkedBody"] = serde_json::json!(true);
+                return Ok(metadata.to_string());
+            }
+            Err(error) => {
+                // As with the buffered path, report an oversized body at read.
+                let body = Box::pin(async move {
+                    let _finish = finish;
+                    Err(deno_error::JsErrorBox::generic(error.to_string()))
+                });
+                return fetch_body_result(&state, metadata, body, internal_load, cancel).await;
             }
         }
-        if let Some(state) = body_state.upgrade() {
-            record_js_network_completion(&state, JsNetworkEvent {
-                request_id, intercepted: was_intercepted,
-                error_text: None,
-                url: current_url, method: current_method.as_str().to_string(), status,
-                resource_type: resource_type_name.to_string(),
-                response_headers: resp_headers, body_size: resp_bytes.len(),
-                timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default().as_secs_f64(),
-            }, &String::from_utf8_lossy(&resp_bytes), false);
-        }
-        network_guard.event = None;
-        tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
-        Ok(resp_bytes)
+    }
+    let body = Box::pin(async move {
+        let bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
+        finish(bytes).await
     });
     fetch_body_result(&state, metadata, body, internal_load, cancel).await
 }
@@ -7781,6 +7893,7 @@ pub fn build_extension() -> Extension {
         op_fetch_cancel_handle(),
         op_abort_signal_state(),
         op_fetch_body(),
+        op_fetch_body_chunk(),
         op_get_cookies(),
         op_set_cookie(),
         op_storage_access(),

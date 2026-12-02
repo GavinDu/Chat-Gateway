@@ -8549,9 +8549,26 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   });
   _attachResponseAbort(response, signal);
   if (typeof parsed.bodyRid === 'number') {
-    // ponytail: preserve bounded one-chunk bodies; incremental delivery needs
-    // stream backpressure rather than eagerly queuing every network chunk.
-    const promise = __obscuraCore.ops.op_fetch_body(parsed.bodyRid)
+    // Bridge the native chunk resource to the existing shared buffered
+    // Response promise for now. The next slice will bind lazy reader pulls.
+    const drainChunks = async () => {
+      const parts = [];
+      let size = 0;
+      while (true) {
+        const bytes = await __obscuraCore.ops.op_fetch_body_chunk(parsed.bodyRid);
+        if (!bytes.length) break;
+        parts.push(bytes);
+        size += bytes.length;
+      }
+      const result = new Uint8Array(size);
+      let offset = 0;
+      for (const bytes of parts) {
+        result.set(bytes, offset);
+        offset += bytes.length;
+      }
+      return result;
+    };
+    const promise = (parsed.chunkedBody ? drainChunks() : __obscuraCore.ops.op_fetch_body(parsed.bodyRid))
       .catch(error => { throw signalState && signalState.aborted ? signalState.reason : error; })
       .finally(cleanup);
     promise.catch(() => {}); // An unread/cancelled body must not report an unhandled rejection.
