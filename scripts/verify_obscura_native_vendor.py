@@ -9,7 +9,7 @@ import tomllib
 root = Path(__file__).resolve().parents[1]
 upstream = Path(sys.argv[1])
 vendor = root / "vendor/obscura-native"
-names = {"obscura-net"}
+names = {"obscura-js", "obscura-net"}
 manifest = json.loads((vendor / "UPSTREAM_SHA256.json").read_text())
 actual = {
     str(path.relative_to(vendor))
