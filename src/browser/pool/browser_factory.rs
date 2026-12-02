@@ -934,6 +934,8 @@ mod engine_regression_tests {
             r#"(() => {
                 (async () => {
                     const response = await fetch('/events');
+                    const clone = response.clone();
+                    const cloneText = clone.text();
                     const stream = response.body;
                     const reader = stream.getReader();
                     let text = '';
@@ -951,7 +953,8 @@ mod engine_regression_tests {
                         text,
                         done,
                         same: response.body === stream,
-                        consumedRejected
+                        consumedRejected,
+                        cloneText: await cloneText
                     };
                 })().catch(() => { globalThis.__cgFetchResult = {error: true}; });
             })()"#,
@@ -973,7 +976,8 @@ mod engine_regression_tests {
                 "text": "data: first\n\ndata: second\n\ndata: [DONE]\n\n",
                 "done": true,
                 "same": true,
-                "consumedRejected": true
+                "consumedRejected": true,
+                "cloneText": "data: first\n\ndata: second\n\ndata: [DONE]\n\n"
             })
         );
     }
