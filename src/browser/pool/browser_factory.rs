@@ -1125,9 +1125,7 @@ mod engine_regression_tests {
             get(move || {
                 let release = release.clone();
                 async move {
-                    let first = futures_util::stream::once(async {
-                        Ok::<_, Infallible>("first")
-                    });
+                    let first = futures_util::stream::once(async { Ok::<_, Infallible>("first") });
                     let last = futures_util::stream::once(async move {
                         release.notified().await;
                         Ok::<_, Infallible>("last")
@@ -1135,7 +1133,8 @@ mod engine_regression_tests {
                     Body::from_stream(first.chain(last)).into_response()
                 }
             }),
-        );
+        )
+        .route("/finite", get(|| async { "buffered" }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1201,6 +1200,44 @@ mod engine_regression_tests {
         cancelled.body.cancel();
         assert_eq!(client.active_requests(), 0);
         assert!(cancelled.body.read_chunk().await.is_err());
+
+        // Dropping an unread response must release the same ownership guard
+        // without an explicit cancellation call or terminal network EOF.
+        let unread = client
+            .send_single_stream_headers_with_context(
+                "GET",
+                &url,
+                &HashMap::new(),
+                &[],
+                None,
+                false,
+                64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.active_requests(), 1);
+        drop(unread);
+        assert_eq!(client.active_requests(), 0);
+
+        // The existing public buffered API must still collect exactly the
+        // same bytes and release its guard on terminal completion.
+        let buffered_url = format!("http://{address}/finite").parse().unwrap();
+        let buffered = client
+            .send_single_headers_with_context(
+                "GET",
+                &buffered_url,
+                &HashMap::new(),
+                &[],
+                None,
+                false,
+                64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(buffered.status, 200);
+        assert_eq!(client.active_requests(), 1);
+        assert_eq!(buffered.body.await.unwrap(), b"buffered");
+        assert_eq!(client.active_requests(), 0);
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }
