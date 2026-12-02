@@ -167,7 +167,7 @@
    } else cleanup();
    if (parsed.requestId) {
      Object.defineProperty(response, "__obscuraRequestId", {
-@@ -9037,14 +9176,21 @@
+@@ -9037,13 +9176,20 @@
        this._bodyStream = null;
        this._bodyUsed = false;
        this._fetchBody = null;
@@ -181,14 +181,13 @@
        this._bodyUsed = true;
 +      if (this._chunkBody) this._chunkMethodConsumed = true;
        if (this._bodyAborted) throw this._bodyAbortReason;
-     }
++    }
 +    async _bodyBytesForConsumption() {
 +      if (this._chunkBody) return this._chunkBody.readAll();
 +      return this._fetchBody ? await this._fetchBody.promise : this._bodyBytes;
-+    }
+     }
      get body() {
        if (this._bodyNull) return null;
-       if (this._bodyUsed) throw new TypeError("Body is already consumed");
 @@ -9052,6 +9198,7 @@
          this._bodyStream = new ReadableStream({
            start: (controller) => {
@@ -390,21 +389,6 @@
 +            value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
      // A resource must not form an ownership cycle with its OpState table.
      let body_state = Rc::downgrade(&state);
--    let body = Box::pin(async move {
--        let _page_in_flight = _page_in_flight;
--        let mut network_guard = network_guard;
--        let resp_bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
--        if let Some(ref cbs) = callbacks {
--            if cbs.has_response_callbacks().await {
--                let resp = fetch_response(
--                    current_url.as_str(), status, resp_headers.clone(),
--                    resp_bytes.to_vec(), redirected_from,
--                );
--                let info = RequestInfo {
--                    url: resp.url.clone(), method: current_method.as_str().to_string(),
--                    headers: resp_headers.clone(), resource_type,
--                };
--                cbs.fire_response(&info, &resp).await;
 +    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
 +        Box::pin(async move {
 +            let _page_in_flight = _page_in_flight;
@@ -421,7 +405,7 @@
 +                    };
 +                    cbs.fire_response(&info, &resp).await;
 +                }
-             }
++            }
 +            if let Some(state) = body_state.upgrade() {
 +                record_js_network_completion(&state, JsNetworkEvent {
 +                    request_id, intercepted: was_intercepted,
@@ -460,7 +444,25 @@
 +                });
 +                return fetch_body_result(&state, metadata, body, internal_load, cancel).await;
 +            }
-         }
++        }
++    }
+     let body = Box::pin(async move {
+-        let _page_in_flight = _page_in_flight;
+-        let mut network_guard = network_guard;
+-        let resp_bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
+-        if let Some(ref cbs) = callbacks {
+-            if cbs.has_response_callbacks().await {
+-                let resp = fetch_response(
+-                    current_url.as_str(), status, resp_headers.clone(),
+-                    resp_bytes.to_vec(), redirected_from,
+-                );
+-                let info = RequestInfo {
+-                    url: resp.url.clone(), method: current_method.as_str().to_string(),
+-                    headers: resp_headers.clone(), resource_type,
+-                };
+-                cbs.fire_response(&info, &resp).await;
+-            }
+-        }
 -        if let Some(state) = body_state.upgrade() {
 -            record_js_network_completion(&state, JsNetworkEvent {
 -                request_id, intercepted: was_intercepted,
@@ -475,8 +477,6 @@
 -        network_guard.event = None;
 -        tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
 -        Ok(resp_bytes)
-+    }
-+    let body = Box::pin(async move {
 +        let bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
 +        finish(bytes).await
      });
@@ -508,22 +508,6 @@
 +        && resp_headers.get("content-type").is_some_and(|value|
 +            value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
      let body_state = Rc::downgrade(&state);
--    let body = Box::pin(async move {
--        let _page_in_flight = page_in_flight;
--        let mut network_guard = network_guard;
--        let resp_bytes = response.body.await
--            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
--        if let Some(ref cbs) = callbacks {
--            if cbs.has_response_callbacks().await {
--                let resp = fetch_response(
--                    current_url.as_str(), status, resp_headers.clone(),
--                    resp_bytes.clone(), redirected_from,
--                );
--                let info = RequestInfo {
--                    url: resp.url.clone(), method: current_method.clone(),
--                    headers: resp_headers.clone(), resource_type,
--                };
--                cbs.fire_response(&info, &resp).await;
 +    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
 +        Box::pin(async move {
 +            let _page_in_flight = page_in_flight;
@@ -540,7 +524,7 @@
 +                    };
 +                    cbs.fire_response(&info, &resp).await;
 +                }
-             }
++            }
 +            if let Some(state) = body_state.upgrade() {
 +                let mut event = network_guard.event.take().unwrap();
 +                event.url = current_url;
@@ -567,13 +551,24 @@
 +        metadata["chunkedBody"] = serde_json::json!(true);
 +        return Ok(metadata.to_string());
 +    }
-+    let body = Box::pin(async move {
-+        let mut reader = response.body;
-+        let mut bytes = Vec::new();
-+        while let Some(chunk) = reader.read_chunk().await
-+            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))? {
-+            bytes.extend_from_slice(&chunk);
-         }
+     let body = Box::pin(async move {
+-        let _page_in_flight = page_in_flight;
+-        let mut network_guard = network_guard;
+-        let resp_bytes = response.body.await
+-            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+-        if let Some(ref cbs) = callbacks {
+-            if cbs.has_response_callbacks().await {
+-                let resp = fetch_response(
+-                    current_url.as_str(), status, resp_headers.clone(),
+-                    resp_bytes.clone(), redirected_from,
+-                );
+-                let info = RequestInfo {
+-                    url: resp.url.clone(), method: current_method.clone(),
+-                    headers: resp_headers.clone(), resource_type,
+-                };
+-                cbs.fire_response(&info, &resp).await;
+-            }
+-        }
 -        if let Some(state) = body_state.upgrade() {
 -            let mut event = network_guard.event.take().unwrap();
 -            event.url = current_url;
@@ -586,6 +581,12 @@
 -            record_js_network_completion(&state, event, &String::from_utf8_lossy(&resp_bytes), false);
 -        } else { network_guard.event = None; }
 -        Ok(resp_bytes)
++        let mut reader = response.body;
++        let mut bytes = Vec::new();
++        while let Some(chunk) = reader.read_chunk().await
++            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))? {
++            bytes.extend_from_slice(&chunk);
++        }
 +        finish(bytes).await
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
