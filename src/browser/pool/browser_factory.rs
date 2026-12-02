@@ -1111,6 +1111,123 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn native_pull_body_limits_accumulate_across_gated_reads() {
+        use axum::{body::Body, routing::get, Router};
+        use futures_util::StreamExt;
+        use obscura_net::client::ReqwestBodyReader;
+        use obscura_net::wreq_client::StealthBodyReader;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::{convert::Infallible, time::Duration};
+
+        enum Reader {
+            Reqwest(Box<ReqwestBodyReader>),
+            Stealth(StealthBodyReader),
+        }
+        impl Reader {
+            async fn read(&mut self) -> Result<Option<Vec<u8>>, obscura_net::ObscuraNetError> {
+                match self {
+                    Self::Reqwest(reader) => reader.read_chunk().await,
+                    Self::Stealth(reader) => reader.read_chunk().await,
+                }
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = gate.clone();
+        let app = Router::new().route(
+            "/events",
+            get(move || {
+                let release = release.clone();
+                async move {
+                    let first = futures_util::stream::once(async { Ok::<_, Infallible>("abc") });
+                    let last = futures_util::stream::once(async move {
+                        release.notified().await;
+                        Ok::<_, Infallible>("def")
+                    });
+                    Body::from_stream(first.chain(last))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let jar = Arc::new(obscura_net::CookieJar::new());
+        let reqwest = obscura_net::ObscuraHttpClient::with_full_options(jar.clone(), None, true)
+            .request_client()
+            .await;
+        let stealth = obscura_net::StealthHttpClient::with_proxy(jar, None, true);
+        let url = format!("http://{address}/events");
+        let parsed_url = url.parse().unwrap();
+
+        // The second write is gated until the first three bytes are read,
+        // so a single oversized chunk cannot accidentally satisfy this test.
+        for use_stealth in [false, true] {
+            for limit in [4, 6] {
+                let mut reader = tokio::time::timeout(Duration::from_secs(5), async {
+                    if use_stealth {
+                        let response = stealth
+                            .send_single_stream_headers_with_context(
+                                "GET",
+                                &parsed_url,
+                                &HashMap::new(),
+                                &[],
+                                None,
+                                false,
+                                limit,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status, 200);
+                        Reader::Stealth(response.body)
+                    } else {
+                        let response = reqwest.get(&url).send().await.unwrap();
+                        assert_eq!(response.status().as_u16(), 200);
+                        Reader::Reqwest(Box::new(ReqwestBodyReader::new(response, limit).unwrap()))
+                    }
+                })
+                .await
+                .unwrap();
+
+                let mut accepted = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while accepted.len() < 3 {
+                        let bytes = reader.read().await.unwrap().expect("first prefix");
+                        accepted.extend_from_slice(&bytes);
+                    }
+                })
+                .await
+                .expect("first prefix must arrive before the second write");
+                assert_eq!(accepted, b"abc");
+                gate.notify_one();
+                let failed = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match reader.read().await {
+                            Ok(Some(bytes)) => accepted.extend_from_slice(&bytes),
+                            Ok(None) => break false,
+                            Err(_) => break true,
+                        }
+                    }
+                })
+                .await
+                .expect("terminal read must finish");
+                assert!(accepted.len() <= limit);
+                if limit == 4 {
+                    assert!(failed, "cumulative limit must fail, not emit clean EOF");
+                    assert!(reader.read().await.is_err());
+                } else {
+                    assert!(!failed, "exact limit must succeed");
+                    assert_eq!(accepted, b"abcdef");
+                    assert_eq!(reader.read().await.unwrap(), None);
+                }
+                assert_eq!(stealth.active_requests(), 0);
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn native_reqwest_pull_body_reads_before_eof_and_handles_terminal_states() {
         use axum::{body::Body, routing::get, Router};
         use futures_util::StreamExt;
