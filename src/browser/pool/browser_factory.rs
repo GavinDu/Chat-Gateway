@@ -1121,7 +1121,7 @@ mod engine_regression_tests {
         use std::{convert::Infallible, time::Duration};
 
         enum Reader {
-            Reqwest(ReqwestBodyReader),
+            Reqwest(Box<ReqwestBodyReader>),
             Stealth(StealthBodyReader),
         }
         impl Reader {
@@ -1183,7 +1183,9 @@ mod engine_regression_tests {
                     } else {
                         let response = reqwest.get(&url).send().await.unwrap();
                         assert_eq!(response.status().as_u16(), 200);
-                        Reader::Reqwest(ReqwestBodyReader::new(response, limit).unwrap())
+                        Reader::Reqwest(Box::new(
+                            ReqwestBodyReader::new(response, limit).unwrap(),
+                        ))
                     }
                 })
                 .await
