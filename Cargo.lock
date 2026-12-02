@@ -612,6 +612,7 @@ dependencies = [
  "libc",
  "obscura",
  "obscura-browser",
+ "obscura-net",
  "regex",
  "ring",
  "rusqlite",

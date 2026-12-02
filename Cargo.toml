@@ -48,6 +48,9 @@ clap = { version = "4", features = ["derive"] }
 obscura-core = { version = "0.1.0", git = "https://github.com/h4ckf0r0day/obscura", rev = "0e2ee76383b95a14e51203799c4abc6790d6c7df", package = "obscura", features = ["render", "stealth"] }
 
 [dev-dependencies]
+# Use the same pinned source as the browser; the patch below supplies the
+# local native implementation without treating it as first-party fmt input.
+obscura-net = { git = "https://github.com/h4ckf0r0day/obscura", rev = "0e2ee76383b95a14e51203799c4abc6790d6c7df", features = ["stealth"] }
 obscura-browser = { git = "https://github.com/h4ckf0r0day/obscura", rev = "0e2ee76383b95a14e51203799c4abc6790d6c7df", features = ["render", "stealth"] }
 tower = { version = "0.5", features = ["util"] }
 

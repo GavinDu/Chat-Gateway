@@ -1111,6 +1111,200 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn native_stealth_pull_body_reads_before_eof_and_releases_on_cancel() {
+        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use futures_util::StreamExt;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::{convert::Infallible, time::Duration};
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = gate.clone();
+        let app = Router::new()
+            .route(
+                "/events",
+                get(move || {
+                    let release = release.clone();
+                    async move {
+                        let first =
+                            futures_util::stream::once(async { Ok::<_, Infallible>("first") });
+                        let last = futures_util::stream::once(async move {
+                            release.notified().await;
+                            Ok::<_, Infallible>("last")
+                        });
+                        Body::from_stream(first.chain(last)).into_response()
+                    }
+                }),
+            )
+            .route("/finite", get(|| async { "buffered" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = obscura_net::StealthHttpClient::with_proxy(
+            Arc::new(obscura_net::CookieJar::new()),
+            None,
+            true,
+        );
+        let url = format!("http://{address}/events").parse().unwrap();
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_single_stream_headers_with_context(
+                "GET",
+                &url,
+                &HashMap::new(),
+                &[],
+                None,
+                false,
+                64,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(client.active_requests(), 1);
+        let first = tokio::time::timeout(Duration::from_secs(2), response.body.read_chunk())
+            .await
+            .expect("first read must finish before upstream EOF")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, b"first");
+        assert_eq!(client.active_requests(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), response.body.read_chunk())
+                .await
+                .is_err()
+        );
+        gate.notify_one();
+        let last = tokio::time::timeout(Duration::from_secs(2), response.body.read_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(last, b"last");
+        assert_eq!(response.body.read_chunk().await.unwrap(), None);
+        assert_eq!(response.body.read_chunk().await.unwrap(), None);
+        assert_eq!(client.active_requests(), 0);
+
+        let mut cancelled = client
+            .send_single_stream_headers_with_context(
+                "GET",
+                &url,
+                &HashMap::new(),
+                &[],
+                None,
+                false,
+                64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.active_requests(), 1);
+        cancelled.body.cancel();
+        assert_eq!(client.active_requests(), 0);
+        assert!(cancelled.body.read_chunk().await.is_err());
+
+        // Dropping an unread response must release the same ownership guard
+        // without an explicit cancellation call or terminal network EOF.
+        let unread = client
+            .send_single_stream_headers_with_context(
+                "GET",
+                &url,
+                &HashMap::new(),
+                &[],
+                None,
+                false,
+                64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.active_requests(), 1);
+        drop(unread);
+        assert_eq!(client.active_requests(), 0);
+
+        // The existing public buffered API must still collect exactly the
+        // same bytes and release its guard on terminal completion.
+        let buffered_url = format!("http://{address}/finite").parse().unwrap();
+        let buffered = client
+            .send_single_headers_with_context(
+                "GET",
+                &buffered_url,
+                &HashMap::new(),
+                &[],
+                None,
+                false,
+                64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(buffered.status, 200);
+        assert_eq!(client.active_requests(), 1);
+        assert_eq!(buffered.body.await.unwrap(), b"buffered");
+        assert_eq!(client.active_requests(), 0);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn native_stealth_pull_body_limit_failure_is_terminal() {
+        use axum::{body::Body, routing::get, Router};
+        use futures_util::StreamExt;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::{convert::Infallible, time::Duration};
+
+        let app = Router::new().route(
+            "/events",
+            get(|| async {
+                let first = futures_util::stream::once(async { Ok::<_, Infallible>("abc") });
+                let last = futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok::<_, Infallible>("def")
+                });
+                Body::from_stream(first.chain(last))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = obscura_net::StealthHttpClient::with_proxy(
+            Arc::new(obscura_net::CookieJar::new()),
+            None,
+            true,
+        );
+        let url = format!("http://{address}/events").parse().unwrap();
+        let mut response = client
+            .send_single_stream_headers_with_context(
+                "GET",
+                &url,
+                &HashMap::new(),
+                &[],
+                None,
+                false,
+                4,
+            )
+            .await
+            .unwrap();
+        let mut accepted = 0;
+        let failed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match response.body.read_chunk().await {
+                    Ok(Some(chunk)) => accepted += chunk.len(),
+                    Ok(None) => break false,
+                    Err(_) => break true,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(failed);
+        assert!(accepted <= 4);
+        assert_eq!(client.active_requests(), 0);
+        assert!(response.body.read_chunk().await.is_err());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn pinned_chatgpt_fetch_buffering_is_observable_before_server_eof() {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
