@@ -1111,6 +1111,124 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn native_reqwest_pull_body_reads_before_eof_and_handles_terminal_states() {
+        use axum::{body::Body, routing::get, Router};
+        use futures_util::StreamExt;
+        use obscura_net::client::ReqwestBodyReader;
+        use std::sync::Arc;
+        use std::{convert::Infallible, time::Duration};
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = gate.clone();
+        let app = Router::new()
+            .route(
+                "/events",
+                get(move || {
+                    let release = release.clone();
+                    async move {
+                        let first =
+                            futures_util::stream::once(async { Ok::<_, Infallible>("first") });
+                        let last = futures_util::stream::once(async move {
+                            release.notified().await;
+                            Ok::<_, Infallible>("last")
+                        });
+                        Body::from_stream(first.chain(last))
+                    }
+                }),
+            )
+            .route("/finite", get(|| async { "buffered" }))
+            .route(
+                "/broken",
+                get(|| async {
+                    let first = futures_util::stream::once(async { Ok::<_, std::io::Error>("abc") });
+                    let last = futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err::<&'static str, _>(std::io::Error::other("fixture failure"))
+                    });
+                    Body::from_stream(first.chain(last))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = obscura_net::ObscuraHttpClient::with_full_options(
+            Arc::new(obscura_net::CookieJar::new()),
+            None,
+            true,
+        )
+        .request_client()
+        .await;
+        let url = format!("http://{address}/events");
+        let response = client.get(&url).send().await.unwrap();
+        let mut reader = ReqwestBodyReader::new(response, 64).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), reader.read_chunk())
+            .await
+            .expect("first chunk before EOF")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, b"first");
+        assert!(tokio::time::timeout(Duration::from_millis(50), reader.read_chunk())
+            .await
+            .is_err());
+        gate.notify_one();
+        let last = tokio::time::timeout(Duration::from_secs(2), reader.read_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(last, b"last");
+        assert_eq!(reader.read_chunk().await.unwrap(), None);
+        assert_eq!(reader.read_chunk().await.unwrap(), None);
+
+        let response = client.get(&url).send().await.unwrap();
+        let mut cancelled = ReqwestBodyReader::new(response, 64).unwrap();
+        cancelled.cancel();
+        assert!(cancelled.read_chunk().await.is_err());
+        assert!(cancelled.read_chunk().await.is_err());
+
+        let response = client.get(&url).send().await.unwrap();
+        let mut limited = ReqwestBodyReader::new(response, 4).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), limited.read_chunk())
+            .await
+            .unwrap()
+            .is_err());
+        assert!(limited.read_chunk().await.is_err());
+
+        let finite = format!("http://{address}/finite");
+        let response = client.get(&finite).send().await.unwrap();
+        assert!(ReqwestBodyReader::new(response, 4).is_err());
+        let response = client.get(&finite).send().await.unwrap();
+        let mut fresh = ReqwestBodyReader::new(response, 8).unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = fresh.read_chunk().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, b"buffered");
+
+        let response = client
+            .get(format!("http://{address}/broken"))
+            .send()
+            .await
+            .unwrap();
+        let mut broken = ReqwestBodyReader::new(response, 64).unwrap();
+        let failed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match broken.read_chunk().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break false,
+                    Err(_) => break true,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(failed);
+        assert!(broken.read_chunk().await.is_err());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn native_stealth_pull_body_reads_before_eof_and_releases_on_cancel() {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;

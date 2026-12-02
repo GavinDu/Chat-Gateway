@@ -842,6 +842,66 @@ async fn read_reqwest_body_limited(
     Ok(body)
 }
 
+/// Owns an already policy-checked reqwest response for read-driven delivery.
+/// Redirect, cookie and CORS decisions remain with the request caller.
+pub struct ReqwestBodyReader {
+    response: Option<reqwest::Response>,
+    url: Url,
+    limit: usize,
+    remaining: usize,
+    failed: bool,
+}
+
+impl ReqwestBodyReader {
+    pub fn new(response: reqwest::Response, limit: usize) -> Result<Self, ObscuraNetError> {
+        let url = response.url().clone();
+        reject_oversized_content_length(response.headers(), &url, limit)?;
+        Ok(Self {
+            response: Some(response),
+            url,
+            limit,
+            remaining: limit,
+            failed: false,
+        })
+    }
+
+    /// No background producer: poll the transport only for the current read.
+    /// A terminal error or explicit cancellation never becomes clean EOF.
+    pub async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, ObscuraNetError> {
+        if self.failed {
+            return Err(ObscuraNetError::Network("Response body failed or was cancelled".into()));
+        }
+        let Some(response) = self.response.as_mut() else {
+            return Ok(None);
+        };
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= self.remaining => {
+                self.remaining -= chunk.len();
+                Ok(Some(chunk.to_vec()))
+            }
+            Ok(Some(_)) => {
+                self.cancel();
+                Err(response_too_large(&self.url, self.limit))
+            }
+            Ok(None) => {
+                self.response = None;
+                Ok(None)
+            }
+            Err(error) => {
+                self.cancel();
+                Err(ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error))))
+            }
+        }
+    }
+
+    /// Drop the underlying response even if the server has not sent EOF.
+    pub fn cancel(&mut self) {
+        if self.response.take().is_some() {
+            self.failed = true;
+        }
+    }
+}
+
 pub struct ObscuraHttpClient {
     client: tokio::sync::OnceCell<Client>,
     proxy_url: Option<String>,
