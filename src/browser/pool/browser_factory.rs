@@ -990,8 +990,18 @@ mod engine_regression_tests {
 
         // Keep the first response open indefinitely. Only the actual abort
         // may terminate the client attempt; EOF cannot masquerade as abort.
+        struct HeldBodyDrop(Arc<AtomicBool>);
+
+        impl Drop for HeldBodyDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
         let started = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
         let observed = started.clone();
+        let release_signal = released.clone();
         let app = Router::new()
             .route(
                 "/",
@@ -1001,14 +1011,17 @@ mod engine_regression_tests {
                 "/held",
                 get(move || {
                     let observed = observed.clone();
+                    let release_signal = release_signal.clone();
                     async move {
                         let first = futures_util::stream::once(async move {
                             observed.store(true, Ordering::SeqCst);
                             Ok::<_, Infallible>("data: interrupted\n\n")
                         });
-                        let held = first.chain(futures_util::stream::pending::<
-                            Result<&'static str, Infallible>,
-                        >());
+                        let drop_guard = HeldBodyDrop(release_signal);
+                        let held = first.chain(futures_util::stream::once(async move {
+                            let _drop_guard = drop_guard;
+                            std::future::pending::<Result<&'static str, Infallible>>().await
+                        }));
                         (
                             [("content-type", "text/event-stream")],
                             Body::from_stream(held),
@@ -1095,6 +1108,10 @@ mod engine_regression_tests {
             Some(true),
             "held request must still be pending"
         );
+        assert!(
+            !released.load(Ordering::SeqCst),
+            "server response must remain owned before abort"
+        );
         page.evaluate("__cgAbortController.abort()");
         let mut aborted = serde_json::Value::Null;
         for _ in 0..40 {
@@ -1109,6 +1126,21 @@ mod engine_regression_tests {
             aborted["phase"].as_str(),
             Some("fetch" | "reader")
         ));
+
+        // Observe ownership release while the page, browser context and
+        // server are still alive. Neither EOF nor fixture teardown can pass.
+        // settle() may return immediately at JS quiescence; allow the server
+        // task to observe transport closure within the original 2s budget.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !released.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            let next = (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline);
+            page.settle(50).await;
+            tokio::time::sleep_until(next).await;
+        }
+        assert!(
+            released.load(Ordering::SeqCst),
+            "aborted HTTP response body must be dropped before fresh request"
+        );
 
         page.evaluate(
             r#"(() => {
@@ -1149,8 +1181,6 @@ mod engine_regression_tests {
                 "same": true
             })
         );
-        // Do not claim transport teardown: this proves the browser-facing
-        // abort and independent fresh request while the first body lacks EOF.
     }
 
     #[tokio::test]
