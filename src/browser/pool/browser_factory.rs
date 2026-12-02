@@ -1183,9 +1183,7 @@ mod engine_regression_tests {
                     } else {
                         let response = reqwest.get(&url).send().await.unwrap();
                         assert_eq!(response.status().as_u16(), 200);
-                        Reader::Reqwest(Box::new(
-                            ReqwestBodyReader::new(response, limit).unwrap(),
-                        ))
+                        Reader::Reqwest(Box::new(ReqwestBodyReader::new(response, limit).unwrap()))
                     }
                 })
                 .await
