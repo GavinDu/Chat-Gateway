@@ -1120,21 +1120,23 @@ mod engine_regression_tests {
 
         let gate = Arc::new(tokio::sync::Notify::new());
         let release = gate.clone();
-        let app = Router::new().route(
-            "/events",
-            get(move || {
-                let release = release.clone();
-                async move {
-                    let first = futures_util::stream::once(async { Ok::<_, Infallible>("first") });
-                    let last = futures_util::stream::once(async move {
-                        release.notified().await;
-                        Ok::<_, Infallible>("last")
-                    });
-                    Body::from_stream(first.chain(last)).into_response()
-                }
-            }),
-        )
-        .route("/finite", get(|| async { "buffered" }));
+        let app = Router::new()
+            .route(
+                "/events",
+                get(move || {
+                    let release = release.clone();
+                    async move {
+                        let first =
+                            futures_util::stream::once(async { Ok::<_, Infallible>("first") });
+                        let last = futures_util::stream::once(async move {
+                            release.notified().await;
+                            Ok::<_, Infallible>("last")
+                        });
+                        Body::from_stream(first.chain(last)).into_response()
+                    }
+                }),
+            )
+            .route("/finite", get(|| async { "buffered" }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
