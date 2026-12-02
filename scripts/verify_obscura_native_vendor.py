@@ -9,7 +9,7 @@ import tomllib
 root = Path(__file__).resolve().parents[1]
 upstream = Path(sys.argv[1])
 vendor = root / "vendor/obscura-native"
-names = {"obscura-net"}
+names = {"obscura-js", "obscura-net"}
 manifest = json.loads((vendor / "UPSTREAM_SHA256.json").read_text())
 actual = {
     str(path.relative_to(vendor))
@@ -37,8 +37,29 @@ packaging = tomllib.loads((vendor / "Cargo.toml").read_text())
 assert set(packaging["workspace"]["members"]) == names
 for name in names:
     assert config["patch"]["https://github.com/h4ckf0r0day/obscura"][name]["path"] == f"vendor/obscura-native/{name}"
-for name, entry in packaging["workspace"].get("dependencies", {}).items():
-    if name.startswith("obscura-") and name not in names:
+# The local workspace must resolve the same sibling crates as the pinned
+# upstream build, with explicit versions so the wildcard ban remains enabled.
+dependencies = packaging["workspace"]["dependencies"]
+assert packaging["workspace"]["package"]["version"] == "0.1.0"
+for name in ("obscura-dom", "obscura-net", "obscura-render"):
+    entry = dependencies[name]
+    assert entry["version"] == "=0.1.0", f"{name}: expected exact sibling version"
+    if name in names:
+        assert entry.get("path") == name and "git" not in entry, name
+    else:
         assert entry["rev"] == revision and entry["git"] == "https://github.com/h4ckf0r0day/obscura"
+        assert "path" not in entry, name
+# Check the actual locked identities too: the two carried crates must resolve
+# locally, and no duplicate git/registry version may silently replace them.
+lock = tomllib.loads((root / "Cargo.lock").read_text())
+for name in names | {"obscura-dom", "obscura-render"}:
+    packages = [package for package in lock["package"] if package["name"] == name]
+    assert len(packages) == 1 and packages[0]["version"] == "0.1.0", name
+    if name in names:
+        assert "source" not in packages[0], f"{name}: expected local patch"
+    else:
+        assert packages[0]["source"] == (
+            f"git+https://github.com/h4ckf0r0day/obscura?rev={revision}#{revision}"
+        ), name
 assert (vendor / "LICENSE").read_bytes() == (upstream / "LICENSE").read_bytes()
 print(f"verified {len(actual)} pinned native source files and exact review patch")
