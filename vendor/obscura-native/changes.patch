@@ -1,35 +1,271 @@
 --- a/obscura-js/js/bootstrap.js
 +++ b/obscura-js/js/bootstrap.js
-@@ -8549,9 +8549,26 @@
+@@ -8462,6 +8462,125 @@
+   return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
+ }
+ 
++// A bounded native chunk resource is driven only by consumer demand. Clone
++// branches share one history and one in-flight transport read; the native
++// cumulative byte cap also bounds the history retained for a lagging clone.
++const _chunkBranchFinalizer = new FinalizationRegistry(({resource, id}) => {
++  resource.release(id);
++});
++function _createChunkedFetchBody(rid, signal, cleanup) {
++  const chunks = new Map(), cursors = new Map();
++  let head = 0, next = 0, nextId = 0, pending = null;
++  let terminal = false, failed = false, failure;
++  let removeAbort = () => {};
++  const finish = () => { removeAbort(); cleanup(); };
++  const prune = () => {
++    let oldest = next;
++    for (const cursor of cursors.values()) oldest = Math.min(oldest, cursor);
++    while (head < oldest) chunks.delete(head++);
++  };
++  const fail = (reason, close) => {
++    if (terminal) return;
++    terminal = true;
++    failed = true;
++    failure = reason;
++    chunks.clear();
++    head = next;
++    if (close) __obscuraCore.ops.op_try_close(rid);
++    finish();
++  };
++  const resource = {
++    abort(reason) { fail(reason, true); },
++    release(id) {
++      if (!cursors.delete(id)) return;
++      prune();
++      if (!cursors.size && !terminal) {
++        terminal = true;
++        __obscuraCore.ops.op_try_close(rid);
++        finish();
++      }
++    },
++    async read(id) {
++      while (cursors.has(id)) {
++        if (failed) throw failure;
++        const cursor = cursors.get(id);
++        if (cursor < next) {
++          const bytes = chunks.get(cursor);
++          cursors.set(id, cursor + 1);
++          prune();
++          // Independent clone branches must not observe mutable byte aliases.
++          return bytes.slice();
++        }
++        if (terminal) return null;
++        if (!pending) {
++          pending = (async () => {
++            try {
++              const bytes = await __obscuraCore.ops.op_fetch_body_chunk(rid);
++              if (terminal) return;
++              if (!bytes.length) {
++                terminal = true;
++                finish();
++              } else {
++                chunks.set(next++, bytes);
++              }
++            } catch (error) {
++              if (!terminal) fail(signal?.aborted ? signal.reason : error, false);
++            }
++          })().finally(() => { pending = null; });
++        }
++        await pending;
++      }
++      return null;
++    },
++  };
++  const branchAt = cursor => {
++    const id = nextId++;
++    cursors.set(id, cursor);
++    const branch = {
++      clone() {
++        if (!cursors.has(id)) throw new TypeError("Body is already consumed");
++        return branchAt(cursors.get(id));
++      },
++      async read() {
++        try {
++          const bytes = await resource.read(id);
++          if (bytes === null) branch.cancel();
++          return bytes;
++        } catch (error) {
++          branch.cancel();
++          throw error;
++        }
++      },
++      cancel() {
++        _chunkBranchFinalizer.unregister(branch);
++        resource.release(id);
++      },
++      async readAll() {
++        const parts = [];
++        let size = 0;
++        while (true) {
++          const bytes = await branch.read();
++          if (bytes === null) break;
++          parts.push(bytes);
++          size += bytes.length;
++        }
++        const result = new Uint8Array(size);
++        let offset = 0;
++        for (const bytes of parts) {
++          result.set(bytes, offset);
++          offset += bytes.length;
++        }
++        return result;
++      },
++    };
++    _chunkBranchFinalizer.register(branch, {resource, id}, branch);
++    return branch;
++  };
++  const first = branchAt(0);
++  if (signal) removeAbort = _addAbortAlgorithm(signal, resource, (value, reason) => value.abort(reason));
++  return first;
++}
++
+ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
+   init = init || {};
+   const request = input instanceof Request ? input : null;
+@@ -8549,13 +8668,33 @@
    });
    _attachResponseAbort(response, signal);
    if (typeof parsed.bodyRid === 'number') {
 -    // ponytail: preserve bounded one-chunk bodies; incremental delivery needs
 -    // stream backpressure rather than eagerly queuing every network chunk.
 -    const promise = __obscuraCore.ops.op_fetch_body(parsed.bodyRid)
-+    // Bridge the native chunk resource to the existing shared buffered
-+    // Response promise for now. The next slice will bind lazy reader pulls.
-+    const drainChunks = async () => {
-+      const parts = [];
-+      let size = 0;
-+      while (true) {
-+        const bytes = await __obscuraCore.ops.op_fetch_body_chunk(parsed.bodyRid);
-+        if (!bytes.length) break;
-+        parts.push(bytes);
-+        size += bytes.length;
+-      .catch(error => { throw signalState && signalState.aborted ? signalState.reason : error; })
+-      .finally(cleanup);
+-    promise.catch(() => {}); // An unread/cancelled body must not report an unhandled rejection.
+-    response._fetchBody = { promise, resource: { rid: parsed.bodyRid, consumers: 1 } };
++    if (parsed.chunkedBody && !response._bodyNull) {
++      response._chunkBody = _createChunkedFetchBody(parsed.bodyRid, signal, cleanup);
++    } else {
++      // Null-body statuses keep the existing completion path.
++      const drainChunks = async () => {
++        const parts = [];
++        let size = 0;
++        while (true) {
++          const bytes = await __obscuraCore.ops.op_fetch_body_chunk(parsed.bodyRid);
++          if (!bytes.length) break;
++          parts.push(bytes);
++          size += bytes.length;
++        }
++        const result = new Uint8Array(size);
++        let offset = 0;
++        for (const bytes of parts) {
++          result.set(bytes, offset);
++          offset += bytes.length;
++        }
++        return result;
++      };
++      const promise = (parsed.chunkedBody ? drainChunks() : __obscuraCore.ops.op_fetch_body(parsed.bodyRid))
++        .catch(error => { throw signalState && signalState.aborted ? signalState.reason : error; })
++        .finally(cleanup);
++      promise.catch(() => {}); // An unread/cancelled body must not report an unhandled rejection.
++      response._fetchBody = { promise, resource: { rid: parsed.bodyRid, consumers: 1 } };
++    }
+   } else cleanup();
+   if (parsed.requestId) {
+     Object.defineProperty(response, "__obscuraRequestId", {
+@@ -9037,14 +9176,21 @@
+       this._bodyStream = null;
+       this._bodyUsed = false;
+       this._fetchBody = null;
++      this._chunkBody = null;
++      this._chunkMethodConsumed = false;
+       this._bodyAborted = false;
+       this._bodyAbortReason = undefined;
+     }
+     _consumeBody() {
+       if (this._bodyUsed) throw new TypeError("Body is already consumed");
+       this._bodyUsed = true;
++      if (this._chunkBody) this._chunkMethodConsumed = true;
+       if (this._bodyAborted) throw this._bodyAbortReason;
+     }
++    async _bodyBytesForConsumption() {
++      if (this._chunkBody) return this._chunkBody.readAll();
++      return this._fetchBody ? await this._fetchBody.promise : this._bodyBytes;
++    }
+     get body() {
+       if (this._bodyNull) return null;
+       if (this._bodyUsed) throw new TypeError("Body is already consumed");
+@@ -9052,6 +9198,7 @@
+         this._bodyStream = new ReadableStream({
+           start: (controller) => {
+             if (this._bodyAborted) { controller.error(this._bodyAbortReason); return; }
++            if (this._chunkBody) return; // Native SSE is pulled by reader demand below.
+             const deliver = (bytes) => {
+               if (bytes.length) controller.enqueue(bytes);
+               controller.close();
+@@ -9061,6 +9208,7 @@
+           },
+           cancel: () => {
+             this._bodyUsed = true;
++            if (this._chunkBody) this._chunkBody.cancel();
+             if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
+               __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
+             }
+@@ -9072,9 +9220,38 @@
+         const response = this;
+         const stream = this._bodyStream;
+         const getReader = stream.getReader.bind(stream);
++        // Only this pinned native SSE response needs demand-driven reads.
++        // Do not alter the general ReadableStream fallback or origin shim.
++        let pumping = false;
++        const pump = async () => {
++          if (pumping) return;
++          pumping = true;
++          try {
++            while (stream._reads.length && stream._state === "readable") {
++              const bytes = await response._chunkBody.read();
++              if (stream._state !== "readable") break;
++              if (bytes === null) { stream._controller.close(); break; }
++              stream._controller.enqueue(bytes);
++            }
++          } catch (error) {
++            stream._controller.error(error);
++          } finally {
++            pumping = false;
++          }
++        };
+         stream.getReader = function () {
++          if (response._chunkMethodConsumed) throw new TypeError("Body is already consumed");
+           response._bodyUsed = true;
+-          return getReader();
++          const reader = getReader();
++          if (response._chunkBody) {
++            const read = reader.read.bind(reader);
++            reader.read = (...args) => {
++              const result = read(...args);
++              if (stream._state === "readable" && stream._reads.length) void pump();
++              return result;
++            };
++          }
++          return reader;
+         };
+         stream.releaseLock = function () {
+           response._bodyUsed = true;
+@@ -9084,12 +9261,16 @@
+       return this._bodyStream;
+     }
+     get bodyUsed() { return this._bodyUsed; }
+-    async text() { this._consumeBody(); return _decodeBodyWithCharset(this._fetchBody ? await this._fetchBody.promise : this._bodyBytes, this.headers); }
+-    async json() { this._consumeBody(); return JSON.parse(await _decodeBodyWithCharset(this._fetchBody ? await this._fetchBody.promise : this._bodyBytes, this.headers)); }
+-    async arrayBuffer() { this._consumeBody(); return _arrayBufferFromBytes(this._fetchBody ? await this._fetchBody.promise : this._bodyBytes); }
+-    async blob() { this._consumeBody(); return new Blob([this._fetchBody ? await this._fetchBody.promise : this._bodyBytes]); }
++    async text() { this._consumeBody(); return _decodeBodyWithCharset(await this._bodyBytesForConsumption(), this.headers); }
++    async json() { this._consumeBody(); return JSON.parse(_decodeBodyWithCharset(await this._bodyBytesForConsumption(), this.headers)); }
++    async arrayBuffer() { this._consumeBody(); return _arrayBufferFromBytes(await this._bodyBytesForConsumption()); }
++    async blob() { this._consumeBody(); return new Blob([await this._bodyBytesForConsumption()]); }
+     clone() {
++      if (this._chunkBody && (this._bodyUsed || this._bodyStream?.locked)) {
++        throw new TypeError("Body is already consumed");
 +      }
-+      const result = new Uint8Array(size);
-+      let offset = 0;
-+      for (const bytes of parts) {
-+        result.set(bytes, offset);
-+        offset += bytes.length;
-+      }
-+      return result;
-+    };
-+    const promise = (parsed.chunkedBody ? drainChunks() : __obscuraCore.ops.op_fetch_body(parsed.bodyRid))
-       .catch(error => { throw signalState && signalState.aborted ? signalState.reason : error; })
-       .finally(cleanup);
-     promise.catch(() => {}); // An unread/cancelled body must not report an unhandled rejection.
+       const copy = _createInternalResponse(this._bodyNull ? null : this._bodyBytes, { status: this.status, statusText: this.statusText, headers: this.headers, type: this.type, url: this.url, redirected: this.redirected });
++      if (this._chunkBody) copy._chunkBody = this._chunkBody.clone();
+       if (this._fetchBody) {
+         const promise = this._fetchBody.promise.then(bytes => bytes.slice());
+         promise.catch(() => {});
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -1065,6 +1065,101 @@
