@@ -1006,9 +1006,9 @@ mod engine_regression_tests {
                             observed.store(true, Ordering::SeqCst);
                             Ok::<_, Infallible>("data: interrupted\n\n")
                         });
-                        let held = first.chain(
-                            futures_util::stream::pending::<Result<&'static str, Infallible>>(),
-                        );
+                        let held = first.chain(futures_util::stream::pending::<
+                            Result<&'static str, Infallible>,
+                        >());
                         (
                             [("content-type", "text/event-stream")],
                             Body::from_stream(held),
