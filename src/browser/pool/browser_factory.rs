@@ -1111,6 +1111,155 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn pinned_chatgpt_fetch_buffering_is_observable_before_server_eof() {
+        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use futures_util::StreamExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::{convert::Infallible, time::Duration};
+
+        // Characterize the pinned native dependency, not the desired
+        // incremental-streaming contract. A future native streaming change
+        // must replace the pre-EOF assertion with a positive first-read gate.
+        let first_polled = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let observed = first_polled.clone();
+        let release = gate.clone();
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>gated fixture</body>") }),
+            )
+            .route(
+                "/events",
+                get(move || {
+                    let observed = observed.clone();
+                    let release = release.clone();
+                    async move {
+                        let first = futures_util::stream::once(async move {
+                            observed.store(true, Ordering::SeqCst);
+                            Ok::<_, Infallible>("data: first\n\n")
+                        });
+                        let last = futures_util::stream::once(async move {
+                            release.notified().await;
+                            Ok::<_, Infallible>("data: [DONE]\n\n")
+                        });
+                        (
+                            [("content-type", "text/event-stream")],
+                            Body::from_stream(first.chain(last)),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let context = Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+            "chatgpt-gated-fixture".to_owned(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = obscura_browser::Page::new("gated-fixture-page".to_owned(), context);
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'http:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
+            .replace("['', '443']", &format!("['{}']", address.port()));
+        page.add_preload_script(&script);
+        let url = format!("http://{address}/");
+        tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+            .await
+            .expect("loopback navigation must finish")
+            .unwrap();
+        assert_eq!(
+            page.evaluate("ReadableStream.__chatGatewayPullCompat === true")
+                .as_bool(),
+            Some(true)
+        );
+        page.evaluate(
+            r#"(() => {
+                globalThis.__cgGated = {phase: 'fetch', first: false, done: false};
+                (async () => {
+                    const response = await fetch('/events');
+                    const reader = response.body.getReader();
+                    globalThis.__cgGated.phase = 'reader';
+                    let text = '';
+                    for (let i = 0; i < 32; i++) {
+                        const part = await reader.read();
+                        if (part.done) {
+                            globalThis.__cgGated.done = true;
+                            break;
+                        }
+                        text += new TextDecoder().decode(part.value);
+                        globalThis.__cgGated.first = text.length > 0;
+                    }
+                    globalThis.__cgGated.text = text;
+                })().catch(() => { globalThis.__cgGated.error = true; });
+            })()"#,
+        );
+        for _ in 0..40 {
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            page.settle(50).await;
+            if first_polled.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+        assert!(
+            first_polled.load(Ordering::SeqCst),
+            "server must poll the first SSE chunk"
+        );
+
+        // Give the reader an actual bounded observation window, while the
+        // server cannot send its terminal chunk or EOF.
+        for _ in 0..10 {
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            page.settle(50).await;
+            tokio::time::sleep_until(next).await;
+        }
+        let before_eof = page.evaluate("globalThis.__cgGated");
+        gate.notify_one();
+        let mut after_eof = serde_json::Value::Null;
+        for _ in 0..40 {
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            page.settle(50).await;
+            after_eof = page.evaluate("globalThis.__cgGated");
+            if after_eof["done"].as_bool() == Some(true)
+                || after_eof["error"].as_bool() == Some(true)
+            {
+                break;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+
+        // This is a negative capability observation for the current pin.
+        // Never count it as incremental first-content acceptance.
+        assert_eq!(before_eof["phase"], "reader", "{before_eof}");
+        assert_eq!(before_eof["first"].as_bool(), Some(false), "{before_eof}");
+        assert_eq!(before_eof["done"].as_bool(), Some(false), "{before_eof}");
+        assert!(before_eof["error"].is_null(), "{before_eof}");
+        assert_eq!(
+            after_eof,
+            serde_json::json!({
+                "phase": "reader",
+                "first": true,
+                "done": true,
+                "text": "data: first\n\ndata: [DONE]\n\n"
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page() {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
