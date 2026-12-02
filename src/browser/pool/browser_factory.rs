@@ -1751,7 +1751,12 @@ mod engine_regression_tests {
             )
             .route(
                 "/fresh",
-                get(|| async { "data: fresh\n\ndata: [DONE]\n\n" }),
+                get(|| async {
+                    (
+                        [("content-type", "text/event-stream")],
+                        "data: fresh\n\ndata: [DONE]\n\n",
+                    )
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1793,6 +1798,13 @@ mod engine_regression_tests {
                         const response = await fetch('/held', {
                             signal: __cgAbortController.signal
                         });
+                        const clone = response.clone();
+                        // Attach both handlers immediately: the clone must not
+                        // silently complete or produce an unhandled rejection.
+                        clone.text().then(
+                            () => { globalThis.__cgCloneAbortResult = {completed: true}; },
+                            error => { globalThis.__cgCloneAbortResult = {aborted: error.name === 'AbortError'}; }
+                        );
                         const stream = response.body;
                         const reader = stream.getReader();
                         globalThis.__cgAbortPhase = 'reader';
@@ -1813,13 +1825,30 @@ mod engine_regression_tests {
         );
         for _ in 0..40 {
             page.settle(50).await;
-            if started.load(Ordering::SeqCst) {
+            if started.load(Ordering::SeqCst)
+                && page
+                    .evaluate("globalThis.__cgAbortPhase === 'reader'")
+                    .as_bool()
+                    == Some(true)
+            {
                 break;
             }
         }
         assert!(
             started.load(Ordering::SeqCst),
             "server must begin delivering the held body before abort"
+        );
+        assert_eq!(
+            page.evaluate("globalThis.__cgAbortPhase === 'reader'")
+                .as_bool(),
+            Some(true),
+            "original reader and clone consumer must exist before abort"
+        );
+        assert_eq!(
+            page.evaluate("globalThis.__cgCloneAbortResult === undefined")
+                .as_bool(),
+            Some(true),
+            "clone consumption must still be pending"
         );
         assert_eq!(
             page.evaluate("globalThis.__cgAbortResult === undefined")
@@ -1833,18 +1862,18 @@ mod engine_regression_tests {
         );
         page.evaluate("__cgAbortController.abort()");
         let mut aborted = serde_json::Value::Null;
+        let mut clone_aborted = serde_json::Value::Null;
         for _ in 0..40 {
             page.settle(50).await;
             aborted = page.evaluate("globalThis.__cgAbortResult ?? null");
-            if !aborted.is_null() {
+            clone_aborted = page.evaluate("globalThis.__cgCloneAbortResult ?? null");
+            if !aborted.is_null() && !clone_aborted.is_null() {
                 break;
             }
         }
         assert_eq!(aborted["aborted"].as_bool(), Some(true), "{aborted}");
-        assert!(matches!(
-            aborted["phase"].as_str(),
-            Some("fetch" | "reader")
-        ));
+        assert_eq!(aborted["phase"].as_str(), Some("reader"));
+        assert_eq!(clone_aborted, serde_json::json!({"aborted": true}));
 
         // Observe ownership release while the page, browser context and
         // server are still alive. Neither EOF nor fixture teardown can pass.
