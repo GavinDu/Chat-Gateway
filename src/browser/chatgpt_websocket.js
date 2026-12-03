@@ -107,13 +107,16 @@
       if (size > 786432) throw new DOMException('WebSocket message too large','QuotaExceededError');
       this._buffered += size;
       this._sendTail = this._sendTail.then(async () => {
+        if (this._state === 3) return;
         let data;
         if (value instanceof Blob) data = encode(new Uint8Array(await value.arrayBuffer()));
         else if (value instanceof ArrayBuffer) data = encode(new Uint8Array(value));
         else if (ArrayBuffer.isView(value)) data = encode(new Uint8Array(value.buffer,value.byteOffset,value.byteLength));
         else data = String(value);
+        // Blob conversion and the transport reply can both outlive close.
+        if (this._state === 3) return;
         await invoke({op:'send',id:this._id,binary,data});
-        this._buffered -= size;
+        if (this._state !== 3) this._buffered -= size;
       });
       this._sendTail.catch(() => this._failed());
     }
@@ -129,7 +132,9 @@
       // CLOSED and release the page-scoped socket even if read() stays idle.
       this._closeTimer = setTimeout(() => this._failed(), CLOSE_TIMEOUT_MS);
       if (this._id !== null) {
-        this._sendTail.then(() => invoke({op:'close',id:this._id,code,reason})).catch(() => this._failed());
+        this._sendTail.then(() => {
+          if (this._state !== 3) return invoke({op:'close',id:this._id,code,reason});
+        }).catch(() => this._failed());
       }
     }
     _failed() {

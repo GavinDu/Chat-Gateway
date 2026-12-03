@@ -936,6 +936,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_send_settlement_cannot_reopen_closed_socket_buffer_or_queue() {
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html><body>send fixture</body></html>")
+            .await
+            .unwrap();
+        page.evaluate(r#"(() => {
+            globalThis.fixtureSends=0;
+            globalThis.fixtureCloses=0;
+            globalThis.fixtureReleases=0;
+            globalThis.fixtureSendFinish=null;
+            globalThis.fixtureReadFinish=null;
+            globalThis.fetch=async (_url,options)=>{
+                const cmd=JSON.parse(atob(options.headers['X-Chat-Gateway-WS-Command']));
+                let result={ok:true};
+                if(cmd.op==='open')result={ok:true,id:1,protocol:''};
+                if(cmd.op==='send'){
+                    fixtureSends++;
+                    if(fixtureSends===1)await new Promise(resolve=>fixtureSendFinish=resolve);
+                }
+                if(cmd.op==='read')result={ok:true,packet:await new Promise(resolve=>fixtureReadFinish=resolve)};
+                if(cmd.op==='close')fixtureCloses++;
+                if(cmd.op==='release')fixtureReleases++;
+                return {ok:true,json:async()=>result};
+            };})()"#);
+        let source = include_str!("chatgpt_websocket.js")
+            .replace(
+                "if (location.protocol !== 'https:' || !['chatgpt.com', 'www.chatgpt.com'].includes(location.hostname) || (location.port && location.port !== '443')) return;",
+                "",
+            )
+            .replace(
+                "__BRIDGE_CONFIG__",
+                r#"{"path":"/fixture","token":"fixture"}"#,
+            );
+        page.evaluate(&source);
+        page.evaluate(
+            r#"(() => {
+            globalThis.fixtureSocket=new WebSocket('wss://ws.chatgpt.com/fixture');
+            fixtureSocket.onopen=()=>{
+                fixtureSocket.send('first');
+                fixtureSocket.send('second');
+                fixtureSocket.close();
+            };})()"#,
+        );
+        page.settle(300).await;
+        assert_eq!(page.evaluate("fixtureSends").as_f64(), Some(1.0));
+        assert_eq!(
+            page.evaluate("fixtureSocket.bufferedAmount").as_f64(),
+            Some(11.0)
+        );
+        assert_eq!(
+            page.evaluate("fixtureSocket.readyState").as_f64(),
+            Some(2.0)
+        );
+        page.evaluate("fixtureReadFinish({type:'close',code:1000,reason:'',clean:true})");
+        page.settle(300).await;
+        assert_eq!(
+            page.evaluate("fixtureSocket.readyState").as_f64(),
+            Some(3.0)
+        );
+        assert_eq!(
+            page.evaluate("fixtureSocket.bufferedAmount").as_f64(),
+            Some(0.0)
+        );
+        page.evaluate("fixtureSendFinish()");
+        page.settle(300).await;
+        assert_eq!(
+            page.evaluate("fixtureSocket.bufferedAmount").as_f64(),
+            Some(0.0)
+        );
+        assert_eq!(page.evaluate("fixtureSends").as_f64(), Some(1.0));
+        assert_eq!(page.evaluate("fixtureCloses").as_f64(), Some(0.0));
+        assert_eq!(page.evaluate("fixtureReleases").as_f64(), Some(1.0));
+    }
+
+    #[tokio::test]
     async fn burst_frames_are_backpressured_without_being_dropped() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
