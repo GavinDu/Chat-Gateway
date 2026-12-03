@@ -39,6 +39,48 @@ struct State {
     generation: std::sync::atomic::AtomicU64,
 }
 
+// A read can wait across a reset/release while holding its old receiver.
+// Retain exact socket ownership, not just a numeric ID or current generation.
+struct SocketReadLease {
+    id: u64,
+    generation: u64,
+    incoming: Arc<Mutex<mpsc::Receiver<Value>>>,
+}
+
+impl SocketReadLease {
+    async fn acquire(state: &State, id: u64) -> Option<Self> {
+        let sockets = state.sockets.lock().await;
+        let socket = sockets.get(&id)?;
+        Some(Self {
+            id,
+            generation: state.generation.load(std::sync::atomic::Ordering::SeqCst),
+            incoming: Arc::clone(&socket.incoming),
+        })
+    }
+
+    async fn read(self, state: &State) -> Option<Value> {
+        let packet = {
+            let mut reader = self.incoming.lock().await;
+            match tokio::time::timeout(Duration::from_secs(5), reader.recv()).await {
+                Ok(Some(packet)) => packet,
+                Ok(None) => json!({"type":"close","code":1006,"reason":"","clean":false}),
+                Err(_) => json!({"type":"idle"}),
+            }
+        };
+        // A stale read result is not a packet for the replacement generation.
+        // Hold the same mutex as reset/release when checking the ownership.
+        let sockets = state.sockets.lock().await;
+        if state.generation.load(std::sync::atomic::Ordering::SeqCst) != self.generation
+            || !sockets
+                .get(&self.id)
+                .is_some_and(|socket| Arc::ptr_eq(&socket.incoming, &self.incoming))
+        {
+            return None;
+        }
+        Some(packet)
+    }
+}
+
 fn allowed_target(target: &str) -> Option<(String, String)> {
     if target.len() > 4096 || target.contains('#') {
         return None;
@@ -380,18 +422,11 @@ async fn command(
             let Some(id) = input["id"].as_u64() else {
                 return fail();
             };
-            let reader = state
-                .sockets
-                .lock()
-                .await
-                .get(&id)
-                .map(|s| s.incoming.clone());
-            let Some(reader) = reader else { return fail() };
-            let mut reader = reader.lock().await;
-            let packet = match tokio::time::timeout(Duration::from_secs(5), reader.recv()).await {
-                Ok(Some(packet)) => packet,
-                Ok(None) => json!({"type":"close","code":1006,"reason":"","clean":false}),
-                Err(_) => json!({"type":"idle"}),
+            let Some(reader) = SocketReadLease::acquire(state, id).await else {
+                return fail();
+            };
+            let Some(packet) = reader.read(state).await else {
+                return fail();
             };
             json!({"ok":true,"packet":packet})
         }
@@ -571,6 +606,85 @@ fn attach_for_site(browser: &Browser, page: &mut Page, metaai: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn fixture_read_socket(state: &State, id: u64) -> mpsc::Sender<Value> {
+        let (outgoing, _) = mpsc::channel(1);
+        let (sender, receiver) = mpsc::channel(1);
+        state.sockets.lock().await.insert(
+            id,
+            SocketHandle {
+                outgoing,
+                incoming: Arc::new(Mutex::new(receiver)),
+            },
+        );
+        sender
+    }
+
+    #[tokio::test]
+    async fn pending_socket_read_cannot_return_old_packet_after_reset() {
+        let state = Arc::new(State::default());
+        let sender = fixture_read_socket(&state, 1).await;
+        let lease = SocketReadLease::acquire(&state, 1).await.unwrap();
+        let mut pending = Box::pin(lease.read(&state));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let cookies = browser.cookies();
+        assert_eq!(
+            command(
+                &state,
+                &cookies,
+                "https://chatgpt.com",
+                json!({"op":"reset"}),
+            )
+            .await["ok"],
+            true
+        );
+        let replacement = fixture_read_socket(&state, 2).await;
+        sender
+            .send(json!({"type":"text","data":"old"}))
+            .await
+            .unwrap();
+        assert!(pending.await.is_none());
+        replacement
+            .send(json!({"type":"text","data":"fresh"}))
+            .await
+            .unwrap();
+        let reply = command(
+            &state,
+            &cookies,
+            "https://chatgpt.com",
+            json!({"op":"read","id":2}),
+        )
+        .await;
+        assert_eq!(reply["packet"]["data"], "fresh");
+    }
+
+    #[tokio::test]
+    async fn pending_socket_read_cannot_return_old_packet_after_release() {
+        let state = Arc::new(State::default());
+        let sender = fixture_read_socket(&state, 1).await;
+        let lease = SocketReadLease::acquire(&state, 1).await.unwrap();
+        let mut pending = Box::pin(lease.read(&state));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let cookies = browser.cookies();
+        assert_eq!(
+            command(
+                &state,
+                &cookies,
+                "https://chatgpt.com",
+                json!({"op":"release","id":1}),
+            )
+            .await["ok"],
+            true
+        );
+        sender
+            .send(json!({"type":"text","data":"old"}))
+            .await
+            .unwrap();
+        assert!(pending.await.is_none());
+        assert!(SocketReadLease::acquire(&state, 1).await.is_none());
+    }
+
     #[test]
     fn bridge_command_capacity_is_bounded_and_recovers_after_drop() {
         let limiter = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_COMMANDS));
