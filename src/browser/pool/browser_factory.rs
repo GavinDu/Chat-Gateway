@@ -1971,8 +1971,71 @@ mod engine_regression_tests {
         pinned_chatgpt_abort_sse_fixture(true).await;
     }
 
+    // Native receipts are captured by the host-only fixture, independently of
+    // the JavaScript result and server-side connection release.
+    fn assert_native_cancel_receipts(events: &[serde_json::Value], stealth: bool, source: &str) {
+        let stages = events
+            .iter()
+            .map(|event| event["stage"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let transport = if stealth { "wreq" } else { "reqwest" };
+        assert_eq!(stages.first(), Some(&"headers_observed"), "{events:?}");
+        assert_eq!(stages.get(1), Some(&"resource_allocated"), "{events:?}");
+        assert!(stages.contains(&"first_read_start"), "{events:?}");
+        assert!(
+            stages.contains(&"first_nonempty_native_result"),
+            "{events:?}"
+        );
+        assert!(
+            stages.contains(&"first_nonempty_js_branch_result"),
+            "{events:?}"
+        );
+        assert!(!stages.contains(&"clean_eof"), "{events:?}");
+        assert_eq!(stages.last(), Some(&"resource_dropped"), "{events:?}");
+        assert_eq!(
+            stages
+                .iter()
+                .filter(|&&stage| stage == "js_cancellation_observed")
+                .count(),
+            usize::from(source != "not_observed"),
+            "{events:?}"
+        );
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["outstanding"], 0);
+        assert_eq!(terminal["peak"], 1);
+        assert_eq!(terminal["rejected"], 0);
+        assert_eq!(terminal["cancellation"], source);
+        assert_eq!(terminal["js_receipt"], true);
+        let sequence = &events[0]["sequence"];
+        let mut previous_offset = 0;
+        for event in events {
+            assert_eq!(&event["sequence"], sequence);
+            assert_eq!(event["transport"], transport);
+            assert_eq!(event["status"], 200);
+            let offset = event["offset_us"].as_u64().unwrap();
+            assert!(offset >= previous_offset);
+            previous_offset = offset;
+        }
+        if source != "not_observed" {
+            let observed = stages
+                .iter()
+                .position(|&stage| stage == "js_cancellation_observed")
+                .unwrap();
+            let close = stages
+                .iter()
+                .position(|&stage| stage == "close_requested")
+                .unwrap();
+            assert!(observed < close, "{events:?}");
+        }
+    }
+
     async fn pinned_chatgpt_abort_sse_fixture(stealth: bool) {
-        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use axum::{
+            body::Body,
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
         use futures_util::StreamExt;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -2000,8 +2063,8 @@ mod engine_regression_tests {
                 get(|| async { axum::response::Html("<body>abort fixture</body>") }),
             )
             .route(
-                "/held",
-                get(move || {
+                "/backend-api/conversation",
+                post(move || {
                     let observed = observed.clone();
                     let release_signal = release_signal.clone();
                     async move {
@@ -2052,7 +2115,9 @@ mod engine_regression_tests {
             .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
             .replace("['', '443']", &format!("['{}']", address.port()));
         page.add_preload_script(&script);
-        let url = format!("http://{address}/");
+        let origin = format!("http://{address}");
+        let receipts = obscura_js::ops::NativeStreamReceiptFixture::begin(&origin);
+        let url = format!("{origin}/");
         tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
             .await
             .expect("loopback navigation must finish")
@@ -2068,7 +2133,8 @@ mod engine_regression_tests {
                 globalThis.__cgAbortPhase = 'fetch';
                 (async () => {
                     try {
-                        const response = await fetch('/held', {
+                        const response = await fetch('/backend-api/conversation', {
+                            method: 'POST',
                             signal: __cgAbortController.signal
                         });
                         const clone = response.clone();
@@ -2099,6 +2165,10 @@ mod engine_regression_tests {
         for _ in 0..40 {
             page.settle(50).await;
             if started.load(Ordering::SeqCst)
+                && receipts
+                    .events()
+                    .iter()
+                    .any(|event| event["stage"] == "first_nonempty_js_branch_result")
                 && page
                     .evaluate("globalThis.__cgAbortPhase === 'reader'")
                     .as_bool()
@@ -2133,6 +2203,10 @@ mod engine_regression_tests {
             !released.load(Ordering::SeqCst),
             "server response must remain owned before abort"
         );
+        assert!(receipts
+            .events()
+            .iter()
+            .any(|event| event["stage"] == "first_nonempty_js_branch_result"));
         page.evaluate("__cgAbortController.abort()");
         let mut aborted = serde_json::Value::Null;
         let mut clone_aborted = serde_json::Value::Null;
@@ -2163,6 +2237,7 @@ mod engine_regression_tests {
             "aborted HTTP response body must be dropped before fresh request"
         );
 
+        assert_native_cancel_receipts(&receipts.events(), stealth, "abort_signal_delivered");
         page.evaluate(
             r#"(() => {
                 (async () => {
@@ -2225,7 +2300,12 @@ mod engine_regression_tests {
     }
 
     async fn pinned_chatgpt_release_sse_fixture(stealth: bool, destroy_page: bool) {
-        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use axum::{
+            body::Body,
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
         use futures_util::StreamExt;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -2253,8 +2333,8 @@ mod engine_regression_tests {
                 get(|| async { axum::response::Html("<body>abort fixture</body>") }),
             )
             .route(
-                "/held",
-                get(move || {
+                "/backend-api/conversation",
+                post(move || {
                     let observed = observed.clone();
                     let release_signal = release_signal.clone();
                     async move {
@@ -2306,7 +2386,9 @@ mod engine_regression_tests {
             .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
             .replace("['', '443']", &format!("['{}']", address.port()));
         page.add_preload_script(&script);
-        let url = format!("http://{address}/");
+        let origin = format!("http://{address}");
+        let receipts = obscura_js::ops::NativeStreamReceiptFixture::begin(&origin);
+        let url = format!("{origin}/");
         tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
             .await
             .expect("loopback navigation must finish")
@@ -2319,7 +2401,7 @@ mod engine_regression_tests {
         page.evaluate(
             r#"(() => {
                 (async () => {
-                    const response = await fetch('/held');
+                    const response = await fetch('/backend-api/conversation', {method: 'POST'});
                     const reader = response.body.getReader();
                     globalThis.__cgHeldReader = reader;
                     const first = await reader.read();
@@ -2396,6 +2478,15 @@ mod engine_regression_tests {
                 Some(true)
             );
         }
+        assert_native_cancel_receipts(
+            &receipts.events(),
+            stealth,
+            if destroy_page {
+                "not_observed"
+            } else {
+                "last_branch_released"
+            },
+        );
         page.evaluate(
             r#"(() => {
                 fetch('/fresh').then(response => response.text()).then(
