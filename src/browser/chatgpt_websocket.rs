@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, watch, Mutex},
 };
 use tokio_tungstenite::{
     tungstenite::{
@@ -31,6 +31,9 @@ const MAX_INFLIGHT_COMMANDS: usize = 64;
 struct SocketHandle {
     outgoing: mpsc::Sender<Message>,
     incoming: Arc<Mutex<mpsc::Receiver<Value>>>,
+    // The map entry is the sole sender. Its removal cancels all waiters,
+    // even when they still own a cloned incoming/outgoing channel.
+    lifetime: watch::Sender<()>,
 }
 #[derive(Default)]
 struct State {
@@ -45,6 +48,7 @@ struct SocketReadLease {
     id: u64,
     generation: u64,
     incoming: Arc<Mutex<mpsc::Receiver<Value>>>,
+    lifetime: watch::Receiver<()>,
 }
 
 impl SocketReadLease {
@@ -55,17 +59,22 @@ impl SocketReadLease {
             id,
             generation: state.generation.load(std::sync::atomic::Ordering::SeqCst),
             incoming: Arc::clone(&socket.incoming),
+            lifetime: socket.lifetime.subscribe(),
         })
     }
 
-    async fn read(self, state: &State) -> Option<Value> {
-        let packet = {
-            let mut reader = self.incoming.lock().await;
-            match tokio::time::timeout(Duration::from_secs(5), reader.recv()).await {
-                Ok(Some(packet)) => packet,
-                Ok(None) => json!({"type":"close","code":1006,"reason":"","clean":false}),
-                Err(_) => json!({"type":"idle"}),
-            }
+    async fn read(mut self, state: &State) -> Option<Value> {
+        let packet = tokio::select! {
+            biased;
+            _ = self.lifetime.changed() => return None,
+            packet = async {
+                let mut reader = self.incoming.lock().await;
+                match tokio::time::timeout(Duration::from_secs(5), reader.recv()).await {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => json!({"type":"close","code":1006,"reason":"","clean":false}),
+                    Err(_) => json!({"type":"idle"}),
+                }
+            } => packet,
         };
         // A stale read result is not a packet for the replacement generation.
         // Hold the same mutex as reset/release when checking the ownership.
@@ -211,65 +220,91 @@ where
         .next_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         + 1;
-    let (outgoing, mut outgoing_rx) = mpsc::channel::<Message>(16);
+    let (outgoing, outgoing_rx) = mpsc::channel::<Message>(16);
     let (incoming_tx, incoming_rx) = mpsc::channel::<Value>(8);
+    let (lifetime, shutdown) = watch::channel(());
     sockets.insert(
         id,
         SocketHandle {
             outgoing,
             incoming: Arc::new(Mutex::new(incoming_rx)),
+            lifetime,
         },
     );
     drop(sockets);
-    tokio::spawn(async move {
-        let (mut write, mut read) = socket.split();
-        loop {
-            tokio::select! {
-                command = outgoing_rx.recv() => {
-                    let Some(command) = command else { break };
-                    tracing::debug!(provider="chatgpt", frame_bytes=command.len(), "ChatGPT WebSocket sending frame");
-                    if !matches!(tokio::time::timeout(Duration::from_secs(10), write.send(command)).await, Ok(Ok(()))) {
+    tokio::spawn(run_until_socket_released(
+        shutdown,
+        drive_socket(socket, outgoing_rx, incoming_tx),
+    ));
+    Some(id)
+}
+
+// Cancel the entire I/O future, not merely the top-level read select.
+// This covers a blocked write, pong, incoming queue send or close handshake.
+async fn run_until_socket_released(
+    mut shutdown: watch::Receiver<()>,
+    work: impl std::future::Future<Output = ()>,
+) {
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => {},
+        _ = work => {},
+    }
+}
+
+async fn drive_socket<S>(
+    socket: WebSocketStream<S>,
+    mut outgoing_rx: mpsc::Receiver<Message>,
+    incoming_tx: mpsc::Sender<Value>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut write, mut read) = socket.split();
+    loop {
+        tokio::select! {
+            command = outgoing_rx.recv() => {
+                let Some(command) = command else { break };
+                tracing::debug!(provider="chatgpt", frame_bytes=command.len(), "ChatGPT WebSocket sending frame");
+                if !matches!(tokio::time::timeout(Duration::from_secs(10), write.send(command)).await, Ok(Ok(()))) {
+                    let _ = incoming_tx.try_send(json!({"type":"close","code":1006,"reason":"","clean":false}));
+                    break;
+                }
+            }
+            frame = read.next() => {
+                let packet = match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        let json_error=serde_json::from_str::<Value>(&text).ok().is_some_and(|v|v.get("error").is_some() || v["type"]=="error");
+                        tracing::debug!(provider="chatgpt", frame_bytes=text.len(), json_error, "ChatGPT WebSocket received text");
+                        json!({"type":"text","data":text})
+                    },
+                    Some(Ok(Message::Binary(bytes))) => {
+                        tracing::debug!(provider="chatgpt", frame_bytes=bytes.len(), "ChatGPT WebSocket received binary");
+                        json!({"type":"binary","data":STANDARD.encode(bytes)})
+                    },
+                    Some(Ok(Message::Close(frame))) => {
+                        let (code, reason) = frame.map(|f|(u16::from(f.code), f.reason.into_owned())).unwrap_or((1000,String::new()));
+                        let _ = incoming_tx.try_send(json!({"type":"close","code":code,"reason":reason,"clean":true}));
+                        break;
+                    }
+                    Some(Ok(Message::Ping(bytes))) => {
+                        if write.send(Message::Pong(bytes)).await.is_err() { break; }
+                        continue;
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => continue,
+                    _ => {
                         let _ = incoming_tx.try_send(json!({"type":"close","code":1006,"reason":"","clean":false}));
                         break;
                     }
-                }
-                frame = read.next() => {
-                    let packet = match frame {
-                        Some(Ok(Message::Text(text))) => {
-                            let json_error=serde_json::from_str::<Value>(&text).ok().is_some_and(|v|v.get("error").is_some() || v["type"]=="error");
-                            tracing::debug!(provider="chatgpt", frame_bytes=text.len(), json_error, "ChatGPT WebSocket received text");
-                            json!({"type":"text","data":text})
-                        },
-                        Some(Ok(Message::Binary(bytes))) => {
-                            tracing::debug!(provider="chatgpt", frame_bytes=bytes.len(), "ChatGPT WebSocket received binary");
-                            json!({"type":"binary","data":STANDARD.encode(bytes)})
-                        },
-                        Some(Ok(Message::Close(frame))) => {
-                            let (code, reason) = frame.map(|f|(u16::from(f.code), f.reason.into_owned())).unwrap_or((1000,String::new()));
-                            let _ = incoming_tx.try_send(json!({"type":"close","code":code,"reason":reason,"clean":true}));
-                            break;
-                        }
-                        Some(Ok(Message::Ping(bytes))) => {
-                            if write.send(Message::Pong(bytes)).await.is_err() { break; }
-                            continue;
-                        }
-                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => continue,
-                        _ => {
-                            let _ = incoming_tx.try_send(json!({"type":"close","code":1006,"reason":"","clean":false}));
-                            break;
-                        }
-                    };
-                    // Bound both queues; never buffer unlimited provider data.
-                    if !matches!(tokio::time::timeout(Duration::from_secs(15), incoming_tx.send(packet)).await, Ok(Ok(()))) {
-                        tracing::warn!(provider="chatgpt", category="websocket_receive_stalled", "ChatGPT transport receiver stalled");
-                        let _ = write.close().await;
-                        break;
-                    }
+                };
+                // Bound both queues; never buffer unlimited provider data.
+                if !matches!(tokio::time::timeout(Duration::from_secs(15), incoming_tx.send(packet)).await, Ok(Ok(()))) {
+                    tracing::warn!(provider="chatgpt", category="websocket_receive_stalled", "ChatGPT transport receiver stalled");
+                    let _ = write.close().await;
+                    break;
                 }
             }
         }
-    });
-    Some(id)
+    }
 }
 
 async fn command(
@@ -609,11 +644,13 @@ mod tests {
     async fn fixture_read_socket(state: &State, id: u64) -> mpsc::Sender<Value> {
         let (outgoing, _) = mpsc::channel(1);
         let (sender, receiver) = mpsc::channel(1);
+        let (lifetime, _) = watch::channel(());
         state.sockets.lock().await.insert(
             id,
             SocketHandle {
                 outgoing,
                 incoming: Arc::new(Mutex::new(receiver)),
+                lifetime,
             },
         );
         sender
@@ -683,6 +720,77 @@ mod tests {
             .unwrap();
         assert!(pending.await.is_none());
         assert!(SocketReadLease::acquire(&state, 1).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn releasing_socket_wakes_read_waiting_on_receiver_lock() {
+        let state = State::default();
+        let sender = fixture_read_socket(&state, 1).await;
+        let first = SocketReadLease::acquire(&state, 1).await.unwrap();
+        let second = SocketReadLease::acquire(&state, 1).await.unwrap();
+        let mut first = Box::pin(first.read(&state));
+        let mut second = Box::pin(second.read(&state));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        state.sockets.lock().await.remove(&1);
+        // Keep the sender alive and send no packet. Both waits must cancel
+        // without the normal five-second read deadline or a peer response.
+        assert!(futures_util::poll!(&mut second).is_ready());
+        assert!(futures_util::poll!(&mut first).is_ready());
+        assert!(sender.is_closed());
+    }
+
+    #[tokio::test]
+    async fn owner_drop_cancels_blocked_socket_io_future() {
+        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let (lifetime, shutdown) = watch::channel(());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&dropped);
+        let mut work = Box::pin(run_until_socket_released(shutdown, async move {
+            let _guard = Dropped(observed);
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures_util::poll!(&mut work).is_pending());
+        drop(lifetime);
+        assert!(futures_util::poll!(&mut work).is_ready());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn release_drops_real_socket_even_with_retained_read_receiver() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (client, peer) = tokio::io::duplex(65536);
+        let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let state = Arc::new(State::default());
+        let id = register_socket(&state, socket, 0).await.unwrap();
+        let lease = SocketReadLease::acquire(&state, id).await.unwrap();
+        // Retain the receiver across removal. Fill the bounded incoming
+        // queue so transport work can be blocked independently of the map.
+        for index in 0..10 {
+            peer.send(Message::Text(format!("frame-{index}")))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while lease.incoming.lock().await.len() < 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        state.sockets.lock().await.remove(&id);
+        let end = tokio::time::timeout(Duration::from_secs(1), peer.next())
+            .await
+            .expect("owner release must drop transport without waiting for queue timeout");
+        assert!(end.is_none() || end.is_some_and(|frame| frame.is_err()));
+        assert!(lease.read(&state).await.is_none());
     }
 
     #[test]
