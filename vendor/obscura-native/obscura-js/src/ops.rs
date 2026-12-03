@@ -1067,8 +1067,24 @@ async fn op_fetch_body(
 
 // One outstanding read owns the transport outside the RefCell borrow.
 // A dropped/failed read cannot restore a partially consumed body.
+enum FetchChunkReader {
+    Reqwest(Box<obscura_net::client::ReqwestBodyReader>),
+    #[cfg(feature = "stealth")]
+    Stealth(obscura_net::wreq_client::StealthBodyReader),
+}
+
+impl FetchChunkReader {
+    async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, obscura_net::ObscuraNetError> {
+        match self {
+            Self::Reqwest(reader) => reader.read_chunk().await,
+            #[cfg(feature = "stealth")]
+            Self::Stealth(reader) => reader.read_chunk().await,
+        }
+    }
+}
+
 struct FetchChunkBody {
-    reader: obscura_net::client::ReqwestBodyReader,
+    reader: FetchChunkReader,
     bytes: Vec<u8>,
     finish: Box<dyn FnOnce(Vec<u8>) -> AsyncResult<Vec<u8>>>,
 }
@@ -4674,7 +4690,8 @@ async fn fetch_url_inner(
             Ok(reader) => {
                 let rid = state.borrow_mut().resource_table.add(FetchChunkResource {
                     body: RefCell::new(Some(FetchChunkBody {
-                        reader, bytes: Vec::new(), finish: Box::new(finish),
+                        reader: FetchChunkReader::Reqwest(Box::new(reader)),
+                        bytes: Vec::new(), finish: Box::new(finish),
                     })),
                     cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
                 });
@@ -4788,7 +4805,7 @@ async fn stealth_fetch_all(
             }
         });
         let r = stealth
-            .send_single_headers_with_context(
+            .send_single_stream_headers_with_context(
                 &current_method,
                 &parsed_current,
                 &req_headers,
@@ -4908,7 +4925,7 @@ async fn stealth_fetch_all(
         visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
     };
 
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "status": if opaque { 0 } else { status },
         "requestId": network_guard.event.as_ref().unwrap().request_id,
         "url": current_url,
@@ -4916,37 +4933,61 @@ async fn stealth_fetch_all(
         "opaque": opaque,
         "headers": script_headers,
     });
+    let chunked = !internal_load && !opaque && matches!(resource_type, ResourceType::Fetch)
+        && resp_headers.get("content-type").is_some_and(|value|
+            value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
     let body_state = Rc::downgrade(&state);
-    let body = Box::pin(async move {
-        let _page_in_flight = page_in_flight;
-        let mut network_guard = network_guard;
-        let resp_bytes = response.body.await
-            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
-        if let Some(ref cbs) = callbacks {
-            if cbs.has_response_callbacks().await {
-                let resp = fetch_response(
-                    current_url.as_str(), status, resp_headers.clone(),
-                    resp_bytes.clone(), redirected_from,
-                );
-                let info = RequestInfo {
-                    url: resp.url.clone(), method: current_method.clone(),
-                    headers: resp_headers.clone(), resource_type,
-                };
-                cbs.fire_response(&info, &resp).await;
+    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
+        Box::pin(async move {
+            let _page_in_flight = page_in_flight;
+            let mut network_guard = network_guard;
+            if let Some(ref cbs) = callbacks {
+                if cbs.has_response_callbacks().await {
+                    let resp = fetch_response(
+                        current_url.as_str(), status, resp_headers.clone(),
+                        resp_bytes.clone(), redirected_from,
+                    );
+                    let info = RequestInfo {
+                        url: resp.url.clone(), method: current_method.clone(),
+                        headers: resp_headers.clone(), resource_type,
+                    };
+                    cbs.fire_response(&info, &resp).await;
+                }
             }
+            if let Some(state) = body_state.upgrade() {
+                let mut event = network_guard.event.take().unwrap();
+                event.url = current_url;
+                event.method = current_method;
+                event.status = status;
+                event.response_headers = resp_headers;
+                event.body_size = resp_bytes.len();
+                event.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_secs_f64();
+                record_js_network_completion(&state, event, &String::from_utf8_lossy(&resp_bytes), false);
+            } else { network_guard.event = None; }
+            Ok(resp_bytes)
+        })
+    };
+    if chunked {
+        let rid = state.borrow_mut().resource_table.add(FetchChunkResource {
+            body: RefCell::new(Some(FetchChunkBody {
+                reader: FetchChunkReader::Stealth(response.body),
+                bytes: Vec::new(), finish: Box::new(finish),
+            })),
+            cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
+        });
+        metadata["bodyRid"] = serde_json::json!(rid);
+        metadata["chunkedBody"] = serde_json::json!(true);
+        return Ok(metadata.to_string());
+    }
+    let body = Box::pin(async move {
+        let mut reader = response.body;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reader.read_chunk().await
+            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))? {
+            bytes.extend_from_slice(&chunk);
         }
-        if let Some(state) = body_state.upgrade() {
-            let mut event = network_guard.event.take().unwrap();
-            event.url = current_url;
-            event.method = current_method;
-            event.status = status;
-            event.response_headers = resp_headers;
-            event.body_size = resp_bytes.len();
-            event.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_secs_f64();
-            record_js_network_completion(&state, event, &String::from_utf8_lossy(&resp_bytes), false);
-        } else { network_guard.event = None; }
-        Ok(resp_bytes)
+        finish(bytes).await
     });
     fetch_body_result(&state, metadata, body, internal_load, cancel).await
 }

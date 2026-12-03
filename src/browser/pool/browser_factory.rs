@@ -869,6 +869,15 @@ mod engine_regression_tests {
 
     #[tokio::test]
     async fn pinned_chatgpt_fetch_reader_preserves_split_http_sse_payload() {
+        pinned_chatgpt_split_sse_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_stealth_fetch_reader_preserves_split_http_sse_payload() {
+        pinned_chatgpt_split_sse_fixture(true).await;
+    }
+
+    async fn pinned_chatgpt_split_sse_fixture(stealth: bool) {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use std::{convert::Infallible, time::Duration};
 
@@ -905,7 +914,7 @@ mod engine_regression_tests {
             std::sync::Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
                 "chatgpt-loopback-fixture".to_owned(),
                 None,
-                false,
+                stealth,
                 None,
                 None,
                 true,
@@ -1699,6 +1708,15 @@ mod engine_regression_tests {
 
     #[tokio::test]
     async fn pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page() {
+        pinned_chatgpt_abort_sse_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_stealth_aborts_open_http_body_and_recovers_on_same_page() {
+        pinned_chatgpt_abort_sse_fixture(true).await;
+    }
+
+    async fn pinned_chatgpt_abort_sse_fixture(stealth: bool) {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
         use std::sync::{
@@ -1765,7 +1783,7 @@ mod engine_regression_tests {
         let context = Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
             "chatgpt-abort-fixture".to_owned(),
             None,
-            false,
+            stealth,
             None,
             None,
             true,
