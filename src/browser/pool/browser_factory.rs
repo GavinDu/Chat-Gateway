@@ -944,6 +944,8 @@ mod engine_regression_tests {
                 (async () => {
                     const response = await fetch('/events');
                     const clone = response.clone();
+                    const cancelled = response.clone();
+                    await cancelled.body.getReader().cancel();
                     const cloneText = clone.text();
                     const stream = response.body;
                     const reader = stream.getReader();
@@ -1558,7 +1560,16 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
-    async fn pinned_chatgpt_fetch_buffering_is_observable_before_server_eof() {
+    async fn pinned_chatgpt_fetch_first_content_arrives_before_server_eof() {
+        pinned_chatgpt_gated_sse_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof() {
+        pinned_chatgpt_gated_sse_fixture(true).await;
+    }
+
+    async fn pinned_chatgpt_gated_sse_fixture(stealth: bool) {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
         use std::sync::{
@@ -1567,9 +1578,8 @@ mod engine_regression_tests {
         };
         use std::{convert::Infallible, time::Duration};
 
-        // Characterize the pinned native dependency, not the desired
-        // incremental-streaming contract. A future native streaming change
-        // must replace the pre-EOF assertion with a positive first-read gate.
+        // Keep the second SSE frame gated until JavaScript has observed the
+        // first frame. A buffered-at-EOF implementation cannot pass.
         let first_polled = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(tokio::sync::Notify::new());
         let observed = first_polled.clone();
@@ -1607,7 +1617,7 @@ mod engine_regression_tests {
         let context = Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
             "chatgpt-gated-fixture".to_owned(),
             None,
-            false,
+            stealth,
             None,
             None,
             true,
@@ -1647,6 +1657,7 @@ mod engine_regression_tests {
                         }
                         text += new TextDecoder().decode(part.value);
                         globalThis.__cgGated.first = text.length > 0;
+                        globalThis.__cgGated.prefix = text;
                     }
                     globalThis.__cgGated.text = text;
                 })().catch(() => { globalThis.__cgGated.error = true; });
@@ -1665,11 +1676,17 @@ mod engine_regression_tests {
             "server must poll the first SSE chunk"
         );
 
-        // Give the reader an actual bounded observation window, while the
-        // server cannot send its terminal chunk or EOF.
-        for _ in 0..10 {
+        // Wait for the complete first frame, not a transport chunk boundary.
+        for _ in 0..40 {
             let next = tokio::time::Instant::now() + Duration::from_millis(50);
             page.settle(50).await;
+            if page
+                .evaluate("globalThis.__cgGated.prefix === 'data: first\\n\\n'")
+                .as_bool()
+                == Some(true)
+            {
+                break;
+            }
             tokio::time::sleep_until(next).await;
         }
         let before_eof = page.evaluate("globalThis.__cgGated");
@@ -1689,10 +1706,9 @@ mod engine_regression_tests {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
 
-        // This is a negative capability observation for the current pin.
-        // Never count it as incremental first-content acceptance.
         assert_eq!(before_eof["phase"], "reader", "{before_eof}");
-        assert_eq!(before_eof["first"].as_bool(), Some(false), "{before_eof}");
+        assert_eq!(before_eof["first"].as_bool(), Some(true), "{before_eof}");
+        assert_eq!(before_eof["prefix"], "data: first\n\n", "{before_eof}");
         assert_eq!(before_eof["done"].as_bool(), Some(false), "{before_eof}");
         assert!(before_eof["error"].is_null(), "{before_eof}");
         assert_eq!(
@@ -1701,6 +1717,7 @@ mod engine_regression_tests {
                 "phase": "reader",
                 "first": true,
                 "done": true,
+                "prefix": "data: first\n\ndata: [DONE]\n\n",
                 "text": "data: first\n\ndata: [DONE]\n\n"
             })
         );
