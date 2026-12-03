@@ -1004,17 +1004,22 @@ mod engine_regression_tests {
     }
 
     async fn pinned_chatgpt_truncated_sse_fixture(stealth: bool) {
-        use axum::{body::Body, response::IntoResponse, routing::get, Router};
-        use std::{convert::Infallible, time::Duration};
+        use axum::{
+            body::Body,
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
+        use std::{convert::Infallible, sync::Arc, time::Duration};
 
-        async fn truncated() -> impl IntoResponse {
-            // Send a valid prefix, then fail the HTTP body instead of emitting
-            // a terminal chunk. A successful fetch header is not completion.
+        async fn truncated(gate: Arc<tokio::sync::Notify>) -> impl IntoResponse {
+            // Do not truncate until the actual first JS receipt is observed.
+            // A timer could fail during headers and never exercise body reads.
             let first = futures_util::stream::once(async {
                 Ok::<_, std::io::Error>("data: incomplete\n\n")
             });
-            let failure = futures_util::stream::once(async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            let failure = futures_util::stream::once(async move {
+                gate.notified().await;
                 Err::<&'static str, _>(std::io::Error::other("fixture body failure"))
             });
             let stream = futures_util::StreamExt::chain(first, failure);
@@ -1034,12 +1039,17 @@ mod engine_regression_tests {
             )
         }
 
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fail_body = Arc::clone(&gate);
         let app = Router::new()
             .route(
                 "/",
                 get(|| async { axum::response::Html("<body>error fixture</body>") }),
             )
-            .route("/truncated", get(truncated))
+            .route(
+                "/backend-api/conversation",
+                post(move || truncated(Arc::clone(&fail_body))),
+            )
             .route("/fresh", get(fresh));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1062,7 +1072,9 @@ mod engine_regression_tests {
             .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
             .replace("['', '443']", &format!("['{}']", address.port()));
         page.add_preload_script(&script);
-        let url = format!("http://{address}/");
+        let origin = format!("http://{address}");
+        let receipts = obscura_js::ops::NativeStreamReceiptFixture::begin(&origin);
+        let url = format!("{origin}/");
         tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
             .await
             .expect("loopback navigation must finish")
@@ -1079,12 +1091,15 @@ mod engine_regression_tests {
                     let failed = false;
                     let terminal = false;
                     try {
-                        const response = await fetch('/truncated');
+                        const response = await fetch('/backend-api/conversation', {method: 'POST'});
                         const reader = response.body.getReader();
                         phase = 'reader';
+                        let prefix = '';
                         for (let i = 0; i < 32; i++) {
                             const part = await reader.read();
                             if (part.done) { terminal = true; break; }
+                            prefix += new TextDecoder().decode(part.value);
+                            globalThis.__cgTruncatedPrefix = prefix;
                         }
                     } catch (_) { failed = true; }
                     globalThis.__cgTruncated = {failed, terminal, phase};
@@ -1106,6 +1121,46 @@ mod engine_regression_tests {
                 })().catch(() => { globalThis.__cgFreshAfterError = {error: true}; });
             })()"#,
         );
+        for _ in 0..40 {
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            page.settle(50).await;
+            if page
+                .evaluate("globalThis.__cgTruncatedPrefix === 'data: incomplete\\n\\n'")
+                .as_bool()
+                == Some(true)
+            {
+                break;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+        assert_eq!(
+            page.evaluate("globalThis.__cgTruncatedPrefix"),
+            serde_json::json!("data: incomplete\n\n")
+        );
+        assert_eq!(
+            page.evaluate("globalThis.__cgTruncated === undefined")
+                .as_bool(),
+            Some(true)
+        );
+        let before_error = receipts.events();
+        let stages = |events: &[serde_json::Value]| {
+            events
+                .iter()
+                .map(|event| event["stage"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            stages(&before_error),
+            [
+                "headers_observed",
+                "resource_allocated",
+                "first_read_start",
+                "first_nonempty_native_result",
+                "first_nonempty_js_branch_result",
+            ]
+        );
+        gate.notify_one();
+
         let mut failed = serde_json::Value::Null;
         let mut recovery = serde_json::Value::Null;
         for _ in 0..40 {
@@ -1122,7 +1177,38 @@ mod engine_regression_tests {
         assert!(server.await.unwrap_err().is_cancelled());
         assert_eq!(failed["failed"].as_bool(), Some(true), "{failed}");
         assert_eq!(failed["terminal"].as_bool(), Some(false), "{failed}");
-        assert!(matches!(failed["phase"].as_str(), Some("fetch" | "reader")));
+        assert_eq!(failed["phase"], "reader");
+        let events = receipts.events();
+        assert_eq!(
+            stages(&events),
+            [
+                "headers_observed",
+                "resource_allocated",
+                "first_read_start",
+                "first_nonempty_native_result",
+                "first_nonempty_js_branch_result",
+                "read_error",
+                "close_requested",
+                "resource_dropped",
+            ]
+        );
+        let terminal = &events[5];
+        assert_eq!(terminal["outstanding"], 0);
+        assert_eq!(terminal["peak"], 1);
+        assert_eq!(terminal["bytes"], "data: incomplete\n\n".len());
+        assert_eq!(terminal["js_receipt"], true);
+        assert_eq!(terminal["rejected"], 0);
+        assert_eq!(terminal["cancellation"], "not_observed");
+        let transport = if stealth { "wreq" } else { "reqwest" };
+        let mut previous_offset = 0;
+        for event in &events {
+            assert_eq!(event["sequence"], events[0]["sequence"]);
+            assert_eq!(event["transport"], transport);
+            assert_eq!(event["status"], 200);
+            let offset = event["offset_us"].as_u64().unwrap();
+            assert!(offset >= previous_offset);
+            previous_offset = offset;
+        }
         assert_eq!(
             recovery,
             serde_json::json!({
