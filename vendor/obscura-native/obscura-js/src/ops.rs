@@ -1172,8 +1172,39 @@ fn fixture_receipt_allowed(document: &str, origin: &str, target: &str, method: &
     })
 }
 
+// Capture the owning document before any fetch await. Weak ownership must
+// never keep an abandoned runtime alive just to produce diagnostics.
+struct NativeReceiptDispatch {
+    owner: std::rc::Weak<RefCell<ObscuraState>>,
+    generation: u64,
+}
+
+impl NativeReceiptDispatch {
+    fn capture(owner: &SharedState) -> Option<Self> {
+        let document = owner.try_borrow().ok()?;
+        if document.frame_id != 0 { return None; }
+        Some(Self { owner: Rc::downgrade(owner), generation: document.document_generation })
+    }
+
+    fn is_current(&self, owner: &SharedState) -> bool {
+        self.owner.upgrade().is_some_and(|original|
+            Rc::ptr_eq(&original, owner)
+                && owner.try_borrow().ok().is_some_and(|document|
+                    document.frame_id == 0 && document.document_generation == self.generation))
+    }
+}
+
+// Host-only probe exercises exactly the production fence, never exposes it
+// to page JS or relaxes network policy.
+#[cfg(feature = "receipt-fixture")]
+pub fn receipt_fixture_document_fence(owner: &SharedState) -> Option<impl Fn(&SharedState) -> bool> {
+    let dispatch = NativeReceiptDispatch::capture(owner)?;
+    Some(move |current| dispatch.is_current(current))
+}
+
 struct NativeStreamReceipt {
     sequence: u64,
+    document_generation: u64,
     transport: &'static str,
     status: u16,
     started: std::time::Instant,
@@ -1192,9 +1223,9 @@ struct NativeStreamReceipt {
 }
 
 impl NativeStreamReceipt {
-    fn new(sequence: u64, transport: &'static str, status: u16) -> Self {
+    fn new(sequence: u64, document_generation: u64, transport: &'static str, status: u16) -> Self {
         Self {
-            sequence, transport, status: if (100..=599).contains(&status) { status } else { 0 },
+            sequence, document_generation, transport, status: if (100..=599).contains(&status) { status } else { 0 },
             started: std::time::Instant::now(),
             #[cfg(feature = "receipt-fixture")]
             fixture: false,
@@ -1213,6 +1244,7 @@ impl NativeStreamReceipt {
                     if events.len() < 64 {
                         events.push(serde_json::json!({
                             "stage": stage, "sequence": self.sequence, "transport": self.transport,
+                            "document_generation": self.document_generation,
                             "status": self.status, "reads": self.reads.get(), "bytes": self.bytes.get(),
                             "outstanding": self.outstanding.get(), "peak": self.peak.get(),
                             "rejected": self.rejected_reads.get(), "js_receipt": self.first_js_receipt.get(),
@@ -1225,7 +1257,8 @@ impl NativeStreamReceipt {
         }
         tracing::info!(target: "chat_gateway::native_stream_receipt",
             schema_version = 1, scope = "native_resource_unjoined",
-            stream_sequence = self.sequence, transport = self.transport, status = self.status,
+            stream_sequence = self.sequence, document_generation = self.document_generation,
+            transport = self.transport, status = self.status,
             content_type = "event_stream", stage,
             offset_us = self.started.elapsed().as_micros().min(STREAM_RECEIPT_MAX_US as u128) as u64,
             reads = self.reads.get(), bytes = self.bytes.get(),
@@ -1308,13 +1341,16 @@ impl Drop for NativeStreamRead<'_> {
     }
 }
 
-fn native_stream_receipt(state: &RefCell<OpState>, origin: &str, target: &str, method: &str,
+fn native_stream_receipt(state: &RefCell<OpState>, dispatch: Option<&NativeReceiptDispatch>,
+    origin: &str, target: &str, method: &str,
     redirected: bool, transport: &'static str, status: u16) -> Option<NativeStreamReceipt> {
     let enabled = std::env::var("CHAT_GATEWAY_PROVIDER_NETWORK_TAP").ok().is_some_and(|value|
         matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     #[cfg(not(feature = "receipt-fixture"))]
     if !enabled { return None; }
+    let dispatch = dispatch?;
     let gs = state.try_borrow().ok()?.borrow::<SharedState>().clone();
+    if !dispatch.is_current(&gs) { return None; }
     let gs = gs.try_borrow().ok()?;
     #[cfg(feature = "receipt-fixture")]
     let fixture = fixture_receipt_allowed(&gs.url, origin, target, method, redirected);
@@ -1327,7 +1363,7 @@ fn native_stream_receipt(state: &RefCell<OpState>, origin: &str, target: &str, m
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed, |n| (n < STREAM_RECEIPT_LIMIT).then_some(n + 1)).ok()? + 1;
-    let receipt = NativeStreamReceipt::new(sequence, transport, status);
+    let receipt = NativeStreamReceipt::new(sequence, dispatch.generation, transport, status);
     #[cfg(feature = "receipt-fixture")]
     let receipt = NativeStreamReceipt { fixture, ..receipt };
     receipt.emit("headers_observed");
@@ -4314,6 +4350,10 @@ async fn fetch_url_inner(
         url
     );
 
+    let receipt_dispatch = if matches!(resource_type, ResourceType::Fetch) {
+        state.try_borrow().ok().and_then(|state|
+            NativeReceiptDispatch::capture(state.borrow::<SharedState>()))
+    } else { None };
     let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
@@ -4693,6 +4733,7 @@ async fn fetch_url_inner(
                 cancel,
                 network_guard,
                 resource_type,
+                receipt_dispatch,
             )
             .await;
         }
@@ -4943,7 +4984,7 @@ async fn fetch_url_inner(
         && resp_headers.get("content-type").is_some_and(|value|
             value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
     let receipt = if chunked {
-        native_stream_receipt(&state, &page_origin, &current_url, current_method.as_str(),
+        native_stream_receipt(&state, receipt_dispatch.as_ref(), &page_origin, &current_url, current_method.as_str(),
             redirected, "reqwest", status)
     } else { None };
     // A resource must not form an ownership cycle with its OpState table.
@@ -5060,6 +5101,7 @@ async fn stealth_fetch_all(
     cancel: Option<Rc<CancelHandle>>,
     network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
+    receipt_dispatch: Option<NativeReceiptDispatch>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
@@ -5239,7 +5281,7 @@ async fn stealth_fetch_all(
         && resp_headers.get("content-type").is_some_and(|value|
             value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
     let receipt = if chunked {
-        native_stream_receipt(&state, &page_origin, &current_url, &current_method,
+        native_stream_receipt(&state, receipt_dispatch.as_ref(), &page_origin, &current_url, &current_method,
             redirects_followed != 0, "wreq", status)
     } else { None };
     let body_state = Rc::downgrade(&state);

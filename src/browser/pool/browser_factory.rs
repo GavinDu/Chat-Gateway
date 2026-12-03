@@ -588,6 +588,33 @@ mod staged_snapshot_preflight_tests {
 
 #[cfg(test)]
 mod engine_regression_tests {
+    #[test]
+    fn native_receipt_document_fence_rejects_stale_replacement_and_borrow() {
+        use obscura_js::ops::{receipt_fixture_document_fence, ObscuraState};
+        use std::{cell::RefCell, rc::Rc};
+
+        let owner = Rc::new(RefCell::new(ObscuraState::new()));
+        let replacement = Rc::new(RefCell::new(ObscuraState::new()));
+        let current = receipt_fixture_document_fence(&owner).unwrap();
+        assert!(current(&owner));
+        assert!(!current(&replacement), "equal generation is not equal owner");
+        let held = owner.borrow_mut();
+        assert!(!current(&owner), "borrow contention must fail closed");
+        drop(held);
+        assert!(current(&owner));
+        owner.borrow_mut().document_generation += 1;
+        assert!(!current(&owner), "same owner with newer document");
+        let fresh = receipt_fixture_document_fence(&owner).unwrap();
+        assert!(fresh(&owner));
+        owner.borrow_mut().frame_id = 1;
+        assert!(!fresh(&owner));
+        assert!(receipt_fixture_document_fence(&owner).is_none());
+        let weak = Rc::downgrade(&owner);
+        drop(owner);
+        assert!(weak.upgrade().is_none(), "receipt must not retain runtime");
+        assert!(!fresh(&replacement));
+    }
+
     #[tokio::test]
     async fn srcdoc_initialization_reenters_dom_without_aborting_provider_worker() {
         let browser = obscura_core::Browser::builder()
@@ -1889,6 +1916,11 @@ mod engine_regression_tests {
         let mut previous_offset = 0;
         for event in &final_receipts {
             assert_eq!(&event["sequence"], sequence);
+            assert_eq!(
+                event["document_generation"],
+                final_receipts[0]["document_generation"]
+            );
+            assert!(event["document_generation"].is_u64());
             assert_eq!(event["transport"], transport);
             assert_eq!(event["status"], 200);
             assert_eq!(event["rejected"], 0);
