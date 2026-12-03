@@ -1089,15 +1089,165 @@ struct FetchChunkBody {
     finish: Box<dyn FnOnce(Vec<u8>) -> AsyncResult<Vec<u8>>>,
 }
 
+// Opt-in, metadata-only native resource observations. These are deliberately
+// not response-completion callbacks and do not assert gateway attempt ownership.
+// Never log URLs, request IDs, headers, bodies, or arbitrary error strings.
+const STREAM_RECEIPT_LIMIT: u64 = 4096;
+const STREAM_RECEIPT_MAX_COUNT: u64 = 1_000_000;
+const STREAM_RECEIPT_MAX_BYTES: u64 = 1 << 40;
+const STREAM_RECEIPT_MAX_US: u64 = 1_800_000_000;
+
+fn stream_receipt_origin(value: &str) -> Option<&'static str> {
+    let url = url::Url::parse(value).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty()
+        || url.password().is_some() || url.port_or_known_default() != Some(443) {
+        return None;
+    }
+    match url.host_str()? {
+        "chatgpt.com" => Some("https://chatgpt.com"),
+        "www.chatgpt.com" => Some("https://www.chatgpt.com"),
+        _ => None,
+    }
+}
+
+fn stream_receipt_allowed(document: &str, origin: &str, target: &str, method: &str, redirected: bool) -> bool {
+    if redirected || method != "POST" || stream_receipt_origin(document) != Some(origin)
+        || stream_receipt_origin(target) != Some(origin) {
+        return false;
+    }
+    url::Url::parse(target).ok().is_some_and(|url|
+        matches!(url.path(), "/backend-api/conversation" | "/backend-api/f/conversation"))
+}
+
+struct NativeStreamReceipt {
+    sequence: u64,
+    transport: &'static str,
+    status: u16,
+    started: std::time::Instant,
+    reads: Cell<u64>,
+    bytes: Cell<u64>,
+    outstanding: Cell<u64>,
+    peak: Cell<u64>,
+    rejected_reads: Cell<u64>,
+    first_bytes: Cell<bool>,
+    terminal: Cell<bool>,
+    close_requested: Cell<bool>,
+}
+
+impl NativeStreamReceipt {
+    fn new(sequence: u64, transport: &'static str, status: u16) -> Self {
+        Self {
+            sequence, transport, status: if (100..=599).contains(&status) { status } else { 0 },
+            started: std::time::Instant::now(),
+            reads: Cell::new(0), bytes: Cell::new(0), outstanding: Cell::new(0),
+            peak: Cell::new(0), rejected_reads: Cell::new(0),
+            first_bytes: Cell::new(false), terminal: Cell::new(false),
+            close_requested: Cell::new(false),
+        }
+    }
+
+    fn emit(&self, stage: &'static str) {
+        tracing::info!(target: "chat_gateway::native_stream_receipt",
+            schema_version = 1, scope = "native_resource_unjoined",
+            stream_sequence = self.sequence, transport = self.transport, status = self.status,
+            content_type = "event_stream", stage,
+            offset_us = self.started.elapsed().as_micros().min(STREAM_RECEIPT_MAX_US as u128) as u64,
+            reads = self.reads.get(), bytes = self.bytes.get(),
+            outstanding_reads = self.outstanding.get(), peak_outstanding_reads = self.peak.get(),
+            rejected_reads = self.rejected_reads.get(),
+            "ChatGPT native stream receipt (content-free)");
+    }
+
+    fn begin(&self) -> NativeStreamRead<'_> {
+        let reads = self.reads.get().saturating_add(1).min(STREAM_RECEIPT_MAX_COUNT);
+        self.reads.set(reads);
+        let outstanding = self.outstanding.get().saturating_add(1).min(STREAM_RECEIPT_MAX_COUNT);
+        self.outstanding.set(outstanding);
+        self.peak.set(self.peak.get().max(outstanding));
+        if reads == 1 { self.emit("first_read_start"); }
+        NativeStreamRead { receipt: self, settled: false }
+    }
+
+    fn reject(&self) {
+        self.rejected_reads.set(self.rejected_reads.get().saturating_add(1).min(STREAM_RECEIPT_MAX_COUNT));
+    }
+
+    fn terminal(&self, stage: &'static str) {
+        if !self.terminal.replace(true) { self.emit(stage); }
+    }
+
+    fn close(&self) {
+        if !self.close_requested.replace(true) { self.emit("close_requested"); }
+    }
+}
+
+struct NativeStreamRead<'a> {
+    receipt: &'a NativeStreamReceipt,
+    settled: bool,
+}
+
+impl NativeStreamRead<'_> {
+    fn settle(mut self, bytes: Option<usize>, terminal: Option<&'static str>) {
+        self.settled = true;
+        self.receipt.outstanding.set(self.receipt.outstanding.get().saturating_sub(1));
+        if let Some(bytes) = bytes {
+            self.receipt.bytes.set(self.receipt.bytes.get().saturating_add(bytes as u64).min(STREAM_RECEIPT_MAX_BYTES));
+            if bytes > 0 && !self.receipt.first_bytes.replace(true) {
+                self.receipt.emit("first_nonempty_native_result");
+            }
+        }
+        if let Some(stage) = terminal { self.receipt.terminal(stage); }
+    }
+}
+
+impl Drop for NativeStreamRead<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.receipt.outstanding.set(self.receipt.outstanding.get().saturating_sub(1));
+            self.receipt.terminal("read_future_dropped");
+        }
+    }
+}
+
+fn native_stream_receipt(state: &RefCell<OpState>, origin: &str, target: &str, method: &str,
+    redirected: bool, transport: &'static str, status: u16) -> Option<NativeStreamReceipt> {
+    if !std::env::var("CHAT_GATEWAY_PROVIDER_NETWORK_TAP").ok().is_some_and(|value|
+        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")) {
+        return None;
+    }
+    let gs = state.try_borrow().ok()?.borrow::<SharedState>().clone();
+    if !stream_receipt_allowed(&gs.try_borrow().ok()?.url, origin, target, method, redirected) {
+        return None;
+    }
+    // Bound the process-wide stream count as well as every receipt's fields.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed, |n| (n < STREAM_RECEIPT_LIMIT).then_some(n + 1)).ok()? + 1;
+    let receipt = NativeStreamReceipt::new(sequence, transport, status);
+    receipt.emit("headers_observed");
+    Some(receipt)
+}
+
 struct FetchChunkResource {
     body: RefCell<Option<FetchChunkBody>>,
     cancel: Rc<CancelHandle>,
+    receipt: Option<NativeStreamReceipt>,
 }
 
 impl Resource for FetchChunkResource {
     fn close(self: Rc<Self>) {
+        if let Some(receipt) = &self.receipt { receipt.close(); }
         self.cancel.cancel();
         self.body.borrow_mut().take();
+    }
+}
+
+impl Drop for FetchChunkResource {
+    fn drop(&mut self) {
+        if let Some(receipt) = &self.receipt {
+            receipt.terminal("resource_dropped_without_terminal");
+            receipt.emit("resource_dropped");
+        }
     }
 }
 
@@ -1130,10 +1280,15 @@ async fn op_fetch_body_chunk(
     let resource = state.borrow().resource_table.get::<FetchChunkResource>(rid)
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
     let mut body = resource.body.borrow_mut().take()
-        .ok_or_else(|| deno_error::JsErrorBox::type_error("Response body read already pending"))?;
+        .ok_or_else(|| {
+            if let Some(receipt) = &resource.receipt { receipt.reject(); }
+            deno_error::JsErrorBox::type_error("Response body read already pending")
+        })?;
+    let read_receipt = resource.receipt.as_ref().map(NativeStreamReceipt::begin);
     let result = body.read().or_cancel(resource.cancel.clone()).await;
     let result = match result {
         Ok(Ok(Some(bytes))) if !resource.cancel.is_canceled() => {
+            if let Some(receipt) = read_receipt { receipt.settle(Some(bytes.len()), None); }
             *resource.body.borrow_mut() = Some(body);
             return Ok(bytes);
         }
@@ -1141,15 +1296,24 @@ async fn op_fetch_body_chunk(
             let FetchChunkBody { reader, bytes, finish } = body;
             drop(reader);
             // Keep request guards alive through terminal callbacks.
-            finish(bytes).or_cancel(resource.cancel.clone()).await
+            let result = finish(bytes).or_cancel(resource.cancel.clone()).await
                 .map_err(|_| deno_error::JsErrorBox::generic("Response body was cancelled"))
-                .and_then(|result| result).map(|_| Vec::new())
+                .and_then(|result| result).map(|_| Vec::new());
+            if let Some(receipt) = read_receipt {
+                receipt.settle(None, Some(if result.is_ok() { "clean_eof" }
+                    else if resource.cancel.is_canceled() { "cancelled" } else { "completion_error" }));
+            }
+            result
         }
         Ok(Err(error)) => {
+            if let Some(receipt) = read_receipt {
+                receipt.settle(None, Some(if resource.cancel.is_canceled() { "cancelled" } else { "read_error" }));
+            }
             drop(body);
             Err(error)
         }
         _ => {
+            if let Some(receipt) = read_receipt { receipt.settle(None, Some("cancelled")); }
             drop(body);
             Err(deno_error::JsErrorBox::generic("Response body was cancelled"))
         }
@@ -4650,6 +4814,10 @@ async fn fetch_url_inner(
     let chunked = !internal_load && !opaque && resource_type_name == "Fetch"
         && resp_headers.get("content-type").is_some_and(|value|
             value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
+    let receipt = if chunked {
+        native_stream_receipt(&state, &page_origin, &current_url, current_method.as_str(),
+            redirected, "reqwest", status)
+    } else { None };
     // A resource must not form an ownership cycle with its OpState table.
     let body_state = Rc::downgrade(&state);
     let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
@@ -4688,18 +4856,21 @@ async fn fetch_url_inner(
     if chunked {
         match obscura_net::client::ReqwestBodyReader::new(response, fetch_max_body_bytes()) {
             Ok(reader) => {
+                if let Some(receipt) = &receipt { receipt.emit("resource_allocated"); }
                 let rid = state.borrow_mut().resource_table.add(FetchChunkResource {
                     body: RefCell::new(Some(FetchChunkBody {
                         reader: FetchChunkReader::Reqwest(Box::new(reader)),
                         bytes: Vec::new(), finish: Box::new(finish),
                     })),
                     cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
+                    receipt,
                 });
                 metadata["bodyRid"] = serde_json::json!(rid);
                 metadata["chunkedBody"] = serde_json::json!(true);
                 return Ok(metadata.to_string());
             }
             Err(error) => {
+                if let Some(receipt) = receipt { receipt.terminal("allocation_error"); }
                 // As with the buffered path, report an oversized body at read.
                 let body = Box::pin(async move {
                     let _finish = finish;
@@ -4936,6 +5107,10 @@ async fn stealth_fetch_all(
     let chunked = !internal_load && !opaque && matches!(resource_type, ResourceType::Fetch)
         && resp_headers.get("content-type").is_some_and(|value|
             value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"));
+    let receipt = if chunked {
+        native_stream_receipt(&state, &page_origin, &current_url, &current_method,
+            redirects_followed != 0, "wreq", status)
+    } else { None };
     let body_state = Rc::downgrade(&state);
     let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
         Box::pin(async move {
@@ -4969,12 +5144,14 @@ async fn stealth_fetch_all(
         })
     };
     if chunked {
+        if let Some(receipt) = &receipt { receipt.emit("resource_allocated"); }
         let rid = state.borrow_mut().resource_table.add(FetchChunkResource {
             body: RefCell::new(Some(FetchChunkBody {
                 reader: FetchChunkReader::Stealth(response.body),
                 bytes: Vec::new(), finish: Box::new(finish),
             })),
             cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
+            receipt,
         });
         metadata["bodyRid"] = serde_json::json!(rid);
         metadata["chunkedBody"] = serde_json::json!(true);

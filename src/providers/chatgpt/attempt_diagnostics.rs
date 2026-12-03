@@ -142,7 +142,8 @@ impl Observation {
             "poll_streaming_seen":self.poll_streaming_seen,"poll_affordance_seen":self.poll_affordance_seen,
             "poll_nonbaseline_text_seen":self.poll_nonbaseline_text_seen,"max_poll_response_count":self.max_poll_response_count,"max_poll_populated_count":self.max_poll_populated_count,
             "submission_returned":self.submission_returned,"first_content_seen":self.first_content_seen,
-            "terminal_attempted":self.terminal_attempted,"content_evidence":self.content_evidence,"timing_semantics":"scope_lifetime_including_cancellation"})
+            "terminal_attempted":self.terminal_attempted,"content_evidence":self.content_evidence,"timing_semantics":"scope_lifetime_including_cancellation",
+            "native_stream_receipts":"not_joined","javascript_stream_receipts":"not_joined","websocket_receipts":"not_joined"})
     }
 }
 struct Context {
@@ -353,6 +354,20 @@ mod tests {
     use super::*;
     use crate::metaai_timing::Timer;
     use std::time::Duration;
+    #[test]
+    fn stream_receipts_are_explicitly_unjoined_without_attempt_binding() {
+        let report = Observation::new(Some(1)).report(false);
+        for field in [
+            "native_stream_receipts",
+            "javascript_stream_receipts",
+            "websocket_receipts",
+        ] {
+            assert_eq!(report[field], "not_joined");
+        }
+        assert_eq!(report["future_returned"], false);
+        assert_eq!(report["first_content_seen"], false);
+    }
+
     #[test]
     fn sample_privacy_and_bounds() {
         let p = ResponseProbe {
