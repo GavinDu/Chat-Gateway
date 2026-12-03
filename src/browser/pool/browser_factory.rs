@@ -1579,7 +1579,7 @@ mod engine_regression_tests {
     }
 
     async fn pinned_chatgpt_gated_sse_fixture(stealth: bool) {
-        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use axum::{body::Body, response::IntoResponse, routing::{get, post}, Router};
         use futures_util::StreamExt;
         use std::sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1599,8 +1599,8 @@ mod engine_regression_tests {
                 get(|| async { axum::response::Html("<body>gated fixture</body>") }),
             )
             .route(
-                "/events",
-                get(move || {
+                "/backend-api/conversation",
+                post(move || {
                     let observed = observed.clone();
                     let release = release.clone();
                     async move {
@@ -1637,7 +1637,9 @@ mod engine_regression_tests {
         let completions = Arc::new(AtomicUsize::new(0));
         let observed_completions = Arc::clone(&completions);
         page.on_response(Arc::new(move |info, response| {
-            if info.url.path() == "/events" && response.url.path() == "/events" {
+            if info.url.path() == "/backend-api/conversation"
+                && response.url.path() == "/backend-api/conversation"
+            {
                 observed_completions.fetch_add(1, Ordering::SeqCst);
             }
         }));
@@ -1649,7 +1651,9 @@ mod engine_regression_tests {
             .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
             .replace("['', '443']", &format!("['{}']", address.port()));
         page.add_preload_script(&script);
-        let url = format!("http://{address}/");
+        let origin = format!("http://{address}");
+        let receipts = obscura_js::ops::NativeStreamReceiptFixture::begin(&origin);
+        let url = format!("{origin}/");
         tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
             .await
             .expect("loopback navigation must finish")
@@ -1663,9 +1667,16 @@ mod engine_regression_tests {
             r#"(() => {
                 globalThis.__cgGated = {phase: 'fetch', first: false, done: false};
                 (async () => {
-                    const response = await fetch('/events');
+                    const response = await fetch('/backend-api/conversation', {method: 'POST'});
+                    const clone = response.clone();
                     const reader = response.body.getReader();
+                    globalThis.__cgGated.phase = 'waiting_for_demand';
+                    await new Promise(resolve => { globalThis.__cgStart = resolve; });
                     globalThis.__cgGated.phase = 'reader';
+                    clone.text().then(
+                        text => { globalThis.__cgCloneText = text; },
+                        () => { globalThis.__cgCloneText = false; }
+                    );
                     let text = '';
                     for (let i = 0; i < 32; i++) {
                         const part = await reader.read();
@@ -1684,15 +1695,27 @@ mod engine_regression_tests {
         for _ in 0..40 {
             let next = tokio::time::Instant::now() + Duration::from_millis(50);
             page.settle(50).await;
-            if first_polled.load(Ordering::SeqCst) {
+            if page
+                .evaluate("globalThis.__cgGated.phase === 'waiting_for_demand'")
+                .as_bool()
+                == Some(true)
+            {
                 break;
             }
             tokio::time::sleep_until(next).await;
         }
-        assert!(
-            first_polled.load(Ordering::SeqCst),
-            "server must poll the first SSE chunk"
+        assert_eq!(
+            page.evaluate("globalThis.__cgGated.phase").as_str(),
+            Some("waiting_for_demand")
         );
+        let before_demand = receipts.events();
+        assert_eq!(before_demand.len(), 2, "{before_demand:?}");
+        assert_eq!(before_demand[0]["stage"], "headers_observed");
+        assert_eq!(before_demand[1]["stage"], "resource_allocated");
+        assert_eq!(before_demand[1]["reads"], 0);
+        assert_eq!(before_demand[1]["peak"], 0);
+        assert_eq!(before_demand[1]["js_receipt"], false);
+        page.evaluate("__cgStart()");
 
         // Wait for the complete first frame, not a transport chunk boundary.
         for _ in 0..40 {
@@ -1707,7 +1730,9 @@ mod engine_regression_tests {
             }
             tokio::time::sleep_until(next).await;
         }
+        assert!(first_polled.load(Ordering::SeqCst));
         let before_eof = page.evaluate("globalThis.__cgGated");
+        let before_eof_receipts = receipts.events();
         let completions_before_eof = completions.load(Ordering::SeqCst);
         gate.notify_one();
         let mut after_eof = serde_json::Value::Null;
@@ -1715,7 +1740,11 @@ mod engine_regression_tests {
             let next = tokio::time::Instant::now() + Duration::from_millis(50);
             page.settle(50).await;
             after_eof = page.evaluate("globalThis.__cgGated");
-            if after_eof["done"].as_bool() == Some(true)
+            if (after_eof["done"].as_bool() == Some(true)
+                && page
+                    .evaluate("globalThis.__cgCloneText !== undefined")
+                    .as_bool()
+                    == Some(true))
                 || after_eof["error"].as_bool() == Some(true)
             {
                 break;
@@ -1730,6 +1759,61 @@ mod engine_regression_tests {
             "completion is not a first-byte receipt"
         );
         assert_eq!(completions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            page.evaluate("globalThis.__cgCloneText"),
+            serde_json::json!("data: first\n\ndata: [DONE]\n\n")
+        );
+        let stages = |events: &[serde_json::Value]| {
+            events
+                .iter()
+                .map(|event| event["stage"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            stages(&before_eof_receipts),
+            [
+                "headers_observed",
+                "resource_allocated",
+                "first_read_start",
+                "first_nonempty_native_result",
+                "first_nonempty_js_branch_result",
+            ]
+        );
+        let final_receipts = receipts.events();
+        assert_eq!(
+            stages(&final_receipts),
+            [
+                "headers_observed",
+                "resource_allocated",
+                "first_read_start",
+                "first_nonempty_native_result",
+                "first_nonempty_js_branch_result",
+                "clean_eof",
+                "close_requested",
+                "resource_dropped",
+            ]
+        );
+        let sequence = &final_receipts[0]["sequence"];
+        let transport = if stealth { "wreq" } else { "reqwest" };
+        let mut previous_offset = 0;
+        for event in &final_receipts {
+            assert_eq!(&event["sequence"], sequence);
+            assert_eq!(event["transport"], transport);
+            assert_eq!(event["status"], 200);
+            assert_eq!(event["rejected"], 0);
+            assert_eq!(event["cancellation"], "not_observed");
+            let offset = event["offset_us"].as_u64().unwrap();
+            assert!(offset >= previous_offset);
+            previous_offset = offset;
+        }
+        let terminal = &final_receipts[5];
+        assert_eq!(terminal["outstanding"], 0);
+        assert_eq!(terminal["peak"], 1);
+        assert_eq!(
+            terminal["bytes"],
+            "data: first\n\ndata: [DONE]\n\n".len()
+        );
+        assert_eq!(terminal["js_receipt"], true);
         assert_eq!(before_eof["phase"], "reader", "{before_eof}");
         assert_eq!(before_eof["first"].as_bool(), Some(true), "{before_eof}");
         assert_eq!(before_eof["prefix"], "data: first\n\n", "{before_eof}");

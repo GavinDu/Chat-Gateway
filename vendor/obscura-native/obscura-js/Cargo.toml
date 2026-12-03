@@ -7,6 +7,8 @@ repository.workspace = true
 
 [features]
 default = []
+# Host-only loopback receipt fixture; gateway enables this only for tests.
+receipt-fixture = []
 # Builds obscura-net with its stealth (wreq) HTTP client and lets scripted
 # fetch()/XHR be routed through it so JS-level requests carry the same Chrome
 # TLS fingerprint and client hints as stealth navigation.

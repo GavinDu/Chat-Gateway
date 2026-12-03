@@ -1119,11 +1119,66 @@ fn stream_receipt_allowed(document: &str, origin: &str, target: &str, method: &s
         matches!(url.path(), "/backend-api/conversation" | "/backend-api/f/conversation"))
 }
 
+// Host-only test feature, enabled solely by the gateway dev-dependency.
+// No JS op exposes this loopback scope or its events.
+#[cfg(feature = "receipt-fixture")]
+thread_local! {
+    static RECEIPT_FIXTURE: RefCell<Option<(String, Vec<serde_json::Value>)>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "receipt-fixture")]
+pub struct NativeStreamReceiptFixture {
+    _thread: Rc<()>,
+}
+
+#[cfg(feature = "receipt-fixture")]
+impl NativeStreamReceiptFixture {
+    pub fn begin(origin: &str) -> Self {
+        let url = url::Url::parse(origin).expect("fixture origin");
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert!(url.port().is_some() && url.origin().ascii_serialization() == origin);
+        RECEIPT_FIXTURE.with(|slot| {
+            assert!(slot.borrow().is_none(), "nested native receipt fixture");
+            *slot.borrow_mut() = Some((origin.to_owned(), Vec::new()));
+        });
+        Self { _thread: Rc::new(()) }
+    }
+
+    pub fn events(&self) -> Vec<serde_json::Value> {
+        RECEIPT_FIXTURE.with(|slot| slot.borrow().as_ref().unwrap().1.clone())
+    }
+}
+
+#[cfg(feature = "receipt-fixture")]
+impl Drop for NativeStreamReceiptFixture {
+    fn drop(&mut self) {
+        RECEIPT_FIXTURE.with(|slot| { slot.borrow_mut().take(); });
+    }
+}
+
+#[cfg(feature = "receipt-fixture")]
+fn fixture_receipt_allowed(document: &str, origin: &str, target: &str, method: &str, redirected: bool) -> bool {
+    if redirected || method != "POST" { return false; }
+    RECEIPT_FIXTURE.with(|slot| {
+        let slot = slot.borrow();
+        let Some((allowed, _)) = slot.as_ref() else { return false; };
+        if origin != allowed { return false; }
+        let Ok(document) = url::Url::parse(document) else { return false; };
+        let Ok(target) = url::Url::parse(target) else { return false; };
+        document.origin().ascii_serialization() == *allowed
+            && target.origin().ascii_serialization() == *allowed
+            && target.path() == "/backend-api/conversation"
+    })
+}
+
 struct NativeStreamReceipt {
     sequence: u64,
     transport: &'static str,
     status: u16,
     started: std::time::Instant,
+    #[cfg(feature = "receipt-fixture")]
+    fixture: bool,
     reads: Cell<u64>,
     bytes: Cell<u64>,
     outstanding: Cell<u64>,
@@ -1141,6 +1196,8 @@ impl NativeStreamReceipt {
         Self {
             sequence, transport, status: if (100..=599).contains(&status) { status } else { 0 },
             started: std::time::Instant::now(),
+            #[cfg(feature = "receipt-fixture")]
+            fixture: false,
             reads: Cell::new(0), bytes: Cell::new(0), outstanding: Cell::new(0),
             peak: Cell::new(0), rejected_reads: Cell::new(0),
             first_bytes: Cell::new(false), first_js_receipt: Cell::new(false), terminal: Cell::new(false),
@@ -1149,6 +1206,23 @@ impl NativeStreamReceipt {
     }
 
     fn emit(&self, stage: &'static str) {
+        #[cfg(feature = "receipt-fixture")]
+        if self.fixture {
+            RECEIPT_FIXTURE.with(|slot| {
+                if let Some((_, events)) = slot.borrow_mut().as_mut() {
+                    if events.len() < 64 {
+                        events.push(serde_json::json!({
+                            "stage": stage, "sequence": self.sequence, "transport": self.transport,
+                            "status": self.status, "reads": self.reads.get(), "bytes": self.bytes.get(),
+                            "outstanding": self.outstanding.get(), "peak": self.peak.get(),
+                            "rejected": self.rejected_reads.get(), "js_receipt": self.first_js_receipt.get(),
+                            "cancellation": self.cancellation_source.get(),
+                            "offset_us": self.started.elapsed().as_micros().min(STREAM_RECEIPT_MAX_US as u128) as u64
+                        }));
+                    }
+                }
+            });
+        }
         tracing::info!(target: "chat_gateway::native_stream_receipt",
             schema_version = 1, scope = "native_resource_unjoined",
             stream_sequence = self.sequence, transport = self.transport, status = self.status,
@@ -1236,12 +1310,17 @@ impl Drop for NativeStreamRead<'_> {
 
 fn native_stream_receipt(state: &RefCell<OpState>, origin: &str, target: &str, method: &str,
     redirected: bool, transport: &'static str, status: u16) -> Option<NativeStreamReceipt> {
-    if !std::env::var("CHAT_GATEWAY_PROVIDER_NETWORK_TAP").ok().is_some_and(|value|
-        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")) {
-        return None;
-    }
+    let enabled = std::env::var("CHAT_GATEWAY_PROVIDER_NETWORK_TAP").ok().is_some_and(|value|
+        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    #[cfg(not(feature = "receipt-fixture"))]
+    if !enabled { return None; }
     let gs = state.try_borrow().ok()?.borrow::<SharedState>().clone();
-    if !stream_receipt_allowed(&gs.try_borrow().ok()?.url, origin, target, method, redirected) {
+    let gs = gs.try_borrow().ok()?;
+    #[cfg(feature = "receipt-fixture")]
+    let fixture = fixture_receipt_allowed(&gs.url, origin, target, method, redirected);
+    #[cfg(not(feature = "receipt-fixture"))]
+    let fixture = false;
+    if !fixture && (!enabled || !stream_receipt_allowed(&gs.url, origin, target, method, redirected)) {
         return None;
     }
     // Bound the process-wide stream count as well as every receipt's fields.
@@ -1249,6 +1328,8 @@ fn native_stream_receipt(state: &RefCell<OpState>, origin: &str, target: &str, m
     let sequence = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed, |n| (n < STREAM_RECEIPT_LIMIT).then_some(n + 1)).ok()? + 1;
     let receipt = NativeStreamReceipt::new(sequence, transport, status);
+    #[cfg(feature = "receipt-fixture")]
+    let receipt = NativeStreamReceipt { fixture, ..receipt };
     receipt.emit("headers_observed");
     Some(receipt)
 }
