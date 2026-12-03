@@ -1133,6 +1133,7 @@ struct NativeStreamReceipt {
     first_js_receipt: Cell<bool>,
     terminal: Cell<bool>,
     close_requested: Cell<bool>,
+    cancellation_source: Cell<&'static str>,
 }
 
 impl NativeStreamReceipt {
@@ -1143,7 +1144,7 @@ impl NativeStreamReceipt {
             reads: Cell::new(0), bytes: Cell::new(0), outstanding: Cell::new(0),
             peak: Cell::new(0), rejected_reads: Cell::new(0),
             first_bytes: Cell::new(false), first_js_receipt: Cell::new(false), terminal: Cell::new(false),
-            close_requested: Cell::new(false),
+            close_requested: Cell::new(false), cancellation_source: Cell::new("not_observed"),
         }
     }
 
@@ -1156,6 +1157,7 @@ impl NativeStreamReceipt {
             reads = self.reads.get(), bytes = self.bytes.get(),
             outstanding_reads = self.outstanding.get(), peak_outstanding_reads = self.peak.get(),
             rejected_reads = self.rejected_reads.get(), js_branch_receipt = self.first_js_receipt.get(),
+            cancellation_source = self.cancellation_source.get(),
             "ChatGPT native stream receipt (content-free)");
     }
 
@@ -1175,6 +1177,20 @@ impl NativeStreamReceipt {
             && !self.first_js_receipt.replace(true) {
             self.emit("first_nonempty_js_branch_result");
         }
+    }
+
+    fn acknowledge_cancellation(&self, sequence: u32, source: u32) {
+        if self.sequence != u64::from(sequence) || self.terminal.get()
+            || self.close_requested.get() || self.cancellation_source.get() != "not_observed" {
+            return;
+        }
+        let source = match source {
+            1 => "abort_signal_delivered",
+            2 => "last_branch_released",
+            _ => return,
+        };
+        self.cancellation_source.set(source);
+        self.emit("js_cancellation_observed");
     }
 
     fn reject(&self) {
@@ -1285,6 +1301,17 @@ fn op_fetch_chunk_js_receipt(state: &mut OpState, rid: u32, sequence: u32) {
     if let Ok(resource) = state.resource_table.get::<FetchChunkResource>(rid) {
         if let Some(receipt) = &resource.receipt {
             receipt.acknowledge_js(sequence);
+        }
+    }
+}
+
+// Observe only a closed category from the private coordinator, never the
+// signal's arbitrary reason or a caller stack. A missing source remains unknown.
+#[op2(fast)]
+fn op_fetch_chunk_cancel_receipt(state: &mut OpState, rid: u32, sequence: u32, source: u32) {
+    if let Ok(resource) = state.resource_table.get::<FetchChunkResource>(rid) {
+        if let Some(receipt) = &resource.receipt {
+            receipt.acknowledge_cancellation(sequence, source);
         }
     }
 }
@@ -8139,6 +8166,7 @@ pub fn build_extension() -> Extension {
         op_fetch_body(),
         op_fetch_body_chunk(),
         op_fetch_chunk_js_receipt(),
+        op_fetch_chunk_cancel_receipt(),
         op_get_cookies(),
         op_set_cookie(),
         op_storage_access(),

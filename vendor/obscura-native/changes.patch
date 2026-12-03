@@ -1,6 +1,6 @@
 --- a/obscura-js/js/bootstrap.js
 +++ b/obscura-js/js/bootstrap.js
-@@ -8462,6 +8462,132 @@
+@@ -8462,6 +8462,142 @@
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
  
@@ -14,7 +14,13 @@
 +  const chunks = new Map(), cursors = new Map();
 +  let head = 0, next = 0, nextId = 0, pending = null;
 +  let terminal = false, failed = false, failure;
-+  let receiptPending = Number.isInteger(receiptSequence) && receiptSequence > 0;
++  const receiptEnabled = Number.isInteger(receiptSequence) && receiptSequence > 0;
++  let receiptPending = receiptEnabled;
++  const observeCancellation = source => {
++    if (receiptEnabled) {
++      try { __obscuraCore.ops.op_fetch_chunk_cancel_receipt(rid, receiptSequence, source); } catch (_) {}
++    }
++  };
 +  let removeAbort = () => {};
 +  const finish = () => { removeAbort(); cleanup(); };
 +  const prune = () => {
@@ -33,11 +39,15 @@
 +    finish();
 +  };
 +  const resource = {
-+    abort(reason) { fail(reason, true); },
++    abort(reason) {
++      if (!terminal) observeCancellation(1);
++      fail(reason, true);
++    },
 +    release(id) {
 +      if (!cursors.delete(id)) return;
 +      prune();
 +      if (!cursors.size && !terminal) {
++        observeCancellation(2);
 +        terminal = true;
 +        __obscuraCore.ops.op_try_close(rid);
 +        finish();
@@ -133,7 +143,7 @@
  const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
    init = init || {};
    const request = input instanceof Request ? input : null;
-@@ -8549,13 +8675,33 @@
+@@ -8549,13 +8685,33 @@
    });
    _attachResponseAbort(response, signal);
    if (typeof parsed.bodyRid === 'number') {
@@ -174,7 +184,7 @@
    } else cleanup();
    if (parsed.requestId) {
      Object.defineProperty(response, "__obscuraRequestId", {
-@@ -9037,13 +9183,20 @@
+@@ -9037,13 +9193,20 @@
        this._bodyStream = null;
        this._bodyUsed = false;
        this._fetchBody = null;
@@ -195,7 +205,7 @@
      }
      get body() {
        if (this._bodyNull) return null;
-@@ -9052,6 +9205,7 @@
+@@ -9052,6 +9215,7 @@
          this._bodyStream = new ReadableStream({
            start: (controller) => {
              if (this._bodyAborted) { controller.error(this._bodyAbortReason); return; }
@@ -203,7 +213,7 @@
              const deliver = (bytes) => {
                if (bytes.length) controller.enqueue(bytes);
                controller.close();
-@@ -9061,6 +9215,7 @@
+@@ -9061,6 +9225,7 @@
            },
            cancel: () => {
              this._bodyUsed = true;
@@ -211,7 +221,7 @@
              if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
                __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
              }
-@@ -9072,9 +9227,38 @@
+@@ -9072,9 +9237,38 @@
          const response = this;
          const stream = this._bodyStream;
          const getReader = stream.getReader.bind(stream);
@@ -251,7 +261,7 @@
          };
          stream.releaseLock = function () {
            response._bodyUsed = true;
-@@ -9084,12 +9268,16 @@
+@@ -9084,12 +9278,16 @@
        return this._bodyStream;
      }
      get bodyUsed() { return this._bodyUsed; }
@@ -274,7 +284,7 @@
          promise.catch(() => {});
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
-@@ -1065,6 +1065,285 @@
+@@ -1065,6 +1065,312 @@
      result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
  }
  
@@ -346,6 +356,7 @@
 +    first_js_receipt: Cell<bool>,
 +    terminal: Cell<bool>,
 +    close_requested: Cell<bool>,
++    cancellation_source: Cell<&'static str>,
 +}
 +
 +impl NativeStreamReceipt {
@@ -356,7 +367,7 @@
 +            reads: Cell::new(0), bytes: Cell::new(0), outstanding: Cell::new(0),
 +            peak: Cell::new(0), rejected_reads: Cell::new(0),
 +            first_bytes: Cell::new(false), first_js_receipt: Cell::new(false), terminal: Cell::new(false),
-+            close_requested: Cell::new(false),
++            close_requested: Cell::new(false), cancellation_source: Cell::new("not_observed"),
 +        }
 +    }
 +
@@ -369,6 +380,7 @@
 +            reads = self.reads.get(), bytes = self.bytes.get(),
 +            outstanding_reads = self.outstanding.get(), peak_outstanding_reads = self.peak.get(),
 +            rejected_reads = self.rejected_reads.get(), js_branch_receipt = self.first_js_receipt.get(),
++            cancellation_source = self.cancellation_source.get(),
 +            "ChatGPT native stream receipt (content-free)");
 +    }
 +
@@ -388,6 +400,20 @@
 +            && !self.first_js_receipt.replace(true) {
 +            self.emit("first_nonempty_js_branch_result");
 +        }
++    }
++
++    fn acknowledge_cancellation(&self, sequence: u32, source: u32) {
++        if self.sequence != u64::from(sequence) || self.terminal.get()
++            || self.close_requested.get() || self.cancellation_source.get() != "not_observed" {
++            return;
++        }
++        let source = match source {
++            1 => "abort_signal_delivered",
++            2 => "last_branch_released",
++            _ => return,
++        };
++        self.cancellation_source.set(source);
++        self.emit("js_cancellation_observed");
 +    }
 +
 +    fn reject(&self) {
@@ -502,6 +528,17 @@
 +    }
 +}
 +
++// Observe only a closed category from the private coordinator, never the
++// signal's arbitrary reason or a caller stack. A missing source remains unknown.
++#[op2(fast)]
++fn op_fetch_chunk_cancel_receipt(state: &mut OpState, rid: u32, sequence: u32, source: u32) {
++    if let Ok(resource) = state.resource_table.get::<FetchChunkResource>(rid) {
++        if let Some(receipt) = &resource.receipt {
++            receipt.acknowledge_cancellation(sequence, source);
++        }
++    }
++}
++
 +// A nonempty byte vector is one chunk; only clean EOF returns an empty vector.
 +// The caller cannot read the same resource concurrently or after terminal close.
 +#[op2]
@@ -560,7 +597,7 @@
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -4542,7 +4821,7 @@
+@@ -4542,7 +4848,7 @@
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -569,7 +606,7 @@
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +4829,83 @@
+@@ -4550,39 +4856,83 @@
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -683,7 +720,7 @@
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4676,7 +4999,7 @@
+@@ -4676,7 +5026,7 @@
              }
          });
          let r = stealth
@@ -692,7 +729,7 @@
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5119,7 @@
+@@ -4796,7 +5146,7 @@
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -701,7 +738,7 @@
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5127,70 @@
+@@ -4804,37 +5154,70 @@
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -801,12 +838,13 @@
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -7781,6 +8137,8 @@
+@@ -7781,6 +8164,9 @@
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
 +        op_fetch_body_chunk(),
 +        op_fetch_chunk_js_receipt(),
++        op_fetch_chunk_cancel_receipt(),
          op_get_cookies(),
          op_set_cookie(),
          op_storage_access(),
