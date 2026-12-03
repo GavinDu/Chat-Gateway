@@ -2457,7 +2457,21 @@ pub(super) fn browser_thread(
                                 if provider == Provider::ChatGPT {
                                     page.retire_on_drop();
                                 }
-                                let (cancelled, terminal) = run_send_and_forward(
+                                // Register only on this exact leased page, before
+                                // driving the send. The native op captures the token
+                                // at its first poll and requires the matching page callback.
+                                let dispatch_token = (provider == Provider::ChatGPT
+                                    && crate::browser::network_tap::provider_network_tap_enabled(provider))
+                                    .then(|| uuid::Uuid::new_v4().as_u128());
+                                let dispatch_callback = dispatch_token.map(|token| {
+                                    observation::native_dispatch_token(token);
+                                    page.on_request(Arc::new(move |_| {
+                                        obscura_js::ops::claim_native_receipt_dispatch(token);
+                                    }))
+                                });
+                                let (cancelled, terminal) = obscura_js::ops::with_native_receipt_attempt(
+                                    dispatch_token,
+                                    run_send_and_forward(
                                     &terminal_chunks,
                                     save_rx,
                                     providers::run_send_with_terminal_url(
@@ -2474,7 +2488,10 @@ pub(super) fn browser_thread(
                                         save_tx,
                                         &mut terminal_url,
                                     ),
-                                ).await;
+                                )).await;
+                                if let Some(callback) = dispatch_callback {
+                                    page.off_request(callback);
+                                }
                                 trace.record("forwarder_returned", page_id);
                                 if cancelled {
                                     observation::consumer_cancelled();

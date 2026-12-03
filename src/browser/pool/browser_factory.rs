@@ -588,6 +588,23 @@ mod staged_snapshot_preflight_tests {
 
 #[cfg(test)]
 mod engine_regression_tests {
+    #[tokio::test]
+    async fn native_dispatch_claim_is_unavailable_outside_page_callback() {
+        use obscura_js::ops::{claim_native_receipt_dispatch, with_native_receipt_attempt};
+
+        assert!(!claim_native_receipt_dispatch(1));
+        with_native_receipt_attempt(Some(1), async {
+            assert!(!claim_native_receipt_dispatch(1));
+            with_native_receipt_attempt(Some(2), async {
+                assert!(!claim_native_receipt_dispatch(1));
+                assert!(!claim_native_receipt_dispatch(2));
+            })
+            .await;
+            assert!(!claim_native_receipt_dispatch(1));
+        })
+        .await;
+    }
+
     #[test]
     fn native_receipt_document_fence_rejects_stale_replacement_and_borrow() {
         use obscura_js::ops::{receipt_fixture_document_fence, ObscuraState};
@@ -1695,6 +1712,15 @@ mod engine_regression_tests {
     }
 
     async fn pinned_chatgpt_gated_sse_fixture(stealth: bool) {
+        let token = uuid::Uuid::new_v4().as_u128();
+        obscura_js::ops::with_native_receipt_attempt(
+            Some(token),
+            pinned_chatgpt_gated_sse_fixture_bound(stealth, token),
+        )
+        .await;
+    }
+
+    async fn pinned_chatgpt_gated_sse_fixture_bound(stealth: bool, token: u128) {
         use axum::{
             body::Body,
             response::IntoResponse,
@@ -1753,6 +1779,12 @@ mod engine_regression_tests {
             true,
         ));
         let mut page = obscura_browser::Page::new("gated-fixture-page".to_owned(), context);
+        page.on_request(Arc::new(move |info| {
+            if info.url.path() == "/backend-api/conversation" {
+                assert!(!obscura_js::ops::claim_native_receipt_dispatch(token ^ 1));
+                assert!(obscura_js::ops::claim_native_receipt_dispatch(token));
+            }
+        }));
         // Existing completion callbacks are not incremental receipts. Observe
         // only this loopback fetch, never navigation or another request.
         let completions = Arc::new(AtomicUsize::new(0));
@@ -1915,6 +1947,7 @@ mod engine_regression_tests {
             ]
         );
         let sequence = &final_receipts[0]["sequence"];
+        let dispatch_token = format!("{token:032x}");
         let transport = if stealth { "wreq" } else { "reqwest" };
         let mut previous_offset = 0;
         for event in &final_receipts {
@@ -1924,6 +1957,7 @@ mod engine_regression_tests {
                 final_receipts[0]["document_generation"]
             );
             assert!(event["document_generation"].is_u64());
+            assert_eq!(event["dispatch_token"], dispatch_token);
             assert_eq!(event["transport"], transport);
             assert_eq!(event["status"], 200);
             assert_eq!(event["rejected"], 0);

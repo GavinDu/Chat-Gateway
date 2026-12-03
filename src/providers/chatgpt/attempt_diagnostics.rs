@@ -103,6 +103,7 @@ struct Observation {
     sequence: Option<u64>,
     page_binding: Option<PageBinding>,
     page_binding_conflict: bool,
+    native_dispatch_token: Option<u128>,
     command_queue_us: u64,
     consumer_cancelled: bool,
     content_evidence: &'static str,
@@ -132,6 +133,7 @@ impl Observation {
             sequence,
             page_binding: None,
             page_binding_conflict: false,
+            native_dispatch_token: None,
             command_queue_us: 0,
             consumer_cancelled: false,
             content_evidence: "none",
@@ -191,6 +193,7 @@ impl Observation {
             "poll_nonbaseline_text_seen":self.poll_nonbaseline_text_seen,"max_poll_response_count":self.max_poll_response_count,"max_poll_populated_count":self.max_poll_populated_count,
             "submission_returned":self.submission_returned,"first_content_seen":self.first_content_seen,
             "terminal_attempted":self.terminal_attempted,"content_evidence":self.content_evidence,"timing_semantics":"scope_lifetime_including_cancellation",
+            "native_dispatch_token":self.native_dispatch_token.map(|token| format!("{token:032x}")),
             "native_stream_receipts":"not_joined","javascript_stream_receipts":"not_joined","websocket_receipts":"not_joined"})
     }
 }
@@ -246,6 +249,12 @@ pub(crate) fn bind_page(
             registry,
         });
     });
+}
+
+/// A dispatch token is only a log join key. Its presence does not mean that
+/// a native request occurred or that a receipt was delivered into this report.
+pub(crate) fn native_dispatch_token(token: u128) {
+    update(|s| s.native_dispatch_token = Some(token));
 }
 
 pub(crate) fn command_queue(duration: Duration) {
@@ -526,6 +535,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_dispatch_token_is_log_join_key_not_receipt_evidence() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let sink = reports.clone();
+        with_sink(
+            async { native_dispatch_token(42) },
+            Rc::new(move |report| sink.borrow_mut().push(report)),
+        )
+        .await;
+        let reports = reports.borrow();
+        assert_eq!(
+            reports[0]["native_dispatch_token"],
+            "0000000000000000000000000000002a"
+        );
+        assert_eq!(reports[0]["native_stream_receipts"], "not_joined");
+    }
+
+    #[tokio::test]
     async fn duplicate_binding_is_rejected_without_relabeling_attempt() {
         let reports = Rc::new(RefCell::new(Vec::new()));
         let sink = reports.clone();
@@ -557,6 +583,7 @@ mod tests {
         let report = Observation::new(Some(1)).report(false);
         assert_eq!(report["page_binding_status"], "not_bound");
         assert!(report["page_binding"].is_null());
+        assert!(report["native_dispatch_token"].is_null());
         for field in [
             "native_stream_receipts",
             "javascript_stream_receipts",
