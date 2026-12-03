@@ -1,6 +1,11 @@
 //! Content-free observations for one ChatGPT browser attempt. This records
 //! partial scope lifetimes on cancellation; it never certifies a successful send.
-use crate::{metaai_timing::Step, providers::common::ResponseProbe};
+use crate::{
+    chat_backend::AttemptCorrelation,
+    metaai_timing::Step,
+    provider_state::{ExecutionEpoch, ProviderSessionRegistry},
+    providers::common::ResponseProbe,
+};
 use serde::Serialize;
 use std::{
     cell::{Cell, RefCell},
@@ -63,8 +68,41 @@ impl Timing {
         self.max_us = self.max_us.max(us.min(MAX_US));
     }
 }
+// Host-issued identity, not a provider thread or account identifier. Capture
+// the exact lease once; never re-label an old attempt using the current page.
+struct PageBinding {
+    correlation: Option<AttemptCorrelation>,
+    worker_id: uuid::Uuid,
+    page_id: uuid::Uuid,
+    lease_generation: u64,
+    execution_epoch: Option<ExecutionEpoch>,
+    registry: ProviderSessionRegistry,
+}
+impl PageBinding {
+    fn report(&self) -> serde_json::Value {
+        let epoch_status = match self.execution_epoch {
+            None => "not_available",
+            Some(epoch) => match self.registry.execution_epoch("chatgpt") {
+                Some(current) if current == epoch => "current",
+                Some(_) => "stale",
+                None => "not_available",
+            },
+        };
+        serde_json::json!({
+            "worker_id": self.worker_id.to_string(),
+            "page_id": self.page_id.to_string(),
+            "lease_generation": self.lease_generation,
+            "request_id": self.correlation.map(|ids| ids.request_id.to_string()),
+            "attempt_id": self.correlation.map(|ids| ids.attempt_id.to_string()),
+            "execution_epoch_at_report": epoch_status,
+        })
+    }
+}
+
 struct Observation {
     sequence: Option<u64>,
+    page_binding: Option<PageBinding>,
+    page_binding_conflict: bool,
     command_queue_us: u64,
     consumer_cancelled: bool,
     content_evidence: &'static str,
@@ -92,6 +130,8 @@ impl Observation {
         let now = Instant::now();
         Self {
             sequence,
+            page_binding: None,
+            page_binding_conflict: false,
             command_queue_us: 0,
             consumer_cancelled: false,
             content_evidence: "none",
@@ -136,7 +176,15 @@ impl Observation {
         for (label, start) in self.pending.values() {
             steps.entry(label).or_default().add(elapsed(*start));
         }
-        serde_json::json!({"schema_version":1,"provider":"chatgpt","sequence":self.sequence,"sequence_available":self.sequence.is_some(),"command_queue_us":self.command_queue_us,"consumer_cancelled":self.consumer_cancelled,"scope":"browser_attempt","future_returned":returned,
+        let binding_status = if self.page_binding_conflict {
+            "conflicting_binding"
+        } else if self.page_binding.is_some() {
+            "bound"
+        } else {
+            "not_bound"
+        };
+        serde_json::json!({"schema_version":1,"provider":"chatgpt","sequence":self.sequence,"page_binding_status":binding_status,
+            "page_binding":if self.page_binding_conflict { None } else { self.page_binding.as_ref().map(PageBinding::report) },"sequence_available":self.sequence.is_some(),"command_queue_us":self.command_queue_us,"consumer_cancelled":self.consumer_cancelled,"scope":"browser_attempt","future_returned":returned,
             "last_stage":self.stage.label(),"elapsed_us":elapsed(self.started),"phases":phases,"steps":steps,
             "baseline":self.baseline,"recent_samples":self.recent,"polls":self.polls,
             "poll_streaming_seen":self.poll_streaming_seen,"poll_affordance_seen":self.poll_affordance_seen,
@@ -176,6 +224,30 @@ fn update(f: impl FnOnce(&mut Observation)) {
         }
     });
 }
+pub(crate) fn bind_page(
+    correlation: Option<AttemptCorrelation>,
+    worker_id: uuid::Uuid,
+    page_id: uuid::Uuid,
+    lease_generation: u64,
+    execution_epoch: Option<ExecutionEpoch>,
+    registry: ProviderSessionRegistry,
+) {
+    update(|s| {
+        if s.page_binding.is_some() {
+            s.page_binding_conflict = true;
+            return;
+        }
+        s.page_binding = Some(PageBinding {
+            correlation,
+            worker_id,
+            page_id,
+            lease_generation,
+            execution_epoch,
+            registry,
+        });
+    });
+}
+
 pub(crate) fn command_queue(duration: Duration) {
     update(|s| s.command_queue_us = duration.as_micros().min(MAX_US as u128) as u64);
 }
@@ -279,7 +351,13 @@ impl Drop for Reporter {
             || self.state.dropped_steps.get() > 0
             || self.state.dropped_updates.get() > 0;
         let mut report = match self.state.state.try_borrow() {
-            Ok(s) => s.report(self.returned),
+            Ok(s) => {
+                let mut report = s.report(self.returned);
+                if s.page_binding_conflict {
+                    report["observation_incomplete"] = true.into();
+                }
+                report
+            }
             Err(_) => {
                 serde_json::json!({"schema_version":1,"provider":"chatgpt","scope":"browser_attempt","sequence":self.state.sequence,"sequence_available":self.state.sequence.is_some(),
                 "future_returned":self.returned,"observation_incomplete":true,"reporting_error":"state_borrowed"})
@@ -354,9 +432,131 @@ mod tests {
     use super::*;
     use crate::metaai_timing::Timer;
     use std::time::Duration;
+    #[tokio::test]
+    async fn page_binding_retains_identity_when_execution_epoch_rotates() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let sink = reports.clone();
+        let registry = ProviderSessionRegistry::default();
+        let epoch = registry.execution_epoch("chatgpt");
+        let request_id = uuid::Uuid::new_v4();
+        let attempt_id = uuid::Uuid::new_v4();
+        let worker_id = uuid::Uuid::new_v4();
+        let page_id = uuid::Uuid::new_v4();
+        with_sink(
+            async {
+                bind_page(
+                    Some(AttemptCorrelation {
+                        request_id,
+                        attempt_id,
+                    }),
+                    worker_id,
+                    page_id,
+                    7,
+                    epoch,
+                    registry.clone(),
+                );
+                registry.rotate_execution_epoch("chatgpt");
+            },
+            Rc::new(move |report| sink.borrow_mut().push(report)),
+        )
+        .await;
+        let reports = reports.borrow();
+        let report = &reports[0];
+        assert_eq!(report["page_binding_status"], "bound");
+        let binding = &report["page_binding"];
+        assert_eq!(binding["request_id"], request_id.to_string());
+        assert_eq!(binding["attempt_id"], attempt_id.to_string());
+        assert_eq!(binding["worker_id"], worker_id.to_string());
+        assert_eq!(binding["page_id"], page_id.to_string());
+        assert_eq!(binding["lease_generation"], 7);
+        assert_eq!(binding["execution_epoch_at_report"], "stale");
+        assert_eq!(report["native_stream_receipts"], "not_joined");
+        assert_eq!(report["websocket_receipts"], "not_joined");
+    }
+
+    #[tokio::test]
+    async fn parallel_page_bindings_are_isolated_and_missing_epoch_is_explicit() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let a = reports.clone();
+        let b = reports.clone();
+        let registry = ProviderSessionRegistry::default();
+        let worker = uuid::Uuid::new_v4();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        tokio::join!(
+            with_sequence(
+                Some(1),
+                async {
+                    bind_page(
+                        None,
+                        worker,
+                        first,
+                        1,
+                        registry.execution_epoch("chatgpt"),
+                        registry.clone(),
+                    );
+                    tokio::task::yield_now().await;
+                },
+                Rc::new(move |report| a.borrow_mut().push(report)),
+            ),
+            with_sequence(
+                Some(2),
+                async {
+                    bind_page(None, worker, second, 2, None, registry.clone());
+                    tokio::task::yield_now().await;
+                },
+                Rc::new(move |report| b.borrow_mut().push(report)),
+            ),
+        );
+        let reports = reports.borrow();
+        for report in reports.iter() {
+            let binding = &report["page_binding"];
+            assert!(binding["request_id"].is_null());
+            assert!(binding["attempt_id"].is_null());
+            if report["sequence"] == 1 {
+                assert_eq!(binding["page_id"], first.to_string());
+                assert_eq!(binding["execution_epoch_at_report"], "current");
+            } else {
+                assert_eq!(report["sequence"], 2);
+                assert_eq!(binding["page_id"], second.to_string());
+                assert_eq!(binding["execution_epoch_at_report"], "not_available");
+            }
+        }
+        assert_eq!(reports.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_binding_is_rejected_without_relabeling_attempt() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let sink = reports.clone();
+        let registry = ProviderSessionRegistry::default();
+        with_sink(
+            async {
+                for generation in [1, 2] {
+                    bind_page(
+                        None,
+                        uuid::Uuid::new_v4(),
+                        uuid::Uuid::new_v4(),
+                        generation,
+                        registry.execution_epoch("chatgpt"),
+                        registry.clone(),
+                    );
+                }
+            },
+            Rc::new(move |report| sink.borrow_mut().push(report)),
+        )
+        .await;
+        let reports = reports.borrow();
+        assert_eq!(reports[0]["page_binding_status"], "conflicting_binding");
+        assert!(reports[0]["page_binding"].is_null());
+        assert_eq!(reports[0]["observation_incomplete"], true);
+    }
+
     #[test]
     fn stream_receipts_are_explicitly_unjoined_without_attempt_binding() {
         let report = Observation::new(Some(1)).report(false);
+        assert_eq!(report["page_binding_status"], "not_bound");
+        assert!(report["page_binding"].is_null());
         for field in [
             "native_stream_receipts",
             "javascript_stream_receipts",

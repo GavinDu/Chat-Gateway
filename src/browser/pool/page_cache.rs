@@ -316,6 +316,11 @@ impl PageLease {
         self.observation_id
     }
 
+    /// Host-only generation for the exact cached entry taken by this lease.
+    pub(super) fn lease_generation(&self) -> u64 {
+        self.epoch
+    }
+
     pub(super) fn snapshot_replay(&self) -> Option<SnapshotReplayObservation> {
         self.snapshot_replay
     }
