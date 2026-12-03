@@ -1579,7 +1579,12 @@ mod engine_regression_tests {
     }
 
     async fn pinned_chatgpt_gated_sse_fixture(stealth: bool) {
-        use axum::{body::Body, response::IntoResponse, routing::{get, post}, Router};
+        use axum::{
+            body::Body,
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
         use futures_util::StreamExt;
         use std::sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1809,10 +1814,7 @@ mod engine_regression_tests {
         let terminal = &final_receipts[5];
         assert_eq!(terminal["outstanding"], 0);
         assert_eq!(terminal["peak"], 1);
-        assert_eq!(
-            terminal["bytes"],
-            "data: first\n\ndata: [DONE]\n\n".len()
-        );
+        assert_eq!(terminal["bytes"], "data: first\n\ndata: [DONE]\n\n".len());
         assert_eq!(terminal["js_receipt"], true);
         assert_eq!(before_eof["phase"], "reader", "{before_eof}");
         assert_eq!(before_eof["first"].as_bool(), Some(true), "{before_eof}");
