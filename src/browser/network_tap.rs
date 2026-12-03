@@ -172,7 +172,7 @@ fn provider_network_tap_reported_bytes(body_len: usize) -> usize {
     body_len.min(MAX_PROVIDER_NETWORK_TAP_REPORTED_BYTES)
 }
 
-fn provider_network_tap_enabled(provider: Provider) -> bool {
+pub(super) fn provider_network_tap_enabled(provider: Provider) -> bool {
     provider_network_tap_provider_supported(provider)
         && std::env::var("CHAT_GATEWAY_PROVIDER_NETWORK_TAP")
             .map(|value| provider_network_tap_flag_enabled(&value))

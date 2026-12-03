@@ -46,6 +46,7 @@ regex = "1"
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 obscura-core = { version = "0.1.0", git = "https://github.com/h4ckf0r0day/obscura", rev = "0e2ee76383b95a14e51203799c4abc6790d6c7df", package = "obscura", features = ["render", "stealth"] }
+obscura-js = { version = "=0.1.0", git = "https://github.com/h4ckf0r0day/obscura", rev = "0e2ee76383b95a14e51203799c4abc6790d6c7df" }
 
 [dev-dependencies]
 # Use the same pinned source as the browser; the patch below supplies the
