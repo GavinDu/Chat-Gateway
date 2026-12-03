@@ -1785,7 +1785,7 @@ mod engine_regression_tests {
         }
         assert_eq!(
             result,
-            serde_json::json!({"ok": true, "reads": 5, "peak": 1, "closes": 1, "finishes": 3})
+            serde_json::json!({"ok": true, "reads": 7, "peak": 1, "closes": 3, "finishes": 5, "receipts": 2})
         );
     }
 

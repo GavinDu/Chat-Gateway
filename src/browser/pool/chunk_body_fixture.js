@@ -6,6 +6,8 @@ const run = async () => {
   const bytes = (...values) => new Uint8Array(values);
   let reads = 0, outstanding = 0, peak = 0, closes = 0, finishes = 0;
   let resolver;
+  const receipts = [];
+  let failReceipt = false;
   const maps = [];
   const registrations = new WeakMap();
   // Observe the exact coordinator's two internal Maps, not a parallel model.
@@ -33,6 +35,11 @@ const run = async () => {
         };
       });
     },
+    op_fetch_chunk_js_receipt(rid, sequence) {
+      equal(rid, 42, "unexpected receipt resource");
+      receipts.push(sequence);
+      if (failReceipt) throw new Error("fixture observer unavailable");
+    },
     op_try_close(rid) {
       equal(rid, 42, "unexpected close");
       closes++;
@@ -40,19 +47,23 @@ const run = async () => {
     },
   }};
   // SOURCE_INSERT
-  const newBody = () => _createChunkedFetchBody(42, null, () => finishes++);
-  const original = newBody();
+  const newBody = sequence => _createChunkedFetchBody(42, null, () => finishes++, sequence);
+  const original = newBody(7);
   const slow = original.clone();
   const other = original.clone();
   const history = maps[0], cursors = maps[1];
   equal(reads, 0, "allocation or cloning initiated a read");
   await Promise.resolve();
   equal(reads, 0, "microtask initiated a read");
+  equal(receipts.length, 0, "receipt before demand");
   const first = original.read(), concurrent = other.read();
   equal(reads, 1, "first demand did not coalesce");
   equal(outstanding, 1, "read not held");
+  equal(receipts.length, 0, "receipt before result");
   resolver(bytes(1, 2));
   const a = await first, b = await concurrent;
+  equal(receipts.length, 1, "duplicate or missing first receipt");
+  equal(receipts[0], 7, "wrong stream sequence");
   a[0] = 99;
   equal(b[0], 1, "mutable clone alias");
   equal(history.size, 1, "stalled branch lost prefix");
@@ -102,9 +113,24 @@ const run = async () => {
   assert(await pa && await pb, "failure was converted to EOF");
   equal(outstanding, 0, "error leaked read");
   equal(finishes, 3, "error cleanup");
+  equal(receipts.length, 1, "unobserved or terminal branch emitted receipt");
   equal(maps[4].size, 0, "error retained history");
   equal(maps[5].size, 0, "error retained cursor");
-  return {ok: true, reads, peak, closes, finishes};
+  failReceipt = true;
+  const observerFailure = newBody(8);
+  const value = observerFailure.read();
+  resolver(bytes(4));
+  equal((await value)[0], 4, "observer failure altered response");
+  equal(receipts.length, 2, "observer was not attempted");
+  equal(receipts[1], 8, "wrong second sequence");
+  observerFailure.cancel();
+  const disabled = newBody();
+  const disabledRead = disabled.read();
+  resolver(bytes(5));
+  equal((await disabledRead)[0], 5, "disabled observer altered response");
+  disabled.cancel();
+  equal(receipts.length, 2, "opt-out emitted a receipt");
+  return {ok: true, reads, peak, closes, finishes, receipts: receipts.length};
 };
 run().then(
   result => { globalThis.__cgChunkFixture = result; },
