@@ -235,7 +235,8 @@ impl Deref for ProviderPageCache {
 }
 
 /// Remove the idle page while its provider lock is held. No RefCell borrow
-/// crosses await, and Drop restores ownership on success, error or cancellation.
+/// crosses await. Drop restores ownership by default, unless an in-flight
+/// send has fenced the page against reuse or the lease generation is stale.
 pub(super) struct PageLease {
     page: Option<Page>,
     browser_owner: Option<Rc<Browser>>,
@@ -245,6 +246,7 @@ pub(super) struct PageLease {
     epoch: u64,
     observation_id: uuid::Uuid,
     snapshot_replay: Option<SnapshotReplayObservation>,
+    return_to_cache: bool,
 }
 impl PageLease {
     pub(super) fn take(pages: &SharedPages, provider: Provider) -> Result<Self> {
@@ -280,6 +282,7 @@ impl PageLease {
                 epoch,
                 observation_id,
                 snapshot_replay,
+                return_to_cache: true,
             }),
             Err(page) => {
                 pages.borrow_mut().insert_entry(
@@ -296,6 +299,17 @@ impl PageLease {
             }
         }
     }
+    /// An incomplete send may leave live JS/native resources behind. Retire
+    /// this exact Page if its owner future returns early or is dropped.
+    pub(super) fn retire_on_drop(&mut self) {
+        self.return_to_cache = false;
+    }
+
+    /// Called only after the worker forwards a successful terminal result.
+    pub(super) fn permit_reuse(&mut self) {
+        self.return_to_cache = true;
+    }
+
     /// Stable for this cached page across ordinary lease return. Distinct from
     /// the lease fencing epoch, which is intentionally advanced on reinsertion.
     pub(super) fn observation_id(&self) -> uuid::Uuid {
@@ -351,6 +365,16 @@ impl Drop for PageLease {
     fn drop(&mut self) {
         if let Some(page) = self.page.take() {
             let mut cache = self.pages.borrow_mut();
+            // Retire only our own generation. A late destructor must never
+            // remove a replacement page or erase an isolated-context fence.
+            if !self.return_to_cache {
+                if cache.epochs.get(&self.provider) == Some(&self.epoch) {
+                    cache.remove(&self.provider);
+                }
+                drop(cache);
+                drop(page);
+                return;
+            }
             // A newer provider may fill the bounded cache while this Page is
             // leased. Its late Drop must not evict that newer active entry.
             if cache.epochs.get(&self.provider) == Some(&self.epoch)
@@ -376,6 +400,116 @@ impl Drop for PageLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn incomplete_send_retires_only_its_own_page_and_success_allows_reuse() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(2)));
+        let chatgpt = browser.new_page().await.unwrap();
+        let meta = browser.new_page().await.unwrap();
+        pages
+            .borrow_mut()
+            .insert(Provider::ChatGPT, Rc::new(chatgpt));
+        pages.borrow_mut().insert(Provider::MetaAI, Rc::new(meta));
+        let mut lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let original = lease.observation_id();
+        lease.retire_on_drop();
+        drop(lease);
+        assert!(!pages.borrow().contains_key(&Provider::ChatGPT));
+        assert!(pages.borrow().contains_key(&Provider::MetaAI));
+        assert!(!pages.borrow().epochs.contains_key(&Provider::ChatGPT));
+
+        let replacement = browser.new_page().await.unwrap();
+        pages
+            .borrow_mut()
+            .insert(Provider::ChatGPT, Rc::new(replacement));
+        let mut lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let replacement_id = lease.observation_id();
+        assert_ne!(original, replacement_id);
+        lease.retire_on_drop();
+        lease.permit_reuse();
+        drop(lease);
+        assert_eq!(
+            PageLease::take(&pages, Provider::ChatGPT)
+                .unwrap()
+                .observation_id(),
+            replacement_id
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_stale_lease_does_not_evict_replacement() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let old = browser.new_page().await.unwrap();
+        pages.borrow_mut().insert(Provider::ChatGPT, Rc::new(old));
+        let mut lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let original = lease.observation_id();
+        lease.retire_on_drop();
+        let replacement = browser.new_page().await.unwrap();
+        pages
+            .borrow_mut()
+            .insert(Provider::ChatGPT, Rc::new(replacement));
+        drop(lease);
+        let replacement = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_ne!(replacement.observation_id(), original);
+    }
+
+    #[tokio::test]
+    async fn retiring_private_page_preserves_no_shared_fallback_fence() {
+        let private = Rc::new(
+            obscura_core::Browser::builder()
+                .stealth(false)
+                .build()
+                .unwrap(),
+        );
+        let weak = Rc::downgrade(&private);
+        let page = private.new_page().await.unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        pages
+            .borrow_mut()
+            .insert_owned(Provider::ChatGPT, page, private, None);
+        let mut lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        lease.retire_on_drop();
+        drop(lease);
+        assert!(weak.upgrade().is_none());
+        assert!(!pages.borrow().contains_key(&Provider::ChatGPT));
+        assert_eq!(
+            pages
+                .borrow()
+                .require_legacy_shared_replay_safe(Provider::ChatGPT)
+                .unwrap_err()
+                .to_string(),
+            "isolated_context_rehydration_required"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_inflight_send_future_retires_page_without_gc() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let page = browser.new_page().await.unwrap();
+        pages.borrow_mut().insert(Provider::ChatGPT, Rc::new(page));
+        let mut lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        let mut work = Box::pin(async move {
+            lease.retire_on_drop();
+            std::future::pending::<()>().await;
+            lease.permit_reuse();
+        });
+        assert!(futures_util::poll!(&mut work).is_pending());
+        drop(work);
+        assert!(!pages.borrow().contains_key(&Provider::ChatGPT));
+    }
+
     #[tokio::test]
     async fn unlink_of_isolated_owner_drops_private_and_cleanup_pages_without_global_fallback() {
         let global = obscura_core::Browser::builder()
