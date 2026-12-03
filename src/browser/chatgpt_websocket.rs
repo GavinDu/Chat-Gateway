@@ -40,6 +40,25 @@ struct State {
     sockets: Mutex<HashMap<u64, SocketHandle>>,
     next_id: std::sync::atomic::AtomicU64,
     generation: std::sync::atomic::AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl State {
+    async fn open_generation(&self) -> Option<u64> {
+        let sockets = self.sockets.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) || sockets.len() >= MAX_SOCKETS {
+            return None;
+        }
+        Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    async fn shutdown(&self) {
+        let mut sockets = self.sockets.lock().await;
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sockets.clear();
+    }
 }
 
 // A read can wait across a reset/release while holding its old receiver.
@@ -211,7 +230,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut sockets = state.sockets.lock().await;
-    if sockets.len() >= MAX_SOCKETS
+    if state.closed.load(std::sync::atomic::Ordering::SeqCst)
+        || sockets.len() >= MAX_SOCKETS
         || state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation
     {
         return None;
@@ -338,10 +358,9 @@ async fn command(
             let Some(ua) = input["ua"].as_str().filter(|s| s.len() <= 1024) else {
                 return fail();
             };
-            if state.sockets.lock().await.len() >= MAX_SOCKETS {
+            let Some(generation) = state.open_generation().await else {
                 return fail();
-            }
-            let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+            };
             let attempt = async {
                 let addresses: Vec<_> = tokio::net::lookup_host((host.as_str(), 443))
                     .await
@@ -630,11 +649,7 @@ fn attach_for_site(browser: &Browser, page: &mut Page, metaai: bool) {
                 }
             });
         }
-        let mut sockets = state.sockets.lock().await;
-        state
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        sockets.clear();
+        state.shutdown().await;
     });
 }
 
@@ -791,6 +806,25 @@ mod tests {
             .expect("owner release must drop transport without waiting for queue timeout");
         assert!(end.is_none() || end.is_some_and(|frame| frame.is_err()));
         assert!(lease.read(&state).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn page_shutdown_rejects_late_socket_registration_even_at_current_generation() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let state = Arc::new(State::default());
+        let admitted = state.open_generation().await.unwrap();
+        let sender = fixture_read_socket(&state, 1).await;
+        state.shutdown().await;
+        assert!(sender.is_closed());
+        assert!(state.open_generation().await.is_none());
+        let current = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+        for generation in [admitted, current] {
+            let (client, _peer) = tokio::io::duplex(1024);
+            let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            assert!(register_socket(&state, socket, generation).await.is_none());
+        }
+        assert!(state.sockets.lock().await.is_empty());
     }
 
     #[test]
