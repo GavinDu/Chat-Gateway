@@ -2440,6 +2440,13 @@ pub(super) fn browser_thread(
                                 let cancel_adapter = adapter.clone();
                                 let mut terminal_url = None;
                                 trace.record("send_select_entered", page_id);
+                                // ChatGPT can keep native SSE/WS resources alive after a
+                                // failed or cancelled send. Fence the exact leased Page
+                                // before entering the future, including task-drop paths.
+                                // Successful terminal delivery is the only reuse permit.
+                                if provider == Provider::ChatGPT {
+                                    page.retire_on_drop();
+                                }
                                 let (cancelled, terminal) = run_send_and_forward(
                                     &terminal_chunks,
                                     save_rx,
@@ -2491,6 +2498,9 @@ pub(super) fn browser_thread(
                                         return;
                                     }
                                     trace.record("terminal_forwarded", page_id);
+                                    if provider == Provider::ChatGPT {
+                                        page.permit_reuse();
+                                    }
                                     observation::stage(Stage::SessionSnapshot);
                                     let _snapshot_timer = Timer::start(Step::SessionSnapshot);
                                     // A promoted private Page must persist cookies from
