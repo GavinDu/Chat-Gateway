@@ -305,7 +305,6 @@ async fn drive_socket<S>(
             }
         }
     }
-
 }
 
 async fn command(
