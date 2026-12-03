@@ -1748,6 +1748,48 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn pinned_chunk_coordinator_demand_retention_and_abandonment() {
+        // Run the exact production coordinator in the pinned JS engine with
+        // lexical transport/finalizer doubles. The private native bridge is
+        // never exposed to page scripts. This proves calls at the coordinator
+        // boundary, not kernel socket reads or nondeterministic GC scheduling.
+        let bootstrap = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/vendor/obscura-native/obscura-js/js/bootstrap.js"
+        ));
+        let start = bootstrap
+            .find("const _chunkBranchFinalizer = new FinalizationRegistry")
+            .expect("production chunk coordinator must exist");
+        let end = bootstrap[start..]
+            .find("const _fetch = (async function _fetch")
+            .expect("production coordinator boundary must exist")
+            + start;
+        let script = include_str!("chunk_body_fixture.js")
+            .replace("// SOURCE_INSERT", &bootstrap[start..end]);
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<body>chunk coordinator fixture</body>")
+            .await
+            .unwrap();
+        page.evaluate(&format!("(() => {{ {script} }})()"));
+        let mut result = serde_json::Value::Null;
+        for _ in 0..40 {
+            page.settle(50).await;
+            result = page.evaluate("globalThis.__cgChunkFixture ?? null");
+            if !result.is_null() {
+                break;
+            }
+        }
+        assert_eq!(
+            result,
+            serde_json::json!({"ok": true, "reads": 5, "peak": 1, "closes": 1, "finishes": 3})
+        );
+    }
+
+    #[tokio::test]
     async fn pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page() {
         pinned_chatgpt_abort_sse_fixture(false).await;
     }
@@ -1988,6 +2030,219 @@ mod engine_regression_tests {
                 "same": true
             })
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_reqwest_reader_cancel_releases_held_body() {
+        pinned_chatgpt_release_sse_fixture(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_stealth_reader_cancel_releases_held_body() {
+        pinned_chatgpt_release_sse_fixture(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_reqwest_page_drop_releases_held_body() {
+        pinned_chatgpt_release_sse_fixture(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_stealth_page_drop_releases_held_body() {
+        pinned_chatgpt_release_sse_fixture(true, true).await;
+    }
+
+    async fn pinned_chatgpt_release_sse_fixture(stealth: bool, destroy_page: bool) {
+        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use futures_util::StreamExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::{convert::Infallible, time::Duration};
+
+        // Keep the first response open indefinitely. Only the actual abort
+        // may terminate the client attempt; EOF cannot masquerade as abort.
+        struct HeldBodyDrop(Arc<AtomicBool>);
+
+        impl Drop for HeldBodyDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let observed = started.clone();
+        let release_signal = released.clone();
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>abort fixture</body>") }),
+            )
+            .route(
+                "/held",
+                get(move || {
+                    let observed = observed.clone();
+                    let release_signal = release_signal.clone();
+                    async move {
+                        let first = futures_util::stream::once(async move {
+                            observed.store(true, Ordering::SeqCst);
+                            Ok::<_, Infallible>("data: interrupted\n\n")
+                        });
+                        let drop_guard = HeldBodyDrop(release_signal);
+                        let held = first.chain(futures_util::stream::once(async move {
+                            let _drop_guard = drop_guard;
+                            std::future::pending::<Result<&'static str, Infallible>>().await
+                        }));
+                        (
+                            [("content-type", "text/event-stream")],
+                            Body::from_stream(held),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/fresh",
+                get(|| async {
+                    (
+                        [("content-type", "text/event-stream")],
+                        "data: fresh\n\ndata: [DONE]\n\n",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Local-network permission belongs only to this disposable context.
+        let context = Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+            "chatgpt-abort-fixture".to_owned(),
+            None,
+            stealth,
+            None,
+            None,
+            true,
+        ));
+        let mut page =
+            obscura_browser::Page::new("release-fixture-page".to_owned(), Arc::clone(&context));
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'http:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['127.0.0.1']")
+            .replace("['', '443']", &format!("['{}']", address.port()));
+        page.add_preload_script(&script);
+        let url = format!("http://{address}/");
+        tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+            .await
+            .expect("loopback navigation must finish")
+            .unwrap();
+        assert_eq!(
+            page.evaluate("ReadableStream.__chatGatewayPullCompat === true")
+                .as_bool(),
+            Some(true)
+        );
+        page.evaluate(
+            r#"(() => {
+                (async () => {
+                    const response = await fetch('/held');
+                    const reader = response.body.getReader();
+                    globalThis.__cgHeldReader = reader;
+                    const first = await reader.read();
+                    globalThis.__cgHeldPrefix = !first.done && first.value.length > 0;
+                    globalThis.__cgHeldPending = reader.read().then(
+                        result => { globalThis.__cgHeldCancelled = result.done; },
+                        () => { globalThis.__cgHeldCancelled = false; }
+                    );
+                })().catch(() => { globalThis.__cgHeldPrefix = false; });
+            })()"#,
+        );
+        for _ in 0..40 {
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            page.settle(50).await;
+            if page
+                .evaluate("globalThis.__cgHeldPrefix === true")
+                .as_bool()
+                == Some(true)
+            {
+                break;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+        assert!(started.load(Ordering::SeqCst));
+        assert_eq!(
+            page.evaluate("globalThis.__cgHeldPrefix").as_bool(),
+            Some(true)
+        );
+        assert!(!released.load(Ordering::SeqCst));
+        assert_eq!(
+            page.evaluate("globalThis.__cgHeldCancelled === undefined")
+                .as_bool(),
+            Some(true)
+        );
+        if destroy_page {
+            // Keep context and server alive. Page destruction, not context
+            // shutdown or normal EOF, must release the outstanding resource.
+            drop(page);
+            page = obscura_browser::Page::new("replacement-page".to_owned(), context);
+            page.add_preload_script(&script);
+            tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+                .await
+                .expect("replacement navigation must finish")
+                .unwrap();
+        } else {
+            page.evaluate("__cgHeldReader.cancel()");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !released.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            let next = (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline);
+            page.settle(50).await;
+            tokio::time::sleep_until(next).await;
+        }
+        assert!(released.load(Ordering::SeqCst), "held body leaked");
+        if !destroy_page {
+            for _ in 0..40 {
+                page.settle(50).await;
+                if page
+                    .evaluate("globalThis.__cgHeldCancelled === true")
+                    .as_bool()
+                    == Some(true)
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                page.evaluate("globalThis.__cgHeldCancelled").as_bool(),
+                Some(true)
+            );
+        } else {
+            assert_eq!(
+                page.evaluate("globalThis.__cgHeldReader === undefined")
+                    .as_bool(),
+                Some(true)
+            );
+        }
+        page.evaluate(
+            r#"(() => {
+                fetch('/fresh').then(response => response.text()).then(
+                    text => { globalThis.__cgReleaseRecovery = text; },
+                    () => { globalThis.__cgReleaseRecovery = false; }
+                );
+            })()"#,
+        );
+        let mut result = serde_json::Value::Null;
+        for _ in 0..40 {
+            page.settle(50).await;
+            result = page.evaluate("globalThis.__cgReleaseRecovery ?? null");
+            if !result.is_null() {
+                break;
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(result, serde_json::json!("data: fresh\n\ndata: [DONE]\n\n"));
     }
 
     #[tokio::test]
