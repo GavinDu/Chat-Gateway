@@ -8472,7 +8472,13 @@ function _createChunkedFetchBody(rid, signal, cleanup, receiptSequence) {
   const chunks = new Map(), cursors = new Map();
   let head = 0, next = 0, nextId = 0, pending = null;
   let terminal = false, failed = false, failure;
-  let receiptPending = Number.isInteger(receiptSequence) && receiptSequence > 0;
+  const receiptEnabled = Number.isInteger(receiptSequence) && receiptSequence > 0;
+  let receiptPending = receiptEnabled;
+  const observeCancellation = source => {
+    if (receiptEnabled) {
+      try { __obscuraCore.ops.op_fetch_chunk_cancel_receipt(rid, receiptSequence, source); } catch (_) {}
+    }
+  };
   let removeAbort = () => {};
   const finish = () => { removeAbort(); cleanup(); };
   const prune = () => {
@@ -8491,11 +8497,15 @@ function _createChunkedFetchBody(rid, signal, cleanup, receiptSequence) {
     finish();
   };
   const resource = {
-    abort(reason) { fail(reason, true); },
+    abort(reason) {
+      if (!terminal) observeCancellation(1);
+      fail(reason, true);
+    },
     release(id) {
       if (!cursors.delete(id)) return;
       prune();
       if (!cursors.size && !terminal) {
+        observeCancellation(2);
         terminal = true;
         __obscuraCore.ops.op_try_close(rid);
         finish();

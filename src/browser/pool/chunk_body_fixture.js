@@ -7,6 +7,8 @@ const run = async () => {
   let reads = 0, outstanding = 0, peak = 0, closes = 0, finishes = 0;
   let resolver;
   const receipts = [];
+  const cancellations = [];
+  let failCancellation = false;
   let failReceipt = false;
   const maps = [];
   const registrations = new WeakMap();
@@ -21,6 +23,11 @@ const run = async () => {
     }
     unregister(token) { return registrations.delete(token); }
   }
+  const _addAbortAlgorithm = (signal, resource, callback) => {
+    const listener = () => callback(resource, signal.reason);
+    signal.addEventListener('abort', listener, {once: true});
+    return () => signal.removeEventListener('abort', listener);
+  };
   const __obscuraCore = {ops: {
     op_fetch_body_chunk(rid) {
       equal(rid, 42, "unexpected resource");
@@ -40,6 +47,11 @@ const run = async () => {
       receipts.push(sequence);
       if (failReceipt) throw new Error("fixture observer unavailable");
     },
+    op_fetch_chunk_cancel_receipt(rid, sequence, source) {
+      equal(rid, 42, "unexpected cancellation resource");
+      cancellations.push([sequence, source]);
+      if (failCancellation) throw new Error("fixture cancellation observer unavailable");
+    },
     op_try_close(rid) {
       equal(rid, 42, "unexpected close");
       closes++;
@@ -47,7 +59,7 @@ const run = async () => {
     },
   }};
   // SOURCE_INSERT
-  const newBody = sequence => _createChunkedFetchBody(42, null, () => finishes++, sequence);
+  const newBody = (sequence, signal = null) => _createChunkedFetchBody(42, signal, () => finishes++, sequence);
   const original = newBody(7);
   const slow = original.clone();
   const other = original.clone();
@@ -130,7 +142,24 @@ const run = async () => {
   equal((await disabledRead)[0], 5, "disabled observer altered response");
   disabled.cancel();
   equal(receipts.length, 2, "opt-out emitted a receipt");
-  return {ok: true, reads, peak, closes, finishes, receipts: receipts.length};
+  equal(JSON.stringify(cancellations), "[[8,2]]", "last branch or opt-out classification");
+  const controller = new AbortController();
+  const aborting = newBody(9, controller.signal);
+  const abortingClone = aborting.clone();
+  const abortRead = aborting.read().then(() => false, error => error === controller.signal.reason);
+  const abortCloneRead = abortingClone.read().then(() => false, error => error === controller.signal.reason);
+  failCancellation = true;
+  controller.abort(new Error("fixture private reason"));
+  assert(await abortRead && await abortCloneRead, "abort observer changed rejection");
+  equal(JSON.stringify(cancellations), "[[8,2],[9,1]]", "signal classified more than once or as release");
+  equal(outstanding, 0, "abort leaked read");
+  equal(maps[10].size, 0, "abort retained history");
+  equal(maps[11].size, 0, "abort retained cursor");
+  const neverRead = newBody(10);
+  neverRead.cancel();
+  equal(JSON.stringify(cancellations), "[[8,2],[9,1],[10,2]]", "unread last release missing");
+  equal(outstanding, 0, "unread cancellation initiated read");
+  return {ok: true, reads, peak, closes, finishes, receipts: receipts.length, cancellations: cancellations.length};
 };
 run().then(
   result => { globalThis.__cgChunkFixture = result; },
