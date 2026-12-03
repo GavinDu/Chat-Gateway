@@ -2032,7 +2032,6 @@ mod engine_regression_tests {
         );
     }
 
-
     #[tokio::test]
     async fn pinned_chatgpt_reqwest_reader_cancel_releases_held_body() {
         pinned_chatgpt_release_sse_fixture(false, false).await;
@@ -2125,7 +2124,8 @@ mod engine_regression_tests {
             None,
             true,
         ));
-        let mut page = obscura_browser::Page::new("release-fixture-page".to_owned(), Arc::clone(&context));
+        let mut page =
+            obscura_browser::Page::new("release-fixture-page".to_owned(), Arc::clone(&context));
         let script = include_str!("chatgpt_streams.js")
             .replace(
                 "location.protocol !== 'https:'",
