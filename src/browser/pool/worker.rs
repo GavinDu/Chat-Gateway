@@ -2282,6 +2282,16 @@ pub(super) fn browser_thread(
                                     Err(error) => { let _ = chunks.send(Err(error)).await; return; }
                                 };
                                 let page_id = Some(page.observation_id());
+                                if provider == Provider::ChatGPT {
+                                    observation::bind_page(
+                                        trace.correlation,
+                                        trace.worker_id,
+                                        page.observation_id(),
+                                        page.lease_generation(),
+                                        execution_epoch,
+                                        execution_sessions.clone(),
+                                    );
+                                }
                                 let browser_owner_id = page.browser_observation_id(&browser_for_save);
                                 trace.record_with_owner("page_acquired", page_id, Some(browser_owner_id));
                                 trace.record_snapshot_replay(page.observation_id(), page.snapshot_replay());
