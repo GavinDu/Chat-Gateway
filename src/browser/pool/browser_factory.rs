@@ -1680,7 +1680,8 @@ mod engine_regression_tests {
         for _ in 0..40 {
             let next = tokio::time::Instant::now() + Duration::from_millis(50);
             page.settle(50).await;
-            if page.evaluate("globalThis.__cgGated.prefix === 'data: first\\n\\n'")
+            if page
+                .evaluate("globalThis.__cgGated.prefix === 'data: first\\n\\n'")
                 .as_bool()
                 == Some(true)
             {
