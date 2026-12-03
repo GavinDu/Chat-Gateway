@@ -8468,10 +8468,11 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
 const _chunkBranchFinalizer = new FinalizationRegistry(({resource, id}) => {
   resource.release(id);
 });
-function _createChunkedFetchBody(rid, signal, cleanup) {
+function _createChunkedFetchBody(rid, signal, cleanup, receiptSequence) {
   const chunks = new Map(), cursors = new Map();
   let head = 0, next = 0, nextId = 0, pending = null;
   let terminal = false, failed = false, failure;
+  let receiptPending = Number.isInteger(receiptSequence) && receiptSequence > 0;
   let removeAbort = () => {};
   const finish = () => { removeAbort(); cleanup(); };
   const prune = () => {
@@ -8545,6 +8546,12 @@ function _createChunkedFetchBody(rid, signal, cleanup) {
         try {
           const bytes = await resource.read(id);
           if (bytes === null) branch.cancel();
+          else if (bytes.length && receiptPending) {
+            receiptPending = false;
+            // Observe the first branch result, not parser or DOM completion.
+            // Diagnostic failure must never affect the returned bytes.
+            try { __obscuraCore.ops.op_fetch_chunk_js_receipt(rid, receiptSequence); } catch (_) {}
+          }
           return bytes;
         } catch (error) {
           branch.cancel();
@@ -8669,7 +8676,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   _attachResponseAbort(response, signal);
   if (typeof parsed.bodyRid === 'number') {
     if (parsed.chunkedBody && !response._bodyNull) {
-      response._chunkBody = _createChunkedFetchBody(parsed.bodyRid, signal, cleanup);
+      response._chunkBody = _createChunkedFetchBody(parsed.bodyRid, signal, cleanup, parsed.streamReceiptSequence);
     } else {
       // Null-body statuses keep the existing completion path.
       const drainChunks = async () => {

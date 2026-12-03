@@ -1130,6 +1130,7 @@ struct NativeStreamReceipt {
     peak: Cell<u64>,
     rejected_reads: Cell<u64>,
     first_bytes: Cell<bool>,
+    first_js_receipt: Cell<bool>,
     terminal: Cell<bool>,
     close_requested: Cell<bool>,
 }
@@ -1141,7 +1142,7 @@ impl NativeStreamReceipt {
             started: std::time::Instant::now(),
             reads: Cell::new(0), bytes: Cell::new(0), outstanding: Cell::new(0),
             peak: Cell::new(0), rejected_reads: Cell::new(0),
-            first_bytes: Cell::new(false), terminal: Cell::new(false),
+            first_bytes: Cell::new(false), first_js_receipt: Cell::new(false), terminal: Cell::new(false),
             close_requested: Cell::new(false),
         }
     }
@@ -1154,7 +1155,7 @@ impl NativeStreamReceipt {
             offset_us = self.started.elapsed().as_micros().min(STREAM_RECEIPT_MAX_US as u128) as u64,
             reads = self.reads.get(), bytes = self.bytes.get(),
             outstanding_reads = self.outstanding.get(), peak_outstanding_reads = self.peak.get(),
-            rejected_reads = self.rejected_reads.get(),
+            rejected_reads = self.rejected_reads.get(), js_branch_receipt = self.first_js_receipt.get(),
             "ChatGPT native stream receipt (content-free)");
     }
 
@@ -1166,6 +1167,14 @@ impl NativeStreamReceipt {
         self.peak.set(self.peak.get().max(outstanding));
         if reads == 1 { self.emit("first_read_start"); }
         NativeStreamRead { receipt: self, settled: false }
+    }
+
+    fn acknowledge_js(&self, sequence: u32) {
+        if self.sequence == u64::from(sequence) && self.first_bytes.get()
+            && !self.terminal.get() && !self.close_requested.get()
+            && !self.first_js_receipt.replace(true) {
+            self.emit("first_nonempty_js_branch_result");
+        }
     }
 
     fn reject(&self) {
@@ -1265,6 +1274,17 @@ impl FetchChunkBody {
                 }
                 None => return Ok(None),
             }
+        }
+    }
+}
+
+// Private bootstrap acknowledgment, not a read, and no page-provided payload.
+// The sequence fence prevents a stale callback from attributing to a reused rid.
+#[op2(fast)]
+fn op_fetch_chunk_js_receipt(state: &mut OpState, rid: u32, sequence: u32) {
+    if let Ok(resource) = state.resource_table.get::<FetchChunkResource>(rid) {
+        if let Some(receipt) = &resource.receipt {
+            receipt.acknowledge_js(sequence);
         }
     }
 }
@@ -4856,7 +4876,10 @@ async fn fetch_url_inner(
     if chunked {
         match obscura_net::client::ReqwestBodyReader::new(response, fetch_max_body_bytes()) {
             Ok(reader) => {
-                if let Some(receipt) = &receipt { receipt.emit("resource_allocated"); }
+                if let Some(receipt) = &receipt {
+                    receipt.emit("resource_allocated");
+                    metadata["streamReceiptSequence"] = serde_json::json!(receipt.sequence);
+                }
                 let rid = state.borrow_mut().resource_table.add(FetchChunkResource {
                     body: RefCell::new(Some(FetchChunkBody {
                         reader: FetchChunkReader::Reqwest(Box::new(reader)),
@@ -5144,7 +5167,10 @@ async fn stealth_fetch_all(
         })
     };
     if chunked {
-        if let Some(receipt) = &receipt { receipt.emit("resource_allocated"); }
+        if let Some(receipt) = &receipt {
+            receipt.emit("resource_allocated");
+            metadata["streamReceiptSequence"] = serde_json::json!(receipt.sequence);
+        }
         let rid = state.borrow_mut().resource_table.add(FetchChunkResource {
             body: RefCell::new(Some(FetchChunkBody {
                 reader: FetchChunkReader::Stealth(response.body),
@@ -8112,6 +8138,7 @@ pub fn build_extension() -> Extension {
         op_abort_signal_state(),
         op_fetch_body(),
         op_fetch_body_chunk(),
+        op_fetch_chunk_js_receipt(),
         op_get_cookies(),
         op_set_cookie(),
         op_storage_access(),
