@@ -1197,9 +1197,9 @@ impl NativeReceiptDispatch {
 // Host-only probe exercises exactly the production fence, never exposes it
 // to page JS or relaxes network policy.
 #[cfg(feature = "receipt-fixture")]
-pub fn receipt_fixture_document_fence(owner: &SharedState) -> Option<impl Fn(&SharedState) -> bool> {
+pub fn receipt_fixture_document_fence(owner: &SharedState) -> Option<Box<dyn Fn(&SharedState) -> bool>> {
     let dispatch = NativeReceiptDispatch::capture(owner)?;
-    Some(move |current| dispatch.is_current(current))
+    Some(Box::new(move |current: &SharedState| dispatch.is_current(current)))
 }
 
 struct NativeStreamReceipt {
