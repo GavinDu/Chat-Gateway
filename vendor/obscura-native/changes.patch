@@ -295,7 +295,7 @@
          promise.catch(() => {});
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
-@@ -1065,6 +1065,429 @@
+@@ -1065,6 +1065,466 @@
      result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
  }
  
@@ -408,16 +408,50 @@
 +
 +// Capture the owning document before any fetch await. Weak ownership must
 +// never keep an abandoned runtime alive just to produce diagnostics.
++// Both scopes are Rust-only. The driving scope is captured before awaits;
++// the claim scope exists only while the original page's request callbacks run.
++// A callback from another page or a replacement attempt cannot claim a token.
++tokio::task_local! {
++    static NATIVE_RECEIPT_ATTEMPT: Option<u128>;
++    static NATIVE_RECEIPT_CLAIM: (u128, Rc<Cell<bool>>);
++}
++
++pub async fn with_native_receipt_attempt<F: std::future::Future>(token: Option<u128>, future: F) -> F::Output {
++    NATIVE_RECEIPT_ATTEMPT.scope(token, future).await
++}
++
++pub fn claim_native_receipt_dispatch(token: u128) -> bool {
++    if NATIVE_RECEIPT_ATTEMPT.try_with(|active| *active).ok().flatten() != Some(token) {
++        return false;
++    }
++    NATIVE_RECEIPT_CLAIM.try_with(|(expected, claimed)| {
++        if *expected != token { return false; }
++        claimed.set(true);
++        true
++    }).unwrap_or(false)
++}
++
 +struct NativeReceiptDispatch {
 +    owner: std::rc::Weak<RefCell<ObscuraState>>,
 +    generation: u64,
++    attempt: Option<u128>,
++    claimed: Rc<Cell<bool>>,
 +}
 +
 +impl NativeReceiptDispatch {
 +    fn capture(owner: &SharedState) -> Option<Self> {
 +        let document = owner.try_borrow().ok()?;
 +        if document.frame_id != 0 { return None; }
-+        Some(Self { owner: Rc::downgrade(owner), generation: document.document_generation })
++        Some(Self {
++            owner: Rc::downgrade(owner),
++            generation: document.document_generation,
++            attempt: NATIVE_RECEIPT_ATTEMPT.try_with(|active| *active).ok().flatten(),
++            claimed: Rc::new(Cell::new(false)),
++        })
++    }
++
++    fn claimed_attempt(&self) -> Option<u128> {
++        self.attempt.filter(|_| self.claimed.get())
 +    }
 +
 +    fn is_current(&self, owner: &SharedState) -> bool {
@@ -439,6 +473,7 @@
 +struct NativeStreamReceipt {
 +    sequence: u64,
 +    document_generation: u64,
++    attempt_token: Option<u128>,
 +    transport: &'static str,
 +    status: u16,
 +    started: std::time::Instant,
@@ -457,9 +492,9 @@
 +}
 +
 +impl NativeStreamReceipt {
-+    fn new(sequence: u64, document_generation: u64, transport: &'static str, status: u16) -> Self {
++    fn new(sequence: u64, document_generation: u64, attempt_token: Option<u128>, transport: &'static str, status: u16) -> Self {
 +        Self {
-+            sequence, document_generation, transport, status: if (100..=599).contains(&status) { status } else { 0 },
++            sequence, document_generation, attempt_token, transport, status: if (100..=599).contains(&status) { status } else { 0 },
 +            started: std::time::Instant::now(),
 +            #[cfg(feature = "receipt-fixture")]
 +            fixture: false,
@@ -479,6 +514,7 @@
 +                        events.push(serde_json::json!({
 +                            "stage": stage, "sequence": self.sequence, "transport": self.transport,
 +                            "document_generation": self.document_generation,
++                            "dispatch_token": self.attempt_token.map(|token| format!("{token:032x}")),
 +                            "status": self.status, "reads": self.reads.get(), "bytes": self.bytes.get(),
 +                            "outstanding": self.outstanding.get(), "peak": self.peak.get(),
 +                            "rejected": self.rejected_reads.get(), "js_receipt": self.first_js_receipt.get(),
@@ -490,7 +526,8 @@
 +            });
 +        }
 +        tracing::info!(target: "chat_gateway::native_stream_receipt",
-+            schema_version = 1, scope = "native_resource_unjoined",
++            schema_version = 1, scope = if self.attempt_token.is_some() { "native_resource_dispatch_bound" } else { "native_resource_unjoined" },
++            dispatch_token = ?self.attempt_token.map(|token| format!("{token:032x}")),
 +            stream_sequence = self.sequence, document_generation = self.document_generation,
 +            transport = self.transport, status = self.status,
 +            content_type = "event_stream", stage,
@@ -597,7 +634,7 @@
 +    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 +    let sequence = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
 +        std::sync::atomic::Ordering::Relaxed, |n| (n < STREAM_RECEIPT_LIMIT).then_some(n + 1)).ok()? + 1;
-+    let receipt = NativeStreamReceipt::new(sequence, dispatch.generation, transport, status);
++    let receipt = NativeStreamReceipt::new(sequence, dispatch.generation, dispatch.claimed_attempt(), transport, status);
 +    #[cfg(feature = "receipt-fixture")]
 +    let receipt = NativeStreamReceipt { fixture, ..receipt };
 +    receipt.emit("headers_observed");
@@ -725,7 +762,7 @@
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -3927,6 +4350,10 @@
+@@ -3927,6 +4387,10 @@
          url
      );
  
@@ -736,7 +773,29 @@
      let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
          let state_borrow = state.borrow();
          let gs = state_borrow.borrow::<SharedState>().clone();
-@@ -4306,6 +4733,7 @@
+@@ -4188,7 +4652,20 @@
+                     headers: custom_headers.clone(),
+                     resource_type,
+                 };
+-                cbs.fire_request(&info).await;
++                // Capture a claim only from callbacks registered on this
++                // request's original page, never a global current page lookup.
++                if let Some(dispatch) = &receipt_dispatch {
++                    if let Some(token) = dispatch.attempt {
++                        NATIVE_RECEIPT_CLAIM.scope(
++                            (token, Rc::clone(&dispatch.claimed)),
++                            cbs.fire_request(&info),
++                        ).await;
++                    } else {
++                        cbs.fire_request(&info).await;
++                    }
++                } else {
++                    cbs.fire_request(&info).await;
++                }
+             }
+         }
+     }
+@@ -4306,6 +4783,7 @@
                  cancel,
                  network_guard,
                  resource_type,
@@ -744,7 +803,7 @@
              )
              .await;
          }
-@@ -4542,7 +4970,7 @@
+@@ -4542,7 +5020,7 @@
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -753,7 +812,7 @@
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +4978,83 @@
+@@ -4550,39 +5028,83 @@
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -867,7 +926,7 @@
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5101,7 @@
+@@ -4629,6 +5151,7 @@
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -875,7 +934,7 @@
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4676,7 +5149,7 @@
+@@ -4676,7 +5199,7 @@
              }
          });
          let r = stealth
@@ -884,7 +943,7 @@
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5269,7 @@
+@@ -4796,7 +5319,7 @@
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -893,7 +952,7 @@
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5277,70 @@
+@@ -4804,37 +5327,70 @@
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -993,7 +1052,7 @@
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -7781,6 +8287,9 @@
+@@ -7781,6 +8337,9 @@
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),

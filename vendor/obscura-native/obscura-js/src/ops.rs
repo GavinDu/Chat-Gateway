@@ -1174,16 +1174,50 @@ fn fixture_receipt_allowed(document: &str, origin: &str, target: &str, method: &
 
 // Capture the owning document before any fetch await. Weak ownership must
 // never keep an abandoned runtime alive just to produce diagnostics.
+// Both scopes are Rust-only. The driving scope is captured before awaits;
+// the claim scope exists only while the original page's request callbacks run.
+// A callback from another page or a replacement attempt cannot claim a token.
+tokio::task_local! {
+    static NATIVE_RECEIPT_ATTEMPT: Option<u128>;
+    static NATIVE_RECEIPT_CLAIM: (u128, Rc<Cell<bool>>);
+}
+
+pub async fn with_native_receipt_attempt<F: std::future::Future>(token: Option<u128>, future: F) -> F::Output {
+    NATIVE_RECEIPT_ATTEMPT.scope(token, future).await
+}
+
+pub fn claim_native_receipt_dispatch(token: u128) -> bool {
+    if NATIVE_RECEIPT_ATTEMPT.try_with(|active| *active).ok().flatten() != Some(token) {
+        return false;
+    }
+    NATIVE_RECEIPT_CLAIM.try_with(|(expected, claimed)| {
+        if *expected != token { return false; }
+        claimed.set(true);
+        true
+    }).unwrap_or(false)
+}
+
 struct NativeReceiptDispatch {
     owner: std::rc::Weak<RefCell<ObscuraState>>,
     generation: u64,
+    attempt: Option<u128>,
+    claimed: Rc<Cell<bool>>,
 }
 
 impl NativeReceiptDispatch {
     fn capture(owner: &SharedState) -> Option<Self> {
         let document = owner.try_borrow().ok()?;
         if document.frame_id != 0 { return None; }
-        Some(Self { owner: Rc::downgrade(owner), generation: document.document_generation })
+        Some(Self {
+            owner: Rc::downgrade(owner),
+            generation: document.document_generation,
+            attempt: NATIVE_RECEIPT_ATTEMPT.try_with(|active| *active).ok().flatten(),
+            claimed: Rc::new(Cell::new(false)),
+        })
+    }
+
+    fn claimed_attempt(&self) -> Option<u128> {
+        self.attempt.filter(|_| self.claimed.get())
     }
 
     fn is_current(&self, owner: &SharedState) -> bool {
@@ -1205,6 +1239,7 @@ pub fn receipt_fixture_document_fence(owner: &SharedState) -> Option<Box<dyn Fn(
 struct NativeStreamReceipt {
     sequence: u64,
     document_generation: u64,
+    attempt_token: Option<u128>,
     transport: &'static str,
     status: u16,
     started: std::time::Instant,
@@ -1223,9 +1258,9 @@ struct NativeStreamReceipt {
 }
 
 impl NativeStreamReceipt {
-    fn new(sequence: u64, document_generation: u64, transport: &'static str, status: u16) -> Self {
+    fn new(sequence: u64, document_generation: u64, attempt_token: Option<u128>, transport: &'static str, status: u16) -> Self {
         Self {
-            sequence, document_generation, transport, status: if (100..=599).contains(&status) { status } else { 0 },
+            sequence, document_generation, attempt_token, transport, status: if (100..=599).contains(&status) { status } else { 0 },
             started: std::time::Instant::now(),
             #[cfg(feature = "receipt-fixture")]
             fixture: false,
@@ -1245,6 +1280,7 @@ impl NativeStreamReceipt {
                         events.push(serde_json::json!({
                             "stage": stage, "sequence": self.sequence, "transport": self.transport,
                             "document_generation": self.document_generation,
+                            "dispatch_token": self.attempt_token.map(|token| format!("{token:032x}")),
                             "status": self.status, "reads": self.reads.get(), "bytes": self.bytes.get(),
                             "outstanding": self.outstanding.get(), "peak": self.peak.get(),
                             "rejected": self.rejected_reads.get(), "js_receipt": self.first_js_receipt.get(),
@@ -1256,7 +1292,8 @@ impl NativeStreamReceipt {
             });
         }
         tracing::info!(target: "chat_gateway::native_stream_receipt",
-            schema_version = 1, scope = "native_resource_unjoined",
+            schema_version = 1, scope = if self.attempt_token.is_some() { "native_resource_dispatch_bound" } else { "native_resource_unjoined" },
+            dispatch_token = ?self.attempt_token.map(|token| format!("{token:032x}")),
             stream_sequence = self.sequence, document_generation = self.document_generation,
             transport = self.transport, status = self.status,
             content_type = "event_stream", stage,
@@ -1363,7 +1400,7 @@ fn native_stream_receipt(state: &RefCell<OpState>, dispatch: Option<&NativeRecei
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed, |n| (n < STREAM_RECEIPT_LIMIT).then_some(n + 1)).ok()? + 1;
-    let receipt = NativeStreamReceipt::new(sequence, dispatch.generation, transport, status);
+    let receipt = NativeStreamReceipt::new(sequence, dispatch.generation, dispatch.claimed_attempt(), transport, status);
     #[cfg(feature = "receipt-fixture")]
     let receipt = NativeStreamReceipt { fixture, ..receipt };
     receipt.emit("headers_observed");
@@ -4615,7 +4652,20 @@ async fn fetch_url_inner(
                     headers: custom_headers.clone(),
                     resource_type,
                 };
-                cbs.fire_request(&info).await;
+                // Capture a claim only from callbacks registered on this
+                // request's original page, never a global current page lookup.
+                if let Some(dispatch) = &receipt_dispatch {
+                    if let Some(token) = dispatch.attempt {
+                        NATIVE_RECEIPT_CLAIM.scope(
+                            (token, Rc::clone(&dispatch.claimed)),
+                            cbs.fire_request(&info),
+                        ).await;
+                    } else {
+                        cbs.fire_request(&info).await;
+                    }
+                } else {
+                    cbs.fire_request(&info).await;
+                }
             }
         }
     }
