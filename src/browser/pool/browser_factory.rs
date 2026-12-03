@@ -597,7 +597,10 @@ mod engine_regression_tests {
         let replacement = Rc::new(RefCell::new(ObscuraState::new()));
         let current = receipt_fixture_document_fence(&owner).unwrap();
         assert!(current(&owner));
-        assert!(!current(&replacement), "equal generation is not equal owner");
+        assert!(
+            !current(&replacement),
+            "equal generation is not equal owner"
+        );
         let held = owner.borrow_mut();
         assert!(!current(&owner), "borrow contention must fail closed");
         drop(held);
