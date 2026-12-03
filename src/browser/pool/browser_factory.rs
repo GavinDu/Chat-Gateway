@@ -995,6 +995,15 @@ mod engine_regression_tests {
 
     #[tokio::test]
     async fn pinned_chatgpt_truncated_http_body_is_error_not_clean_eof() {
+        pinned_chatgpt_truncated_sse_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_chatgpt_stealth_truncated_http_body_is_error_not_clean_eof() {
+        pinned_chatgpt_truncated_sse_fixture(true).await;
+    }
+
+    async fn pinned_chatgpt_truncated_sse_fixture(stealth: bool) {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use std::{convert::Infallible, time::Duration};
 
@@ -1039,7 +1048,7 @@ mod engine_regression_tests {
             std::sync::Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
                 "chatgpt-truncated-fixture".to_owned(),
                 None,
-                false,
+                stealth,
                 None,
                 None,
                 true,
@@ -1573,7 +1582,7 @@ mod engine_regression_tests {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
         use std::sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         };
         use std::{convert::Infallible, time::Duration};
@@ -1623,6 +1632,15 @@ mod engine_regression_tests {
             true,
         ));
         let mut page = obscura_browser::Page::new("gated-fixture-page".to_owned(), context);
+        // Existing completion callbacks are not incremental receipts. Observe
+        // only this loopback fetch, never navigation or another request.
+        let completions = Arc::new(AtomicUsize::new(0));
+        let observed_completions = Arc::clone(&completions);
+        page.on_response(Arc::new(move |info, response| {
+            if info.url.path() == "/events" && response.url.path() == "/events" {
+                observed_completions.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
         let script = include_str!("chatgpt_streams.js")
             .replace(
                 "location.protocol !== 'https:'",
@@ -1690,6 +1708,7 @@ mod engine_regression_tests {
             tokio::time::sleep_until(next).await;
         }
         let before_eof = page.evaluate("globalThis.__cgGated");
+        let completions_before_eof = completions.load(Ordering::SeqCst);
         gate.notify_one();
         let mut after_eof = serde_json::Value::Null;
         for _ in 0..40 {
@@ -1706,6 +1725,11 @@ mod engine_regression_tests {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
 
+        assert_eq!(
+            completions_before_eof, 0,
+            "completion is not a first-byte receipt"
+        );
+        assert_eq!(completions.load(Ordering::SeqCst), 1);
         assert_eq!(before_eof["phase"], "reader", "{before_eof}");
         assert_eq!(before_eof["first"].as_bool(), Some(true), "{before_eof}");
         assert_eq!(before_eof["prefix"], "data: first\n\n", "{before_eof}");
