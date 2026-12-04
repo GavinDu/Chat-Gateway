@@ -81,6 +81,8 @@ test('unexpected destinations, attachments, auxiliary calls, and requested tools
   await assert.rejects(hook(makeEvent({ messages: [user, developer, user] })), /before conversation history/);
   await assert.rejects(hook(makeEvent({ kind: 'generate' })), /primary/);
   await assert.rejects(hook(makeEvent({ body: { tool_choice: 'required' } })), /requested tool/);
+  await assert.rejects(hook(makeEvent({ body: { tools: {} } })), /tool definitions/);
+  await assert.rejects(hook(makeEvent({ body: { max_completion_tokens: '400' } })), /output limit/);
   await assert.rejects(hook(makeEvent({ body: { stream_options: { include_usage: true, extra: true } } })), /streaming options/);
   await assert.rejects(plugin.setup({ options: { endpoint: 'http://example.org/v1/chat/completions' } }), /HTTPS/);
 });

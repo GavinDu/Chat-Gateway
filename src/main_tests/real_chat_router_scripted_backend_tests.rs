@@ -2778,10 +2778,12 @@ async fn real_router_canonical_mode_excludes_cancelled_turns_and_refreshes_instr
         key_id: "foreign-owner".into(),
         provider_allowlist: None,
     }));
-    assert!(turn(foreign, clean.clone(), true, Some(id))
-        .await
-        .status()
-        .is_client_error());
+    let foreign = turn(foreign, clean.clone(), true, Some(id)).await;
+    assert_eq!(foreign.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let denied = to_bytes(foreign.into_body(), 65_536).await.unwrap();
+    let denied = String::from_utf8_lossy(&denied);
+    assert!(denied.contains("memory_read_failed"));
+    assert!(!denied.contains("durable-memory"));
     assert_eq!(backend.observed_requests().await.len(), 2);
 
     let recovered = turn(app, clean, true, Some(id)).await;

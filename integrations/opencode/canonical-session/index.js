@@ -63,14 +63,22 @@ async function canonicalRequest(event, endpoint) {
   if (body.tool_choice != null && !['none', 'auto'].includes(body.tool_choice)) {
     throw new Error('Chat Gateway text mode cannot execute a requested tool.');
   }
+  if (body.tools != null && !Array.isArray(body.tools)) {
+    throw new Error('Chat Gateway text mode received invalid tool definitions.');
+  }
+  for (const cap of [body.max_completion_tokens, body.max_tokens]) {
+    if (cap != null && (!Number.isSafeInteger(cap) || cap < 0)) {
+      throw new Error('Chat Gateway text mode received an invalid output limit.');
+    }
+  }
   if (body.stream_options != null &&
       (typeof body.stream_options.include_usage !== 'boolean' ||
        Object.keys(body.stream_options).some(key => key !== 'include_usage'))) {
     throw new Error('Chat Gateway text mode cannot honor these streaming options.');
   }
 
-  // Opt-in text mode leaves generation caps and native tools with OpenCode.
-  // Keep the ordinary gateway validator in charge of every other field.
+  // Opt-in text mode omits the default tool advertisement and API output
+  // caps. Keep the gateway validator in charge of every other field.
   const { max_completion_tokens, max_tokens, tools, tool_choice, stream_options, ...forwarded } = body;
   const identity = createHash('sha256')
     .update(JSON.stringify(['chat-gateway/opencode/v1', endpoint, event.sessionID]))
