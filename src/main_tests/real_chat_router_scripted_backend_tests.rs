@@ -4166,7 +4166,9 @@ async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
         .unwrap();
     assert_eq!(markdown.status(), StatusCode::OK);
     let bytes = to_bytes(markdown.into_body(), 65_536).await.unwrap();
-    assert!(std::str::from_utf8(&bytes).unwrap().contains("scoped answer"));
+    assert!(std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains("scoped answer"));
     let permitted = admin
         .oneshot(export("synthetic-scope-key", id, ""))
         .await
