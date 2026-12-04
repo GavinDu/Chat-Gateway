@@ -2680,9 +2680,12 @@ fn conversations_and_provider_threads_are_isolated_by_api_key_owner() {
     assert!(!memory
         .has_history_for_owner("bravo", "tenant-chat-1")
         .unwrap());
-    assert!(memory
-        .export_conversation_for_owner("bravo", "tenant-chat-1")
-        .is_err());
+    for id in ["tenant-chat-1", "missing-chat-1"] {
+        assert!(memory
+            .export_conversation_for_owner("bravo", id)
+            .unwrap()
+            .is_none());
+    }
     assert!(memory
         .list_conversations_for_owner("bravo", 100, 0)
         .unwrap()
