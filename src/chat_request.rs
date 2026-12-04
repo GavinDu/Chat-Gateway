@@ -2,7 +2,7 @@
 //! Authentication owner identity and conversation IDs are resolved before
 //! memory reads, routing, or backend dispatch.
 use crate::{
-    api::{api_error, validate_chat_req, ChatReq},
+    api::{api_error, validate_chat_req, ChatReq, ConversationMode},
     app_state::AuthKeyContext,
 };
 use axum::{
@@ -65,6 +65,14 @@ pub(crate) fn prepare_chat_request(
             Some(value.to_owned())
         }
     };
+    if req.conversation_mode == Some(ConversationMode::Canonical) && conversation_id.is_none() {
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "conversation_id_required",
+            "canonical mode requires X-Conversation-Id",
+        )));
+    }
     Ok(PreparedChatRequest {
         req,
         owner_key_id,

@@ -1396,6 +1396,7 @@ pub(crate) async fn prepare_chat_context(
     owner_key_id: &str,
     conversation_id: Option<&str>,
     incoming_messages: &[ChatMessage],
+    canonical_only: bool,
 ) -> Result<PreparedChatContext, Box<Response>> {
     let memory_egress_policy = memory_egress::MemoryEgressPolicy::from_env().map_err(|_| {
         Box::new(api_error(
@@ -1406,14 +1407,47 @@ pub(crate) async fn prepare_chat_context(
         ))
     })?;
 
-    prepare_chat_context_with_policy(
+    let (instructions, incoming, history_budget) = if canonical_only {
+        // The HTTP boundary has already validated the shape of the turn.
+        let (user, instructions) = incoming_messages
+            .split_last()
+            .expect("canonical turn has one current user message");
+        let instruction_tokens: usize = instructions
+            .iter()
+            .map(|message| context::estimate_message_tokens(&message.content) + 8)
+            .sum();
+        let history_budget = CANONICAL_CONTEXT_BUDGET.saturating_sub(instruction_tokens);
+        if context::estimate_message_tokens(&user.content) + 8 > history_budget {
+            return Err(Box::new(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "canonical_turn_too_large",
+                "current user message and instructions exceed the canonical context budget",
+            )));
+        }
+        (instructions, std::slice::from_ref(user), history_budget)
+    } else {
+        (&[][..], incoming_messages, CANONICAL_CONTEXT_BUDGET)
+    };
+
+    let mut prepared = prepare_chat_context_with_policy(
         state,
         owner_key_id,
         conversation_id,
-        incoming_messages,
+        incoming,
         memory_egress_policy,
+        history_budget,
     )
-    .await
+    .await?;
+    if canonical_only {
+        prepared.prompt =
+            context::render_prompt_with_turn_instructions(&prepared.windowed, instructions);
+        // Replay each turn so no instruction from a previous remote thread can
+        // carry over. Only the new user message is proposed for persistence.
+        prepared.dispatch_evidence.delta_prompt = None;
+        prepared.windowed = incoming.to_vec();
+    }
+    Ok(prepared)
 }
 
 const CANONICAL_CONTEXT_BUDGET: usize = 8000;
@@ -1425,6 +1459,7 @@ async fn prepare_chat_context_with_policy(
     conversation_id: Option<&str>,
     incoming_messages: &[ChatMessage],
     memory_egress_policy: memory_egress::MemoryEgressPolicy,
+    history_budget: usize,
 ) -> Result<PreparedChatContext, Box<Response>> {
     // No memory read is needed when every provider is denied. Optional
     // personal memory must not change the canonical context or send plan.
@@ -1461,7 +1496,7 @@ async fn prepare_chat_context_with_policy(
                     owner_key_id.to_owned(),
                     conversation_id.map(str::to_owned),
                     incoming_messages.to_vec(),
-                    context_token_budget,
+                    history_budget,
                 )
                 .await
                 .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
@@ -1482,16 +1517,13 @@ async fn prepare_chat_context_with_policy(
                 owner_key_id.to_owned(),
                 conversation_id.map(str::to_owned),
                 incoming_messages.to_vec(),
-                context_token_budget,
+                history_budget,
             )
             .await
             .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
             let (prompt, windowed, has_history, stored_messages) = snapshot.context;
-            let evidence = DispatchEvidence::from_history(
-                &stored_messages,
-                incoming_messages,
-                context_token_budget,
-            );
+            let evidence =
+                DispatchEvidence::from_history(&stored_messages, incoming_messages, history_budget);
             (prompt, windowed, has_history, evidence, snapshot.identity)
         };
     if prompt.is_empty() {
@@ -3242,13 +3274,26 @@ mod optional_memory_context_priority_tests {
         ];
         let denied = memory_egress::MemoryEgressPolicy::from_allowlist("").unwrap();
         let allowed = memory_egress::MemoryEgressPolicy::from_allowlist("chatgpt").unwrap();
-        let baseline = prepare_chat_context_with_policy(&state, owner, None, &incoming, denied)
-            .await
-            .unwrap();
-        let with_memory =
-            prepare_chat_context_with_policy(&state, owner, None, &incoming, allowed.clone())
-                .await
-                .unwrap();
+        let baseline = prepare_chat_context_with_policy(
+            &state,
+            owner,
+            None,
+            &incoming,
+            denied,
+            CANONICAL_CONTEXT_BUDGET,
+        )
+        .await
+        .unwrap();
+        let with_memory = prepare_chat_context_with_policy(
+            &state,
+            owner,
+            None,
+            &incoming,
+            allowed.clone(),
+            CANONICAL_CONTEXT_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(baseline.windowed, incoming);
         assert_eq!(with_memory.windowed, baseline.windowed);
         assert_eq!(with_memory.prompt, baseline.prompt);

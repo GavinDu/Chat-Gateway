@@ -6,6 +6,7 @@
 //! extractor stays in `main.rs` and is exercised by the existing real-router
 //! scripted-backend tests.
 use super::*;
+use crate::api::ConversationMode;
 use crate::chat_render::{
     completion_response_headers, json_completion_body, sse_completion_chunk, CompletionIdentity,
 };
@@ -214,6 +215,7 @@ pub(super) async fn run(
         .sum();
     tracing::info!(request_id = %request_id, request_kind, stream = req.stream, message_count = req.messages.len(), input_bytes, "chat request accepted");
 
+    let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
     let chat_service::PreparedChatContext {
         memory_egress_policy,
         personal_memory_items,
@@ -228,6 +230,7 @@ pub(super) async fn run(
         &owner_key_id,
         conversation_id.as_deref(),
         &req.messages,
+        canonical_only,
     )
     .await
     {
@@ -384,6 +387,9 @@ pub(super) async fn run(
                 continue;
             }
         };
+        // A current instruction is not part of the stored transcript marker.
+        // An attempt carrying it must not certify a reusable remote thread.
+        let thread_observation = thread_observation.filter(|_| !canonical_only);
 
         diagnostics.attach_worker_receipts(worker_receipts);
         diagnostics.backend_admitted();

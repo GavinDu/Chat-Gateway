@@ -2660,6 +2660,169 @@ async fn real_router_drop_after_content_cancels_before_independent_retry() {
 }
 
 #[tokio::test]
+async fn real_router_canonical_mode_excludes_cancelled_turns_and_refreshes_instructions() {
+    use futures_util::StreamExt;
+
+    async fn turn(
+        app: Router,
+        messages: serde_json::Value,
+        stream: bool,
+        conversation: Option<&str>,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(conversation) = conversation {
+            request = request.header("X-Conversation-Id", conversation);
+        }
+        app.oneshot(
+            request
+                .body(Body::from(
+                    serde_json::json!({
+                        "model":"chatgpt/fake-model",
+                        "conversation_mode":"canonical",
+                        "stream":stream,
+                        "messages":messages
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    let (app, state, backend) = fixture_with_backend(
+        &["chatgpt"],
+        vec![
+            response_events("durable-memory"),
+            ScriptedSend::PartialThenHold(
+                ChatEvent {
+                    content: "cancelled-assistant".into(),
+                    done: false,
+                },
+                cancelled_tx,
+            ),
+            response_events("recovered-answer"),
+        ],
+        None,
+    );
+    let id = "opencode-canonical-fixture";
+    let saved = || {
+        state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap()
+    };
+    let first = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role":"system","content":"first instruction"},
+            {"role":"user","content":"remember this"}
+        ]),
+        false,
+        Some(id),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = to_bytes(first.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&first_body).contains("durable-memory"));
+    let before = saved();
+    assert_eq!(before.len(), 2);
+    let cancelled = turn(
+        app.clone(),
+        serde_json::json!([{"role":"user","content":"cancelled-user"}]),
+        true,
+        Some(id),
+    )
+    .await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    let mut stream = cancelled.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while let Some(chunk) = stream.next().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains("cancelled-assistant") {
+                return;
+            }
+        }
+        panic!("held stream closed without its partial delta");
+    })
+    .await
+    .unwrap();
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(1), cancelled_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved(), before);
+
+    let injected_history = serde_json::json!([
+        {"role":"user","content":"cancelled-user"},
+        {"role":"assistant","content":"cancelled-assistant"},
+        {"role":"user","content":"recover"}
+    ]);
+    for stream in [false, true] {
+        let rejected = turn(app.clone(), injected_history.clone(), stream, Some(id)).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(rejected.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("invalid_canonical_turn"));
+    }
+    let clean = serde_json::json!([
+        {"role":"developer","content":"changed <instruction>"},
+        {"role":"user","content":"recall"}
+    ]);
+    let missing = turn(app.clone(), clean.clone(), true, None).await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let foreign = app.clone().layer(Extension(AuthKeyContext {
+        key_id: "foreign-owner".into(),
+        provider_allowlist: None,
+    }));
+    assert!(turn(foreign, clean.clone(), true, Some(id))
+        .await
+        .status()
+        .is_client_error());
+    assert_eq!(backend.observed_requests().await.len(), 2);
+
+    let recovered = turn(app, clean, true, Some(id)).await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let body = to_bytes(recovered.into_body(), 65_536).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("recovered-answer"));
+    assert_eq!(text.matches("data: [DONE]").count(), 1);
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0]
+        .prompt
+        .contains("<client_instruction role=\"system\">\nfirst instruction"));
+    assert!(requests[2]
+        .prompt
+        .contains("<client_instruction role=\"developer\">\nchanged &lt;instruction&gt;"));
+    assert!(requests[2].prompt.contains("durable-memory"));
+    assert!(!requests[2].prompt.contains("first instruction"));
+    assert!(!requests[2].prompt.contains("cancelled-"));
+    assert!(requests[2].thread_url.is_none());
+    assert_eq!(
+        saved()
+            .into_iter()
+            .map(|message| (message.role, message.content))
+            .collect::<Vec<_>>(),
+        [
+            ("user", "remember this"),
+            ("assistant", "durable-memory"),
+            ("user", "recall"),
+            ("assistant", "recovered-answer")
+        ]
+        .map(|(role, content)| (role.into(), content.into()))
+    );
+    assert!(state
+        .memory
+        .get_provider_thread_for_owner("local", id, "chatgpt")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn real_http_repeated_stream_failures_recover_without_process_restart() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
