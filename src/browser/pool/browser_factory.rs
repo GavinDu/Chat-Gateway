@@ -1730,8 +1730,9 @@ mod engine_regression_tests {
 
     #[tokio::test]
     async fn pinned_chatgpt_fetch_first_content_arrives_before_server_eof() {
-        if run_isolated_receipt_fixture("pinned_chatgpt_fetch_first_content_arrives_before_server_eof")
-        {
+        if run_isolated_receipt_fixture(
+            "pinned_chatgpt_fetch_first_content_arrives_before_server_eof",
+        ) {
             pinned_chatgpt_gated_sse_fixture(false).await;
         }
     }
