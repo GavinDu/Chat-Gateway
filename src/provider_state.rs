@@ -107,6 +107,8 @@ fn safe_failure_reason(reason: &str) -> &'static str {
         "input_rejected" => "input_rejected",
         "backend_unavailable" => "backend_unavailable",
         "candidate_skipped" => "candidate_skipped",
+        "empty_completion" => "empty_completion",
+        "stream_closed_before_content" => "stream_closed_before_content",
         "unclassified" => "unclassified",
         _ => "unclassified",
     }
