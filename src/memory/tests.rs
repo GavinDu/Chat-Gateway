@@ -2243,6 +2243,30 @@ fn conversation_export_returns_complete_durable_record_and_missing_is_none() {
 }
 
 #[test]
+fn scoped_export_preserves_storage_errors_without_loading_foreign_messages() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    store(&memory, "export-read-failure", "private answer");
+
+    Connection::open(fixture.db())
+        .unwrap()
+        .execute_batch("DROP TABLE messages;")
+        .unwrap();
+
+    assert!(memory
+        .export_conversation_for_owner("local", "export-read-failure")
+        .is_err());
+    assert!(memory
+        .export_conversation_for_owner("foreign-owner", "export-read-failure")
+        .unwrap()
+        .is_none());
+    assert!(memory
+        .export_conversation_for_owner("local", "missing-export")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn provider_thread_schema_supports_multiple_providers_and_cascades_on_delete() {
     let fixture = Fixture::new();
     let memory = fixture.open();
@@ -2680,9 +2704,12 @@ fn conversations_and_provider_threads_are_isolated_by_api_key_owner() {
     assert!(!memory
         .has_history_for_owner("bravo", "tenant-chat-1")
         .unwrap());
-    assert!(memory
-        .export_conversation_for_owner("bravo", "tenant-chat-1")
-        .is_err());
+    for id in ["tenant-chat-1", "missing-chat-1"] {
+        assert!(memory
+            .export_conversation_for_owner("bravo", id)
+            .unwrap()
+            .is_none());
+    }
     assert!(memory
         .list_conversations_for_owner("bravo", 100, 0)
         .unwrap()

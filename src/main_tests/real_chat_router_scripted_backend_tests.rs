@@ -1211,6 +1211,111 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
 }
 
 #[tokio::test]
+async fn real_router_first_content_failure_reason_distinguishes_empty_from_closed() {
+    for provider in ["chatgpt", "metaai"] {
+        for terminal in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &[provider],
+                vec![ScriptedSend::Events(vec![Ok(ChatEvent {
+                    content: String::new(),
+                    done: terminal,
+                })])],
+                None,
+            );
+            let app = app.layer(axum::middleware::from_fn(attach_request_id));
+            let model = format!("{provider}/fake-model");
+            let id = "router_first_content_failure_001";
+            let response = send(app, true, &model, id).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let request_id = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(json["error"].is_object());
+            let failure = state
+                .provider_sessions
+                .last_failed_request(provider)
+                .unwrap();
+            assert_eq!(failure.request_id, request_id);
+            assert_eq!(failure.stage, "first_stream_event");
+            assert_eq!(
+                failure.reason,
+                if terminal {
+                    "empty_completion"
+                } else {
+                    "stream_closed_before_content"
+                }
+            );
+            assert_eq!(backend.observed_requests().await.len(), 1);
+            assert!(state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap()
+                .is_empty());
+            assert!(state
+                .memory
+                .get_provider_thread_for_owner("local", id, provider)
+                .unwrap()
+                .is_none());
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_router_empty_or_closed_first_content_can_fail_over_without_partial_commit() {
+    for stream in [false, true] {
+        for terminal in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &["chatgpt", "metaai"],
+                vec![
+                    ScriptedSend::Events(vec![Ok(ChatEvent {
+                        content: String::new(),
+                        done: terminal,
+                    })]),
+                    response_events("fallback answer"),
+                ],
+                None,
+            );
+            let id = "router_empty_first_content_fallback_001";
+            let response = send(app, stream, "auto", id).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["X-Gateway-Provider"], "metaai");
+            let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+            if stream {
+                let wire = std::str::from_utf8(&bytes).unwrap();
+                assert!(wire.contains("fallback answer"));
+                assert!(wire.contains(r#""finish_reason":"stop""#));
+                assert_eq!(wire.matches("data: [DONE]").count(), 1);
+                assert!(!wire.contains("stream_failed"));
+            } else {
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json["choices"][0]["message"]["content"], "fallback answer");
+            }
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].provider.as_str(), "chatgpt");
+            assert_eq!(requests[1].provider.as_str(), "metaai");
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].content, "synthetic prompt");
+            assert_eq!(history[1].content, "fallback answer");
+            assert!(state
+                .memory
+                .get_provider_thread_for_owner("local", id, "chatgpt")
+                .unwrap()
+                .is_none());
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn real_router_terminal_event_with_content_matches_json_and_sse() {
     // A backend may put all response text in its terminal event. Both
     // transports must emit it exactly once and persist the same turn.
@@ -1941,22 +2046,16 @@ async fn real_router_admin_operations_share_injected_conversation_store() {
         imported
     );
 
-    // Preserve the existing fail-closed export contract: owner mismatch is
-    // an explicit scoped-read error, whereas mapping lookup and delete filter
-    // by owner and return not found. Never expose the foreign transcript.
+    // All owner-scoped administration lookups hide foreign conversations.
+    // Export must never expose the foreign transcript or its existence.
     let markdown_uri = format!("{uri}/export.md");
     for (method, path, status, code) in [
-        (
-            "GET",
-            &uri,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "memory_persistence_failed",
-        ),
+        ("GET", &uri, StatusCode::NOT_FOUND, "conversation_not_found"),
         (
             "GET",
             &markdown_uri,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "memory_persistence_failed",
+            StatusCode::NOT_FOUND,
+            "conversation_not_found",
         ),
         (
             "GET",
@@ -2752,11 +2851,22 @@ async fn real_http_repeated_stream_failures_recover_without_process_restart() {
 
 #[tokio::test]
 async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recovers() {
+    assert_active_provider_cancellation_isolation_and_recovery("chatgpt").await;
+}
+
+#[tokio::test]
+async fn real_router_metaai_cancellation_preserves_other_conversation_and_recovers() {
+    assert_active_provider_cancellation_isolation_and_recovery("metaai").await;
+}
+
+async fn assert_active_provider_cancellation_isolation_and_recovery(provider: &str) {
     use futures_util::StreamExt;
+
+    let model = format!("{provider}/fake-model");
 
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     let (app, state, backend) = fixture_with_backend(
-        &["chatgpt"],
+        &[provider],
         vec![
             response_events("A_SEED_ANSWER"),
             response_events("B_SEED_ANSWER"),
@@ -2775,7 +2885,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
     let a = "router_cancel_isolation_a";
     let b = "router_cancel_isolation_b";
     for (id, prompt) in [(a, "A_PRIVATE_SEED"), (b, "B_PRIVATE_SEED")] {
-        let response = send_prompt(app.clone(), false, "chatgpt/fake-model", id, prompt).await;
+        let response = send_prompt(app.clone(), false, &model, id, prompt).await;
         assert_eq!(response.status(), StatusCode::OK);
         to_bytes(response.into_body(), 65_536).await.unwrap();
     }
@@ -2787,14 +2897,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
         .memory
         .conversation_messages_for_owner("local", b)
         .unwrap();
-    let interrupted = send_prompt(
-        app.clone(),
-        true,
-        "chatgpt/fake-model",
-        a,
-        "A_CANCELLED_TASK",
-    )
-    .await;
+    let interrupted = send_prompt(app.clone(), true, &model, a, "A_CANCELLED_TASK").await;
     assert_eq!(interrupted.status(), StatusCode::OK);
     let mut body = interrupted.into_body().into_data_stream();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -2830,7 +2933,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
     );
     assert!(state
         .memory
-        .get_provider_thread_for_owner("local", a, "chatgpt")
+        .get_provider_thread_for_owner("local", a, provider)
         .unwrap()
         .is_none());
 
@@ -2838,7 +2941,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
         (b, "B_FOLLOWUP_TASK", "B_FOLLOWUP_ANSWER"),
         (a, "A_RECOVERY_TASK", "A_RECOVERY_ANSWER"),
     ] {
-        let response = send_prompt(app.clone(), true, "chatgpt/fake-model", id, prompt).await;
+        let response = send_prompt(app.clone(), true, &model, id, prompt).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
@@ -2854,7 +2957,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
         (4, "A_PRIVATE_SEED", "B_PRIVATE_SEED", "A_RECOVERY_TASK"),
     ] {
         let request = &requests[index];
-        assert_eq!(request.provider.as_str(), "chatgpt");
+        assert_eq!(request.provider.as_str(), provider);
         assert!(request.thread_url.is_none());
         assert!(request.prompt.contains(own_seed));
         assert!(!request.prompt.contains(foreign_seed));
@@ -3944,4 +4047,317 @@ async fn real_router_telemetry_separates_request_purpose_waits_and_first_content
         assert!(!metrics.contains("PRIVATE_PROMPT_SENTINEL"));
         assert!(!metrics.contains("private-user-session-id"));
     }
+}
+
+#[tokio::test]
+async fn real_router_metaai_multiple_content_events_commit_exactly_one_turn() {
+    for stream in [false, true] {
+        let (app, state) = fixture(
+            &["metaai"],
+            vec![ScriptedSend::Events(vec![
+                Ok(ChatEvent {
+                    content: "first ".to_owned(),
+                    done: false,
+                }),
+                Ok(ChatEvent {
+                    content: "second".to_owned(),
+                    done: false,
+                }),
+                Ok(ChatEvent {
+                    content: " third".to_owned(),
+                    done: true,
+                }),
+            ])],
+            None,
+        );
+        let id = "metaai_multi_content_001";
+        let response = send(app, stream, "metaai/fake-model", id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["X-Gateway-Provider"], "metaai");
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        if stream {
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            let frames: Vec<_> = wire
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect();
+            assert_eq!(frames.last(), Some(&"[DONE]"));
+            assert_eq!(frames.iter().filter(|frame| **frame == "[DONE]").count(), 1);
+            let mut deltas = Vec::new();
+            let mut stopped = false;
+            for frame in &frames[..frames.len() - 1] {
+                let json: serde_json::Value = serde_json::from_str(frame).unwrap();
+                let choice = &json["choices"][0];
+                if let Some(content) = choice["delta"]["content"].as_str() {
+                    assert!(!stopped, "content cannot follow the terminal stop");
+                    if !content.is_empty() {
+                        deltas.push(content.to_owned());
+                    }
+                }
+                if choice["finish_reason"] == "stop" {
+                    assert!(!stopped, "duplicate terminal stop");
+                    stopped = true;
+                }
+            }
+            assert!(stopped);
+            assert_eq!(deltas, ["first ", "second", " third"]);
+            assert!(!wire.contains("stream_failed"));
+        } else {
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["choices"][0]["finish_reason"], "stop");
+            assert_eq!(
+                json["choices"][0]["message"]["content"],
+                "first second third"
+            );
+        }
+        let history = state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "synthetic prompt");
+        assert_eq!(history[1].content, "first second third");
+        let work = state.memory.work_counts_for_test();
+        assert_eq!(work.turn_transactions, 1);
+        assert_eq!(work.turn_commits, 1);
+    }
+}
+
+#[tokio::test]
+async fn real_router_metaai_failed_or_truncated_sse_never_commits() {
+    for explicit_error in [false, true] {
+        let mut events = vec![Ok(ChatEvent {
+            content: "uncommitted partial".to_owned(),
+            done: false,
+        })];
+        if explicit_error {
+            events.push(Err(GatewayError::provider_failure("synthetic failure")));
+        }
+        let (app, state) = fixture(&["metaai"], vec![ScriptedSend::Events(events)], None);
+        let id = "metaai_incomplete_001";
+        let response = send(app, true, "metaai/fake-model", id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(wire.contains("uncommitted partial"));
+        assert!(wire.contains("stream_failed"));
+        assert!(wire.contains("data: [DONE]"));
+        assert!(!wire.contains(r#""finish_reason":"stop""#));
+        assert!(state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .memory
+            .get_provider_thread_for_owner("local", id, "metaai")
+            .unwrap()
+            .is_none());
+        assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+    }
+}
+
+#[tokio::test]
+async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
+    let (_, state, backend) =
+        fixture_with_backend(&["metaai"], vec![response_events("scoped answer")], None);
+    let app = Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route(
+            "/v1/conversations/:conversation_id",
+            get(export_conversation),
+        )
+        .route(
+            "/v1/conversations/:conversation_id/export.md",
+            get(export_conversation_markdown),
+        )
+        .with_state(state.clone());
+    let scoped_app = |scopes: &[&str]| {
+        let auth = config::AuthConfig {
+            keys: vec![
+                config::ApiKeyConfig {
+                    name: "fixture-owner".to_owned(),
+                    secret_hash: hash_api_key("synthetic-scope-key"),
+                    scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+                    provider_allowlist: Some(vec!["metaai".to_owned()]),
+                },
+                config::ApiKeyConfig {
+                    name: "other-owner".to_owned(),
+                    secret_hash: hash_api_key("synthetic-other-key"),
+                    scopes: vec!["admin".to_owned()],
+                    provider_allowlist: None,
+                },
+            ],
+        };
+        app.clone()
+            .layer(middleware::from_fn_with_state(auth, authenticate_api_key))
+    };
+    let chat = scoped_app(&["chat"]);
+    let id = "metaai_scoped_export_001";
+    let response = chat
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer synthetic-scope-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Conversation-Id", id)
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "metaai/fake-model",
+                        "messages": [
+                            {"role": "system", "content": "synthetic instruction"},
+                            {"role": "user", "content": "scoped question"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["choices"][0]["message"]["content"], "scoped answer");
+    let export = |secret: &str, conversation: &str, suffix: &str| {
+        Request::builder()
+            .uri(format!("/v1/conversations/{conversation}{suffix}"))
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    for suffix in ["", "/export.md"] {
+        let denied = chat
+            .clone()
+            .oneshot(export("synthetic-scope-key", id, suffix))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Change only the disposable key's permissions, not its owner identity
+    // or the backing store; no second provider completion is needed.
+    let admin = scoped_app(&["chat", "admin"]);
+    for suffix in ["", "/export.md"] {
+        let foreign = admin
+            .clone()
+            .oneshot(export("synthetic-other-key", id, suffix))
+            .await
+            .unwrap();
+        let missing = admin
+            .clone()
+            .oneshot(export("synthetic-other-key", "metaai_missing_001", suffix))
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            to_bytes(foreign.into_body(), 65_536).await.unwrap(),
+            to_bytes(missing.into_body(), 65_536).await.unwrap()
+        );
+    }
+    let markdown = admin
+        .clone()
+        .oneshot(export("synthetic-scope-key", id, "/export.md"))
+        .await
+        .unwrap();
+    assert_eq!(markdown.status(), StatusCode::OK);
+    let bytes = to_bytes(markdown.into_body(), 65_536).await.unwrap();
+    assert!(std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains("scoped answer"));
+    let permitted = admin
+        .oneshot(export("synthetic-scope-key", id, ""))
+        .await
+        .unwrap();
+    assert_eq!(permitted.status(), StatusCode::OK);
+    let bytes = to_bytes(permitted.into_body(), 65_536).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let messages = json["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, (role, content)) in messages.iter().zip([
+        ("system", "synthetic instruction"),
+        ("user", "scoped question"),
+        ("assistant", "scoped answer"),
+    ]) {
+        assert_eq!(message["role"], role);
+        assert_eq!(message["content"], content);
+    }
+    assert_eq!(backend.observed_requests().await.len(), 1);
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+}
+
+#[tokio::test]
+async fn real_router_metaai_delivers_multiple_deltas_before_terminal_commit() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (app, state) = fixture(
+        &["metaai"],
+        vec![ScriptedSend::ContentThenRelease(
+            vec![
+                ChatEvent {
+                    content: "gated-first".to_owned(),
+                    done: false,
+                },
+                ChatEvent {
+                    content: "-gated-second".to_owned(),
+                    done: false,
+                },
+            ],
+            wait,
+        )],
+        None,
+    );
+    let id = "metaai_gated_content_001";
+    let response = send(app, true, "metaai/fake-model", id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+            let text = String::from_utf8_lossy(&received);
+            if text.contains(r#""content":"gated-first""#)
+                && text.contains(r#""content":"-gated-second""#)
+            {
+                return;
+            }
+        }
+        panic!("both content deltas must arrive before terminal release");
+    })
+    .await
+    .expect("pre-terminal content must be observable");
+    let before = std::str::from_utf8(&received).unwrap();
+    assert!(!before.contains("data: [DONE]"));
+    assert!(!before.contains(r#""finish_reason":"stop""#));
+    assert!(state
+        .memory
+        .conversation_messages_for_owner("local", id)
+        .unwrap()
+        .is_empty());
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+        }
+    })
+    .await
+    .expect("released stream must terminate");
+    let wire = std::str::from_utf8(&received).unwrap();
+    assert_eq!(wire.matches("data: [DONE]").count(), 1);
+    assert_eq!(wire.matches(r#""finish_reason":"stop""#).count(), 1);
+    assert!(!wire.contains("stream_failed"));
+    let history = state
+        .memory
+        .conversation_messages_for_owner("local", id)
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].content, "gated-first-gated-second");
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
 }

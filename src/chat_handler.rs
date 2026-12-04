@@ -395,7 +395,9 @@ pub(super) async fn run(
             let first_failure_reason = match &first_event {
                 chat_service::FirstEvent::Timeout => "timeout",
                 chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
-                _ => "unclassified",
+                chat_service::FirstEvent::EmptyCompletion => "empty_completion",
+                chat_service::FirstEvent::Closed => "stream_closed_before_content",
+                chat_service::FirstEvent::Chunk(_) => "unclassified",
             };
             diagnostics.observe_first_event(&first_event);
             let first = match chat_service::classify_initial_stream_event(first_event) {
