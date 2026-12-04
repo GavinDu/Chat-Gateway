@@ -118,6 +118,7 @@ jobs:
           node --check extension/popup.js
           node --test extension/background.test.cjs
           node --test extension/tests/*.test.cjs
+          node --test integrations/opencode/canonical-session/index.test.js
           node -e "JSON.parse(require('fs').readFileSync('extension/manifest.json', 'utf8'))"
 
       - name: Verify Obscura vendor matches pinned revision
