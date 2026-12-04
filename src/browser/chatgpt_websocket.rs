@@ -101,11 +101,14 @@ impl State {
         let Some(socket) = sockets.get_mut(&id) else {
             return false;
         };
-        let Some(expected) = socket.pending_delivery.take() else {
+        // A stale or foreign token cannot consume the current receipt. An
+        // ordinary next read without a receipt still marks it unacknowledged.
+        let Some(expected) = socket.pending_delivery.take_if(|expected| {
+            supplied.is_none_or(|value| uuid::Uuid::parse_str(value).ok() == Some(expected.nonce))
+        }) else {
             return false;
         };
-        let acknowledged =
-            supplied.and_then(|value| uuid::Uuid::parse_str(value).ok()) == Some(expected.nonce);
+        let acknowledged = supplied.is_some();
         diagnostics.observe(
             &expected,
             if acknowledged {
@@ -803,6 +806,36 @@ mod tests {
         assert_ne!(receipt, other_receipt);
         state.sockets.lock().await.remove(&2);
         assert!(!state.acknowledge_delivery(2, Some(other_receipt)).await);
+    }
+
+    #[tokio::test]
+    async fn foreign_receipt_cannot_discard_pending_acknowledgment() {
+        let state = State {
+            delivery_diagnostics: Some(DeliveryDiagnostics::default()),
+            ..State::default()
+        };
+        let mut packets = Vec::new();
+        for id in [1, 2] {
+            let sender = fixture_read_socket(&state, id).await;
+            sender
+                .send(json!({"type":"text","data":"fixture"}))
+                .await
+                .unwrap();
+            let packet = SocketReadLease::acquire(&state, id)
+                .await
+                .unwrap()
+                .read(&state)
+                .await
+                .unwrap();
+            packets.push(packet);
+        }
+
+        let first = packets[0]["delivery_receipt"].as_str().unwrap();
+        let second = packets[1]["delivery_receipt"].as_str().unwrap();
+        assert!(!state.acknowledge_delivery(2, Some(first)).await);
+        assert!(state.acknowledge_delivery(2, Some(second)).await);
+        assert!(!state.acknowledge_delivery(1, Some(second)).await);
+        assert!(state.acknowledge_delivery(1, Some(first)).await);
     }
 
     #[test]
