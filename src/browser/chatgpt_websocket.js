@@ -86,8 +86,12 @@
       this._read().catch(() => this._failed());
     }
     async _read() {
+      // Piggyback the last completed local dispatch on the next existing
+      // read. Do not create an extra request or delay message delivery.
+      let receipt;
       while (this._state < 3) {
-        const {packet} = await invoke({op:'read',id:this._id});
+        const {packet} = await invoke({op:'read',id:this._id,delivery_receipt:receipt});
+        receipt = undefined;
         // An in-flight read may finish after a close deadline or generation
         // reset. Its late packet is never a valid message event.
         if (this._state === 3) break;
@@ -97,6 +101,7 @@
           ? (this._binaryType === 'arraybuffer' ? decode(packet.data).buffer : new Blob([decode(packet.data)]))
           : packet.data;
         this._emit('message',new MessageEvent('message',{data,origin:new URL(this._url).origin}));
+        if (typeof packet.delivery_receipt === 'string') receipt = packet.delivery_receipt;
       }
     }
     send(value) {
