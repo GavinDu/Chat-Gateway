@@ -4054,3 +4054,97 @@ async fn real_router_metaai_failed_or_truncated_sse_never_commits() {
         assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
     }
 }
+
+#[tokio::test]
+async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
+    let (_, state, backend) =
+        fixture_with_backend(&["metaai"], vec![response_events("scoped answer")], None);
+    let app = Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/conversations/:conversation_id", get(export_conversation))
+        .with_state(state.clone());
+    let scoped_app = |scopes: &[&str]| {
+        let auth = config::AuthConfig {
+            keys: vec![
+                config::ApiKeyConfig {
+                    name: "fixture-owner".to_owned(),
+                    secret_hash: hash_api_key("synthetic-scope-key"),
+                    scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+                    provider_allowlist: Some(vec!["metaai".to_owned()]),
+                },
+                config::ApiKeyConfig {
+                    name: "other-owner".to_owned(),
+                    secret_hash: hash_api_key("synthetic-other-key"),
+                    scopes: vec!["admin".to_owned()],
+                    provider_allowlist: None,
+                },
+            ],
+        };
+        app.clone()
+            .layer(middleware::from_fn_with_state(auth, authenticate_api_key))
+    };
+    let chat = scoped_app(&["chat"]);
+    let id = "metaai_scoped_export_001";
+    let response = chat
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer synthetic-scope-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Conversation-Id", id)
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "metaai/fake-model",
+                        "messages": [
+                            {"role": "system", "content": "synthetic instruction"},
+                            {"role": "user", "content": "scoped question"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["choices"][0]["message"]["content"], "scoped answer");
+    let export = |secret: &str| {
+        Request::builder()
+            .uri(format!("/v1/conversations/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let denied = chat.oneshot(export("synthetic-scope-key")).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // Change only the disposable key's permissions, not its owner identity
+    // or the backing store; no second provider completion is needed.
+    let admin = scoped_app(&["chat", "admin"]);
+    let foreign = admin
+        .clone()
+        .oneshot(export("synthetic-other-key"))
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let permitted = admin.oneshot(export("synthetic-scope-key")).await.unwrap();
+    assert_eq!(permitted.status(), StatusCode::OK);
+    let bytes = to_bytes(permitted.into_body(), 65_536).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let messages = json["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, (role, content)) in messages.iter().zip([
+        ("system", "synthetic instruction"),
+        ("user", "scoped question"),
+        ("assistant", "scoped answer"),
+    ]) {
+        assert_eq!(message["role"], role);
+        assert_eq!(message["content"], content);
+    }
+    assert_eq!(backend.observed_requests().await.len(), 1);
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+}
