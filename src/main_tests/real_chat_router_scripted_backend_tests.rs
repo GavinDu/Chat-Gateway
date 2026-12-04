@@ -1945,12 +1945,7 @@ async fn real_router_admin_operations_share_injected_conversation_store() {
     // Export must never expose the foreign transcript or its existence.
     let markdown_uri = format!("{uri}/export.md");
     for (method, path, status, code) in [
-        (
-            "GET",
-            &uri,
-            StatusCode::NOT_FOUND,
-            "conversation_not_found",
-        ),
+        ("GET", &uri, StatusCode::NOT_FOUND, "conversation_not_found"),
         (
             "GET",
             &markdown_uri,
