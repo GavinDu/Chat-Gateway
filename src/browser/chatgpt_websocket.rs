@@ -838,6 +838,88 @@ mod tests {
         assert!(state.acknowledge_delivery(1, Some(first)).await);
     }
 
+    #[tokio::test]
+    async fn superseded_receipt_cannot_acknowledge_or_discard_current_packet() {
+        let state = State {
+            delivery_diagnostics: Some(DeliveryDiagnostics::default()),
+            ..State::default()
+        };
+        let sender = fixture_read_socket(&state, 1).await;
+        let mut receipts = Vec::new();
+        for data in ["old-packet", "current-packet"] {
+            sender
+                .send(json!({"type":"text","data":data}))
+                .await
+                .unwrap();
+            let packet = SocketReadLease::acquire(&state, 1)
+                .await
+                .unwrap()
+                .read(&state)
+                .await
+                .unwrap();
+            assert_eq!(packet["data"], data);
+            receipts.push(packet["delivery_receipt"].as_str().unwrap().to_owned());
+        }
+        assert_ne!(receipts[0], receipts[1]);
+        assert!(!state.acknowledge_delivery(1, Some(&receipts[0])).await);
+        assert!(state.acknowledge_delivery(1, Some(&receipts[1])).await);
+        assert!(!state.acknowledge_delivery(1, Some(&receipts[1])).await);
+    }
+
+    #[tokio::test]
+    async fn reset_discards_queued_packets_and_fences_late_receipt_acknowledgments() {
+        let state = Arc::new(State {
+            delivery_diagnostics: Some(DeliveryDiagnostics::default()),
+            ..State::default()
+        });
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let cookies = browser.cookies();
+        let old = fixture_read_socket(&state, 1).await;
+        old.send(json!({"type":"text","data":"selected-old"}))
+            .await
+            .unwrap();
+        let selected = SocketReadLease::acquire(&state, 1)
+            .await
+            .unwrap()
+            .read(&state)
+            .await
+            .unwrap();
+        let old_receipt = selected["delivery_receipt"].as_str().unwrap();
+        old.send(json!({"type":"text","data":"queued-old"}))
+            .await
+            .unwrap();
+        let queued = SocketReadLease::acquire(&state, 1).await.unwrap();
+
+        let reset = command(
+            &state,
+            &cookies,
+            "https://chatgpt.com",
+            json!({"op":"reset"}),
+        )
+        .await;
+        assert_eq!(reset["ok"], true);
+        assert!(queued.read(&state).await.is_none());
+        assert!(!state.acknowledge_delivery(1, Some(old_receipt)).await);
+
+        let current = fixture_read_socket(&state, 2).await;
+        current
+            .send(json!({"type":"text","data":"current"}))
+            .await
+            .unwrap();
+        let packet = SocketReadLease::acquire(&state, 2)
+            .await
+            .unwrap()
+            .read(&state)
+            .await
+            .unwrap();
+        let current_receipt = packet["delivery_receipt"].as_str().unwrap();
+        assert_eq!(packet["data"], "current");
+        assert_ne!(old_receipt, current_receipt);
+        assert!(!state.acknowledge_delivery(2, Some(old_receipt)).await);
+        assert!(state.acknowledge_delivery(2, Some(current_receipt)).await);
+        assert!(!state.acknowledge_delivery(2, Some(current_receipt)).await);
+    }
+
     #[test]
     fn delivery_receipt_budget_is_bounded_per_page() {
         let diagnostics = DeliveryDiagnostics::default();
