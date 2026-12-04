@@ -6,6 +6,9 @@ use crate::{
     provider_state::{ExecutionEpoch, ProviderSessionRegistry},
     providers::common::ResponseProbe,
 };
+#[path = "native_receipts.rs"]
+mod native_receipts;
+pub(crate) use native_receipts::ReceiptLayer;
 use serde::Serialize;
 use std::{
     cell::{Cell, RefCell},
@@ -79,6 +82,12 @@ struct PageBinding {
     registry: ProviderSessionRegistry,
 }
 impl PageBinding {
+    fn is_current(&self) -> bool {
+        self.execution_epoch.is_some_and(|epoch| {
+            self.registry.execution_epoch("chatgpt") == Some(epoch)
+        })
+    }
+
     fn report(&self) -> serde_json::Value {
         let epoch_status = match self.execution_epoch {
             None => "not_available",
@@ -105,6 +114,7 @@ struct Observation {
     page_binding_conflict: bool,
     native_dispatch_token: Option<u128>,
     native_dispatch_token_conflict: bool,
+    native_receipts: native_receipts::Aggregate,
     command_queue_us: u64,
     consumer_cancelled: bool,
     content_evidence: &'static str,
@@ -136,6 +146,7 @@ impl Observation {
             page_binding_conflict: false,
             native_dispatch_token: None,
             native_dispatch_token_conflict: false,
+            native_receipts: native_receipts::Aggregate::default(),
             command_queue_us: 0,
             consumer_cancelled: false,
             content_evidence: "none",
@@ -194,6 +205,21 @@ impl Observation {
         } else {
             "not_bound"
         };
+        let receipt_binding_current = !self.page_binding_conflict
+            && !self.native_dispatch_token_conflict
+            && self.page_binding.as_ref().is_some_and(PageBinding::is_current);
+        let receipts = (receipt_binding_current && !self.native_receipts.is_empty())
+            .then_some(&self.native_receipts);
+        let native_status = if receipts.is_some() {
+            "joined"
+        } else {
+            "not_joined"
+        };
+        let javascript_status = if receipts.is_some_and(|r| r.js_branch_observed()) {
+            "native_branch_result_joined"
+        } else {
+            "not_joined"
+        };
         serde_json::json!({"schema_version":1,"provider":"chatgpt","sequence":self.sequence,"page_binding_status":binding_status,
             "page_binding":if self.page_binding_conflict { None } else { self.page_binding.as_ref().map(PageBinding::report) },"sequence_available":self.sequence.is_some(),"command_queue_us":self.command_queue_us,"consumer_cancelled":self.consumer_cancelled,"scope":"browser_attempt","future_returned":returned,
             "last_stage":self.stage.label(),"elapsed_us":elapsed(self.started),"phases":phases,"steps":steps,
@@ -204,7 +230,8 @@ impl Observation {
             "terminal_attempted":self.terminal_attempted,"content_evidence":self.content_evidence,"timing_semantics":"scope_lifetime_including_cancellation",
             "native_dispatch_token_status":dispatch_status,
             "native_dispatch_token":self.native_dispatch_token.map(|token| format!("{token:032x}")),
-            "native_stream_receipts":"not_joined","javascript_stream_receipts":"not_joined","websocket_receipts":"not_joined"})
+            "native_stream_receipts":native_status,"javascript_stream_receipts":javascript_status,"websocket_receipts":"not_joined",
+            "native_stream_summary":receipts})
     }
 }
 struct Context {
@@ -228,6 +255,19 @@ impl Context {
         counter.set(counter.get().saturating_add(1).min(MAX_COUNT));
     }
 }
+fn record_native_receipt(receipt: native_receipts::ReceiptEvent) {
+    update(|s| {
+        if !s.page_binding_conflict
+            && !s.native_dispatch_token_conflict
+            && receipt.token.is_some()
+            && receipt.token == s.native_dispatch_token
+            && s.page_binding.as_ref().is_some_and(PageBinding::is_current)
+        {
+            s.native_receipts.record(receipt);
+        }
+    });
+}
+
 fn update(f: impl FnOnce(&mut Observation)) {
     let _ = ACTIVE.try_with(|state| {
         if let Ok(mut data) = state.state.try_borrow_mut() {
@@ -384,7 +424,11 @@ impl Drop for Reporter {
         let mut report = match self.state.state.try_borrow() {
             Ok(s) => {
                 let mut report = s.report(self.returned);
-                if s.page_binding_conflict || s.native_dispatch_token_conflict {
+                if s.page_binding_conflict
+                    || s.native_dispatch_token_conflict
+                    || s.native_receipts.rejected_events > 0
+                    || (!s.native_receipts.is_empty() && report["native_stream_summary"].is_null())
+                {
                     report["observation_incomplete"] = true.into();
                 }
                 report
@@ -571,6 +615,98 @@ mod tests {
             "0000000000000000000000000000002a"
         );
         assert_eq!(reports[0]["native_stream_receipts"], "not_joined");
+    }
+
+    fn emit_native_fixture(token: u128, sequence: u64, stage: &str, bytes: u64) {
+        use tracing_subscriber::prelude::*;
+        let subscriber = tracing_subscriber::registry().with(ReceiptLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "chat_gateway::native_stream_receipt",
+                scope = "native_resource_dispatch_bound",
+                dispatch_token = ?Some(format!("{token:032x}")),
+                stream_sequence = sequence, document_generation = 3u64,
+                transport = "reqwest", status = 200u16, content_type = "event_stream",
+                stage, offset_us = 5u64, reads = 1u64, bytes,
+                outstanding_reads = 0u64, peak_outstanding_reads = 1u64,
+                rejected_reads = 0u64, cancellation_source = "not_observed",
+                "fixture");
+        });
+    }
+
+    #[tokio::test]
+    async fn native_receipt_events_join_only_current_attempt_and_bounded_resource() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let sink = reports.clone();
+        let registry = ProviderSessionRegistry::default();
+        let token = uuid::Uuid::new_v4().as_u128();
+        with_sink(
+            async {
+                bind_page(
+                    None,
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                    1,
+                    registry.execution_epoch("chatgpt"),
+                    registry.clone(),
+                );
+                native_dispatch_token(token);
+                emit_native_fixture(token ^ 1, 2, "headers_observed", 0);
+                emit_native_fixture(token, 1, "headers_observed", 0);
+                emit_native_fixture(token, 1, "first_nonempty_native_result", 42);
+                emit_native_fixture(token, 1, "first_nonempty_js_branch_result", 42);
+                emit_native_fixture(token, 1, "first_nonempty_js_branch_result", 999);
+                for sequence in 3..=18 {
+                    emit_native_fixture(token, sequence, "headers_observed", 0);
+                }
+            },
+            Rc::new(move |report| sink.borrow_mut().push(report)),
+        )
+        .await;
+        let reports = reports.borrow();
+        let report = &reports[0];
+        assert_eq!(report["native_stream_receipts"], "joined");
+        assert_eq!(
+            report["javascript_stream_receipts"],
+            "native_branch_result_joined"
+        );
+        let summary = &report["native_stream_summary"];
+        let streams = summary["streams"].as_object().unwrap();
+        assert_eq!(streams.len(), 16);
+        assert!(!streams.contains_key("2"));
+        assert_eq!(streams["1"]["bytes"], 42);
+        assert_eq!(summary["rejected_events"], 1);
+        assert_eq!(report["observation_incomplete"], true);
+        assert_eq!(report["websocket_receipts"], "not_joined");
+    }
+
+    #[tokio::test]
+    async fn native_receipts_are_suppressed_after_epoch_rotation() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let sink = reports.clone();
+        let registry = ProviderSessionRegistry::default();
+        let token = uuid::Uuid::new_v4().as_u128();
+        with_sink(
+            async {
+                bind_page(
+                    None,
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                    1,
+                    registry.execution_epoch("chatgpt"),
+                    registry.clone(),
+                );
+                native_dispatch_token(token);
+                emit_native_fixture(token, 1, "headers_observed", 0);
+                registry.rotate_execution_epoch("chatgpt");
+                emit_native_fixture(token, 1, "clean_eof", 42);
+            },
+            Rc::new(move |report| sink.borrow_mut().push(report)),
+        )
+        .await;
+        let reports = reports.borrow();
+        assert_eq!(reports[0]["native_stream_receipts"], "not_joined");
+        assert!(reports[0]["native_stream_summary"].is_null());
+        assert_eq!(reports[0]["observation_incomplete"], true);
     }
 
     #[tokio::test]
