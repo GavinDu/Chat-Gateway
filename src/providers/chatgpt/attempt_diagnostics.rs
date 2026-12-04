@@ -558,20 +558,13 @@ pub(crate) async fn with_native_receipt_fixture<F: Future>(
     let reports = Rc::new(RefCell::new(Vec::new()));
     let sink = reports.clone();
     let registry = ProviderSessionRegistry::default();
-    // Retain a single registered dispatcher across concurrent engine fixtures.
-    // Dropping per-fixture subscribers churns tracing's global callsite cache.
-    // Distinct dispatch tokens still isolate each attempt in the registry.
-    static FIXTURE_DISPATCH: OnceLock<(ReceiptRegistry, tracing::Dispatch)> = OnceLock::new();
-    let (receipts, dispatch) = FIXTURE_DISPATCH.get_or_init(|| {
-        let receipts = ReceiptRegistry::default();
-        let subscriber = tracing_subscriber::registry().with(ReceiptLayer(receipts.clone()));
-        (receipts, tracing::Dispatch::new(subscriber))
-    });
+    let receipts = ReceiptRegistry::default();
+    let subscriber = tracing_subscriber::registry().with(ReceiptLayer(receipts.clone()));
     // These fixtures use a current-thread runtime; include local engine tasks.
-    let _subscriber = tracing::dispatcher::set_default(dispatch);
+    let _subscriber = tracing::subscriber::set_default(subscriber);
     with_receipt_registry(
         Some(1),
-        receipts.clone(),
+        receipts,
         async {
             bind_page(
                 None,
