@@ -1,0 +1,55 @@
+{
+  "canonical_message_count_on_failure": 0,
+  "confirmed_boundary_confidence": "high",
+  "confirmed_failed_stage": "first_content_after_submission",
+  "earliest_unobserved_intermediate_stages": [
+    "attempt-bound native request and headers",
+    "attempt-bound native and JS delivery",
+    "frontend parser",
+    "assistant rendering"
+  ],
+  "failure_category": "UNKNOWN_FIRST_CONTENT_FAILURE",
+  "last_confirmed_stage": "composer_submission_returned",
+  "last_stage": "first_content",
+  "native_js_websocket_receipts": [
+    "not_joined",
+    "not_joined",
+    "not_joined"
+  ],
+  "polls": 348,
+  "recommended_next_boundary": "Disambiguate missing fetch-time attempt scope from missing original page callback claim without widening binding rules",
+  "remaining_provider_requests_not_used": 8,
+  "resource_observations_unjoined": {
+    "native_resource_stages": {
+      "close_requested": 1,
+      "first_nonempty_js_branch_result": 1,
+      "first_nonempty_native_result": 1,
+      "first_read_start": 1,
+      "headers_observed": 1,
+      "js_cancellation_observed": 1,
+      "resource_allocated": 1,
+      "resource_dropped": 1,
+      "resource_dropped_without_terminal": 1
+    },
+    "page_dispatch_categories": {
+      "account": 1,
+      "auth_session": 2,
+      "conversation_prepare": 1,
+      "conversation_submit": 1,
+      "first_party_other": 74,
+      "other": 3,
+      "static_asset": 8
+    }
+  },
+  "response_max_selector_match_count": 0,
+  "root_cause_confirmed": false,
+  "skipped": [
+    "fresh SSE",
+    "follow-up",
+    "recall",
+    "isolation",
+    "explicit cancellation after first content",
+    "recovery",
+    "persistent OpenCode"
+  ]
+}
