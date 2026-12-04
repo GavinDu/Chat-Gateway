@@ -236,14 +236,14 @@ impl Aggregate {
     }
 }
 
-pub(crate) struct ReceiptLayer;
+pub(crate) struct ReceiptLayer(pub(crate) super::ReceiptRegistry);
 
 impl<S: Subscriber> Layer<S> for ReceiptLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         if event.metadata().target() == TARGET {
             let mut receipt = ReceiptEvent::default();
             event.record(&mut receipt);
-            super::record_native_receipt(receipt);
+            self.0.record(receipt);
         }
     }
 }

@@ -3357,9 +3357,10 @@ mod queued_send_cancellation_tests {
             },
         );
         let config: AppConfig = serde_yaml::from_str("providers: []").unwrap();
-        let pool = ObscuraPool::new_with_worker_spawner(Arc::new(config), spawner)
-            .await
-            .unwrap();
+        let pool =
+            ObscuraPool::new_with_worker_spawner(Arc::new(config), Default::default(), spawner)
+                .await
+                .unwrap();
         pool.warm_all().await.unwrap();
 
         // Both logical attempts are identified before the old worker exits.

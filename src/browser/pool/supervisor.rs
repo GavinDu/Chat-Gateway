@@ -222,6 +222,7 @@ mod worker_supervisor_tests {
             serde_yaml::from_str("providers: []").expect("empty test config should parse");
         let pool = super::ObscuraPool::new_with_worker_spawner(
             Arc::new(config),
+            Default::default(),
             restart_test_worker_spawner(spawns.clone()),
         )
         .await

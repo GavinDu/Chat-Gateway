@@ -10,22 +10,55 @@ use crate::{
 mod native_receipts;
 pub(crate) use native_receipts::ReceiptLayer;
 use serde::Serialize;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::{
-    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     future::Future,
-    rc::{Rc, Weak},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
     time::{Duration, Instant},
 };
 
-tokio::task_local! { static ACTIVE: Rc<Context>; }
-// The browser worker owns a current-thread runtime and LocalSet. Native
-// receipt events can originate in a different local task on that worker.
-// Keep only weak references, keyed by host-issued opaque dispatch tokens.
-thread_local! {
-    static RECEIPT_ATTEMPTS: RefCell<BTreeMap<u128, Weak<Context>>> =
-        const { RefCell::new(BTreeMap::new()) };
+tokio::task_local! { static ACTIVE: Arc<Context>; }
+
+/// Shared by one gateway's tracing layer and browser attempts. Weak entries
+/// let native events join across tasks without keeping an attempt alive.
+#[derive(Clone, Default)]
+pub(crate) struct ReceiptRegistry(Arc<Mutex<BTreeMap<u128, Weak<Context>>>>);
+
+impl ReceiptRegistry {
+    fn record(&self, receipt: native_receipts::ReceiptEvent) {
+        let Some(token) = receipt.token else {
+            return;
+        };
+        let owner = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|active| active.get(&token).and_then(Weak::upgrade));
+        let Some(owner) = owner else {
+            return;
+        };
+        let Ok(mut s) = owner.state.try_lock() else {
+            Context::bump(&owner.dropped_updates);
+            return;
+        };
+        if !owner.finished.load(Ordering::Acquire)
+            && !owner.dispatch_collision.load(Ordering::Acquire)
+            && !s.page_binding_conflict
+            && !s.native_dispatch_token_conflict
+            && s.native_dispatch_token == Some(token)
+            && s.page_binding.as_ref().is_some_and(PageBinding::is_current)
+        {
+            s.native_receipts.record(receipt);
+        }
+    }
 }
+
 const MAX_RECEIPT_ATTEMPTS: usize = 64;
 const MAX_US: u64 = 1_800_000_000;
 const MAX_COUNT: u64 = 1_000_000;
@@ -188,7 +221,7 @@ impl Observation {
         self.stage = stage;
         self.stage_started = Instant::now();
     }
-    fn report(&self, returned: bool) -> serde_json::Value {
+    fn report(&self, returned: bool, registry_collision: bool) -> serde_json::Value {
         let mut phases = self.phases.clone();
         phases
             .entry(self.stage.label())
@@ -205,7 +238,8 @@ impl Observation {
         } else {
             "not_bound"
         };
-        let dispatch_status = if self.native_dispatch_token_conflict {
+        let dispatch_conflict = self.native_dispatch_token_conflict || registry_collision;
+        let dispatch_status = if dispatch_conflict {
             "conflicting_token"
         } else if self.native_dispatch_token.is_some() {
             "bound"
@@ -213,7 +247,7 @@ impl Observation {
             "not_bound"
         };
         let receipt_binding_current = !self.page_binding_conflict
-            && !self.native_dispatch_token_conflict
+            && !dispatch_conflict
             && self
                 .page_binding
                 .as_ref()
@@ -239,67 +273,46 @@ impl Observation {
             "submission_returned":self.submission_returned,"first_content_seen":self.first_content_seen,
             "terminal_attempted":self.terminal_attempted,"content_evidence":self.content_evidence,"timing_semantics":"scope_lifetime_including_cancellation",
             "native_dispatch_token_status":dispatch_status,
-            "native_dispatch_token":self.native_dispatch_token.map(|token| format!("{token:032x}")),
+            "native_dispatch_token":self.native_dispatch_token.filter(|_| !dispatch_conflict).map(|token| format!("{token:032x}")),
             "native_stream_receipts":native_status,"javascript_stream_receipts":javascript_status,"websocket_receipts":"not_joined",
             "native_stream_summary":receipts})
     }
 }
 struct Context {
-    state: RefCell<Observation>,
+    state: Mutex<Observation>,
     sequence: Option<u64>,
-    dropped_steps: Cell<u64>,
-    dropped_updates: Cell<u64>,
-    receipt_registration: Cell<Option<u128>>,
+    dropped_steps: AtomicU64,
+    dropped_updates: AtomicU64,
+    receipts: ReceiptRegistry,
+    receipt_registration: OnceLock<u128>,
+    dispatch_collision: AtomicBool,
+    finished: AtomicBool,
 }
 impl Context {
-    fn new(sequence: Option<u64>) -> Self {
+    fn new(sequence: Option<u64>, receipts: ReceiptRegistry) -> Self {
         let state = Observation::new(sequence);
         let sequence = state.sequence;
         Self {
-            state: RefCell::new(state),
+            state: Mutex::new(state),
             sequence,
-            dropped_steps: Cell::new(0),
-            dropped_updates: Cell::new(0),
-            receipt_registration: Cell::new(None),
+            dropped_steps: AtomicU64::new(0),
+            dropped_updates: AtomicU64::new(0),
+            receipts,
+            receipt_registration: OnceLock::new(),
+            dispatch_collision: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
         }
     }
-    fn bump(counter: &Cell<u64>) {
-        counter.set(counter.get().saturating_add(1).min(MAX_COUNT));
-    }
-}
-fn record_native_receipt(receipt: native_receipts::ReceiptEvent) {
-    let Some(token) = receipt.token else {
-        return;
-    };
-    let owner = RECEIPT_ATTEMPTS
-        .try_with(|attempts| {
-            attempts
-                .try_borrow()
-                .ok()?
-                .get(&token)
-                .and_then(Weak::upgrade)
-        })
-        .ok()
-        .flatten();
-    let Some(owner) = owner else {
-        return;
-    };
-    let Ok(mut s) = owner.state.try_borrow_mut() else {
-        Context::bump(&owner.dropped_updates);
-        return;
-    };
-    if !s.page_binding_conflict
-        && !s.native_dispatch_token_conflict
-        && s.native_dispatch_token == Some(token)
-        && s.page_binding.as_ref().is_some_and(PageBinding::is_current)
-    {
-        s.native_receipts.record(receipt);
+    fn bump(counter: &AtomicU64) {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            (value < MAX_COUNT).then_some(value + 1)
+        });
     }
 }
 
 fn update(f: impl FnOnce(&mut Observation)) {
     let _ = ACTIVE.try_with(|state| {
-        if let Ok(mut data) = state.state.try_borrow_mut() {
+        if let Ok(mut data) = state.state.try_lock() {
             f(&mut data);
         } else {
             Context::bump(&state.dropped_updates);
@@ -334,11 +347,11 @@ pub(crate) fn bind_page(
 /// a native request occurred or that a receipt was delivered into this report.
 pub(crate) fn native_dispatch_token(token: u128) {
     let _ = ACTIVE.try_with(|owner| {
-        let Ok(mut s) = owner.state.try_borrow_mut() else {
+        let Ok(mut s) = owner.state.try_lock() else {
             Context::bump(&owner.dropped_updates);
             return;
         };
-        if s.native_dispatch_token_conflict {
+        if s.native_dispatch_token_conflict || owner.dispatch_collision.load(Ordering::Acquire) {
             return;
         }
         match s.native_dispatch_token {
@@ -350,35 +363,24 @@ pub(crate) fn native_dispatch_token(token: u128) {
             }
             None => s.native_dispatch_token = Some(token),
         }
-        let registered = RECEIPT_ATTEMPTS
-            .try_with(|attempts| {
-                let Ok(mut attempts) = attempts.try_borrow_mut() else {
-                    return false;
-                };
-                if let Some(previous) = attempts.get(&token).and_then(Weak::upgrade) {
-                    // A colliding token is ambiguous for both owners.
-                    if let Ok(mut previous) = previous.state.try_borrow_mut() {
-                        previous.native_dispatch_token = None;
-                        previous.native_dispatch_token_conflict = true;
-                    } else {
-                        Context::bump(&previous.dropped_updates);
-                    }
-                    s.native_dispatch_token = None;
-                    s.native_dispatch_token_conflict = true;
-                    return false;
-                }
-                attempts.retain(|_, owner| owner.strong_count() != 0);
-                if attempts.len() >= MAX_RECEIPT_ATTEMPTS {
-                    return false;
-                }
-                attempts.insert(token, Rc::downgrade(owner));
-                owner.receipt_registration.set(Some(token));
-                true
-            })
-            .unwrap_or(false);
-        if !registered {
+        let Ok(mut attempts) = owner.receipts.0.lock() else {
             Context::bump(&owner.dropped_updates);
+            return;
+        };
+        if let Some(previous) = attempts.get(&token).and_then(Weak::upgrade) {
+            // Invalidate both owners even if the other observation is borrowed.
+            previous.dispatch_collision.store(true, Ordering::Release);
+            s.native_dispatch_token = None;
+            s.native_dispatch_token_conflict = true;
+            return;
         }
+        attempts.retain(|_, owner| owner.strong_count() != 0);
+        if attempts.len() >= MAX_RECEIPT_ATTEMPTS || owner.receipt_registration.set(token).is_err()
+        {
+            Context::bump(&owner.dropped_updates);
+            return;
+        }
+        attempts.insert(token, Arc::downgrade(owner));
     });
 }
 
@@ -429,13 +431,13 @@ pub(crate) fn submission_returned() {
 }
 
 pub(crate) struct StepGuard {
-    state: Rc<Context>,
+    state: Arc<Context>,
     id: u64,
 }
 pub(crate) fn start_step(step: Step) -> Option<StepGuard> {
     ACTIVE
         .try_with(|state| {
-            let mut s = match state.state.try_borrow_mut() {
+            let mut s = match state.state.try_lock() {
                 Ok(s) => s,
                 Err(_) => {
                     Context::bump(&state.dropped_updates);
@@ -465,7 +467,7 @@ pub(crate) fn start_step(step: Step) -> Option<StepGuard> {
 }
 impl Drop for StepGuard {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.state.state.try_borrow_mut() {
+        if let Ok(mut s) = self.state.state.try_lock() {
             if let Some((label, start)) = s.pending.remove(&self.id) {
                 s.steps.entry(label).or_default().add(elapsed(start));
             }
@@ -475,26 +477,32 @@ impl Drop for StepGuard {
     }
 }
 struct Reporter {
-    state: Rc<Context>,
+    state: Arc<Context>,
     returned: bool,
     sink: Rc<dyn Fn(serde_json::Value)>,
 }
 impl Drop for Reporter {
     fn drop(&mut self) {
         // Unregister before publishing the report, even on cancellation.
-        if let Some(token) = self.state.receipt_registration.take() {
-            let _ = RECEIPT_ATTEMPTS.try_with(|attempts| {
-                attempts.borrow_mut().remove(&token);
-            });
+        self.state.finished.store(true, Ordering::Release);
+        if let Some(token) = self.state.receipt_registration.get() {
+            let _ = self
+                .state
+                .receipts
+                .0
+                .lock()
+                .map(|mut attempts| attempts.remove(token));
         }
         let incomplete = self.state.sequence.is_none()
-            || self.state.dropped_steps.get() > 0
-            || self.state.dropped_updates.get() > 0;
-        let mut report = match self.state.state.try_borrow() {
+            || self.state.dropped_steps.load(Ordering::Relaxed) > 0
+            || self.state.dropped_updates.load(Ordering::Relaxed) > 0;
+        let registry_collision = self.state.dispatch_collision.load(Ordering::Acquire);
+        let mut report = match self.state.state.try_lock() {
             Ok(s) => {
-                let mut report = s.report(self.returned);
+                let mut report = s.report(self.returned, registry_collision);
                 if s.page_binding_conflict
                     || s.native_dispatch_token_conflict
+                    || registry_collision
                     || s.native_receipts.rejected_events > 0
                     || (!s.native_receipts.is_empty() && report["native_stream_summary"].is_null())
                 {
@@ -510,17 +518,27 @@ impl Drop for Reporter {
         if report.get("observation_incomplete").is_none() {
             report["observation_incomplete"] = incomplete.into();
         }
-        report["dropped_steps"] = self.state.dropped_steps.get().into();
-        report["dropped_updates"] = self.state.dropped_updates.get().into();
+        report["dropped_steps"] = self.state.dropped_steps.load(Ordering::Relaxed).into();
+        report["dropped_updates"] = self.state.dropped_updates.load(Ordering::Relaxed).into();
         (self.sink)(report);
     }
 }
+#[cfg(test)]
 async fn with_sequence<F: Future>(
     sequence: Option<u64>,
     future: F,
     sink: Rc<dyn Fn(serde_json::Value)>,
 ) -> F::Output {
-    let state = Rc::new(Context::new(sequence));
+    with_receipt_registry(sequence, ReceiptRegistry::default(), future, sink).await
+}
+
+async fn with_receipt_registry<F: Future>(
+    sequence: Option<u64>,
+    receipts: ReceiptRegistry,
+    future: F,
+    sink: Rc<dyn Fn(serde_json::Value)>,
+) -> F::Output {
+    let state = Arc::new(Context::new(sequence, receipts));
     let mut reporter = Reporter {
         state: state.clone(),
         returned: false,
@@ -540,11 +558,13 @@ pub(crate) async fn with_native_receipt_fixture<F: Future>(
     let reports = Rc::new(RefCell::new(Vec::new()));
     let sink = reports.clone();
     let registry = ProviderSessionRegistry::default();
-    let subscriber = tracing_subscriber::registry().with(ReceiptLayer);
+    let receipts = ReceiptRegistry::default();
+    let subscriber = tracing_subscriber::registry().with(ReceiptLayer(receipts.clone()));
     // These fixtures use a current-thread runtime; include local engine tasks.
     let _subscriber = tracing::subscriber::set_default(subscriber);
-    with_sequence(
+    with_receipt_registry(
         Some(1),
+        receipts,
         async {
             bind_page(
                 None,
@@ -566,7 +586,13 @@ pub(crate) async fn with_native_receipt_fixture<F: Future>(
 
 #[cfg(test)]
 pub(crate) fn native_receipt_fixture_snapshot() -> serde_json::Value {
-    ACTIVE.with(|context| context.state.borrow().report(false))
+    ACTIVE.with(|context| {
+        context
+            .state
+            .lock()
+            .unwrap()
+            .report(false, context.dispatch_collision.load(Ordering::Acquire))
+    })
 }
 
 #[cfg(test)]
@@ -577,9 +603,15 @@ pub(crate) async fn scope<F: Future>(
     metrics: crate::metrics::MetricsRegistry,
     future: F,
 ) -> F::Output {
-    with_sequence(metrics.next_chatgpt_attempt_sequence(),future,Rc::new(|report| {
-        tracing::info!(observation=%report,"ChatGPT browser attempt observation (content-free)");
-    })).await
+    with_receipt_registry(
+        metrics.next_chatgpt_attempt_sequence(),
+        metrics.chatgpt_receipts.clone(),
+        future,
+        Rc::new(|report| {
+            tracing::info!(observation = %report, "ChatGPT browser attempt observation (content-free)");
+        }),
+    )
+    .await
 }
 
 #[derive(Clone, Default, Serialize, Debug)]
@@ -725,9 +757,15 @@ mod tests {
         assert_eq!(reports[0]["native_stream_receipts"], "not_joined");
     }
 
-    fn emit_native_fixture(token: u128, sequence: u64, stage: &str, bytes: u64) {
+    fn emit_native_fixture(
+        receipts: &ReceiptRegistry,
+        token: u128,
+        sequence: u64,
+        stage: &str,
+        bytes: u64,
+    ) {
         use tracing_subscriber::prelude::*;
-        let subscriber = tracing_subscriber::registry().with(ReceiptLayer);
+        let subscriber = tracing_subscriber::registry().with(ReceiptLayer(receipts.clone()));
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "chat_gateway::native_stream_receipt",
                 scope = "native_resource_dispatch_bound",
@@ -747,7 +785,10 @@ mod tests {
         let sink = reports.clone();
         let registry = ProviderSessionRegistry::default();
         let token = uuid::Uuid::new_v4().as_u128();
-        with_sink(
+        let receipts = ReceiptRegistry::default();
+        with_receipt_registry(
+            Some(1),
+            receipts.clone(),
             async {
                 bind_page(
                     None,
@@ -758,13 +799,13 @@ mod tests {
                     registry.clone(),
                 );
                 native_dispatch_token(token);
-                emit_native_fixture(token ^ 1, 2, "headers_observed", 0);
-                emit_native_fixture(token, 1, "headers_observed", 0);
-                emit_native_fixture(token, 1, "first_nonempty_native_result", 42);
-                emit_native_fixture(token, 1, "first_nonempty_js_branch_result", 42);
-                emit_native_fixture(token, 1, "first_nonempty_js_branch_result", 999);
+                emit_native_fixture(&receipts, token ^ 1, 2, "headers_observed", 0);
+                emit_native_fixture(&receipts, token, 1, "headers_observed", 0);
+                emit_native_fixture(&receipts, token, 1, "first_nonempty_native_result", 42);
+                emit_native_fixture(&receipts, token, 1, "first_nonempty_js_branch_result", 42);
+                emit_native_fixture(&receipts, token, 1, "first_nonempty_js_branch_result", 999);
                 for sequence in 3..=18 {
-                    emit_native_fixture(token, sequence, "headers_observed", 0);
+                    emit_native_fixture(&receipts, token, sequence, "headers_observed", 0);
                 }
             },
             Rc::new(move |report| sink.borrow_mut().push(report)),
@@ -793,8 +834,11 @@ mod tests {
         let sink = reports.clone();
         let registry = ProviderSessionRegistry::default();
         let token = uuid::Uuid::new_v4().as_u128();
+        let receipts = ReceiptRegistry::default();
         tokio::task::LocalSet::new()
-            .run_until(with_sink(
+            .run_until(with_receipt_registry(
+                Some(1),
+                receipts.clone(),
                 async {
                     bind_page(
                         None,
@@ -805,9 +849,10 @@ mod tests {
                         registry,
                     );
                     native_dispatch_token(token);
+                    let task_receipts = receipts.clone();
                     tokio::task::spawn_local(async move {
                         assert!(ACTIVE.try_with(|_| ()).is_err());
-                        emit_native_fixture(token, 1, "headers_observed", 0);
+                        emit_native_fixture(&task_receipts, token, 1, "headers_observed", 0);
                     })
                     .await
                     .unwrap();
@@ -816,10 +861,8 @@ mod tests {
             ))
             .await;
         assert_eq!(reports.borrow()[0]["native_stream_receipts"], "joined");
-        RECEIPT_ATTEMPTS.with(|attempts| {
-            assert!(!attempts.borrow().contains_key(&token));
-        });
-        emit_native_fixture(token, 1, "clean_eof", 42);
+        assert!(!receipts.0.lock().unwrap().contains_key(&token));
+        emit_native_fixture(&receipts, token, 1, "clean_eof", 42);
     }
 
     #[tokio::test]
@@ -828,7 +871,10 @@ mod tests {
         let sink = reports.clone();
         let registry = ProviderSessionRegistry::default();
         let token = uuid::Uuid::new_v4().as_u128();
-        with_sink(
+        let receipts = ReceiptRegistry::default();
+        with_receipt_registry(
+            Some(1),
+            receipts.clone(),
             async {
                 bind_page(
                     None,
@@ -839,9 +885,9 @@ mod tests {
                     registry.clone(),
                 );
                 native_dispatch_token(token);
-                emit_native_fixture(token, 1, "headers_observed", 0);
+                emit_native_fixture(&receipts, token, 1, "headers_observed", 0);
                 registry.rotate_execution_epoch("chatgpt");
-                emit_native_fixture(token, 1, "clean_eof", 42);
+                emit_native_fixture(&receipts, token, 1, "clean_eof", 42);
             },
             Rc::new(move |report| sink.borrow_mut().push(report)),
         )
@@ -857,9 +903,11 @@ mod tests {
         let reports = Rc::new(RefCell::new(Vec::new()));
         let first = reports.clone();
         let second = reports.clone();
+        let receipts = ReceiptRegistry::default();
         tokio::join!(
-            with_sequence(
+            with_receipt_registry(
                 Some(1),
+                receipts.clone(),
                 async {
                     native_dispatch_token(42);
                     native_dispatch_token(99);
@@ -868,8 +916,9 @@ mod tests {
                 },
                 Rc::new(move |report| first.borrow_mut().push(report)),
             ),
-            with_sequence(
+            with_receipt_registry(
                 Some(2),
+                receipts.clone(),
                 async {
                     native_dispatch_token(7);
                     tokio::task::yield_now().await;
@@ -896,6 +945,60 @@ mod tests {
                 assert_eq!(report["observation_incomplete"], false);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn colliding_receipt_tokens_invalidate_only_owners_in_the_same_gateway() {
+        let first_gateway = ReceiptRegistry::default();
+        let second_gateway = ReceiptRegistry::default();
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let sink: Rc<dyn Fn(serde_json::Value)> = Rc::new({
+            let reports = reports.clone();
+            move |report| reports.borrow_mut().push(report)
+        });
+        let first_registered = tokio::sync::Notify::new();
+        let collision_observed = tokio::sync::Notify::new();
+        tokio::join!(
+            with_receipt_registry(
+                Some(1),
+                first_gateway.clone(),
+                async {
+                    native_dispatch_token(42);
+                    first_registered.notify_one();
+                    collision_observed.notified().await;
+                },
+                sink.clone(),
+            ),
+            with_receipt_registry(
+                Some(2),
+                first_gateway.clone(),
+                async {
+                    first_registered.notified().await;
+                    native_dispatch_token(42);
+                    collision_observed.notify_one();
+                },
+                sink.clone(),
+            ),
+            with_receipt_registry(
+                Some(3),
+                second_gateway.clone(),
+                async { native_dispatch_token(42) },
+                sink,
+            ),
+        );
+        assert_eq!(reports.borrow().len(), 3);
+        for report in reports.borrow().iter() {
+            if report["sequence"] == 3 {
+                assert_eq!(report["native_dispatch_token_status"], "bound");
+            } else {
+                assert_eq!(report["native_dispatch_token_status"], "conflicting_token");
+                assert!(report["native_dispatch_token"].is_null());
+                assert_eq!(report["native_stream_receipts"], "not_joined");
+                assert_eq!(report["observation_incomplete"], true);
+            }
+        }
+        assert!(first_gateway.0.lock().unwrap().is_empty());
+        assert!(second_gateway.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1122,7 +1225,7 @@ mod tests {
     }
     #[test]
     fn bounded_and_borrow_conflicts_are_reported_without_panics() {
-        let state = Rc::new(Context::new(Some(1)));
+        let state = Arc::new(Context::new(Some(1), ReceiptRegistry::default()));
         let reports = Rc::new(RefCell::new(Vec::new()));
         let sink = reports.clone();
         let reporter = Reporter {
@@ -1130,7 +1233,7 @@ mod tests {
             returned: false,
             sink: Rc::new(move |r| sink.borrow_mut().push(r)),
         };
-        let held = state.state.borrow_mut();
+        let held = state.state.lock().unwrap();
         drop(reporter);
         drop(held);
         let reports = reports.borrow();
@@ -1149,7 +1252,7 @@ mod tests {
                     guards.push(start_step(Step::Submission));
                 }
                 ACTIVE.with(|state| {
-                    let _held = state.state.borrow_mut();
+                    let _held = state.state.lock().unwrap();
                     first_content();
                 });
                 drop(guards);
