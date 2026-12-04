@@ -53,7 +53,7 @@ impl DeliveryDiagnostics {
         use std::sync::atomic::Ordering::Relaxed;
         let previous = self
             .issued
-            .fetch_update(Relaxed, Relaxed, |n| {
+            .try_update(Relaxed, Relaxed, |n| {
                 (n < MAX_DELIVERY_RECEIPTS).then_some(n + 1)
             })
             .ok()?;
