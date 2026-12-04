@@ -137,6 +137,7 @@ struct MetricData {
 #[derive(Clone, Default)]
 pub struct MetricsRegistry {
     data: Arc<Mutex<MetricData>>,
+    pub(crate) chatgpt_receipts: crate::providers::chatgpt::attempt_diagnostics::ReceiptRegistry,
 }
 
 impl MetricsRegistry {
