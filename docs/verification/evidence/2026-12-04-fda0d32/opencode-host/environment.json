@@ -1,0 +1,34 @@
+{
+  "architecture": "linux/arm64",
+  "authorization": {
+    "aliases": [
+      "chatgpt",
+      "meta-ai"
+    ],
+    "automatic_retries": false,
+    "max_concurrency": 1,
+    "max_requests_per_provider": 9,
+    "minimum_interval_ms": 30000,
+    "providers": [
+      "chatgpt",
+      "metaai"
+    ],
+    "queue_limit_ms": 15000,
+    "response_limit_ms": 150000,
+    "run_limit_ms": 3600000
+  },
+  "cleanup": {
+    "candidate_exit_code": 0,
+    "candidate_removed": true,
+    "installed_unchanged": true,
+    "temporary_volumes_removed": 4,
+    "test_credentials_removed": true
+  },
+  "gateway_engine": "Obscura native",
+  "image_id": "sha256:d12c283d75a24bf05fc7ef6019285b933c665483d1c255743832e7b175435c2b",
+  "native_engine_revision": "0e2ee76383b95a14e51203799c4abc6790d6c7df",
+  "scenario": "credential-free host OpenCode fixture",
+  "scope": "isolated disposable candidate on the Docker host, actual MCP HTTP client over private loopback",
+  "source_commit": "fda0d32f1aa921c5db8b53104da0f7adcce0f69e",
+  "test_session_source": "owner-approved copies of existing linked provider records; no capture or relink"
+}
