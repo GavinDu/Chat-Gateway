@@ -805,6 +805,36 @@ mod tests {
         assert!(!state.acknowledge_delivery(2, Some(other_receipt)).await);
     }
 
+    #[tokio::test]
+    async fn foreign_receipt_cannot_discard_pending_acknowledgment() {
+        let state = State {
+            delivery_diagnostics: Some(DeliveryDiagnostics::default()),
+            ..State::default()
+        };
+        let mut packets = Vec::new();
+        for id in [1, 2] {
+            let sender = fixture_read_socket(&state, id).await;
+            sender
+                .send(json!({"type":"text","data":"fixture"}))
+                .await
+                .unwrap();
+            let packet = SocketReadLease::acquire(&state, id)
+                .await
+                .unwrap()
+                .read(&state)
+                .await
+                .unwrap();
+            packets.push(packet);
+        }
+
+        let first = packets[0]["delivery_receipt"].as_str().unwrap();
+        let second = packets[1]["delivery_receipt"].as_str().unwrap();
+        assert!(!state.acknowledge_delivery(2, Some(first)).await);
+        assert!(state.acknowledge_delivery(2, Some(second)).await);
+        assert!(!state.acknowledge_delivery(1, Some(second)).await);
+        assert!(state.acknowledge_delivery(1, Some(first)).await);
+    }
+
     #[test]
     fn delivery_receipt_budget_is_bounded_per_page() {
         let diagnostics = DeliveryDiagnostics::default();
