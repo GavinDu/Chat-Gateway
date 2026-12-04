@@ -1897,9 +1897,14 @@ mod engine_regression_tests {
         assert_eq!(before_demand[1]["js_receipt"], false);
         let report =
             crate::providers::chatgpt::attempt_diagnostics::native_receipt_fixture_snapshot();
+        assert_eq!(
+            report["native_stream_receipts"], "joined",
+            "before demand: aggregate={report}, native={before_demand:?}"
+        );
         let streams = report["native_stream_summary"]["streams"]
             .as_object()
             .unwrap();
+        assert_eq!(streams.len(), 1);
         let stream = streams.values().next().unwrap();
         assert_eq!(stream["reads"], 0);
         assert_eq!(stream["terminal_status"], "not_observed");
