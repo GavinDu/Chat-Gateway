@@ -34,6 +34,7 @@ struct SocketHandle {
     // The map entry is the sole sender. Its removal cancels all waiters,
     // even when they still own a cloned incoming/outgoing channel.
     lifetime: watch::Sender<()>,
+    pending_delivery: Option<uuid::Uuid>,
 }
 #[derive(Default)]
 struct State {
@@ -41,9 +42,31 @@ struct State {
     next_id: std::sync::atomic::AtomicU64,
     generation: std::sync::atomic::AtomicU64,
     closed: std::sync::atomic::AtomicBool,
+    delivery_diagnostics: bool,
 }
 
 impl State {
+    async fn acknowledge_delivery(&self, id: u64, supplied: Option<&str>) -> bool {
+        if !self.delivery_diagnostics {
+            return false;
+        }
+        let mut sockets = self.sockets.lock().await;
+        let Some(socket) = sockets.get_mut(&id) else {
+            return false;
+        };
+        let Some(expected) = socket.pending_delivery.take() else {
+            return false;
+        };
+        let acknowledged = supplied.and_then(|value| uuid::Uuid::parse_str(value).ok())
+            == Some(expected);
+        tracing::debug!(
+            target: "chat_gateway::websocket_delivery_receipt",
+            stage = if acknowledged { "js_message_dispatch_returned" } else { "unacknowledged" },
+            "ChatGPT page-local WebSocket observation (content-free)"
+        );
+        acknowledged
+    }
+
     async fn open_generation(&self) -> Option<u64> {
         let sockets = self.sockets.lock().await;
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) || sockets.len() >= MAX_SOCKETS {
@@ -83,7 +106,7 @@ impl SocketReadLease {
     }
 
     async fn read(mut self, state: &State) -> Option<Value> {
-        let packet = tokio::select! {
+        let mut packet = tokio::select! {
             biased;
             _ = self.lifetime.changed() => return None,
             packet = async {
@@ -97,13 +120,29 @@ impl SocketReadLease {
         };
         // A stale read result is not a packet for the replacement generation.
         // Hold the same mutex as reset/release when checking the ownership.
-        let sockets = state.sockets.lock().await;
-        if state.generation.load(std::sync::atomic::Ordering::SeqCst) != self.generation
-            || !sockets
-                .get(&self.id)
-                .is_some_and(|socket| Arc::ptr_eq(&socket.incoming, &self.incoming))
-        {
+        let mut sockets = state.sockets.lock().await;
+        if state.generation.load(std::sync::atomic::Ordering::SeqCst) != self.generation {
             return None;
+        }
+        let socket = sockets.get_mut(&self.id)?;
+        if !Arc::ptr_eq(&socket.incoming, &self.incoming) {
+            return None;
+        }
+        if state.delivery_diagnostics && matches!(packet["type"].as_str(), Some("text" | "binary")) {
+            let receipt = uuid::Uuid::new_v4();
+            if socket.pending_delivery.replace(receipt).is_some() {
+                tracing::debug!(
+                    target: "chat_gateway::websocket_delivery_receipt",
+                    stage = "unacknowledged",
+                    "ChatGPT page-local WebSocket observation (content-free)"
+                );
+            }
+            packet["delivery_receipt"] = json!(receipt.to_string());
+            tracing::debug!(
+                target: "chat_gateway::websocket_delivery_receipt",
+                stage = "native_packet_selected",
+                "ChatGPT page-local WebSocket observation (content-free)"
+            );
         }
         Some(packet)
     }
@@ -249,6 +288,7 @@ where
             outgoing,
             incoming: Arc::new(Mutex::new(incoming_rx)),
             lifetime,
+            pending_delivery: None,
         },
     );
     drop(sockets);
@@ -476,6 +516,9 @@ async fn command(
             let Some(id) = input["id"].as_u64() else {
                 return fail();
             };
+            state
+                .acknowledge_delivery(id, input["delivery_receipt"].as_str())
+                .await;
             let Some(reader) = SocketReadLease::acquire(state, id).await else {
                 return fail();
             };
@@ -574,7 +617,11 @@ fn attach_for_site(browser: &Browser, page: &mut Page, metaai: bool) {
     page.add_preload_script(&source);
     let mut requests = page.enable_interception();
     let cookies = Arc::new(browser.cookies());
-    let state = Arc::new(State::default());
+    let state = Arc::new(State {
+        delivery_diagnostics: !metaai
+            && super::network_tap::provider_network_tap_enabled(crate::providers::Provider::ChatGPT),
+        ..State::default()
+    });
     let command_capacity = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_COMMANDS));
     tokio::spawn(async move {
         while let Some(request) = requests.recv().await {
@@ -666,9 +713,65 @@ mod tests {
                 outgoing,
                 incoming: Arc::new(Mutex::new(receiver)),
                 lifetime,
+                pending_delivery: None,
             },
         );
         sender
+    }
+
+    #[tokio::test]
+    async fn delivery_receipts_are_single_use_and_bound_to_original_socket() {
+        let state = State {
+            delivery_diagnostics: true,
+            ..State::default()
+        };
+        let sender = fixture_read_socket(&state, 1).await;
+        let other = fixture_read_socket(&state, 2).await;
+        sender
+            .send(json!({"type":"text","data":"fixture"}))
+            .await
+            .unwrap();
+        let packet = SocketReadLease::acquire(&state, 1)
+            .await
+            .unwrap()
+            .read(&state)
+            .await
+            .unwrap();
+        let receipt = packet["delivery_receipt"].as_str().unwrap();
+        assert!(!state.acknowledge_delivery(2, Some(receipt)).await);
+        assert!(state.acknowledge_delivery(1, Some(receipt)).await);
+        assert!(!state.acknowledge_delivery(1, Some(receipt)).await);
+        other
+            .send(json!({"type":"binary","data":"Zg=="}))
+            .await
+            .unwrap();
+        let packet = SocketReadLease::acquire(&state, 2)
+            .await
+            .unwrap()
+            .read(&state)
+            .await
+            .unwrap();
+        let other_receipt = packet["delivery_receipt"].as_str().unwrap();
+        assert_ne!(receipt, other_receipt);
+        state.sockets.lock().await.remove(&2);
+        assert!(!state.acknowledge_delivery(2, Some(other_receipt)).await);
+    }
+
+    #[tokio::test]
+    async fn delivery_receipts_are_absent_without_diagnostics() {
+        let state = State::default();
+        let sender = fixture_read_socket(&state, 1).await;
+        sender
+            .send(json!({"type":"text","data":"fixture"}))
+            .await
+            .unwrap();
+        let packet = SocketReadLease::acquire(&state, 1)
+            .await
+            .unwrap()
+            .read(&state)
+            .await
+            .unwrap();
+        assert!(packet.get("delivery_receipt").is_none());
     }
 
     #[tokio::test]
