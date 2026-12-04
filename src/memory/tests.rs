@@ -2243,6 +2243,30 @@ fn conversation_export_returns_complete_durable_record_and_missing_is_none() {
 }
 
 #[test]
+fn scoped_export_preserves_storage_errors_without_loading_foreign_messages() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    store(&memory, "export-read-failure", "private answer");
+
+    Connection::open(fixture.db())
+        .unwrap()
+        .execute_batch("DROP TABLE messages;")
+        .unwrap();
+
+    assert!(memory
+        .export_conversation_for_owner("local", "export-read-failure")
+        .is_err());
+    assert!(memory
+        .export_conversation_for_owner("foreign-owner", "export-read-failure")
+        .unwrap()
+        .is_none());
+    assert!(memory
+        .export_conversation_for_owner("local", "missing-export")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn provider_thread_schema_supports_multiple_providers_and_cascades_on_delete() {
     let fixture = Fixture::new();
     let memory = fixture.open();
