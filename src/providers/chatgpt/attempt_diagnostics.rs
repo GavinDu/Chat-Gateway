@@ -14,11 +14,19 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     future::Future,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
 tokio::task_local! { static ACTIVE: Rc<Context>; }
+// The browser worker owns a current-thread runtime and LocalSet. Native
+// receipt events can originate in a different local task on that worker.
+// Keep only weak references, keyed by host-issued opaque dispatch tokens.
+thread_local! {
+    static RECEIPT_ATTEMPTS: RefCell<BTreeMap<u128, Weak<Context>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+const MAX_RECEIPT_ATTEMPTS: usize = 64;
 const MAX_US: u64 = 1_800_000_000;
 const MAX_COUNT: u64 = 1_000_000;
 fn elapsed(start: Instant) -> u64 {
@@ -241,6 +249,7 @@ struct Context {
     sequence: Option<u64>,
     dropped_steps: Cell<u64>,
     dropped_updates: Cell<u64>,
+    receipt_registration: Cell<Option<u128>>,
 }
 impl Context {
     fn new(sequence: Option<u64>) -> Self {
@@ -251,6 +260,7 @@ impl Context {
             sequence,
             dropped_steps: Cell::new(0),
             dropped_updates: Cell::new(0),
+            receipt_registration: Cell::new(None),
         }
     }
     fn bump(counter: &Cell<u64>) {
@@ -258,16 +268,33 @@ impl Context {
     }
 }
 fn record_native_receipt(receipt: native_receipts::ReceiptEvent) {
-    update(|s| {
+    let Some(token) = receipt.token else {
+        return;
+    };
+    let owner = RECEIPT_ATTEMPTS
+        .try_with(|attempts| {
+            attempts
+                .try_borrow()
+                .ok()?
+                .get(&token)
+                .and_then(Weak::upgrade)
+        })
+        .ok()
+        .flatten();
+    let Some(owner) = owner else {
+        return;
+    };
+    if let Ok(mut s) = owner.state.try_borrow_mut() {
         if !s.page_binding_conflict
             && !s.native_dispatch_token_conflict
-            && receipt.token.is_some()
-            && receipt.token == s.native_dispatch_token
+            && s.native_dispatch_token == Some(token)
             && s.page_binding.as_ref().is_some_and(PageBinding::is_current)
         {
             s.native_receipts.record(receipt);
         }
-    });
+    } else {
+        Context::bump(&owner.dropped_updates);
+    }
 }
 
 fn update(f: impl FnOnce(&mut Observation)) {
@@ -306,17 +333,51 @@ pub(crate) fn bind_page(
 /// A dispatch token is only a log join key. Its presence does not mean that
 /// a native request occurred or that a receipt was delivered into this report.
 pub(crate) fn native_dispatch_token(token: u128) {
-    update(|s| {
+    let _ = ACTIVE.try_with(|owner| {
+        let Ok(mut s) = owner.state.try_borrow_mut() else {
+            Context::bump(&owner.dropped_updates);
+            return;
+        };
         if s.native_dispatch_token_conflict {
             return;
         }
         match s.native_dispatch_token {
-            None => s.native_dispatch_token = Some(token),
-            Some(existing) if existing == token => {}
+            Some(existing) if existing == token => return,
             Some(_) => {
                 s.native_dispatch_token = None;
                 s.native_dispatch_token_conflict = true;
+                return;
             }
+            None => s.native_dispatch_token = Some(token),
+        }
+        let registered = RECEIPT_ATTEMPTS
+            .try_with(|attempts| {
+                let Ok(mut attempts) = attempts.try_borrow_mut() else {
+                    return false;
+                };
+                if let Some(previous) = attempts.get(&token).and_then(Weak::upgrade) {
+                    // A colliding token is ambiguous for both owners.
+                    if let Ok(mut previous) = previous.state.try_borrow_mut() {
+                        previous.native_dispatch_token = None;
+                        previous.native_dispatch_token_conflict = true;
+                    } else {
+                        Context::bump(&previous.dropped_updates);
+                    }
+                    s.native_dispatch_token = None;
+                    s.native_dispatch_token_conflict = true;
+                    return false;
+                }
+                attempts.retain(|_, owner| owner.strong_count() != 0);
+                if attempts.len() >= MAX_RECEIPT_ATTEMPTS {
+                    return false;
+                }
+                attempts.insert(token, Rc::downgrade(owner));
+                owner.receipt_registration.set(Some(token));
+                true
+            })
+            .unwrap_or(false);
+        if !registered {
+            Context::bump(&owner.dropped_updates);
         }
     });
 }
@@ -420,6 +481,12 @@ struct Reporter {
 }
 impl Drop for Reporter {
     fn drop(&mut self) {
+        // Unregister before publishing the report, even on cancellation.
+        if let Some(token) = self.state.receipt_registration.take() {
+            let _ = RECEIPT_ATTEMPTS.try_with(|attempts| {
+                attempts.borrow_mut().remove(&token);
+            });
+        }
         let incomplete = self.state.sequence.is_none()
             || self.state.dropped_steps.get() > 0
             || self.state.dropped_updates.get() > 0;
@@ -468,13 +535,14 @@ pub(crate) async fn with_native_receipt_fixture<F: Future>(
     token: u128,
     future: F,
 ) -> serde_json::Value {
-    use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
 
     let reports = Rc::new(RefCell::new(Vec::new()));
     let sink = reports.clone();
     let registry = ProviderSessionRegistry::default();
     let subscriber = tracing_subscriber::registry().with(ReceiptLayer);
+    // These fixtures use a current-thread runtime; include local engine tasks.
+    let _subscriber = tracing::subscriber::set_default(subscriber);
     with_sequence(
         Some(1),
         async {
@@ -491,7 +559,6 @@ pub(crate) async fn with_native_receipt_fixture<F: Future>(
         },
         Rc::new(move |report| sink.borrow_mut().push(report)),
     )
-    .with_subscriber(subscriber)
     .await;
     let report = reports.borrow_mut().pop().expect("fixture attempt report");
     report
@@ -718,6 +785,41 @@ mod tests {
         assert_eq!(summary["rejected_events"], 1);
         assert_eq!(report["observation_incomplete"], true);
         assert_eq!(report["websocket_receipts"], "not_joined");
+    }
+
+    #[tokio::test]
+    async fn receipt_registry_joins_local_tasks_and_unregisters_finished_attempt() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let sink = reports.clone();
+        let registry = ProviderSessionRegistry::default();
+        let token = uuid::Uuid::new_v4().as_u128();
+        tokio::task::LocalSet::new()
+            .run_until(with_sink(
+                async {
+                    bind_page(
+                        None,
+                        uuid::Uuid::new_v4(),
+                        uuid::Uuid::new_v4(),
+                        1,
+                        registry.execution_epoch("chatgpt"),
+                        registry,
+                    );
+                    native_dispatch_token(token);
+                    tokio::task::spawn_local(async move {
+                        assert!(ACTIVE.try_with(|_| ()).is_err());
+                        emit_native_fixture(token, 1, "headers_observed", 0);
+                    })
+                    .await
+                    .unwrap();
+                },
+                Rc::new(move |report| sink.borrow_mut().push(report)),
+            ))
+            .await;
+        assert_eq!(reports.borrow()[0]["native_stream_receipts"], "joined");
+        RECEIPT_ATTEMPTS.with(|attempts| {
+            assert!(!attempts.borrow().contains_key(&token));
+        });
+        emit_native_fixture(token, 1, "clean_eof", 42);
     }
 
     #[tokio::test]
