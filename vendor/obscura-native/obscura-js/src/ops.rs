@@ -1197,6 +1197,30 @@ pub fn claim_native_receipt_dispatch(token: u128) -> bool {
     }).unwrap_or(false)
 }
 
+#[derive(Clone, Copy)]
+enum NativeDispatchBinding {
+    NoAttemptScope,
+    CallbackUnclaimed,
+    Claimed(u128),
+}
+
+impl NativeDispatchBinding {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoAttemptScope => "no_attempt_scope",
+            Self::CallbackUnclaimed => "callback_unclaimed",
+            Self::Claimed(_) => "claimed",
+        }
+    }
+
+    fn token(self) -> Option<u128> {
+        match self {
+            Self::Claimed(token) => Some(token),
+            Self::NoAttemptScope | Self::CallbackUnclaimed => None,
+        }
+    }
+}
+
 struct NativeReceiptDispatch {
     owner: std::rc::Weak<RefCell<ObscuraState>>,
     generation: u64,
@@ -1216,8 +1240,12 @@ impl NativeReceiptDispatch {
         })
     }
 
-    fn claimed_attempt(&self) -> Option<u128> {
-        self.attempt.filter(|_| self.claimed.get())
+    fn binding(&self) -> NativeDispatchBinding {
+        match self.attempt {
+            None => NativeDispatchBinding::NoAttemptScope,
+            Some(token) if self.claimed.get() => NativeDispatchBinding::Claimed(token),
+            Some(_) => NativeDispatchBinding::CallbackUnclaimed,
+        }
     }
 
     fn is_current(&self, owner: &SharedState) -> bool {
@@ -1236,10 +1264,15 @@ pub fn receipt_fixture_document_fence(owner: &SharedState) -> Option<Box<dyn Fn(
     Some(Box::new(move |current: &SharedState| dispatch.is_current(current)))
 }
 
+#[cfg(feature = "receipt-fixture")]
+pub fn receipt_fixture_dispatch_binding(owner: &SharedState) -> Option<&'static str> {
+    NativeReceiptDispatch::capture(owner).map(|dispatch| dispatch.binding().label())
+}
+
 struct NativeStreamReceipt {
     sequence: u64,
     document_generation: u64,
-    attempt_token: Option<u128>,
+    binding: NativeDispatchBinding,
     transport: &'static str,
     status: u16,
     started: std::time::Instant,
@@ -1258,9 +1291,9 @@ struct NativeStreamReceipt {
 }
 
 impl NativeStreamReceipt {
-    fn new(sequence: u64, document_generation: u64, attempt_token: Option<u128>, transport: &'static str, status: u16) -> Self {
+    fn new(sequence: u64, document_generation: u64, binding: NativeDispatchBinding, transport: &'static str, status: u16) -> Self {
         Self {
-            sequence, document_generation, attempt_token, transport, status: if (100..=599).contains(&status) { status } else { 0 },
+            sequence, document_generation, binding, transport, status: if (100..=599).contains(&status) { status } else { 0 },
             started: std::time::Instant::now(),
             #[cfg(feature = "receipt-fixture")]
             fixture: false,
@@ -1280,7 +1313,8 @@ impl NativeStreamReceipt {
                         events.push(serde_json::json!({
                             "stage": stage, "sequence": self.sequence, "transport": self.transport,
                             "document_generation": self.document_generation,
-                            "dispatch_token": self.attempt_token.map(|token| format!("{token:032x}")),
+                            "dispatch_token": self.binding.token().map(|token| format!("{token:032x}")),
+                            "dispatch_binding": self.binding.label(),
                             "status": self.status, "reads": self.reads.get(), "bytes": self.bytes.get(),
                             "outstanding": self.outstanding.get(), "peak": self.peak.get(),
                             "rejected": self.rejected_reads.get(), "js_receipt": self.first_js_receipt.get(),
@@ -1292,8 +1326,9 @@ impl NativeStreamReceipt {
             });
         }
         tracing::info!(target: "chat_gateway::native_stream_receipt",
-            schema_version = 1, scope = if self.attempt_token.is_some() { "native_resource_dispatch_bound" } else { "native_resource_unjoined" },
-            dispatch_token = ?self.attempt_token.map(|token| format!("{token:032x}")),
+            schema_version = 1, scope = if self.binding.token().is_some() { "native_resource_dispatch_bound" } else { "native_resource_unjoined" },
+            dispatch_token = ?self.binding.token().map(|token| format!("{token:032x}")),
+            dispatch_binding = self.binding.label(),
             stream_sequence = self.sequence, document_generation = self.document_generation,
             transport = self.transport, status = self.status,
             content_type = "event_stream", stage,
@@ -1400,7 +1435,7 @@ fn native_stream_receipt(state: &RefCell<OpState>, dispatch: Option<&NativeRecei
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed, |n| (n < STREAM_RECEIPT_LIMIT).then_some(n + 1)).ok()? + 1;
-    let receipt = NativeStreamReceipt::new(sequence, dispatch.generation, dispatch.claimed_attempt(), transport, status);
+    let receipt = NativeStreamReceipt::new(sequence, dispatch.generation, dispatch.binding(), transport, status);
     #[cfg(feature = "receipt-fixture")]
     let receipt = NativeStreamReceipt { fixture, ..receipt };
     receipt.emit("headers_observed");
