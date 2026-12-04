@@ -1715,12 +1715,12 @@ mod engine_regression_tests {
         let token = uuid::Uuid::new_v4().as_u128();
         use crate::providers::chatgpt::attempt_diagnostics::with_native_receipt_fixture;
 
+        // Keep the engine-driving future on the heap rather than embedding
+        // its large state in several nested task-local/subscriber futures.
+        let engine = Box::pin(pinned_chatgpt_gated_sse_fixture_bound(stealth, token));
         let report = with_native_receipt_fixture(
             token,
-            obscura_js::ops::with_native_receipt_attempt(
-                Some(token),
-                pinned_chatgpt_gated_sse_fixture_bound(stealth, token),
-            ),
+            obscura_js::ops::with_native_receipt_attempt(Some(token), engine),
         )
         .await;
         assert_eq!(report["native_stream_receipts"], "joined", "{report}");
