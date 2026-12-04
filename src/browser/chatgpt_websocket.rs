@@ -101,11 +101,14 @@ impl State {
         let Some(socket) = sockets.get_mut(&id) else {
             return false;
         };
-        let Some(expected) = socket.pending_delivery.take() else {
+        // A stale or foreign token cannot consume the current receipt. An
+        // ordinary next read without a receipt still marks it unacknowledged.
+        let Some(expected) = socket.pending_delivery.take_if(|expected| {
+            supplied.is_none_or(|value| uuid::Uuid::parse_str(value).ok() == Some(expected.nonce))
+        }) else {
             return false;
         };
-        let acknowledged =
-            supplied.and_then(|value| uuid::Uuid::parse_str(value).ok()) == Some(expected.nonce);
+        let acknowledged = supplied.is_some();
         diagnostics.observe(
             &expected,
             if acknowledged {
