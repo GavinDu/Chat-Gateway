@@ -1,0 +1,2032 @@
+{
+  "run": "chat-gateway-offline-20261204T223731Z",
+  "identity": {
+    "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+    "checkout_clean": true,
+    "remote_main_matches": true,
+    "ci_url": "https://github.com/GavinDu/Chat-Gateway/actions/runs/47437886723",
+    "ci_jobs": {
+      "test": "success",
+      "embedded-native": "success",
+      "docker-build": "success"
+    },
+    "oci_image_id": "sha256:1c6e2d2bee1f9b5d2b12a2b87a0b9ddac74dc12d31a61c713616cbca2a883315",
+    "oci_revision": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+    "architecture": "linux/arm64"
+  },
+  "baseline_rust": {
+    "passed": 1255,
+    "failed": 0,
+    "ignored": 0
+  },
+  "authenticated_provider_requests": {
+    "chatgpt": 0,
+    "meta_ai": 0
+  },
+  "overall_gate": "BLOCKED",
+  "baseline_cargo_runs": [
+    {
+      "id": "rustfmt",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "cargo fmt --all -- --check",
+      "started": "2026-12-04T22:38:19Z",
+      "finished": "2026-12-04T22:38:20Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero without formatting differences.",
+      "actual": "Formatter exited successfully.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    {
+      "id": "rust_all",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "cargo test --locked",
+      "started": "2026-12-04T22:38:20Z",
+      "finished": "2026-12-04T22:42:55Z",
+      "duration_seconds": 275.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "1255 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 1255,
+      "failed": 0,
+      "ignored": 0
+    },
+    {
+      "id": "native_streams",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "cargo test --locked --bin chat-gateway-rs browser_factory::engine_regression_tests -- --test-threads=1",
+      "started": "2026-12-04T22:42:55Z",
+      "finished": "2026-12-04T22:42:58Z",
+      "duration_seconds": 3.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "24 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 24,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_dispatch_claim_is_unavailable_outside_page_callback",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_pull_body_limits_accumulate_across_gated_reads",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_receipt_document_fence_rejects_stale_replacement_and_borrow",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_reqwest_pull_body_reads_before_eof_and_handles_terminal_states",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_stealth_pull_body_limit_failure_is_terminal",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_stealth_pull_body_reads_before_eof_and_releases_on_cancel",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_body_reader_lifecycle_survives_navigation",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_consumed_body_getter_and_clone_cannot_replay",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_fetch_first_content_arrives_before_server_eof",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_fetch_reader_preserves_split_http_sse_payload",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_pull_preload_preserves_observed_body_identity",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_reqwest_page_drop_releases_held_body",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_reqwest_reader_cancel_releases_held_body",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_aborts_open_http_body_and_recovers_on_same_page",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_fetch_reader_preserves_split_http_sse_payload",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_page_drop_releases_held_body",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_reader_cancel_releases_held_body",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_truncated_http_body_is_error_not_clean_eof",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_truncated_http_body_is_error_not_clean_eof",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chunk_coordinator_demand_retention_and_abandonment",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_meta_response_body_keeps_the_original_consumed_stream",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::srcdoc_initialization_reenters_dom_without_aborting_provider_worker",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "id": "router",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "cargo test --locked --bin chat-gateway-rs real_chat_router_scripted_backend_tests -- --test-threads=1",
+      "started": "2026-12-04T22:42:58Z",
+      "finished": "2026-12-04T22:44:11Z",
+      "duration_seconds": 73.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "56 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 56,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "real_chat_router_scripted_backend_tests::authenticated_memory_routes_enforce_scope_and_owner_identity",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::imported_thread_marker_cannot_rearm_consumed_delta",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_http_repeated_stream_failures_recover_without_process_restart",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_memory_api_owner_scoped_consent_crud_and_export",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_absent_admission_cannot_resurrect_deleted_conversation",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_admin_operations_share_injected_conversation_store",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_attempt_observation_requires_matching_proof_and_terminal_completion",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_bounds_backend_admission_and_releases_provider_slot",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_busy_provider_returns_retry_after_and_no_commit",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_cancelled_absent_admission_allows_explicit_retry",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_chatgpt_cancellation_preserves_other_conversation_and_recovers",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_chatgpt_fresh_system_user_and_assistant_tail_boundaries",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_chatgpt_preserves_current_user_and_escaped_history_boundaries",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_claim_rejection_prevents_dispatch_and_allows_safe_retry",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_client_drop_cancels_sse_and_releases_provider_permit",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_compact_boundary_preserves_dispatch_and_commit",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_completion_identity_is_unique_per_turn_for_active_providers",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_concurrent_conversations_preserve_sqlite_work_budget",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_drop_after_content_cancels_before_independent_retry",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_dropped_delta_invalidates_sync_and_retries_with_replay",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_empty_or_closed_first_content_can_fail_over_without_partial_commit",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_external_import_during_sse_keeps_mapping_unverified",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_failed_handoff_never_advances_canonical_transcript",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_fails_over_after_admission_deadline_without_commit",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_fails_over_on_backend_admission_error_before_output",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_first_content_failure_reason_distinguishes_empty_from_closed",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_honors_key_provider_allowlist_before_fake_send",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_interleaved_conversations_never_send_other_threads_context",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_json_failure_retains_typed_request_diagnostic",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_json_success_commits_one_canonical_turn",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_metaai_cancellation_preserves_other_conversation_and_recovers",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_metaai_delivers_multiple_deltas_before_terminal_commit",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_metaai_export_requires_admin_scope_and_same_owner",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_metaai_failed_or_truncated_sse_never_commits",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_metaai_marks_current_request_outside_quoted_agent_context",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_metaai_multiple_content_events_commit_exactly_one_turn",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_old_json_failure_cannot_publish_into_replacement_epoch",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_partial_json_error_never_commits_transcript",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_persistence_failure_is_an_error_for_json_and_sse",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_provider_switch_replays_bounded_canonical_history",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_publication_rejection_preserves_turn_and_replays",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_receipt_mismatch_rolls_back_and_retry_replays",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_rejects_duplicate_conversation_id_before_backend_or_storage",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_rejects_over_limit_before_admission",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_reuses_one_context_snapshot_across_failover",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_session_health_uses_typed_errors_not_upstream_text",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_sse_error_closes_backend_before_client_drains_body",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_stale_and_current_worker_health_receipts",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_stale_json_cannot_resurrect_or_replace_deleted_conversation",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_stale_sse_cannot_resurrect_or_replace_deleted_conversation",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_stale_sse_completion_invalidates_mapping_after_json_handoff",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_stream_error_sends_error_event_without_committing_turn",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_stream_has_role_delta_done_and_durable_turn",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_telemetry_separates_request_purpose_waits_and_first_content",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_terminal_event_with_content_matches_json_and_sse",
+          "status": "PASS"
+        },
+        {
+          "name": "real_chat_router_scripted_backend_tests::real_router_uses_injected_fenced_store_for_json_and_sse",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "id": "security_storage",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "cargo test --locked --bin chat-gateway-rs scoped_export_preserves_storage_errors_without_loading_foreign_messages",
+      "started": "2026-12-04T22:44:11Z",
+      "finished": "2026-12-04T22:44:12Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "1 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "memory::tests::scoped_export_preserves_storage_errors_without_loading_foreign_messages",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "id": "websockets",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "cargo test --locked browser::chatgpt_websocket::tests",
+      "started": "2026-12-04T22:44:12Z",
+      "finished": "2026-12-04T22:44:13Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "21 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 21,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "browser::chatgpt_websocket::tests::bridge_command_capacity_is_bounded_and_recovers_after_drop",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::delivery_receipt_budget_is_bounded_per_page",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::delivery_receipts_are_absent_without_diagnostics",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::delivery_receipts_are_single_use_and_bound_to_original_socket",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::exhausted_receipt_budget_still_supersedes_old_pending_delivery",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::foreign_receipt_cannot_discard_pending_acknowledgment",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::invalid_large_close_code_does_not_wrap_into_valid_status",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::burst_frames_are_backpressured_without_being_dropped",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::native_browser_dispatches_each_received_message_once",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::owner_drop_cancels_blocked_socket_io_future",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::page_generation_reset_fences_late_socket_and_never_recycles_ids",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::page_shutdown_rejects_late_socket_registration_even_at_current_generation",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::pending_socket_read_cannot_return_old_packet_after_release",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::pending_socket_read_cannot_return_old_packet_after_reset",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::real_socket_forwards_text_binary_and_releases_on_reset",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::release_drops_real_socket_even_with_retained_read_receiver",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::releasing_socket_wakes_read_waiting_on_receiver_lock",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::reset_discards_queued_packets_and_fences_late_receipt_acknowledgments",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::superseded_receipt_cannot_acknowledge_or_discard_current_packet",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::targets_reject_other_origins_credentials_ports_and_plaintext",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::chatgpt_websocket::tests::late_send_settlement_cannot_reopen_closed_socket_buffer_or_queue",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "id": "durable_restart",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "cargo test --locked --bin chat-gateway-rs restart_recovers_messages_provider_and_tab",
+      "started": "2026-12-04T22:44:13Z",
+      "finished": "2026-12-04T22:44:14Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "1 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "memory::tests::restart_recovers_messages_provider_and_tab",
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "ci_policy_commands": [
+    {
+      "id": "docker_shell",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "bash -c set\\ -e\\;\\ for\\ f\\ in\\ scripts/docker-run.sh\\ scripts/docker-runtime-smoke.sh\\ scripts/docker-release-link.sh\\ scripts/docker-main-e2e.sh\\ scripts/test_docker_login_helper.sh\\ scripts/test_docker_provenance.sh\\;\\ do\\ bash\\ -n\\ \\\"\\$f\\\"\\;\\ done",
+      "started": "2026-12-04T22:39:57Z",
+      "finished": "2026-12-04T22:39:57Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "docker_helper",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "bash scripts/test_docker_login_helper.sh",
+      "started": "2026-12-04T22:39:57Z",
+      "finished": "2026-12-04T22:39:57Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "docker_provenance",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "bash scripts/test_docker_provenance.sh",
+      "started": "2026-12-04T22:39:57Z",
+      "finished": "2026-12-04T22:39:58Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "js_syntax",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "bash -c set\\ -e\\;\\ for\\ f\\ in\\ extension/background.js\\ extension/shared.js\\ extension/popup.js\\;\\ do\\ node\\ --check\\ \\\"\\$f\\\"\\;\\ done\\;\\ node\\ -e\\ \\'JSON.parse\\(require\\(\\\"fs\\\"\\).readFileSync\\(\\\"extension/manifest.json\\\"\\,\\\"utf8\\\"\\)\\)\\'",
+      "started": "2026-12-04T22:39:58Z",
+      "finished": "2026-12-04T22:39:58Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "extension",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "node --test extension/background.test.cjs extension/tests/approval.test.cjs extension/tests/chatgpt-session-evidence.test.cjs extension/tests/chatgpt-streams.test.cjs extension/tests/credential-probe.test.cjs extension/tests/login-flow.test.cjs extension/tests/logout-queue.test.cjs extension/tests/manual-account-probe.test.cjs extension/tests/native-account-diagnostics.test.cjs extension/tests/native_bridge.test.cjs extension/tests/obscura-chatgpt-session-readiness.test.cjs extension/tests/paired-401-fence.test.cjs extension/tests/paired-disconnect.test.cjs extension/tests/pending-approval-generation.test.cjs extension/tests/popup-api-fallback.test.cjs extension/tests/popup-flow.test.cjs extension/tests/provider-logout.test.cjs extension/tests/provider-runtime-compat.test.cjs extension/tests/shared.test.cjs",
+      "started": "2026-12-04T22:39:58Z",
+      "finished": "2026-12-04T22:40:00Z",
+      "duration_seconds": 2.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 323.",
+      "status": "PASS",
+      "passed": 323,
+      "failed": 0
+    },
+    {
+      "id": "vendor_diff_taffy",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "diff -ru vendor/taffy <workspace>/cargo/git/checkouts/obscura-909fbeda7efc4e44/0e2ee76/vendor/taffy",
+      "started": "2026-12-04T22:40:00Z",
+      "finished": "2026-12-04T22:40:00Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "vendor_diff_cosmic",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "diff -ru vendor/cosmic-text <workspace>/cargo/git/checkouts/obscura-909fbeda7efc4e44/0e2ee76/vendor/cosmic-text",
+      "started": "2026-12-04T22:40:00Z",
+      "finished": "2026-12-04T22:40:00Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "vendor_obscura",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "python3 -B scripts/verify_obscura_native_vendor.py <workspace>/cargo/git/checkouts/obscura-909fbeda7efc4e44/0e2ee76",
+      "started": "2026-12-04T22:40:00Z",
+      "finished": "2026-12-04T22:40:00Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "vendor_wreq",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "diff -ru --exclude=Cargo.toml --exclude=Cargo.toml.orig --exclude=.cargo_vcs_info.json --exclude=.github --exclude=.gitignore --exclude=CHANGELOG.md --exclude=Cargo.lock --exclude=examples --exclude=release-plz.toml --exclude=rustfmt.toml --exclude=tests --exclude=PATCHES.md vendor/wreq-util <workspace>/vendor-reference/wreq-util-3.0.0-rc.12",
+      "started": "2026-12-04T22:40:00Z",
+      "finished": "2026-12-04T22:40:00Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "wreq_identity",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "bash -c set\\ -e\\;\\ grep\\ -Fq\\ \\'version\\ =\\ \\\"3.0.0-rc.12\\\"\\'\\ vendor/wreq-util/Cargo.toml\\;\\ grep\\ -Fq\\ \\'zstd\\ =\\ \\{\\ version\\ =\\ \\\"0.14.3\\\"\\,\\ optional\\ =\\ true\\ \\}\\'\\ vendor/wreq-util/Cargo.toml\\;\\ python3\\ -B\\ -c\\ \\'import\\ tomllib\\;\\ p=tomllib.load\\(open\\(\\\"Cargo.lock\\\"\\,\\\"rb\\\"\\)\\)\\[\\\"package\\\"\\]\\;\\ assert\\ \\[x\\[\\\"version\\\"\\]\\ for\\ x\\ in\\ p\\ if\\ x\\[\\\"name\\\"\\]==\\\"zstd\\\"\\]==\\[\\\"0.14.3\\\"\\]\\'",
+      "started": "2026-12-04T22:40:00Z",
+      "finished": "2026-12-04T22:40:00Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "python_and_arch",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "python3 -B -m unittest discover -s scripts -p test_\\*.py",
+      "started": "2026-12-04T22:40:00Z",
+      "finished": "2026-12-04T22:40:08Z",
+      "duration_seconds": 8.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 148.",
+      "status": "PASS",
+      "passed": 148,
+      "failed": 0
+    },
+    {
+      "id": "live_canary_assertions_offline",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "python3 -B -m unittest discover -s scripts -p test_live_provider_canary.py",
+      "started": "2026-12-04T22:40:08Z",
+      "finished": "2026-12-04T22:40:09Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 26.",
+      "status": "PASS",
+      "passed": 26,
+      "failed": 0
+    },
+    {
+      "id": "browser_policy_js",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "node --test browser-login/navigation-guard.test.mjs browser-login/policy.test.mjs browser-login/ssh-fixture.test.mjs",
+      "started": "2026-12-04T22:40:09Z",
+      "finished": "2026-12-04T22:40:09Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 18.",
+      "status": "PASS",
+      "passed": 18,
+      "failed": 0
+    },
+    {
+      "id": "browser_policy_python",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "python3 -B -m unittest discover -s browser-login -p test_\\*.py",
+      "started": "2026-12-04T22:40:09Z",
+      "finished": "2026-12-04T22:40:09Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 5.",
+      "status": "PASS",
+      "passed": 5,
+      "failed": 0
+    },
+    {
+      "id": "native_login_policy",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "python3 -B -m unittest discover -s scripts -p test_native_login.py",
+      "started": "2026-12-04T22:40:09Z",
+      "finished": "2026-12-04T22:40:10Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 5.",
+      "status": "PASS",
+      "passed": 5,
+      "failed": 0
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "A",
+      "check": "Native HTTP streaming",
+      "status": "PASS",
+      "passed": 24,
+      "failed": 0,
+      "blocked": 0,
+      "note": "Reqwest and wreq used actual loopback. Transport payload and gated first-content fixtures are distinct from the scripted coordinator. One upstream write crosses an SSE boundary and carries a second frame. The fixture asserts exact reader bytes, while gateway terminal semantics are verified in the router.",
+      "results": [
+        {
+          "id": "native_streams",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "cargo test --locked --bin chat-gateway-rs browser_factory::engine_regression_tests -- --test-threads=1",
+          "started": "2026-12-04T22:42:55Z",
+          "finished": "2026-12-04T22:42:58Z",
+          "duration_seconds": 3.0,
+          "exit_code": 0,
+          "expected": "Exit zero with nonzero matching tests.",
+          "actual": "24 passed, 0 failed, 0 ignored.",
+          "status": "PASS",
+          "passed": 24,
+          "failed": 0,
+          "ignored": 0,
+          "cases": [
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_dispatch_claim_is_unavailable_outside_page_callback",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_pull_body_limits_accumulate_across_gated_reads",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_receipt_document_fence_rejects_stale_replacement_and_borrow",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_reqwest_pull_body_reads_before_eof_and_handles_terminal_states",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_stealth_pull_body_limit_failure_is_terminal",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_stealth_pull_body_reads_before_eof_and_releases_on_cancel",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_body_reader_lifecycle_survives_navigation",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_consumed_body_getter_and_clone_cannot_replay",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_fetch_first_content_arrives_before_server_eof",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_fetch_reader_preserves_split_http_sse_payload",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_pull_preload_preserves_observed_body_identity",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_reqwest_page_drop_releases_held_body",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_reqwest_reader_cancel_releases_held_body",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_aborts_open_http_body_and_recovers_on_same_page",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_fetch_reader_preserves_split_http_sse_payload",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_page_drop_releases_held_body",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_reader_cancel_releases_held_body",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_truncated_http_body_is_error_not_clean_eof",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_truncated_http_body_is_error_not_clean_eof",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chunk_coordinator_demand_retention_and_abandonment",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_meta_response_body_keeps_the_original_consumed_stream",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::srcdoc_initialization_reenters_dom_without_aborting_provider_worker",
+              "status": "PASS"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "B",
+      "check": "Canonical conversation continuity",
+      "status": "PASS",
+      "passed": 56,
+      "failed": 0,
+      "blocked": 0,
+      "note": "Actual HTTP router and SQLite with deterministic ChatGPT and Meta AI fixture backends. Checks include instructions, canonical replay, provider switching, isolated turns, SSE deltas, terminal commit, failed transaction recovery, preservation of provider-thread mapping.",
+      "results": [
+        {
+          "id": "router",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "cargo test --locked --bin chat-gateway-rs real_chat_router_scripted_backend_tests -- --test-threads=1",
+          "started": "2026-12-04T22:42:58Z",
+          "finished": "2026-12-04T22:44:11Z",
+          "duration_seconds": 73.0,
+          "exit_code": 0,
+          "expected": "Exit zero with nonzero matching tests.",
+          "actual": "56 passed, 0 failed, 0 ignored.",
+          "status": "PASS",
+          "passed": 56,
+          "failed": 0,
+          "ignored": 0,
+          "cases": [
+            {
+              "name": "real_chat_router_scripted_backend_tests::authenticated_memory_routes_enforce_scope_and_owner_identity",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::imported_thread_marker_cannot_rearm_consumed_delta",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_http_repeated_stream_failures_recover_without_process_restart",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_memory_api_owner_scoped_consent_crud_and_export",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_absent_admission_cannot_resurrect_deleted_conversation",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_admin_operations_share_injected_conversation_store",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_attempt_observation_requires_matching_proof_and_terminal_completion",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_bounds_backend_admission_and_releases_provider_slot",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_busy_provider_returns_retry_after_and_no_commit",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_cancelled_absent_admission_allows_explicit_retry",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_chatgpt_cancellation_preserves_other_conversation_and_recovers",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_chatgpt_fresh_system_user_and_assistant_tail_boundaries",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_chatgpt_preserves_current_user_and_escaped_history_boundaries",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_claim_rejection_prevents_dispatch_and_allows_safe_retry",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_client_drop_cancels_sse_and_releases_provider_permit",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_compact_boundary_preserves_dispatch_and_commit",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_completion_identity_is_unique_per_turn_for_active_providers",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_concurrent_conversations_preserve_sqlite_work_budget",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_drop_after_content_cancels_before_independent_retry",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_dropped_delta_invalidates_sync_and_retries_with_replay",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_empty_or_closed_first_content_can_fail_over_without_partial_commit",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_external_import_during_sse_keeps_mapping_unverified",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_failed_handoff_never_advances_canonical_transcript",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_fails_over_after_admission_deadline_without_commit",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_fails_over_on_backend_admission_error_before_output",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_first_content_failure_reason_distinguishes_empty_from_closed",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_honors_key_provider_allowlist_before_fake_send",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_interleaved_conversations_never_send_other_threads_context",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_json_failure_retains_typed_request_diagnostic",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_json_success_commits_one_canonical_turn",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_metaai_cancellation_preserves_other_conversation_and_recovers",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_metaai_delivers_multiple_deltas_before_terminal_commit",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_metaai_export_requires_admin_scope_and_same_owner",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_metaai_failed_or_truncated_sse_never_commits",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_metaai_marks_current_request_outside_quoted_agent_context",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_metaai_multiple_content_events_commit_exactly_one_turn",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_old_json_failure_cannot_publish_into_replacement_epoch",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_partial_json_error_never_commits_transcript",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_persistence_failure_is_an_error_for_json_and_sse",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_provider_switch_replays_bounded_canonical_history",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_publication_rejection_preserves_turn_and_replays",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_receipt_mismatch_rolls_back_and_retry_replays",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_rejects_duplicate_conversation_id_before_backend_or_storage",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_rejects_over_limit_before_admission",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_reuses_one_context_snapshot_across_failover",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_session_health_uses_typed_errors_not_upstream_text",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_sse_error_closes_backend_before_client_drains_body",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_stale_and_current_worker_health_receipts",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_stale_json_cannot_resurrect_or_replace_deleted_conversation",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_stale_sse_cannot_resurrect_or_replace_deleted_conversation",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_stale_sse_completion_invalidates_mapping_after_json_handoff",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_stream_error_sends_error_event_without_committing_turn",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_stream_has_role_delta_done_and_durable_turn",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_telemetry_separates_request_purpose_waits_and_first_content",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_terminal_event_with_content_matches_json_and_sse",
+              "status": "PASS"
+            },
+            {
+              "name": "real_chat_router_scripted_backend_tests::real_router_uses_injected_fenced_store_for_json_and_sse",
+              "status": "PASS"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "C",
+      "check": "Ownership and export security",
+      "status": "PASS",
+      "passed": 3,
+      "failed": 0,
+      "blocked": 0,
+      "note": "Packaged runtime HTTP evidence is counted in Runtime. Foreign and missing JSON/Markdown replies were equivalent. Original packaged delete harness expected 200. Handler returns 204 and an independent test verified successful deletion followed by 404.",
+      "results": [
+        {
+          "id": "security_storage",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "cargo test --locked --bin chat-gateway-rs scoped_export_preserves_storage_errors_without_loading_foreign_messages",
+          "started": "2026-12-04T22:44:11Z",
+          "finished": "2026-12-04T22:44:12Z",
+          "duration_seconds": 1.0,
+          "exit_code": 0,
+          "expected": "Exit zero with nonzero matching tests.",
+          "actual": "1 passed, 0 failed, 0 ignored.",
+          "status": "PASS",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "cases": [
+            {
+              "name": "memory::tests::scoped_export_preserves_storage_errors_without_loading_foreign_messages",
+              "status": "PASS"
+            }
+          ]
+        },
+        {
+          "id": "real_router_metaai_export_requires_admin_scope_and_same_owner",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "cargo test --locked --bin chat-gateway-rs real_chat_router_scripted_backend_tests -- --test-threads=1",
+          "started": "2026-12-04T22:42:58Z",
+          "finished": "2026-12-04T22:44:11Z",
+          "duration_seconds": 73.0,
+          "exit_code": 0,
+          "expected": "Owner isolation, authorization and store contract.",
+          "actual": "Named fixture passed.",
+          "status": "PASS"
+        },
+        {
+          "id": "real_router_admin_operations_share_injected_conversation_store",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "cargo test --locked --bin chat-gateway-rs real_chat_router_scripted_backend_tests -- --test-threads=1",
+          "started": "2026-12-04T22:42:58Z",
+          "finished": "2026-12-04T22:44:11Z",
+          "duration_seconds": 73.0,
+          "exit_code": 0,
+          "expected": "Owner isolation, authorization and store contract.",
+          "actual": "Named fixture passed.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "id": "D",
+      "check": "WebSocket receipt lifecycle",
+      "status": "PASS",
+      "passed": 21,
+      "failed": 0,
+      "blocked": 0,
+      "note": "Page-local Rust/JavaScript receipts, budget exhaustion and transport continuity verified using duplex/socket fixtures. Meta AI compatibility has separate native body and real-router fixtures. Attempt-level WebSocket correlation remains unverified.",
+      "results": [
+        {
+          "id": "websockets",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "cargo test --locked browser::chatgpt_websocket::tests",
+          "started": "2026-12-04T22:44:12Z",
+          "finished": "2026-12-04T22:44:13Z",
+          "duration_seconds": 1.0,
+          "exit_code": 0,
+          "expected": "Exit zero with nonzero matching tests.",
+          "actual": "21 passed, 0 failed, 0 ignored.",
+          "status": "PASS",
+          "passed": 21,
+          "failed": 0,
+          "ignored": 0,
+          "cases": [
+            {
+              "name": "browser::chatgpt_websocket::tests::bridge_command_capacity_is_bounded_and_recovers_after_drop",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::delivery_receipt_budget_is_bounded_per_page",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::delivery_receipts_are_absent_without_diagnostics",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::delivery_receipts_are_single_use_and_bound_to_original_socket",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::exhausted_receipt_budget_still_supersedes_old_pending_delivery",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::foreign_receipt_cannot_discard_pending_acknowledgment",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::invalid_large_close_code_does_not_wrap_into_valid_status",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::burst_frames_are_backpressured_without_being_dropped",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::native_browser_dispatches_each_received_message_once",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::owner_drop_cancels_blocked_socket_io_future",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::page_generation_reset_fences_late_socket_and_never_recycles_ids",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::page_shutdown_rejects_late_socket_registration_even_at_current_generation",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::pending_socket_read_cannot_return_old_packet_after_release",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::pending_socket_read_cannot_return_old_packet_after_reset",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::real_socket_forwards_text_binary_and_releases_on_reset",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::release_drops_real_socket_even_with_retained_read_receiver",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::releasing_socket_wakes_read_waiting_on_receiver_lock",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::reset_discards_queued_packets_and_fences_late_receipt_acknowledgments",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::superseded_receipt_cannot_acknowledge_or_discard_current_packet",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::targets_reject_other_origins_credentials_ports_and_plaintext",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::chatgpt_websocket::tests::late_send_settlement_cannot_reopen_closed_socket_buffer_or_queue",
+              "status": "PASS"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "E",
+      "check": "OpenCode integration",
+      "status": "BLOCKED",
+      "passed": 23,
+      "failed": 0,
+      "blocked": 1,
+      "note": "Count is the selected passing router and loopback cases, already included in B. Actual OpenCode binary absent from the MCP sandbox. Premature closure and empty terminal completion exercised as separate classes.",
+      "results": [
+        {
+          "id": "actual_opencode",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "command -v opencode",
+          "started": null,
+          "finished": null,
+          "duration_seconds": null,
+          "exit_code": 1,
+          "expected": "Installed OpenCode runs against a scripted gateway.",
+          "actual": "OpenCode absent from actual MCP sandbox PATH. Router and loopback tests were executed independently.",
+          "status": "BLOCKED"
+        }
+      ]
+    },
+    {
+      "id": "runtime",
+      "check": "Runtime and deployment smoke",
+      "status": "FAIL",
+      "passed": 129,
+      "failed": 1,
+      "blocked": 0,
+      "note": "Numeric count is native browser/HTTP assertions plus MCP packaged assertions. One additional original MCP HTTP harness expectation failed and is retained separately. Docker smoke passed as a command group. The isolated SSH Chromium repaint timed out and then passed on independent unchanged execution. Candidate native runtime separately passed nine MCP assertions.",
+      "results": [
+        {
+          "id": "docker_image_independent",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "bash scripts/docker-runtime-smoke.sh sha256:1c6e2d2bee1f9b5d2b12a2b87a0b9ddac74dc12d31a61c713616cbca2a883315",
+          "started": "2026-12-04T22:49:17Z",
+          "finished": "2026-12-04T22:49:19Z",
+          "duration_seconds": 2.0,
+          "exit_code": 0,
+          "expected": "Exact-image startup, health, request IDs, offline readiness, pairing, Origin guards, graceful exit.",
+          "actual": "Passed using the same immutable ARM64 image ID. CLI pairing rotation, single-use and replay rejection verified.",
+          "status": "PASS",
+          "passed": 0,
+          "failed": 0
+        },
+        {
+          "id": "native_browser",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "bash scripts/main-e2e.sh ./fixture-run-gateway",
+          "started": "2026-12-04T22:44:21Z",
+          "finished": "2026-12-04T22:45:15Z",
+          "duration_seconds": 54.0,
+          "exit_code": 1,
+          "expected": "Native HTTP plus direct Chromium and SSH Chromium worker crash, recovery, raster repaint and cleanup.",
+          "actual": "HTTP 10 passed. Direct Chromium 25 passed. SSH Chromium 23 passed and timed out on recovery fixture painted. SSH public-key transport passed.",
+          "status": "FAIL",
+          "passed": 58,
+          "failed": 1
+        },
+        {
+          "id": "chromium_ssh_reproduction",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "node browser-login/smoke.mjs ./fixture-run-gateway --through-ssh",
+          "started": "2026-12-04T22:46:49Z",
+          "finished": "2026-12-04T22:47:10Z",
+          "duration_seconds": 21.0,
+          "exit_code": 0,
+          "expected": "Unmodified independent execution passes the SSH browser crash recovery and raster assertion.",
+          "actual": "26 passed, including unchanged crash-recovery raster assertion, shutdown and cleanup.",
+          "status": "PASS",
+          "passed": 26,
+          "failed": 0
+        },
+        {
+          "id": "health_identity",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.522+00:00",
+          "finished": "2026-12-04T22:42:28.528+00:00",
+          "duration_seconds": 0.006,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "json_owner",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.528+00:00",
+          "finished": "2026-12-04T22:42:28.528+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "json_chat_only",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.528+00:00",
+          "finished": "2026-12-04T22:42:28.529+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 1,
+          "expected": "HTTP 403 and endpoint payload checks.",
+          "actual": "HTTP 403. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "json_foreign",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.529+00:00",
+          "finished": "2026-12-04T22:42:28.529+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "json_missing",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.529+00:00",
+          "finished": "2026-12-04T22:42:28.529+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "json_denial_equal",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.529+00:00",
+          "finished": "2026-12-04T22:42:28.529+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "same response body and no fixture content",
+          "actual": "True",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "markdown_owner",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.529+00:00",
+          "finished": "2026-12-04T22:42:28.530+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "markdown_chat_only",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.530+00:00",
+          "finished": "2026-12-04T22:42:28.530+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 403 and endpoint payload checks.",
+          "actual": "HTTP 403. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "markdown_foreign",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.530+00:00",
+          "finished": "2026-12-04T22:42:28.530+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "markdown_missing",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.530+00:00",
+          "finished": "2026-12-04T22:42:28.531+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 1,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "markdown_denial_equal",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.531+00:00",
+          "finished": "2026-12-04T22:42:28.531+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "same response body and no fixture content",
+          "actual": "True",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "owner_thread",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.531+00:00",
+          "finished": "2026-12-04T22:42:28.531+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "foreign_thread",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.531+00:00",
+          "finished": "2026-12-04T22:42:28.531+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "foreign_delete",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.531+00:00",
+          "finished": "2026-12-04T22:42:28.532+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 1,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "foreign_delete_kept_owner_turn",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.532+00:00",
+          "finished": "2026-12-04T22:42:28.532+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "owner_b_own",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.532+00:00",
+          "finished": "2026-12-04T22:42:28.532+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "owner_delete",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.532+00:00",
+          "finished": "2026-12-04T22:42:28.534+00:00",
+          "duration_seconds": 0.002,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 204. Request ID and payload checks: False.",
+          "status": "FAIL",
+          "phase": "after_restart"
+        },
+        {
+          "id": "deleted_conversation",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.534+00:00",
+          "finished": "2026-12-04T22:42:28.534+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "owner_a_survives_delete_other_tenant",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> after_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:28.534+00:00",
+          "finished": "2026-12-04T22:42:28.534+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 1,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "after_restart"
+        },
+        {
+          "id": "health_identity",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.514+00:00",
+          "finished": "2026-12-04T22:42:15.518+00:00",
+          "duration_seconds": 0.004,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "json_owner",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.518+00:00",
+          "finished": "2026-12-04T22:42:15.519+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "json_chat_only",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.519+00:00",
+          "finished": "2026-12-04T22:42:15.520+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 403 and endpoint payload checks.",
+          "actual": "HTTP 403. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "json_foreign",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.520+00:00",
+          "finished": "2026-12-04T22:42:15.523+00:00",
+          "duration_seconds": 0.003,
+          "exit_code": 0,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "json_missing",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.523+00:00",
+          "finished": "2026-12-04T22:42:15.523+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "json_denial_equal",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.523+00:00",
+          "finished": "2026-12-04T22:42:15.523+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "same response body and no fixture content",
+          "actual": "True",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "markdown_owner",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.523+00:00",
+          "finished": "2026-12-04T22:42:15.524+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "markdown_chat_only",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.524+00:00",
+          "finished": "2026-12-04T22:42:15.524+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 403 and endpoint payload checks.",
+          "actual": "HTTP 403. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "markdown_foreign",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.524+00:00",
+          "finished": "2026-12-04T22:42:15.525+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "markdown_missing",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.525+00:00",
+          "finished": "2026-12-04T22:42:15.525+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "markdown_denial_equal",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.525+00:00",
+          "finished": "2026-12-04T22:42:15.525+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "same response body and no fixture content",
+          "actual": "True",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "owner_thread",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.525+00:00",
+          "finished": "2026-12-04T22:42:15.525+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "foreign_thread",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.525+00:00",
+          "finished": "2026-12-04T22:42:15.526+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "foreign_delete",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.526+00:00",
+          "finished": "2026-12-04T22:42:15.526+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "foreign_delete_kept_owner_turn",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.526+00:00",
+          "finished": "2026-12-04T22:42:15.527+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "owner_b_own",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> durable_before_restart 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:42:15.527+00:00",
+          "finished": "2026-12-04T22:42:15.527+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "durable_before_restart"
+        },
+        {
+          "id": "owner_delete_contract",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <independent owner delete/no-content fixture>",
+          "started": "2026-12-04T22:43:23.597+00:00",
+          "finished": "2026-12-04T22:43:23.603+00:00",
+          "duration_seconds": 0.006,
+          "exit_code": 0,
+          "expected": "HTTP 204 and endpoint payload checks.",
+          "actual": "HTTP 204. Request ID and payload checks: None.",
+          "status": "PASS",
+          "phase": "independent_delete_contract"
+        },
+        {
+          "id": "deleted_owner_conversation",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <independent owner delete/no-content fixture>",
+          "started": "2026-12-04T22:43:23.603+00:00",
+          "finished": "2026-12-04T22:43:23.603+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 404 and endpoint payload checks.",
+          "actual": "HTTP 404. Request ID and payload checks: None.",
+          "status": "PASS",
+          "phase": "independent_delete_contract"
+        },
+        {
+          "id": "health_identity",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.201+00:00",
+          "finished": "2026-12-04T22:41:55.211+00:00",
+          "duration_seconds": 0.01,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "offline_readiness",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.211+00:00",
+          "finished": "2026-12-04T22:41:55.212+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 503 and endpoint payload checks.",
+          "actual": "HTTP 503. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "models_offline",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.212+00:00",
+          "finished": "2026-12-04T22:41:55.213+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "anonymous_models",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.213+00:00",
+          "finished": "2026-12-04T22:41:55.213+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 401 and endpoint payload checks.",
+          "actual": "HTTP 401. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "host_guard",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.213+00:00",
+          "finished": "2026-12-04T22:41:55.214+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 403 and endpoint payload checks.",
+          "actual": "HTTP 403. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "origin_guard",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.214+00:00",
+          "finished": "2026-12-04T22:41:55.214+00:00",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "HTTP 403 and endpoint payload checks.",
+          "actual": "HTTP 403. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "anonymous_status",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.214+00:00",
+          "finished": "2026-12-04T22:41:55.215+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 401 and endpoint payload checks.",
+          "actual": "HTTP 401. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "admin_status",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.215+00:00",
+          "finished": "2026-12-04T22:41:55.216+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 200 and endpoint payload checks.",
+          "actual": "HTTP 200. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        },
+        {
+          "id": "chat_only_status",
+          "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+          "command": "python3 -B <workspace>/runtime-http.py <isolated inputs> initial 6317e49bad9fc48ca107ba53bafd7b9b4062fb4e <loopback-test-port>",
+          "started": "2026-12-04T22:41:55.216+00:00",
+          "finished": "2026-12-04T22:41:55.217+00:00",
+          "duration_seconds": 0.001,
+          "exit_code": 0,
+          "expected": "HTTP 403 and endpoint payload checks.",
+          "actual": "HTTP 403. Request ID and payload checks: True.",
+          "status": "PASS",
+          "phase": "initial"
+        }
+      ]
+    }
+  ],
+  "runtime": [
+    {
+      "id": "docker_image_independent",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "bash scripts/docker-runtime-smoke.sh sha256:1c6e2d2bee1f9b5d2b12a2b87a0b9ddac74dc12d31a61c713616cbca2a883315",
+      "started": "2026-12-04T22:49:17Z",
+      "finished": "2026-12-04T22:49:19Z",
+      "duration_seconds": 2.0,
+      "exit_code": 0,
+      "expected": "Exact-image startup, health, request IDs, offline readiness, pairing, Origin guards, graceful exit.",
+      "actual": "Passed using the same immutable ARM64 image ID. CLI pairing rotation, single-use and replay rejection verified.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "native_browser",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "bash scripts/main-e2e.sh ./fixture-run-gateway",
+      "started": "2026-12-04T22:44:21Z",
+      "finished": "2026-12-04T22:45:15Z",
+      "duration_seconds": 54.0,
+      "exit_code": 1,
+      "expected": "Native HTTP plus direct Chromium and SSH Chromium worker crash, recovery, raster repaint and cleanup.",
+      "actual": "HTTP 10 passed. Direct Chromium 25 passed. SSH Chromium 23 passed and timed out on recovery fixture painted. SSH public-key transport passed.",
+      "status": "FAIL",
+      "passed": 58,
+      "failed": 1
+    },
+    {
+      "id": "chromium_ssh_reproduction",
+      "commit": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+      "command": "node browser-login/smoke.mjs ./fixture-run-gateway --through-ssh",
+      "started": "2026-12-04T22:46:49Z",
+      "finished": "2026-12-04T22:47:10Z",
+      "duration_seconds": 21.0,
+      "exit_code": 0,
+      "expected": "Unmodified independent execution passes the SSH browser crash recovery and raster assertion.",
+      "actual": "26 passed, including unchanged crash-recovery raster assertion, shutdown and cleanup.",
+      "status": "PASS",
+      "passed": 26,
+      "failed": 0
+    }
+  ]
+}
