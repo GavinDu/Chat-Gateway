@@ -4148,3 +4148,76 @@ async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
     assert_eq!(backend.observed_requests().await.len(), 1);
     assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
 }
+
+#[tokio::test]
+async fn real_router_metaai_delivers_multiple_deltas_before_terminal_commit() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (app, state) = fixture(
+        &["metaai"],
+        vec![ScriptedSend::ContentThenRelease(
+            vec![
+                ChatEvent {
+                    content: "gated-first".to_owned(),
+                    done: false,
+                },
+                ChatEvent {
+                    content: "-gated-second".to_owned(),
+                    done: false,
+                },
+            ],
+            wait,
+        )],
+        None,
+    );
+    let id = "metaai_gated_content_001";
+    let response = send(app, true, "metaai/fake-model", id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+            let text = String::from_utf8_lossy(&received);
+            if text.contains(r#""content":"gated-first""#)
+                && text.contains(r#""content":"-gated-second""#)
+            {
+                return;
+            }
+        }
+        panic!("both content deltas must arrive before terminal release");
+    })
+    .await
+    .expect("pre-terminal content must be observable");
+    let before = std::str::from_utf8(&received).unwrap();
+    assert!(!before.contains("data: [DONE]"));
+    assert!(!before.contains(r#""finish_reason":"stop""#));
+    assert!(state
+        .memory
+        .conversation_messages_for_owner("local", id)
+        .unwrap()
+        .is_empty());
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.next().await {
+            received.extend_from_slice(&frame.unwrap());
+        }
+    })
+    .await
+    .expect("released stream must terminate");
+    let wire = std::str::from_utf8(&received).unwrap();
+    assert_eq!(wire.matches("data: [DONE]").count(), 1);
+    assert_eq!(wire.matches(r#""finish_reason":"stop""#).count(), 1);
+    assert!(!wire.contains("stream_failed"));
+    let history = state
+        .memory
+        .conversation_messages_for_owner("local", id)
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].content, "gated-first-gated-second");
+    assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+}
