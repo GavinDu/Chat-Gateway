@@ -72,7 +72,9 @@ impl Visit for ReceiptEvent {
                     "read_error" => Some("read_error"),
                     "read_future_dropped" => Some("read_future_dropped"),
                     "allocation_error" => Some("allocation_error"),
-                    "resource_dropped_without_terminal" => Some("resource_dropped_without_terminal"),
+                    "resource_dropped_without_terminal" => {
+                        Some("resource_dropped_without_terminal")
+                    }
                     "close_requested" => Some("close_requested"),
                     "resource_dropped" => Some("resource_dropped"),
                     _ => None,
@@ -164,18 +166,21 @@ impl Aggregate {
             self.reject();
             return;
         }
-        let stream = self.streams.entry(event.sequence).or_insert_with(|| Stream {
-            document_generation: generation,
-            transport,
-            status: event.status,
-            stage_offsets_us: BTreeMap::new(),
-            reads: 0,
-            bytes: 0,
-            outstanding_reads: 0,
-            peak_outstanding_reads: 0,
-            rejected_reads: 0,
-            cancellation_source: None,
-        });
+        let stream = self
+            .streams
+            .entry(event.sequence)
+            .or_insert_with(|| Stream {
+                document_generation: generation,
+                transport,
+                status: event.status,
+                stage_offsets_us: BTreeMap::new(),
+                reads: 0,
+                bytes: 0,
+                outstanding_reads: 0,
+                peak_outstanding_reads: 0,
+                rejected_reads: 0,
+                cancellation_source: None,
+            });
         if stream.document_generation != generation
             || stream.transport != transport
             || stream.status != event.status
