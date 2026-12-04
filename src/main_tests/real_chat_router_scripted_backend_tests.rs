@@ -4006,7 +4006,10 @@ async fn real_router_metaai_multiple_content_events_commit_exactly_one_turn() {
         } else {
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(json["choices"][0]["finish_reason"], "stop");
-            assert_eq!(json["choices"][0]["message"]["content"], "first second third");
+            assert_eq!(
+                json["choices"][0]["message"]["content"],
+                "first second third"
+            );
         }
         let history = state
             .memory
@@ -4061,7 +4064,10 @@ async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
         fixture_with_backend(&["metaai"], vec![response_events("scoped answer")], None);
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/conversations/:conversation_id", get(export_conversation))
+        .route(
+            "/v1/conversations/:conversation_id",
+            get(export_conversation),
+        )
         .with_state(state.clone());
     let scoped_app = |scopes: &[&str]| {
         let auth = config::AuthConfig {
