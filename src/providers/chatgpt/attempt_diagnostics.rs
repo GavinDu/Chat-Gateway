@@ -464,6 +464,45 @@ async fn with_sequence<F: Future>(
     output
 }
 #[cfg(test)]
+pub(crate) async fn with_native_receipt_fixture<F: Future>(
+    token: u128,
+    future: F,
+) -> serde_json::Value {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    let reports = Rc::new(RefCell::new(Vec::new()));
+    let sink = reports.clone();
+    let registry = ProviderSessionRegistry::default();
+    let subscriber = tracing_subscriber::registry().with(ReceiptLayer);
+    with_sequence(
+        Some(1),
+        async {
+            bind_page(
+                None,
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                1,
+                registry.execution_epoch("chatgpt"),
+                registry,
+            );
+            native_dispatch_token(token);
+            future.await;
+        },
+        Rc::new(move |report| sink.borrow_mut().push(report)),
+    )
+    .with_subscriber(subscriber)
+    .await;
+    let report = reports.borrow_mut().pop().expect("fixture attempt report");
+    report
+}
+
+#[cfg(test)]
+pub(crate) fn native_receipt_fixture_snapshot() -> serde_json::Value {
+    ACTIVE.with(|context| context.state.borrow().report(false))
+}
+
+#[cfg(test)]
 async fn with_sink<F: Future>(future: F, sink: Rc<dyn Fn(serde_json::Value)>) -> F::Output {
     with_sequence(Some(1), future, sink).await
 }
