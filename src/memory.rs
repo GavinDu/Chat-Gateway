@@ -1942,7 +1942,27 @@ impl UnifiedMemory {
         owner_key_id: &str,
         conversation_id: &str,
     ) -> anyhow::Result<Option<Conversation>> {
-        self.conversation_for_owner(owner_key_id, conversation_id)
+        // Export is an owner-scoped lookup, like list and delete. A foreign
+        // conversation must be indistinguishable from a missing conversation.
+        // Keep the stricter ownership rejection used by context construction.
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let owned = tx
+            .query_row(
+                "SELECT 1 FROM conversations WHERE id = ?1 AND owner_key_id = ?2",
+                rusqlite::params![conversation_id, owner_key_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        let conversation = if owned {
+            sqlite::load(&tx, conversation_id)?
+        } else {
+            None
+        };
+        tx.commit()
+            .map_err(|error| anyhow::anyhow!("completing scoped conversation export: {error}"))?;
+        Ok(conversation)
     }
 
     /// List conversation metadata for the legacy local tenant.
