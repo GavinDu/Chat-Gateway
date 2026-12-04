@@ -594,6 +594,8 @@ pub(crate) mod test_support {
             oneshot::Receiver<()>,
             Option<oneshot::Sender<()>>,
         ),
+        /// Emit multiple content events before an explicitly released terminal.
+        ContentThenRelease(Vec<ChatEvent>, oneshot::Receiver<()>),
         /// Emit attempt-bound synthetic worker receipts before a held terminal
         /// event. The test supplies the execution epoch from its own registry.
         ReceiptThenRelease {
@@ -761,6 +763,31 @@ pub(crate) mod test_support {
                         if let Some(started) = started {
                             let _ = started.send(());
                         }
+                        tokio::select! {
+                            _ = tx.closed() => {}
+                            released = release => {
+                                if released.is_ok() {
+                                    let _ = tx.send(Ok(ChatEvent {
+                                        content: String::new(),
+                                        done: true,
+                                    })).await;
+                                }
+                            }
+                        }
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
+                }
+                ScriptedSend::ContentThenRelease(content, release) => {
+                    let (tx, rx) = mpsc::channel(content.len().max(1));
+                    for event in content {
+                        assert!(!event.done, "fixture content must be non-terminal");
+                        tx.send(Ok(event)).await.unwrap();
+                    }
+                    tokio::spawn(async move {
                         tokio::select! {
                             _ = tx.closed() => {}
                             released = release => {
