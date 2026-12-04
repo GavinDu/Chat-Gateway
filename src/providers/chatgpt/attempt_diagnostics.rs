@@ -83,9 +83,8 @@ struct PageBinding {
 }
 impl PageBinding {
     fn is_current(&self) -> bool {
-        self.execution_epoch.is_some_and(|epoch| {
-            self.registry.execution_epoch("chatgpt") == Some(epoch)
-        })
+        self.execution_epoch
+            .is_some_and(|epoch| self.registry.execution_epoch("chatgpt") == Some(epoch))
     }
 
     fn report(&self) -> serde_json::Value {
@@ -207,7 +206,10 @@ impl Observation {
         };
         let receipt_binding_current = !self.page_binding_conflict
             && !self.native_dispatch_token_conflict
-            && self.page_binding.as_ref().is_some_and(PageBinding::is_current);
+            && self
+                .page_binding
+                .as_ref()
+                .is_some_and(PageBinding::is_current);
         let receipts = (receipt_binding_current && !self.native_receipts.is_empty())
             .then_some(&self.native_receipts);
         let native_status = if receipts.is_some() {
