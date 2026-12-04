@@ -1734,7 +1734,10 @@ mod engine_regression_tests {
         let streams = summary["streams"].as_object().unwrap();
         assert_eq!(streams.len(), 1);
         let stream = streams.values().next().unwrap();
-        assert_eq!(stream["transport"], if stealth { "wreq" } else { "reqwest" });
+        assert_eq!(
+            stream["transport"],
+            if stealth { "wreq" } else { "reqwest" }
+        );
         assert_eq!(stream["bytes"], "data: first\n\ndata: [DONE]\n\n".len());
         assert_eq!(stream["peak_outstanding_reads"], 1);
         assert_eq!(stream["outstanding_reads"], 0);
