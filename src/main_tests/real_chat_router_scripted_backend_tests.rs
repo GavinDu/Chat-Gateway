@@ -2761,8 +2761,9 @@ async fn real_router_metaai_cancellation_preserves_other_conversation_and_recove
 }
 
 async fn assert_active_provider_cancellation_isolation_and_recovery(provider: &str) {
-    let model = format!("{provider}/fake-model");
     use futures_util::StreamExt;
+
+    let model = format!("{provider}/fake-model");
 
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     let (app, state, backend) = fixture_with_backend(
@@ -4005,10 +4006,7 @@ async fn real_router_metaai_multiple_content_events_commit_exactly_one_turn() {
         } else {
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(json["choices"][0]["finish_reason"], "stop");
-            assert_eq!(
-                json["choices"][0]["message"]["content"],
-                "first second third"
-            );
+            assert_eq!(json["choices"][0]["message"]["content"], "first second third");
         }
         let history = state
             .memory
@@ -4020,5 +4018,39 @@ async fn real_router_metaai_multiple_content_events_commit_exactly_one_turn() {
         let work = state.memory.work_counts_for_test();
         assert_eq!(work.turn_transactions, 1);
         assert_eq!(work.turn_commits, 1);
+    }
+}
+
+#[tokio::test]
+async fn real_router_metaai_failed_or_truncated_sse_never_commits() {
+    for explicit_error in [false, true] {
+        let mut events = vec![Ok(ChatEvent {
+            content: "uncommitted partial".to_owned(),
+            done: false,
+        })];
+        if explicit_error {
+            events.push(Err(GatewayError::provider_failure("synthetic failure")));
+        }
+        let (app, state) = fixture(&["metaai"], vec![ScriptedSend::Events(events)], None);
+        let id = "metaai_incomplete_001";
+        let response = send(app, true, "metaai/fake-model", id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(wire.contains("uncommitted partial"));
+        assert!(wire.contains("stream_failed"));
+        assert!(wire.contains("data: [DONE]"));
+        assert!(!wire.contains(r#""finish_reason":"stop""#));
+        assert!(state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .memory
+            .get_provider_thread_for_owner("local", id, "metaai")
+            .unwrap()
+            .is_none());
+        assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
     }
 }
