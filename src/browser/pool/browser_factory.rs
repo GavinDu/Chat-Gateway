@@ -1713,11 +1713,33 @@ mod engine_regression_tests {
 
     async fn pinned_chatgpt_gated_sse_fixture(stealth: bool) {
         let token = uuid::Uuid::new_v4().as_u128();
-        obscura_js::ops::with_native_receipt_attempt(
-            Some(token),
-            pinned_chatgpt_gated_sse_fixture_bound(stealth, token),
+        use crate::providers::chatgpt::attempt_diagnostics::with_native_receipt_fixture;
+
+        let report = with_native_receipt_fixture(
+            token,
+            obscura_js::ops::with_native_receipt_attempt(
+                Some(token),
+                pinned_chatgpt_gated_sse_fixture_bound(stealth, token),
+            ),
         )
         .await;
+        assert_eq!(report["native_stream_receipts"], "joined", "{report}");
+        assert_eq!(
+            report["javascript_stream_receipts"],
+            "native_branch_result_joined"
+        );
+        assert_eq!(report["websocket_receipts"], "not_joined");
+        let summary = &report["native_stream_summary"];
+        assert_eq!(summary["rejected_events"], 0);
+        let streams = summary["streams"].as_object().unwrap();
+        assert_eq!(streams.len(), 1);
+        let stream = streams.values().next().unwrap();
+        assert_eq!(stream["transport"], if stealth { "wreq" } else { "reqwest" });
+        assert_eq!(stream["bytes"], "data: first\n\ndata: [DONE]\n\n".len());
+        assert_eq!(stream["peak_outstanding_reads"], 1);
+        assert_eq!(stream["outstanding_reads"], 0);
+        assert!(stream["stage_offsets_us"]["clean_eof"].is_u64());
+        assert!(stream["stage_offsets_us"]["resource_dropped"].is_u64());
     }
 
     async fn pinned_chatgpt_gated_sse_fixture_bound(stealth: bool, token: u128) {
@@ -1886,6 +1908,17 @@ mod engine_regression_tests {
         assert!(first_polled.load(Ordering::SeqCst));
         let before_eof = page.evaluate("globalThis.__cgGated");
         let before_eof_receipts = receipts.events();
+        let report =
+            crate::providers::chatgpt::attempt_diagnostics::native_receipt_fixture_snapshot();
+        assert_eq!(report["native_stream_receipts"], "joined", "{report}");
+        let streams = report["native_stream_summary"]["streams"]
+            .as_object()
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        let stream = streams.values().next().unwrap();
+        assert!(stream["stage_offsets_us"]["first_nonempty_js_branch_result"].is_u64());
+        assert!(stream["stage_offsets_us"]["clean_eof"].is_null());
+        assert_eq!(stream["bytes"], "data: first\n\n".len());
         let completions_before_eof = completions.load(Ordering::SeqCst);
         gate.notify_one();
         let mut after_eof = serde_json::Value::Null;
