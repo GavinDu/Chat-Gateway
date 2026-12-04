@@ -72,11 +72,18 @@ use router::ProviderRouter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "info,obscura_browser::page=error,obscura::console=error".into()
-            }),
+    use tracing_subscriber::prelude::*;
+
+    let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,obscura_browser::page=error,obscura::console=error".into());
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(log_filter))
+        .with(
+            providers::chatgpt::attempt_diagnostics::ReceiptLayer.with_filter(
+                tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.target() == "chat_gateway::native_stream_receipt"
+                }),
+            ),
         )
         .init();
 
