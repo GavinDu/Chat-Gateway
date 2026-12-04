@@ -104,6 +104,7 @@ struct Observation {
     page_binding: Option<PageBinding>,
     page_binding_conflict: bool,
     native_dispatch_token: Option<u128>,
+    native_dispatch_token_conflict: bool,
     command_queue_us: u64,
     consumer_cancelled: bool,
     content_evidence: &'static str,
@@ -134,6 +135,7 @@ impl Observation {
             page_binding: None,
             page_binding_conflict: false,
             native_dispatch_token: None,
+            native_dispatch_token_conflict: false,
             command_queue_us: 0,
             consumer_cancelled: false,
             content_evidence: "none",
@@ -185,6 +187,13 @@ impl Observation {
         } else {
             "not_bound"
         };
+        let dispatch_status = if self.native_dispatch_token_conflict {
+            "conflicting_token"
+        } else if self.native_dispatch_token.is_some() {
+            "bound"
+        } else {
+            "not_bound"
+        };
         serde_json::json!({"schema_version":1,"provider":"chatgpt","sequence":self.sequence,"page_binding_status":binding_status,
             "page_binding":if self.page_binding_conflict { None } else { self.page_binding.as_ref().map(PageBinding::report) },"sequence_available":self.sequence.is_some(),"command_queue_us":self.command_queue_us,"consumer_cancelled":self.consumer_cancelled,"scope":"browser_attempt","future_returned":returned,
             "last_stage":self.stage.label(),"elapsed_us":elapsed(self.started),"phases":phases,"steps":steps,
@@ -193,6 +202,7 @@ impl Observation {
             "poll_nonbaseline_text_seen":self.poll_nonbaseline_text_seen,"max_poll_response_count":self.max_poll_response_count,"max_poll_populated_count":self.max_poll_populated_count,
             "submission_returned":self.submission_returned,"first_content_seen":self.first_content_seen,
             "terminal_attempted":self.terminal_attempted,"content_evidence":self.content_evidence,"timing_semantics":"scope_lifetime_including_cancellation",
+            "native_dispatch_token_status":dispatch_status,
             "native_dispatch_token":self.native_dispatch_token.map(|token| format!("{token:032x}")),
             "native_stream_receipts":"not_joined","javascript_stream_receipts":"not_joined","websocket_receipts":"not_joined"})
     }
@@ -254,7 +264,19 @@ pub(crate) fn bind_page(
 /// A dispatch token is only a log join key. Its presence does not mean that
 /// a native request occurred or that a receipt was delivered into this report.
 pub(crate) fn native_dispatch_token(token: u128) {
-    update(|s| s.native_dispatch_token = Some(token));
+    update(|s| {
+        if s.native_dispatch_token_conflict {
+            return;
+        }
+        match s.native_dispatch_token {
+            None => s.native_dispatch_token = Some(token),
+            Some(existing) if existing == token => {}
+            Some(_) => {
+                s.native_dispatch_token = None;
+                s.native_dispatch_token_conflict = true;
+            }
+        }
+    });
 }
 
 pub(crate) fn command_queue(duration: Duration) {
@@ -362,7 +384,7 @@ impl Drop for Reporter {
         let mut report = match self.state.state.try_borrow() {
             Ok(s) => {
                 let mut report = s.report(self.returned);
-                if s.page_binding_conflict {
+                if s.page_binding_conflict || s.native_dispatch_token_conflict {
                     report["observation_incomplete"] = true.into();
                 }
                 report
@@ -552,6 +574,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_dispatch_token_conflict_is_sticky_and_attempt_local() {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let first = reports.clone();
+        let second = reports.clone();
+        tokio::join!(
+            with_sequence(
+                Some(1),
+                async {
+                    native_dispatch_token(42);
+                    native_dispatch_token(99);
+                    tokio::task::yield_now().await;
+                    native_dispatch_token(42);
+                },
+                Rc::new(move |report| first.borrow_mut().push(report)),
+            ),
+            with_sequence(
+                Some(2),
+                async {
+                    native_dispatch_token(7);
+                    tokio::task::yield_now().await;
+                    native_dispatch_token(7);
+                },
+                Rc::new(move |report| second.borrow_mut().push(report)),
+            ),
+        );
+        let reports = reports.borrow();
+        assert_eq!(reports.len(), 2);
+        for report in reports.iter() {
+            assert_eq!(report["native_stream_receipts"], "not_joined");
+            if report["sequence"] == 1 {
+                assert_eq!(report["native_dispatch_token_status"], "conflicting_token");
+                assert!(report["native_dispatch_token"].is_null());
+                assert_eq!(report["observation_incomplete"], true);
+            } else {
+                assert_eq!(report["sequence"], 2);
+                assert_eq!(report["native_dispatch_token_status"], "bound");
+                assert_eq!(
+                    report["native_dispatch_token"],
+                    "00000000000000000000000000000007"
+                );
+                assert_eq!(report["observation_incomplete"], false);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn duplicate_binding_is_rejected_without_relabeling_attempt() {
         let reports = Rc::new(RefCell::new(Vec::new()));
         let sink = reports.clone();
@@ -584,6 +652,7 @@ mod tests {
         assert_eq!(report["page_binding_status"], "not_bound");
         assert!(report["page_binding"].is_null());
         assert!(report["native_dispatch_token"].is_null());
+        assert_eq!(report["native_dispatch_token_status"], "not_bound");
         for field in [
             "native_stream_receipts",
             "javascript_stream_receipts",
