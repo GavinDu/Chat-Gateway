@@ -72,11 +72,18 @@ use router::ProviderRouter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "info,obscura_browser::page=error,obscura::console=error".into()
-            }),
+    use tracing_subscriber::prelude::*;
+
+    let metrics = metrics::MetricsRegistry::default();
+    let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,obscura_browser::page=error,obscura::console=error".into());
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(log_filter))
+        .with(
+            providers::chatgpt::attempt_diagnostics::ReceiptLayer(metrics.chatgpt_receipts.clone())
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.target() == "chat_gateway::native_stream_receipt"
+                })),
         )
         .init();
 
@@ -173,7 +180,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("API-key authentication is disabled; the listener remains loopback-only");
     }
 
-    let pool = ObscuraPool::new(cfg.clone()).await?;
+    let pool = ObscuraPool::new(cfg.clone(), metrics).await?;
     pool.warm_all().await?;
 
     if cli.all || cli.test_adapter.is_some() {
