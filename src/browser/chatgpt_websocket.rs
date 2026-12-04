@@ -664,7 +664,9 @@ fn attach_for_site(browser: &Browser, page: &mut Page, metaai: bool) {
     let cookies = Arc::new(browser.cookies());
     let state = Arc::new(State {
         delivery_diagnostics: (!metaai
-            && super::network_tap::provider_network_tap_enabled(crate::providers::Provider::ChatGPT))
+            && super::network_tap::provider_network_tap_enabled(
+                crate::providers::Provider::ChatGPT,
+            ))
         .then(DeliveryDiagnostics::default),
         ..State::default()
     });
@@ -811,7 +813,9 @@ mod tests {
         }
         assert!(diagnostics.issue().is_none());
         assert_eq!(
-            diagnostics.issued.load(std::sync::atomic::Ordering::Relaxed),
+            diagnostics
+                .issued
+                .load(std::sync::atomic::Ordering::Relaxed),
             MAX_DELIVERY_RECEIPTS
         );
     }
