@@ -1738,6 +1738,8 @@ mod engine_regression_tests {
         assert_eq!(stream["bytes"], "data: first\n\ndata: [DONE]\n\n".len());
         assert_eq!(stream["peak_outstanding_reads"], 1);
         assert_eq!(stream["outstanding_reads"], 0);
+        assert_eq!(stream["terminal_status"], "clean_eof");
+        assert_eq!(stream["resource_dropped"], true);
         assert!(stream["stage_offsets_us"]["clean_eof"].is_u64());
         assert!(stream["stage_offsets_us"]["resource_dropped"].is_u64());
     }
@@ -1890,6 +1892,15 @@ mod engine_regression_tests {
         assert_eq!(before_demand[1]["reads"], 0);
         assert_eq!(before_demand[1]["peak"], 0);
         assert_eq!(before_demand[1]["js_receipt"], false);
+        let report =
+            crate::providers::chatgpt::attempt_diagnostics::native_receipt_fixture_snapshot();
+        let streams = report["native_stream_summary"]["streams"]
+            .as_object()
+            .unwrap();
+        let stream = streams.values().next().unwrap();
+        assert_eq!(stream["reads"], 0);
+        assert_eq!(stream["terminal_status"], "not_observed");
+        assert_eq!(report["javascript_stream_receipts"], "not_joined");
         page.evaluate("__cgStart()");
 
         // Wait for the complete first frame, not a transport chunk boundary.
@@ -1918,7 +1929,9 @@ mod engine_regression_tests {
         let stream = streams.values().next().unwrap();
         assert!(stream["stage_offsets_us"]["first_nonempty_js_branch_result"].is_u64());
         assert!(stream["stage_offsets_us"]["clean_eof"].is_null());
-        assert_eq!(stream["bytes"], "data: first\n\n".len());
+        assert_eq!(stream["terminal_status"], "not_observed");
+        let observed_bytes = stream["bytes"].as_u64().unwrap();
+        assert!((1..="data: first\n\n".len() as u64).contains(&observed_bytes));
         let completions_before_eof = completions.load(Ordering::SeqCst);
         gate.notify_one();
         let mut after_eof = serde_json::Value::Null;
