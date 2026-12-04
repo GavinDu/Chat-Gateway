@@ -1211,6 +1211,111 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
 }
 
 #[tokio::test]
+async fn real_router_first_content_failure_reason_distinguishes_empty_from_closed() {
+    for provider in ["chatgpt", "metaai"] {
+        for terminal in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &[provider],
+                vec![ScriptedSend::Events(vec![Ok(ChatEvent {
+                    content: String::new(),
+                    done: terminal,
+                })])],
+                None,
+            );
+            let app = app.layer(axum::middleware::from_fn(attach_request_id));
+            let model = format!("{provider}/fake-model");
+            let id = "router_first_content_failure_001";
+            let response = send(app, true, &model, id).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let request_id = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(json["error"].is_object());
+            let failure = state
+                .provider_sessions
+                .last_failed_request(provider)
+                .unwrap();
+            assert_eq!(failure.request_id, request_id);
+            assert_eq!(failure.stage, "first_stream_event");
+            assert_eq!(
+                failure.reason,
+                if terminal {
+                    "empty_completion"
+                } else {
+                    "stream_closed_before_content"
+                }
+            );
+            assert_eq!(backend.observed_requests().await.len(), 1);
+            assert!(state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap()
+                .is_empty());
+            assert!(state
+                .memory
+                .get_provider_thread_for_owner("local", id, provider)
+                .unwrap()
+                .is_none());
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_router_empty_or_closed_first_content_can_fail_over_without_partial_commit() {
+    for stream in [false, true] {
+        for terminal in [false, true] {
+            let (app, state, backend) = fixture_with_backend(
+                &["chatgpt", "metaai"],
+                vec![
+                    ScriptedSend::Events(vec![Ok(ChatEvent {
+                        content: String::new(),
+                        done: terminal,
+                    })]),
+                    response_events("fallback answer"),
+                ],
+                None,
+            );
+            let id = "router_empty_first_content_fallback_001";
+            let response = send(app, stream, "auto", id).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["X-Gateway-Provider"], "metaai");
+            let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+            if stream {
+                let wire = std::str::from_utf8(&bytes).unwrap();
+                assert!(wire.contains("fallback answer"));
+                assert!(wire.contains(r#""finish_reason":"stop""#));
+                assert_eq!(wire.matches("data: [DONE]").count(), 1);
+                assert!(!wire.contains("stream_failed"));
+            } else {
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json["choices"][0]["message"]["content"], "fallback answer");
+            }
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].provider.as_str(), "chatgpt");
+            assert_eq!(requests[1].provider.as_str(), "metaai");
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", id)
+                .unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].content, "synthetic prompt");
+            assert_eq!(history[1].content, "fallback answer");
+            assert!(state
+                .memory
+                .get_provider_thread_for_owner("local", id, "chatgpt")
+                .unwrap()
+                .is_none());
+            assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn real_router_terminal_event_with_content_matches_json_and_sse() {
     // A backend may put all response text in its terminal event. Both
     // transports must emit it exactly once and persist the same turn.

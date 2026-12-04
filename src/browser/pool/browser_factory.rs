@@ -1701,14 +1701,49 @@ mod engine_regression_tests {
         assert!(server.await.unwrap_err().is_cancelled());
     }
 
+    // The tracing callsite cache is process-wide even with thread-local
+    // subscribers. Run each real-engine receipt fixture in its own test
+    // process so unrelated parallel tracing tests cannot affect registration.
+    // Keep the existing assertions in the child and require its exact test
+    // to execute successfully; do not retry or skip a failing fixture.
+    fn run_isolated_receipt_fixture(name: &str) -> bool {
+        const CHILD: &str = "CHAT_GATEWAY_RECEIPT_FIXTURE_CHILD";
+        let module = module_path!().split_once("::").unwrap().1;
+        let test_name = format!("{module}::{name}");
+        if std::env::var(CHILD).as_deref() == Ok(test_name.as_str()) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name.as_str(), "--test-threads=1"])
+            .env(CHILD, &test_name)
+            .output()
+            .expect("start isolated native receipt fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored"),
+            "isolated fixture {test_name}: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+        false
+    }
+
     #[tokio::test]
     async fn pinned_chatgpt_fetch_first_content_arrives_before_server_eof() {
-        pinned_chatgpt_gated_sse_fixture(false).await;
+        if run_isolated_receipt_fixture(
+            "pinned_chatgpt_fetch_first_content_arrives_before_server_eof",
+        ) {
+            pinned_chatgpt_gated_sse_fixture(false).await;
+        }
     }
 
     #[tokio::test]
     async fn pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof() {
-        pinned_chatgpt_gated_sse_fixture(true).await;
+        if run_isolated_receipt_fixture(
+            "pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof",
+        ) {
+            pinned_chatgpt_gated_sse_fixture(true).await;
+        }
     }
 
     async fn pinned_chatgpt_gated_sse_fixture(stealth: bool) {
@@ -1897,9 +1932,14 @@ mod engine_regression_tests {
         assert_eq!(before_demand[1]["js_receipt"], false);
         let report =
             crate::providers::chatgpt::attempt_diagnostics::native_receipt_fixture_snapshot();
+        assert_eq!(
+            report["native_stream_receipts"], "joined",
+            "before demand: aggregate={report}, native={before_demand:?}"
+        );
         let streams = report["native_stream_summary"]["streams"]
             .as_object()
             .unwrap();
+        assert_eq!(streams.len(), 1);
         let stream = streams.values().next().unwrap();
         assert_eq!(stream["reads"], 0);
         assert_eq!(stream["terminal_status"], "not_observed");
