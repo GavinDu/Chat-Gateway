@@ -1941,22 +1941,21 @@ async fn real_router_admin_operations_share_injected_conversation_store() {
         imported
     );
 
-    // Preserve the existing fail-closed export contract: owner mismatch is
-    // an explicit scoped-read error, whereas mapping lookup and delete filter
-    // by owner and return not found. Never expose the foreign transcript.
+    // All owner-scoped administration lookups hide foreign conversations.
+    // Export must never expose the foreign transcript or its existence.
     let markdown_uri = format!("{uri}/export.md");
     for (method, path, status, code) in [
         (
             "GET",
             &uri,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "memory_persistence_failed",
+            StatusCode::NOT_FOUND,
+            "conversation_not_found",
         ),
         (
             "GET",
             &markdown_uri,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "memory_persistence_failed",
+            StatusCode::NOT_FOUND,
+            "conversation_not_found",
         ),
         (
             "GET",
