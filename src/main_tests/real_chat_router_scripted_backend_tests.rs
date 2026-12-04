@@ -4068,6 +4068,10 @@ async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
             "/v1/conversations/:conversation_id",
             get(export_conversation),
         )
+        .route(
+            "/v1/conversations/:conversation_id/export.md",
+            get(export_conversation_markdown),
+        )
         .with_state(state.clone());
     let scoped_app = |scopes: &[&str]| {
         let auth = config::AuthConfig {
@@ -4118,26 +4122,55 @@ async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
     let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["choices"][0]["message"]["content"], "scoped answer");
-    let export = |secret: &str| {
+    let export = |secret: &str, conversation: &str, suffix: &str| {
         Request::builder()
-            .uri(format!("/v1/conversations/{id}"))
+            .uri(format!("/v1/conversations/{conversation}{suffix}"))
             .header(header::AUTHORIZATION, format!("Bearer {secret}"))
             .body(Body::empty())
             .unwrap()
     };
-    let denied = chat.oneshot(export("synthetic-scope-key")).await.unwrap();
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    for suffix in ["", "/export.md"] {
+        let denied = chat
+            .clone()
+            .oneshot(export("synthetic-scope-key", id, suffix))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
 
     // Change only the disposable key's permissions, not its owner identity
     // or the backing store; no second provider completion is needed.
     let admin = scoped_app(&["chat", "admin"]);
-    let foreign = admin
+    for suffix in ["", "/export.md"] {
+        let foreign = admin
+            .clone()
+            .oneshot(export("synthetic-other-key", id, suffix))
+            .await
+            .unwrap();
+        let missing = admin
+            .clone()
+            .oneshot(export("synthetic-other-key", "metaai_missing_001", suffix))
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            to_bytes(foreign.into_body(), 65_536).await.unwrap(),
+            to_bytes(missing.into_body(), 65_536).await.unwrap()
+        );
+    }
+    let markdown = admin
         .clone()
-        .oneshot(export("synthetic-other-key"))
+        .oneshot(export("synthetic-scope-key", id, "/export.md"))
         .await
         .unwrap();
-    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
-    let permitted = admin.oneshot(export("synthetic-scope-key")).await.unwrap();
+    assert_eq!(markdown.status(), StatusCode::OK);
+    let bytes = to_bytes(markdown.into_body(), 65_536).await.unwrap();
+    assert!(std::str::from_utf8(&bytes).unwrap().contains("scoped answer"));
+    let permitted = admin
+        .oneshot(export("synthetic-scope-key", id, ""))
+        .await
+        .unwrap();
     assert_eq!(permitted.status(), StatusCode::OK);
     let bytes = to_bytes(permitted.into_body(), 65_536).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
