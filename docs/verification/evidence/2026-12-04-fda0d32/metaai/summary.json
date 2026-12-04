@@ -1,0 +1,34 @@
+{
+  "blocked": [
+    "memory recall",
+    "conversation isolation",
+    "explicit cancellation after first content",
+    "recovery",
+    "persistent OpenCode"
+  ],
+  "canonical_json_roles": [
+    "system",
+    "user",
+    "assistant"
+  ],
+  "canonical_sse_roles": [
+    "user",
+    "assistant"
+  ],
+  "harness_cause": "fixture key lacked conversation export admin scope; independently reproduced HTTP 403 without provider request",
+  "initial_harness_result": "conversation_read_failed",
+  "json": "pass_verified_via_durable_exact_marker",
+  "json_first_complete_body_ms": 25875,
+  "json_total_ms": 25876,
+  "live_requests_consumed": 2,
+  "provider_native_thread_continuation": "not_verified",
+  "reliability_sample_size": 2,
+  "remaining_provider_requests_not_used": 7,
+  "sse": "pass",
+  "sse_content_deltas": 1,
+  "sse_done": true,
+  "sse_first_content_ms": 5519,
+  "sse_stop": true,
+  "sse_stop_ms": 21961,
+  "sse_total_ms": 21963
+}
