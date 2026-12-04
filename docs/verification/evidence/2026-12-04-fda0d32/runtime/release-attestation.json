@@ -1,0 +1,69 @@
+{
+  "cleanup": {
+    "disposable_resources_removed": true,
+    "final_image_retained": true,
+    "intermediate_images_archived": true
+  },
+  "deployment": {
+    "reason": "Required live provider and OpenCode acceptance unavailable. Intermittent local browser recovery remains open.",
+    "state": "blocked"
+  },
+  "final": {
+    "actual_mcp_http_checks_passed": 8,
+    "architecture": "linux/arm64",
+    "ci": [
+      {
+        "conclusion": "success",
+        "name": "test"
+      },
+      {
+        "conclusion": "success",
+        "name": "embedded-native"
+      },
+      {
+        "conclusion": "success",
+        "name": "docker-build"
+      }
+    ],
+    "ci_run": 47326028382,
+    "commit": "fda0d32f1aa921c5db8b53104da0f7adcce0f69e",
+    "docker_smoke": "pass",
+    "image_id": "sha256:d12c283d75a24bf05fc7ef6019285b933c665483d1c255743832e7b175435c2b",
+    "local_native_fixture_pass_on_clean_run": {
+      "direct_browser": 25,
+      "http": 10,
+      "ssh_browser": 26
+    },
+    "mcp_shutdown_exit_code": 0,
+    "native_binary_sha256": "e7d226f66e146abd615f3d949802b5135642e844dda5d7ecdbcc3fe847a26e96",
+    "native_binary_source_image": "sha256:d12c283d75a24bf05fc7ef6019285b933c665483d1c255743832e7b175435c2b",
+    "primary_rust_tests_passed": 1220
+  },
+  "installed": {
+    "commit": "9813e9006820b2cb89081d88575b26791d5be7a7",
+    "unchanged": true
+  },
+  "intermittent_native_repaint": {
+    "issue": "https://github.com/GavinDu/Chat-Gateway/issues/1777",
+    "observed_direct": true,
+    "observed_ssh": true,
+    "root_cause_confirmed": false
+  },
+  "live": {
+    "chatgpt": "blocked_pending_run_specific_authorization",
+    "metaai": "blocked_pending_run_specific_authorization",
+    "persistent_opencode": "not_run",
+    "requests_authorized": 0,
+    "requests_used": 0
+  },
+  "merged": [
+    {
+      "merge_commit": "7248d36ad7e59d2d7c76064ac19b79de8ff93fb9",
+      "pr": 1774
+    },
+    {
+      "merge_commit": "fda0d32f1aa921c5db8b53104da0f7adcce0f69e",
+      "pr": 1776
+    }
+  ]
+}

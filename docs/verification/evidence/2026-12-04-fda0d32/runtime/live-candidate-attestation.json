@@ -1,0 +1,7 @@
+{
+  "image": "sha256:d12c283d75a24bf05fc7ef6019285b933c665483d1c255743832e7b175435c2b",
+  "network_scope": "private MCP loopback",
+  "revision": "test_conversation_read_scope_corrected",
+  "running": true,
+  "started_at": "2026-12-04T11:59:44.829392352Z"
+}
