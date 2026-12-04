@@ -2752,11 +2752,21 @@ async fn real_http_repeated_stream_failures_recover_without_process_restart() {
 
 #[tokio::test]
 async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recovers() {
+    assert_active_provider_cancellation_isolation_and_recovery("chatgpt").await;
+}
+
+#[tokio::test]
+async fn real_router_metaai_cancellation_preserves_other_conversation_and_recovers() {
+    assert_active_provider_cancellation_isolation_and_recovery("metaai").await;
+}
+
+async fn assert_active_provider_cancellation_isolation_and_recovery(provider: &str) {
+    let model = format!("{provider}/fake-model");
     use futures_util::StreamExt;
 
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     let (app, state, backend) = fixture_with_backend(
-        &["chatgpt"],
+        &[provider],
         vec![
             response_events("A_SEED_ANSWER"),
             response_events("B_SEED_ANSWER"),
@@ -2775,7 +2785,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
     let a = "router_cancel_isolation_a";
     let b = "router_cancel_isolation_b";
     for (id, prompt) in [(a, "A_PRIVATE_SEED"), (b, "B_PRIVATE_SEED")] {
-        let response = send_prompt(app.clone(), false, "chatgpt/fake-model", id, prompt).await;
+        let response = send_prompt(app.clone(), false, &model, id, prompt).await;
         assert_eq!(response.status(), StatusCode::OK);
         to_bytes(response.into_body(), 65_536).await.unwrap();
     }
@@ -2787,14 +2797,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
         .memory
         .conversation_messages_for_owner("local", b)
         .unwrap();
-    let interrupted = send_prompt(
-        app.clone(),
-        true,
-        "chatgpt/fake-model",
-        a,
-        "A_CANCELLED_TASK",
-    )
-    .await;
+    let interrupted = send_prompt(app.clone(), true, &model, a, "A_CANCELLED_TASK").await;
     assert_eq!(interrupted.status(), StatusCode::OK);
     let mut body = interrupted.into_body().into_data_stream();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -2830,7 +2833,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
     );
     assert!(state
         .memory
-        .get_provider_thread_for_owner("local", a, "chatgpt")
+        .get_provider_thread_for_owner("local", a, provider)
         .unwrap()
         .is_none());
 
@@ -2838,7 +2841,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
         (b, "B_FOLLOWUP_TASK", "B_FOLLOWUP_ANSWER"),
         (a, "A_RECOVERY_TASK", "A_RECOVERY_ANSWER"),
     ] {
-        let response = send_prompt(app.clone(), true, "chatgpt/fake-model", id, prompt).await;
+        let response = send_prompt(app.clone(), true, &model, id, prompt).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
@@ -2854,7 +2857,7 @@ async fn real_router_chatgpt_cancellation_preserves_other_conversation_and_recov
         (4, "A_PRIVATE_SEED", "B_PRIVATE_SEED", "A_RECOVERY_TASK"),
     ] {
         let request = &requests[index];
-        assert_eq!(request.provider.as_str(), "chatgpt");
+        assert_eq!(request.provider.as_str(), provider);
         assert!(request.thread_url.is_none());
         assert!(request.prompt.contains(own_seed));
         assert!(!request.prompt.contains(foreign_seed));
@@ -3943,5 +3946,79 @@ async fn real_router_telemetry_separates_request_purpose_waits_and_first_content
         }
         assert!(!metrics.contains("PRIVATE_PROMPT_SENTINEL"));
         assert!(!metrics.contains("private-user-session-id"));
+    }
+}
+
+#[tokio::test]
+async fn real_router_metaai_multiple_content_events_commit_exactly_one_turn() {
+    for stream in [false, true] {
+        let (app, state) = fixture(
+            &["metaai"],
+            vec![ScriptedSend::Events(vec![
+                Ok(ChatEvent {
+                    content: "first ".to_owned(),
+                    done: false,
+                }),
+                Ok(ChatEvent {
+                    content: "second".to_owned(),
+                    done: false,
+                }),
+                Ok(ChatEvent {
+                    content: " third".to_owned(),
+                    done: true,
+                }),
+            ])],
+            None,
+        );
+        let id = "metaai_multi_content_001";
+        let response = send(app, stream, "metaai/fake-model", id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["X-Gateway-Provider"], "metaai");
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        if stream {
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            let frames: Vec<_> = wire
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect();
+            assert_eq!(frames.last(), Some(&"[DONE]"));
+            assert_eq!(frames.iter().filter(|frame| **frame == "[DONE]").count(), 1);
+            let mut deltas = Vec::new();
+            let mut stopped = false;
+            for frame in &frames[..frames.len() - 1] {
+                let json: serde_json::Value = serde_json::from_str(frame).unwrap();
+                let choice = &json["choices"][0];
+                if let Some(content) = choice["delta"]["content"].as_str() {
+                    assert!(!stopped, "content cannot follow the terminal stop");
+                    if !content.is_empty() {
+                        deltas.push(content.to_owned());
+                    }
+                }
+                if choice["finish_reason"] == "stop" {
+                    assert!(!stopped, "duplicate terminal stop");
+                    stopped = true;
+                }
+            }
+            assert!(stopped);
+            assert_eq!(deltas, ["first ", "second", " third"]);
+            assert!(!wire.contains("stream_failed"));
+        } else {
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["choices"][0]["finish_reason"], "stop");
+            assert_eq!(
+                json["choices"][0]["message"]["content"],
+                "first second third"
+            );
+        }
+        let history = state
+            .memory
+            .conversation_messages_for_owner("local", id)
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "synthetic prompt");
+        assert_eq!(history[1].content, "first second third");
+        let work = state.memory.work_counts_for_test();
+        assert_eq!(work.turn_transactions, 1);
+        assert_eq!(work.turn_commits, 1);
     }
 }
