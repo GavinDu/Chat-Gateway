@@ -284,16 +284,16 @@ fn record_native_receipt(receipt: native_receipts::ReceiptEvent) {
     let Some(owner) = owner else {
         return;
     };
-    if let Ok(mut s) = owner.state.try_borrow_mut() {
-        if !s.page_binding_conflict
-            && !s.native_dispatch_token_conflict
-            && s.native_dispatch_token == Some(token)
-            && s.page_binding.as_ref().is_some_and(PageBinding::is_current)
-        {
-            s.native_receipts.record(receipt);
-        }
-    } else {
+    let Ok(mut s) = owner.state.try_borrow_mut() else {
         Context::bump(&owner.dropped_updates);
+        return;
+    };
+    if !s.page_binding_conflict
+        && !s.native_dispatch_token_conflict
+        && s.native_dispatch_token == Some(token)
+        && s.page_binding.as_ref().is_some_and(PageBinding::is_current)
+    {
+        s.native_receipts.record(receipt);
     }
 }
 
