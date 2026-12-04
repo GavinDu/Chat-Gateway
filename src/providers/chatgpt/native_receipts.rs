@@ -113,6 +113,9 @@ struct Stream {
     transport: &'static str,
     status: u64,
     stage_offsets_us: BTreeMap<&'static str, u64>,
+    last_offset_us: u64,
+    terminal_status: &'static str,
+    resource_dropped: bool,
     reads: u64,
     bytes: u64,
     outstanding_reads: u64,
@@ -174,6 +177,9 @@ impl Aggregate {
                 transport,
                 status: event.status,
                 stage_offsets_us: BTreeMap::new(),
+                last_offset_us: 0,
+                terminal_status: "not_observed",
+                resource_dropped: false,
                 reads: 0,
                 bytes: 0,
                 outstanding_reads: 0,
@@ -191,6 +197,33 @@ impl Aggregate {
         if stream.stage_offsets_us.contains_key(stage) {
             return;
         }
+        let terminal = matches!(
+            stage,
+            "clean_eof"
+                | "cancelled"
+                | "completion_error"
+                | "read_error"
+                | "read_future_dropped"
+                | "allocation_error"
+                | "resource_dropped_without_terminal"
+        );
+        // A close request is not a terminal result. Once a terminal result
+        // exists, only cleanup stages may follow; do not rewrite its outcome.
+        if stream.resource_dropped
+            || event.offset_us < stream.last_offset_us
+            || (stream.terminal_status != "not_observed"
+                && !matches!(stage, "close_requested" | "resource_dropped"))
+        {
+            self.reject();
+            return;
+        }
+        if terminal {
+            stream.terminal_status = stage;
+        }
+        if stage == "resource_dropped" {
+            stream.resource_dropped = true;
+        }
+        stream.last_offset_us = event.offset_us;
         stream.stage_offsets_us.insert(stage, event.offset_us);
         stream.reads = stream.reads.max(event.reads);
         stream.bytes = stream.bytes.max(event.bytes);
@@ -212,5 +245,56 @@ impl<S: Subscriber> Layer<S> for ReceiptLayer {
             event.record(&mut receipt);
             super::record_native_receipt(receipt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(stage: &'static str, offset_us: u64) -> ReceiptEvent {
+        ReceiptEvent {
+            token: Some(1),
+            sequence: 1,
+            generation: Some(2),
+            transport: Some("reqwest"),
+            stage: Some(stage),
+            bound: true,
+            event_stream: true,
+            status: 200,
+            offset_us,
+            ..ReceiptEvent::default()
+        }
+    }
+
+    #[test]
+    fn terminal_result_is_distinct_from_close_and_cannot_be_rewritten() {
+        let mut aggregate = Aggregate::default();
+        aggregate.record(event("headers_observed", 1));
+        aggregate.record(event("resource_allocated", 2));
+        aggregate.record(event("close_requested", 3));
+        assert_eq!(aggregate.streams[&1].terminal_status, "not_observed");
+        aggregate.record(event("cancelled", 4));
+        aggregate.record(event("clean_eof", 5));
+        aggregate.record(event("resource_dropped", 6));
+        aggregate.record(event("first_nonempty_js_branch_result", 7));
+        let stream = &aggregate.streams[&1];
+        assert_eq!(stream.terminal_status, "cancelled");
+        assert!(stream.resource_dropped);
+        assert!(!aggregate.js_branch_observed());
+        assert_eq!(aggregate.rejected_events, 2);
+    }
+
+    #[test]
+    fn backward_offsets_and_conflicting_resource_identity_are_rejected() {
+        let mut aggregate = Aggregate::default();
+        aggregate.record(event("headers_observed", 3));
+        aggregate.record(event("first_read_start", 2));
+        let mut foreign = event("resource_allocated", 4);
+        foreign.generation = Some(9);
+        aggregate.record(foreign);
+        assert_eq!(aggregate.rejected_events, 2);
+        assert_eq!(aggregate.streams[&1].stage_offsets_us.len(), 1);
+        assert_eq!(aggregate.streams[&1].terminal_status, "not_observed");
     }
 }
