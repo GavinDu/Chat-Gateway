@@ -1,0 +1,669 @@
+{
+  "run": "chat-gateway-offline-20261204T223731Z",
+  "identity": {
+    "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+    "checkout_clean": true,
+    "pr": 1778,
+    "state": "OPEN at verification",
+    "ci_url": "https://github.com/GavinDu/Chat-Gateway/actions/runs/47438052906",
+    "ci_jobs": {
+      "test": "success",
+      "embedded-native": "success",
+      "docker-build": "success"
+    },
+    "runtime": "Native ARM64 development build, separate from main OCI evidence",
+    "binary_sha256": "0e9f34d61b8cb5c3ac5d5805ea7d56c04412e04c5a529a49216b929a6b3e8416"
+  },
+  "baseline_rust": {
+    "passed": 1256,
+    "failed": 0,
+    "ignored": 0
+  },
+  "authenticated_provider_requests": {
+    "chatgpt": 0,
+    "meta_ai": 0
+  },
+  "overall_gate": "BLOCKED",
+  "baseline_cargo_runs": [
+    {
+      "id": "rustfmt",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo fmt --all -- --check",
+      "started": "2026-12-04T22:46:32Z",
+      "finished": "2026-12-04T22:46:32Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero without formatting differences.",
+      "actual": "Formatter exited successfully.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    {
+      "id": "rust_all",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked",
+      "started": "2026-12-04T22:46:32Z",
+      "finished": "2026-12-04T22:50:08Z",
+      "duration_seconds": 216.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "1256 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 1256,
+      "failed": 0,
+      "ignored": 0
+    },
+    {
+      "id": "native_dispatch",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked native_dispatch",
+      "started": "2026-12-04T22:50:08Z",
+      "finished": "2026-12-04T22:50:09Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "4 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 4,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_dispatch_claim_is_unavailable_outside_page_callback",
+          "status": "PASS"
+        },
+        {
+          "name": "providers::chatgpt::attempt_diagnostics::tests::native_dispatch_token_conflict_is_sticky_and_attempt_local",
+          "status": "PASS"
+        },
+        {
+          "name": "providers::chatgpt::attempt_diagnostics::tests::native_dispatch_token_is_log_join_key_not_receipt_evidence",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_dispatch_reports_missing_scope_separately_from_missing_callback_claim",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "id": "native_receipt",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked native_receipt",
+      "started": "2026-12-04T22:50:09Z",
+      "finished": "2026-12-04T22:50:09Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "5 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 5,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "providers::chatgpt::attempt_diagnostics::native_receipts::tests::backward_offsets_and_conflicting_resource_identity_are_rejected",
+          "status": "PASS"
+        },
+        {
+          "name": "providers::chatgpt::attempt_diagnostics::native_receipts::tests::terminal_result_is_distinct_from_close_and_cannot_be_rewritten",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::native_receipt_document_fence_rejects_stale_replacement_and_borrow",
+          "status": "PASS"
+        },
+        {
+          "name": "providers::chatgpt::attempt_diagnostics::tests::native_receipt_events_join_only_current_attempt_and_bounded_resource",
+          "status": "PASS"
+        },
+        {
+          "name": "providers::chatgpt::attempt_diagnostics::tests::native_receipts_are_suppressed_after_epoch_rotation",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "id": "native_pre_eof",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked first_content_arrives_before_server_eof",
+      "started": "2026-12-04T22:50:09Z",
+      "finished": "2026-12-04T22:50:10Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "2 passed, 0 failed, 0 ignored.",
+      "status": "PASS",
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0,
+      "cases": [
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_fetch_first_content_arrives_before_server_eof",
+          "status": "PASS"
+        },
+        {
+          "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof",
+          "status": "PASS"
+        }
+      ]
+    }
+  ],
+  "ci_policy_commands": [
+    {
+      "id": "docker_shell",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "bash -c set\\ -e\\;\\ for\\ f\\ in\\ scripts/docker-run.sh\\ scripts/docker-runtime-smoke.sh\\ scripts/docker-release-link.sh\\ scripts/docker-main-e2e.sh\\ scripts/test_docker_login_helper.sh\\ scripts/test_docker_provenance.sh\\;\\ do\\ bash\\ -n\\ \\\"\\$f\\\"\\;\\ done",
+      "started": "2026-12-04T22:40:11Z",
+      "finished": "2026-12-04T22:40:11Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "docker_helper",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "bash scripts/test_docker_login_helper.sh",
+      "started": "2026-12-04T22:40:11Z",
+      "finished": "2026-12-04T22:40:11Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "docker_provenance",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "bash scripts/test_docker_provenance.sh",
+      "started": "2026-12-04T22:40:11Z",
+      "finished": "2026-12-04T22:40:11Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "js_syntax",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "bash -c set\\ -e\\;\\ for\\ f\\ in\\ extension/background.js\\ extension/shared.js\\ extension/popup.js\\;\\ do\\ node\\ --check\\ \\\"\\$f\\\"\\;\\ done\\;\\ node\\ -e\\ \\'JSON.parse\\(require\\(\\\"fs\\\"\\).readFileSync\\(\\\"extension/manifest.json\\\"\\,\\\"utf8\\\"\\)\\)\\'",
+      "started": "2026-12-04T22:40:11Z",
+      "finished": "2026-12-04T22:40:11Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "extension",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "node --test extension/background.test.cjs extension/tests/approval.test.cjs extension/tests/chatgpt-session-evidence.test.cjs extension/tests/chatgpt-streams.test.cjs extension/tests/credential-probe.test.cjs extension/tests/login-flow.test.cjs extension/tests/logout-queue.test.cjs extension/tests/manual-account-probe.test.cjs extension/tests/native-account-diagnostics.test.cjs extension/tests/native_bridge.test.cjs extension/tests/obscura-chatgpt-session-readiness.test.cjs extension/tests/paired-401-fence.test.cjs extension/tests/paired-disconnect.test.cjs extension/tests/pending-approval-generation.test.cjs extension/tests/popup-api-fallback.test.cjs extension/tests/popup-flow.test.cjs extension/tests/provider-logout.test.cjs extension/tests/provider-runtime-compat.test.cjs extension/tests/shared.test.cjs",
+      "started": "2026-12-04T22:40:11Z",
+      "finished": "2026-12-04T22:40:13Z",
+      "duration_seconds": 2.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 323.",
+      "status": "PASS",
+      "passed": 323,
+      "failed": 0
+    },
+    {
+      "id": "vendor_diff_taffy",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "diff -ru vendor/taffy <workspace>/cargo/git/checkouts/obscura-909fbeda7efc4e44/0e2ee76/vendor/taffy",
+      "started": "2026-12-04T22:40:13Z",
+      "finished": "2026-12-04T22:40:13Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "vendor_diff_cosmic",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "diff -ru vendor/cosmic-text <workspace>/cargo/git/checkouts/obscura-909fbeda7efc4e44/0e2ee76/vendor/cosmic-text",
+      "started": "2026-12-04T22:40:13Z",
+      "finished": "2026-12-04T22:40:13Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "vendor_obscura",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B scripts/verify_obscura_native_vendor.py <workspace>/cargo/git/checkouts/obscura-909fbeda7efc4e44/0e2ee76",
+      "started": "2026-12-04T22:40:13Z",
+      "finished": "2026-12-04T22:40:13Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "vendor_wreq",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "diff -ru --exclude=Cargo.toml --exclude=Cargo.toml.orig --exclude=.cargo_vcs_info.json --exclude=.github --exclude=.gitignore --exclude=CHANGELOG.md --exclude=Cargo.lock --exclude=examples --exclude=release-plz.toml --exclude=rustfmt.toml --exclude=tests --exclude=PATCHES.md vendor/wreq-util <workspace>/vendor-reference/wreq-util-3.0.0-rc.12",
+      "started": "2026-12-04T22:40:13Z",
+      "finished": "2026-12-04T22:40:13Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "wreq_identity",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "bash -c set\\ -e\\;\\ grep\\ -Fq\\ \\'version\\ =\\ \\\"3.0.0-rc.12\\\"\\'\\ vendor/wreq-util/Cargo.toml\\;\\ grep\\ -Fq\\ \\'zstd\\ =\\ \\{\\ version\\ =\\ \\\"0.14.3\\\"\\,\\ optional\\ =\\ true\\ \\}\\'\\ vendor/wreq-util/Cargo.toml\\;\\ python3\\ -B\\ -c\\ \\'import\\ tomllib\\;\\ p=tomllib.load\\(open\\(\\\"Cargo.lock\\\"\\,\\\"rb\\\"\\)\\)\\[\\\"package\\\"\\]\\;\\ assert\\ \\[x\\[\\\"version\\\"\\]\\ for\\ x\\ in\\ p\\ if\\ x\\[\\\"name\\\"\\]==\\\"zstd\\\"\\]==\\[\\\"0.14.3\\\"\\]\\'",
+      "started": "2026-12-04T22:40:13Z",
+      "finished": "2026-12-04T22:40:14Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 0.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "python_and_arch",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B -m unittest discover -s scripts -p test_\\*.py",
+      "started": "2026-12-04T22:40:14Z",
+      "finished": "2026-12-04T22:40:20Z",
+      "duration_seconds": 6.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 148.",
+      "status": "PASS",
+      "passed": 148,
+      "failed": 0
+    },
+    {
+      "id": "live_canary_assertions_offline",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B -m unittest discover -s scripts -p test_live_provider_canary.py",
+      "started": "2026-12-04T22:40:20Z",
+      "finished": "2026-12-04T22:40:20Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 26.",
+      "status": "PASS",
+      "passed": 26,
+      "failed": 0
+    },
+    {
+      "id": "browser_policy_js",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "node --test browser-login/navigation-guard.test.mjs browser-login/policy.test.mjs browser-login/ssh-fixture.test.mjs",
+      "started": "2026-12-04T22:40:20Z",
+      "finished": "2026-12-04T22:40:21Z",
+      "duration_seconds": 1.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 18.",
+      "status": "PASS",
+      "passed": 18,
+      "failed": 0
+    },
+    {
+      "id": "browser_policy_python",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B -m unittest discover -s browser-login -p test_\\*.py",
+      "started": "2026-12-04T22:40:21Z",
+      "finished": "2026-12-04T22:40:21Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 5.",
+      "status": "PASS",
+      "passed": 5,
+      "failed": 0
+    },
+    {
+      "id": "native_login_policy",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B -m unittest discover -s scripts -p test_native_login.py",
+      "started": "2026-12-04T22:40:21Z",
+      "finished": "2026-12-04T22:40:21Z",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "Exit zero.",
+      "actual": "Exit 0. Recorded test assertions passed: 5.",
+      "status": "PASS",
+      "passed": 5,
+      "failed": 0
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "F",
+      "check": "Native receipt binding diagnostics",
+      "status": "PASS",
+      "passed": 11,
+      "failed": 0,
+      "blocked": 0,
+      "note": "Both gated real transports verify claimed receipts before upstream EOF. Scoped diagnostic fixtures cover missing scope, unclaimed callback and fences. Unproven ownership stays not_joined. These results identify no live failure boundary.",
+      "results": [
+        {
+          "id": "native_dispatch",
+          "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+          "command": "cargo test --locked native_dispatch",
+          "started": "2026-12-04T22:50:08Z",
+          "finished": "2026-12-04T22:50:09Z",
+          "duration_seconds": 1.0,
+          "exit_code": 0,
+          "expected": "Exit zero with nonzero matching tests.",
+          "actual": "4 passed, 0 failed, 0 ignored.",
+          "status": "PASS",
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0,
+          "cases": [
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_dispatch_claim_is_unavailable_outside_page_callback",
+              "status": "PASS"
+            },
+            {
+              "name": "providers::chatgpt::attempt_diagnostics::tests::native_dispatch_token_conflict_is_sticky_and_attempt_local",
+              "status": "PASS"
+            },
+            {
+              "name": "providers::chatgpt::attempt_diagnostics::tests::native_dispatch_token_is_log_join_key_not_receipt_evidence",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_dispatch_reports_missing_scope_separately_from_missing_callback_claim",
+              "status": "PASS"
+            }
+          ]
+        },
+        {
+          "id": "native_receipt",
+          "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+          "command": "cargo test --locked native_receipt",
+          "started": "2026-12-04T22:50:09Z",
+          "finished": "2026-12-04T22:50:09Z",
+          "duration_seconds": 0.0,
+          "exit_code": 0,
+          "expected": "Exit zero with nonzero matching tests.",
+          "actual": "5 passed, 0 failed, 0 ignored.",
+          "status": "PASS",
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0,
+          "cases": [
+            {
+              "name": "providers::chatgpt::attempt_diagnostics::native_receipts::tests::backward_offsets_and_conflicting_resource_identity_are_rejected",
+              "status": "PASS"
+            },
+            {
+              "name": "providers::chatgpt::attempt_diagnostics::native_receipts::tests::terminal_result_is_distinct_from_close_and_cannot_be_rewritten",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::native_receipt_document_fence_rejects_stale_replacement_and_borrow",
+              "status": "PASS"
+            },
+            {
+              "name": "providers::chatgpt::attempt_diagnostics::tests::native_receipt_events_join_only_current_attempt_and_bounded_resource",
+              "status": "PASS"
+            },
+            {
+              "name": "providers::chatgpt::attempt_diagnostics::tests::native_receipts_are_suppressed_after_epoch_rotation",
+              "status": "PASS"
+            }
+          ]
+        },
+        {
+          "id": "native_pre_eof",
+          "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+          "command": "cargo test --locked first_content_arrives_before_server_eof",
+          "started": "2026-12-04T22:50:09Z",
+          "finished": "2026-12-04T22:50:10Z",
+          "duration_seconds": 1.0,
+          "exit_code": 0,
+          "expected": "Exit zero with nonzero matching tests.",
+          "actual": "2 passed, 0 failed, 0 ignored.",
+          "status": "PASS",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "cases": [
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_fetch_first_content_arrives_before_server_eof",
+              "status": "PASS"
+            },
+            {
+              "name": "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof",
+              "status": "PASS"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "runtime": [
+    {
+      "id": "native_candidate_build",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo rustc --locked --bin chat-gateway-rs -- -C codegen-units=1",
+      "started": "2026-12-04T22:45:36Z",
+      "finished": "2026-12-04T22:46:30Z",
+      "duration_seconds": 54.0,
+      "exit_code": 0,
+      "expected": "Compile a candidate-source native executable.",
+      "actual": "Candidate vendored crate rebuilt with original implementation and assertions. Binary digest recorded separately.",
+      "status": "PASS",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "id": "health_identity",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.116+00:00",
+      "finished": "2026-12-04T22:47:12.127+00:00",
+      "duration_seconds": 0.011,
+      "exit_code": 0,
+      "expected": "HTTP 200 and endpoint payload checks.",
+      "actual": "HTTP 200. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "offline_readiness",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.127+00:00",
+      "finished": "2026-12-04T22:47:12.131+00:00",
+      "duration_seconds": 0.004,
+      "exit_code": 0,
+      "expected": "HTTP 503 and endpoint payload checks.",
+      "actual": "HTTP 503. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "models_offline",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.131+00:00",
+      "finished": "2026-12-04T22:47:12.131+00:00",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "HTTP 200 and endpoint payload checks.",
+      "actual": "HTTP 200. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "anonymous_models",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.131+00:00",
+      "finished": "2026-12-04T22:47:12.132+00:00",
+      "duration_seconds": 0.001,
+      "exit_code": 0,
+      "expected": "HTTP 401 and endpoint payload checks.",
+      "actual": "HTTP 401. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "host_guard",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.132+00:00",
+      "finished": "2026-12-04T22:47:12.132+00:00",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "HTTP 403 and endpoint payload checks.",
+      "actual": "HTTP 403. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "origin_guard",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.132+00:00",
+      "finished": "2026-12-04T22:47:12.133+00:00",
+      "duration_seconds": 0.001,
+      "exit_code": 0,
+      "expected": "HTTP 403 and endpoint payload checks.",
+      "actual": "HTTP 403. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "anonymous_status",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.133+00:00",
+      "finished": "2026-12-04T22:47:12.133+00:00",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "HTTP 401 and endpoint payload checks.",
+      "actual": "HTTP 401. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "admin_status",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.133+00:00",
+      "finished": "2026-12-04T22:47:12.134+00:00",
+      "duration_seconds": 0.001,
+      "exit_code": 0,
+      "expected": "HTTP 200 and endpoint payload checks.",
+      "actual": "HTTP 200. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    },
+    {
+      "id": "chat_only_status",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "python3 -B runtime-http.py <isolated inputs> candidate ab73c4b60e2868b5227367ff73b212c9eb5a773f <loopback-test-port>",
+      "started": "2026-12-04T22:47:12.134+00:00",
+      "finished": "2026-12-04T22:47:12.134+00:00",
+      "duration_seconds": 0.0,
+      "exit_code": 0,
+      "expected": "HTTP 403 and endpoint payload checks.",
+      "actual": "HTTP 403. Request ID and payload checks: True.",
+      "status": "PASS",
+      "phase": "candidate"
+    }
+  ],
+  "initial_infrastructure_failures": [
+    {
+      "id": "rust_all",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked",
+      "started": "2026-12-04T22:44:15Z",
+      "finished": "2026-12-04T22:45:11Z",
+      "duration_seconds": 56.0,
+      "exit_code": 101,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "Exit 101 before test discovery. Cargo loaded main's obscura-js artifact in the candidate checkout and could not resolve receipt_fixture_dispatch_binding. An independently identified candidate-source rebuild follows.",
+      "status": "BLOCKED",
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    {
+      "id": "native_dispatch",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked native_dispatch",
+      "started": "2026-12-04T22:45:11Z",
+      "finished": "2026-12-04T22:45:18Z",
+      "duration_seconds": 7.0,
+      "exit_code": 101,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "Exit 101 before test discovery. Cargo loaded main's obscura-js artifact in the candidate checkout and could not resolve receipt_fixture_dispatch_binding. An independently identified candidate-source rebuild follows.",
+      "status": "BLOCKED",
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    {
+      "id": "native_receipt",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked native_receipt",
+      "started": "2026-12-04T22:45:18Z",
+      "finished": "2026-12-04T22:45:26Z",
+      "duration_seconds": 8.0,
+      "exit_code": 101,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "Exit 101 before test discovery. Cargo loaded main's obscura-js artifact in the candidate checkout and could not resolve receipt_fixture_dispatch_binding. An independently identified candidate-source rebuild follows.",
+      "status": "BLOCKED",
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    {
+      "id": "native_pre_eof",
+      "commit": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+      "command": "cargo test --locked first_content_arrives_before_server_eof",
+      "started": "2026-12-04T22:45:26Z",
+      "finished": "2026-12-04T22:45:34Z",
+      "duration_seconds": 8.0,
+      "exit_code": 101,
+      "expected": "Exit zero with nonzero matching tests.",
+      "actual": "Exit 101 before test discovery. Cargo loaded main's obscura-js artifact in the candidate checkout and could not resolve receipt_fixture_dispatch_binding. An independently identified candidate-source rebuild follows.",
+      "status": "BLOCKED",
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    }
+  ]
+}
