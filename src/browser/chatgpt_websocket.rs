@@ -27,6 +27,53 @@ const MAX_SOCKETS: usize = 16;
 // Bridge commands, including slow DNS/TLS opens and 5-second read polls,
 // cannot spawn an unbounded number of per-page tasks.
 const MAX_INFLIGHT_COMMANDS: usize = 64;
+const MAX_DELIVERY_RECEIPTS: u64 = 256;
+
+struct DeliveryReceipt {
+    nonce: uuid::Uuid,
+    sequence: u64,
+}
+
+struct DeliveryDiagnostics {
+    page_scope: uuid::Uuid,
+    issued: std::sync::atomic::AtomicU64,
+}
+
+impl Default for DeliveryDiagnostics {
+    fn default() -> Self {
+        Self {
+            page_scope: uuid::Uuid::new_v4(),
+            issued: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl DeliveryDiagnostics {
+    fn issue(&self) -> Option<DeliveryReceipt> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let previous = self
+            .issued
+            .fetch_update(Relaxed, Relaxed, |n| {
+                (n < MAX_DELIVERY_RECEIPTS).then_some(n + 1)
+            })
+            .ok()?;
+        Some(DeliveryReceipt {
+            nonce: uuid::Uuid::new_v4(),
+            sequence: previous + 1,
+        })
+    }
+
+    fn observe(&self, receipt: &DeliveryReceipt, stage: &'static str) {
+        tracing::info!(
+            target: "chat_gateway::websocket_delivery_receipt",
+            scope = "page_local_unjoined",
+            page_scope = %self.page_scope,
+            observation_sequence = receipt.sequence,
+            stage,
+            "ChatGPT page-local WebSocket observation (content-free)"
+        );
+    }
+}
 
 struct SocketHandle {
     outgoing: mpsc::Sender<Message>,
@@ -34,7 +81,7 @@ struct SocketHandle {
     // The map entry is the sole sender. Its removal cancels all waiters,
     // even when they still own a cloned incoming/outgoing channel.
     lifetime: watch::Sender<()>,
-    pending_delivery: Option<uuid::Uuid>,
+    pending_delivery: Option<DeliveryReceipt>,
 }
 #[derive(Default)]
 struct State {
@@ -42,14 +89,14 @@ struct State {
     next_id: std::sync::atomic::AtomicU64,
     generation: std::sync::atomic::AtomicU64,
     closed: std::sync::atomic::AtomicBool,
-    delivery_diagnostics: bool,
+    delivery_diagnostics: Option<DeliveryDiagnostics>,
 }
 
 impl State {
     async fn acknowledge_delivery(&self, id: u64, supplied: Option<&str>) -> bool {
-        if !self.delivery_diagnostics {
+        let Some(diagnostics) = &self.delivery_diagnostics else {
             return false;
-        }
+        };
         let mut sockets = self.sockets.lock().await;
         let Some(socket) = sockets.get_mut(&id) else {
             return false;
@@ -57,12 +104,15 @@ impl State {
         let Some(expected) = socket.pending_delivery.take() else {
             return false;
         };
-        let acknowledged = supplied.and_then(|value| uuid::Uuid::parse_str(value).ok())
-            == Some(expected);
-        tracing::debug!(
-            target: "chat_gateway::websocket_delivery_receipt",
-            stage = if acknowledged { "js_message_dispatch_returned" } else { "unacknowledged" },
-            "ChatGPT page-local WebSocket observation (content-free)"
+        let acknowledged =
+            supplied.and_then(|value| uuid::Uuid::parse_str(value).ok()) == Some(expected.nonce);
+        diagnostics.observe(
+            &expected,
+            if acknowledged {
+                "js_message_dispatch_returned"
+            } else {
+                "unacknowledged"
+            },
         );
         acknowledged
     }
@@ -128,21 +178,16 @@ impl SocketReadLease {
         if !Arc::ptr_eq(&socket.incoming, &self.incoming) {
             return None;
         }
-        if state.delivery_diagnostics && matches!(packet["type"].as_str(), Some("text" | "binary")) {
-            let receipt = uuid::Uuid::new_v4();
-            if socket.pending_delivery.replace(receipt).is_some() {
-                tracing::debug!(
-                    target: "chat_gateway::websocket_delivery_receipt",
-                    stage = "unacknowledged",
-                    "ChatGPT page-local WebSocket observation (content-free)"
-                );
+        if let Some(diagnostics) = &state.delivery_diagnostics {
+            if matches!(packet["type"].as_str(), Some("text" | "binary")) {
+                if let Some(receipt) = diagnostics.issue() {
+                    packet["delivery_receipt"] = json!(receipt.nonce.to_string());
+                    diagnostics.observe(&receipt, "native_packet_selected");
+                    if let Some(previous) = socket.pending_delivery.replace(receipt) {
+                        diagnostics.observe(&previous, "unacknowledged");
+                    }
+                }
             }
-            packet["delivery_receipt"] = json!(receipt.to_string());
-            tracing::debug!(
-                target: "chat_gateway::websocket_delivery_receipt",
-                stage = "native_packet_selected",
-                "ChatGPT page-local WebSocket observation (content-free)"
-            );
         }
         Some(packet)
     }
@@ -618,8 +663,9 @@ fn attach_for_site(browser: &Browser, page: &mut Page, metaai: bool) {
     let mut requests = page.enable_interception();
     let cookies = Arc::new(browser.cookies());
     let state = Arc::new(State {
-        delivery_diagnostics: !metaai
-            && super::network_tap::provider_network_tap_enabled(crate::providers::Provider::ChatGPT),
+        delivery_diagnostics: (!metaai
+            && super::network_tap::provider_network_tap_enabled(crate::providers::Provider::ChatGPT))
+        .then(DeliveryDiagnostics::default),
         ..State::default()
     });
     let command_capacity = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_COMMANDS));
@@ -722,7 +768,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_receipts_are_single_use_and_bound_to_original_socket() {
         let state = State {
-            delivery_diagnostics: true,
+            delivery_diagnostics: Some(DeliveryDiagnostics::default()),
             ..State::default()
         };
         let sender = fixture_read_socket(&state, 1).await;
@@ -755,6 +801,19 @@ mod tests {
         assert_ne!(receipt, other_receipt);
         state.sockets.lock().await.remove(&2);
         assert!(!state.acknowledge_delivery(2, Some(other_receipt)).await);
+    }
+
+    #[test]
+    fn delivery_receipt_budget_is_bounded_per_page() {
+        let diagnostics = DeliveryDiagnostics::default();
+        for sequence in 1..=MAX_DELIVERY_RECEIPTS {
+            assert_eq!(diagnostics.issue().unwrap().sequence, sequence);
+        }
+        assert!(diagnostics.issue().is_none());
+        assert_eq!(
+            diagnostics.issued.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_DELIVERY_RECEIPTS
+        );
     }
 
     #[tokio::test]
@@ -1005,14 +1064,18 @@ mod tests {
             .await
             .unwrap();
         page.evaluate(r#"(() => {globalThis.fixturePackets=[];globalThis.fixtureTake=null;
+            globalThis.fixtureAck=0;
             const push = packet => {if(fixtureTake){const take=fixtureTake;fixtureTake=null;take(packet);}else fixturePackets.push(packet);};
             globalThis.fetch=async (_url,options)=>{
                 const cmd=JSON.parse(atob(options.headers['X-Chat-Gateway-WS-Command']));
                 let result={ok:true};
                 if(cmd.op==='open')result={ok:true,id:1,protocol:''};
-                if(cmd.op==='send')push({type:'text',data:cmd.data});
+                if(cmd.op==='send')push({type:'text',data:cmd.data,delivery_receipt:'fixture-receipt'});
                 if(cmd.op==='close')push({type:'close',code:1000,reason:'',clean:true});
-                if(cmd.op==='read')result={ok:true,packet:fixturePackets.length?fixturePackets.shift():await new Promise(resolve=>fixtureTake=resolve)};
+                if(cmd.op==='read'){
+                    if(cmd.delivery_receipt==='fixture-receipt' && fixtureMessages===1)fixtureAck++;
+                    result={ok:true,packet:fixturePackets.length?fixturePackets.shift():await new Promise(resolve=>fixtureTake=resolve)};
+                }
                 return {ok:true,json:async()=>result};
             };})()"#);
         let source = include_str!("chatgpt_websocket.js")
@@ -1034,6 +1097,7 @@ mod tests {
         );
         page.settle(300).await;
         assert_eq!(page.evaluate("fixtureMessages").as_f64(), Some(1.0));
+        assert_eq!(page.evaluate("fixtureAck").as_f64(), Some(1.0));
         assert_eq!(page.evaluate("fixtureData").as_str(), Some("fixture"));
         assert_eq!(page.evaluate("fixtureClosed").as_bool(), Some(true));
     }
