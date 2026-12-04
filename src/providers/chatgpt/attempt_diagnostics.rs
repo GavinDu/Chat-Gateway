@@ -1030,7 +1030,7 @@ mod tests {
 
     #[test]
     fn stream_receipts_are_explicitly_unjoined_without_attempt_binding() {
-        let report = Observation::new(Some(1)).report(false);
+        let report = Observation::new(Some(1)).report(false, false);
         assert_eq!(report["page_binding_status"], "not_bound");
         assert!(report["page_binding"].is_null());
         assert!(report["native_dispatch_token"].is_null());
