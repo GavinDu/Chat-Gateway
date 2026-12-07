@@ -4,8 +4,10 @@
   const attempt = __ATTEMPT__;
   if (location.origin !== __ORIGIN__) return {state:'off_origin', reason:'off_origin'};
   // A full URL may contain private account/thread data. Keep it in this realm.
-  const initialHref = location.href;
-  const samePage = () => location.origin === __ORIGIN__ && location.href === initialHref;
+  // ChatGPT is an SPA; first-party auth endpoints remain valid across same-origin
+  // URL rewrites (query/hash/thread path changes). Only reject origin changes.
+  const initialOrigin = location.origin;
+  const samePage = () => location.origin === __ORIGIN__ && location.origin === initialOrigin;
   const key = '__chatGatewayChatgptSessionReadiness';
   const previous = globalThis[key];
   if (previous) {
