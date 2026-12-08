@@ -265,9 +265,11 @@ pub(super) async fn run(
         std::time::Duration::from_secs(state.cfg.server.availability_wait_seconds);
     let availability_deadline = request_started + availability_budget;
     // Assigned at the top of every pool pass before any break; the loop
-    // always executes its body at least once.
+    // always executes its body at least once. `attempted` accumulates across
+    // passes (deduped) so the final error can name every provider tried.
     let mut busy_count: usize;
     let mut last_err: Option<String>;
+    let mut attempted: Vec<String> = Vec::new();
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
         last_err = None;
@@ -326,6 +328,11 @@ pub(super) async fn run(
                 }
                 Err(chat_service::CandidateAttemptError::Fatal(response)) => return *response,
             };
+            // A claimed permit means this provider was genuinely tried
+            // (backend admission may still fail after this point).
+            if !attempted.iter().any(|p| p == &provider_name) {
+                attempted.push(provider_name.clone());
+            }
 
             let provider_started = Instant::now();
             let mut diagnostics = chat_service::AttemptDiagnostics::new(
@@ -556,6 +563,7 @@ pub(super) async fn run(
                 tracing::info!(
                     request_id = %request_id,
                     wait_ms = step.as_millis().min(u64::MAX as u128) as u64,
+                    attempted_providers = ?attempted,
                     "all pool providers cooling down; waiting for recovery before retry"
                 );
                 state.metrics.record_chat_phase(
@@ -601,9 +609,10 @@ pub(super) async fn run(
     tracing::warn!(
         request_id = %request_id,
         had_provider_error = last_err.is_some(),
+        attempted_providers = ?attempted,
         "all eligible provider attempts exhausted"
     );
-    unavailable_provider_response(last_err.as_deref(), retry_after_secs)
+    unavailable_provider_response(last_err.as_deref(), retry_after_secs, &attempted)
 }
 
 #[cfg(test)]

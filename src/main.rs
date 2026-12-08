@@ -2220,12 +2220,23 @@ async fn chat_completions(
 fn unavailable_provider_response(
     _last_upstream_error: Option<&str>,
     retry_after_secs: Option<u64>,
+    attempted: &[String],
 ) -> Response {
+    // Name every provider that held a permit for this request so clients
+    // and operators can see the failover path. Provider names are
+    // configuration, never credentials or account data.
+    let mut message = "all configured providers failed; check provider session status".to_owned();
+    if !attempted.is_empty() {
+        message = format!(
+            "all configured providers failed (tried: {}); check provider session status",
+            attempted.join(", ")
+        );
+    }
     let mut response = api_error(
         axum::http::StatusCode::BAD_GATEWAY,
         "provider_error",
         "provider_unavailable",
-        "all configured providers failed; check provider session status",
+        &message,
     );
     // Tell OpenAI-compatible clients when to come back instead of letting
     // them hot-loop. The value is advisory: the earliest pool cooldown
@@ -2251,7 +2262,7 @@ mod provider_failure_redaction_tests {
         let raw_upstream_error = "cookie=session-secret; Authorization: Bearer sensitive-token";
         // The public response must never serialize an arbitrary upstream
         // error, even if it resembles a credential or cookie.
-        let response = unavailable_provider_response(Some(raw_upstream_error), None);
+        let response = unavailable_provider_response(Some(raw_upstream_error), None, &[]);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();

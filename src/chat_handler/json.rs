@@ -90,7 +90,9 @@ pub(super) async fn json_provider_response(
             StatusCode::BAD_GATEWAY,
             "provider_error",
             "partial_response",
-            "provider failed after emitting a partial response; the turn was not committed",
+            format!(
+                "provider failed after emitting a partial response on {provider}; the turn was not committed"
+            ),
         ));
     }
 
