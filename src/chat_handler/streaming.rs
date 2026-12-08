@@ -10,7 +10,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         snapshot_identity: snapshot_identity_c,
         provider: provider_c,
         model: model_c,
-        provider_model: provider_model_c,
+        provider_model: _provider_model_c,
         conversation_id: conv_stream,
         request_id: request_id_c,
         request_started: request_started_c,
@@ -25,10 +25,19 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         diagnostics,
         diagnostic_epoch,
         idle_timeout: idle_timeout_c,
+        response_model: response_model_c,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
     let identity = CompletionIdentity::new();
+    // Headers are fixed before the stream starts so the owned model string
+    // is not borrowed back after the streaming generator moves it.
+    let headers = completion_response_headers(
+        &conversation_for_headers,
+        &provider_for_headers,
+        &response_model_c,
+        true,
+    );
     // The first chunk was observed at admission, even if the body is never polled.
     let sse_stream = async_stream::stream! {
         let mut diagnostics = diagnostics;
@@ -44,7 +53,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         // first stream chunk, before content deltas.
         let role = sse_completion_chunk(
             &identity,
-            &model_c,
+            &response_model_c,
             serde_json::json!({ "role": "assistant" }),
             None,
         );
@@ -71,7 +80,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                     }
                     let data = sse_completion_chunk(
                         &identity,
-                        &model_c,
+                        &response_model_c,
                         serde_json::json!({ "content": content }),
                         None,
                     );
@@ -178,7 +187,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             let completion_tokens = estimate_tokens(&full);
             let mut finish = sse_completion_chunk(
                 &identity,
-                &model_c,
+                &response_model_c,
                 serde_json::json!({}),
                 Some("stop"),
             );
@@ -192,11 +201,5 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         }
         yield Ok(Event::default().data("[DONE]"));
     };
-    let headers = completion_response_headers(
-        &conversation_for_headers,
-        &provider_for_headers,
-        &provider_model_c,
-        true,
-    );
     (headers, Sse::new(sse_stream)).into_response()
 }

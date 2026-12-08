@@ -721,6 +721,59 @@ async fn real_router_pool_exhaustion_advertises_retry_after() {
 }
 
 #[tokio::test]
+async fn real_router_auto_model_echoes_serving_provider_identity() {
+    // Dynamic routing must tell the client who served the request: an
+    // `auto` echo is useless for failover correlation on the client side.
+    // Pinned requests keep echoing exactly what was asked.
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, _) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![response_events("served answer")],
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig::default(),
+    );
+    let response = send(app, false, "auto", "serving_identity_001").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["X-Gateway-Provider"],
+        "chatgpt",
+        "provider header must name the serving provider"
+    );
+    assert_eq!(
+        response.headers()["X-Gateway-Model"],
+        "chatgpt/fake-model",
+        "model header must resolve auto to the serving default"
+    );
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        payload["model"], "chatgpt/fake-model",
+        "auto must echo the serving provider identity, not the request word: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn real_router_pinned_model_echo_is_unchanged() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, _) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![response_events("served answer")],
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig::default(),
+    );
+    let response = send(app, false, "chatgpt/fake-model", "serving_identity_002").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["X-Gateway-Model"], "chatgpt/fake-model");
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["model"], "chatgpt/fake-model");
+}
+
+#[tokio::test]
 async fn real_router_pool_exhaustion_names_tried_providers() {
     // Failover across two providers must be visible in the final error:
     // same stable code, but the message names the tried pool members so a
