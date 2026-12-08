@@ -721,6 +721,108 @@ async fn real_router_pool_exhaustion_advertises_retry_after() {
 }
 
 #[tokio::test]
+async fn real_router_pool_exhaustion_names_tried_providers() {
+    // Failover across two providers must be visible in the final error:
+    // same stable code, but the message names the tried pool members so a
+    // retrying client knows which legs failed.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 2,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let failing = || {
+        ScriptedSend::Events(vec![Err(GatewayError::provider_failure(
+            "synthetic failure",
+        ))])
+    };
+    let (app, _state, backend) = fixture_with_server_config(
+        &["chatgpt", "metaai"],
+        vec![failing(), failing()],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let response = send(app, false, "fake-model", "pool_attribution_001").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(response.headers().get("retry-after").is_some());
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "provider_unavailable");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tried: chatgpt, metaai"),
+        "exhaustion must name the failover path: {payload}"
+    );
+    assert_eq!(backend.observed_requests().await.len(), 2);
+}
+
+#[tokio::test]
+async fn real_router_stream_error_names_failed_provider() {
+    // The terminal SSE error chunk is what a retrying client actually
+    // displays; it must say which provider leg failed.
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, _) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![ScriptedSend::Events(vec![
+            Ok(ChatEvent {
+                content: "partial-fragment".into(),
+                done: false,
+            }),
+            Err(GatewayError::provider_failure("synthetic failure")),
+        ])],
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig::default(),
+    );
+    let response = send(app, true, "chatgpt/fake-model", "pool_attribution_sse").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("provider stream failed on chatgpt"),
+        "terminal chunk must name the failed provider: {text}"
+    );
+    assert!(text.contains("[DONE]"));
+}
+
+#[tokio::test]
+async fn real_router_json_partial_error_names_failed_provider() {
+    // Same attribution for the non-streaming partial path; the stable
+    // partial_response code is unchanged.
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, _) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![ScriptedSend::Events(vec![
+            Ok(ChatEvent {
+                content: "partial-fragment".into(),
+                done: false,
+            }),
+            Err(GatewayError::provider_failure("synthetic failure")),
+        ])],
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig::default(),
+    );
+    let response = send(app, false, "chatgpt/fake-model", "pool_attribution_json").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "partial_response");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("on chatgpt"),
+        "partial error must name the failed provider: {payload}"
+    );
+}
+
+#[tokio::test]
 async fn real_router_metaai_marks_current_request_outside_quoted_agent_context() {
     let (app, _, backend) = fixture_with_backend(
         &["metaai"],

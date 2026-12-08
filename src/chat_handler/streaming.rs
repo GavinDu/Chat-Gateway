@@ -114,10 +114,14 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             );
         }
         let stream_error = provider_gateway_error.as_ref().map(|error| {
+            // Name the failed provider: clients retry whole requests and
+            // operators correlate per-provider, so the terminal chunk must
+            // say which leg failed. Provider names are configuration, never
+            // credentials or account data.
             if error.message == chat_service::INCOMPLETE_PROVIDER_STREAM {
-                "provider stream closed before terminal completion; partial response was not committed".to_owned()
+                format!("provider stream closed before terminal completion on {provider_c}; partial response was not committed")
             } else {
-                "provider stream failed; partial response was not committed".to_owned()
+                format!("provider stream failed on {provider_c}; partial response was not committed")
             }
         });
 
