@@ -2294,6 +2294,37 @@ pub(crate) async fn human_type_with_provider(
 #[cfg(test)]
 mod scoped_contenteditable_selection_tests {
     #[tokio::test]
+    async fn auto_keeps_provider_default_without_touching_the_picker() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body><button aria-label="model">Llama</button></body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        // "auto" means routing already picked the provider by rank; the page
+        // keeps its default model. A picker attempt would wait out the
+        // trigger timeout and fail closed, so success proves the no-op.
+        // No configured alias may be named "auto" for this to hold.
+        let pairs = &[("button[aria-label='model']", "[role='option']")];
+        for model in ["auto", "AUTO", " Auto "] {
+            super::select_model(&mut page, pairs, model, &["llama".to_owned()])
+                .await
+                .unwrap();
+        }
+        // A pinned unknown model still fails closed instead of sending on an
+        // arbitrary model.
+        assert!(
+            super::select_model(&mut page, &[], "does-not-exist", &["llama".to_owned()])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn scoped_selection_never_overwrites_unrelated_editor_or_page_text() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
@@ -3882,6 +3913,12 @@ pub async fn select_model(
 ) -> anyhow::Result<()> {
     let model = model.trim();
     if model.is_empty() {
+        return Ok(());
+    }
+    // "auto" means keep the provider page's default model: routing already
+    // picked the provider by rank, so there is nothing to select in the UI.
+    // Failing closed here would defeat pool failover for every auto request.
+    if model.eq_ignore_ascii_case("auto") {
         return Ok(());
     }
     if default_aliases
