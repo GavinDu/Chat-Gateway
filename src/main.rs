@@ -2217,13 +2217,28 @@ async fn chat_completions(
     chat_handler::run(state, headers, auth_context, body).await
 }
 
-fn unavailable_provider_response(_last_upstream_error: Option<&str>) -> Response {
-    api_error(
+fn unavailable_provider_response(
+    _last_upstream_error: Option<&str>,
+    retry_after_secs: Option<u64>,
+) -> Response {
+    let mut response = api_error(
         axum::http::StatusCode::BAD_GATEWAY,
         "provider_error",
         "provider_unavailable",
         "all configured providers failed; check provider session status",
-    )
+    );
+    // Tell OpenAI-compatible clients when to come back instead of letting
+    // them hot-loop. The value is advisory: the earliest pool cooldown
+    // observed at failure time, so a retry then has the best chance of
+    // admission. No header means waiting cannot help (login required).
+    if let Some(secs) = retry_after_secs {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&secs.min(600).to_string()) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
+    }
+    response
 }
 
 #[cfg(test)]
@@ -2236,7 +2251,7 @@ mod provider_failure_redaction_tests {
         let raw_upstream_error = "cookie=session-secret; Authorization: Bearer sensitive-token";
         // The public response must never serialize an arbitrary upstream
         // error, even if it resembles a credential or cookie.
-        let response = unavailable_provider_response(Some(raw_upstream_error));
+        let response = unavailable_provider_response(Some(raw_upstream_error), None);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();

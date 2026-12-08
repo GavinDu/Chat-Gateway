@@ -672,12 +672,52 @@ async fn real_router_pool_fails_fast_when_only_login_is_missing() {
     let response = send(app, false, "chatgpt/fake-model", "pool_login_001").await;
     let waited = started.elapsed();
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    // Login-gated pools can never recover by waiting: no Retry-After hint.
+    assert!(response.headers().get("retry-after").is_none());
     let body = to_bytes(response.into_body(), 65_536).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("provider_unavailable"));
     assert!(
         waited < std::time::Duration::from_secs(10),
         "login-gated pools must not wait, waited {waited:?}"
     );
+}
+
+#[tokio::test]
+async fn real_router_pool_exhaustion_advertises_retry_after() {
+    // A degraded pool that outlasts a short budget must still tell the
+    // OpenAI-compatible client when to come back, instead of letting it
+    // hot-loop. Budget 2s << 15s cooldown keeps the test fast.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 2,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, _) = fixture_with_server_config(
+        &["chatgpt"],
+        Vec::new(),
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    state.provider_sessions.record_probe_failure("chatgpt");
+    let response = send(app, false, "chatgpt/fake-model", "pool_retry_after_001").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let retry_after: u64 = response
+        .headers()
+        .get("retry-after")
+        .expect("degraded pool must advertise recovery")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // ~13s of the 15s cooldown remain after the 2s budget burned.
+    assert!(
+        (10..=15).contains(&retry_after),
+        "retry-after must approximate the remaining cooldown, got {retry_after}"
+    );
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("provider_unavailable"));
 }
 
 #[tokio::test]

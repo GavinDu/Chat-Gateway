@@ -8,6 +8,9 @@ server:
   # Pool recovery wait: when no provider is routable, hold chat requests up to
   # this long for a cooldown to expire (higher-rank providers recover first by
   # priority order) instead of failing fast. Range 0-600s; default 30; 0 = fast-fail.
+  # When the budget is exhausted with recovery still expected, the 502 carries
+  # a Retry-After hint (earliest pool cooldown); login-gated pools fail fast
+  # with no hint. Debug a single provider with a pinned model + 0 here.
   availability_wait_seconds: 30
   chrome_profile_dir: ""
 
