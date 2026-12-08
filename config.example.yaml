@@ -5,6 +5,10 @@ auth:
 server:
   port: 8080
   gateway_poll_tick_ms: 350 # allowed range: 50-5000; default 350
+  # Pool recovery wait: when no provider is routable, hold chat requests up to
+  # this long for a cooldown to expire (higher-rank providers recover first by
+  # priority order) instead of failing fast. Range 0-600s; default 30; 0 = fast-fail.
+  availability_wait_seconds: 30
   chrome_profile_dir: ""
 
 memory:

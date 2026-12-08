@@ -798,6 +798,33 @@ impl ProviderSessionRegistry {
         }
     }
 
+    /// Non-mutating wait estimate until a provider may become routable again.
+    /// Unlike [`Self::is_routable`], this never claims the half-open retry
+    /// slot, so the routing loop can poll it to size a server-side wait.
+    /// Returns `None` when waiting cannot help (login required); otherwise
+    /// the remaining cooldown, or zero when the provider is routable now.
+    pub fn time_until_routable(&self, provider: &str) -> Option<std::time::Duration> {
+        let now = SystemTime::now();
+        let Ok(lifecycle) = self.lifecycle.lock() else {
+            return None;
+        };
+        let Some(current) = lifecycle.states.get(provider) else {
+            return Some(std::time::Duration::ZERO);
+        };
+        match current.state {
+            ProviderSessionState::NeedsLogin => None,
+            ProviderSessionState::Degraded => Some(
+                current
+                    .retry_after
+                    .and_then(|retry_after| retry_after.duration_since(now).ok())
+                    .unwrap_or(std::time::Duration::ZERO),
+            ),
+            ProviderSessionState::Unknown | ProviderSessionState::Ready => {
+                Some(std::time::Duration::ZERO)
+            }
+        }
+    }
+
     /// Admit only one half-open retry after a degraded cooldown.
     pub fn is_routable(&self, provider: &str) -> bool {
         let now = SystemTime::now();
@@ -828,6 +855,30 @@ impl ProviderSessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_until_routable_never_claims_the_half_open_slot() {
+        let registry = ProviderSessionRegistry::default();
+        // Unknown providers are routable immediately.
+        assert_eq!(registry.time_until_routable("fresh"), Some(Duration::ZERO));
+        // A degraded provider reports its remaining cooldown without
+        // consuming the single half-open retry: routability stays put.
+        registry.record_probe_failure("cooling");
+        assert!(!registry.is_routable("cooling"));
+        let wait = registry.time_until_routable("cooling").expect("cooldown");
+        assert!(wait > Duration::ZERO);
+        assert!(wait <= DEGRADED_RETRY_COOLDOWN);
+        assert!(!registry.is_routable("cooling"));
+        // Login-gated providers can never recover by waiting.
+        registry.record_needs_login("expired");
+        assert_eq!(registry.time_until_routable("expired"), None);
+        // Success clears the wait.
+        registry.record_success("cooling");
+        assert_eq!(
+            registry.time_until_routable("cooling"),
+            Some(Duration::ZERO)
+        );
+    }
 
     #[test]
     fn session_expiry_is_typed_redacted_and_cleared_on_success() {

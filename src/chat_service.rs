@@ -1306,6 +1306,59 @@ pub(crate) async fn resolve_chat_candidates(
     Ok((candidates, provider_model))
 }
 
+/// One pooled-routing decision after a candidate pass admitted nothing.
+pub(crate) enum AvailabilityDecision {
+    /// At least one candidate may be routable now; run another pass.
+    Admit,
+    /// Hold the request until the earliest provider cooldown expires.
+    Wait(std::time::Duration),
+    /// No candidate can recover by waiting (login required, disabled, or
+    /// filtered); fail fast with the last pass outcome.
+    Exhausted,
+}
+
+/// Decide whether a pooled chat request should wait for provider recovery.
+///
+/// Candidates arrive in rank order (priority, then conversation affinity), so
+/// a wait always favors the highest-rank recoverable provider: the next pass
+/// retries it first and it reclaims the pool head on recovery (failback).
+/// The check is read-only; the pass itself claims half-open retries via
+/// `ClaimRetry`, so concurrent requests cannot double-claim one slot.
+pub(crate) fn availability_decision(
+    state: &AppState,
+    candidates: &[String],
+) -> AvailabilityDecision {
+    use crate::app_state::ProviderEligibilityMode;
+    let mut earliest: Option<std::time::Duration> = None;
+    for name in candidates {
+        let Some(config) = state.cfg.provider(name) else {
+            continue;
+        };
+        if !config.enabled
+            || state
+                .provider_guard
+                .provider_disabled_reason(name)
+                .is_some()
+        {
+            continue;
+        }
+        if state.provider_eligible(name, ProviderEligibilityMode::ReadOnly) {
+            return AvailabilityDecision::Admit;
+        }
+        match state.provider_sessions.time_until_routable(name) {
+            Some(wait) if wait.is_zero() => return AvailabilityDecision::Admit,
+            Some(wait) => {
+                earliest = Some(earliest.map_or(wait, |best| best.min(wait)));
+            }
+            None => {}
+        }
+    }
+    match earliest {
+        Some(wait) => AvailabilityDecision::Wait(wait),
+        None => AvailabilityDecision::Exhausted,
+    }
+}
+
 /// Private request evidence, separate from the provider-facing rendered item.
 pub(crate) struct CachedPersonalMemoryItem {
     rendered: memory_egress::PersonalMemoryItem,

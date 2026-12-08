@@ -43,6 +43,12 @@ pub struct ServerConfig {
     /// Browser response polling interval in milliseconds (50-5000).
     #[serde(default = "default_gateway_poll_tick_ms")]
     pub gateway_poll_tick_ms: u64,
+    /// Server-side wait budget in seconds for provider pool recovery (0-600).
+    /// When no candidate provider is routable, chat requests wait up to this
+    /// long for a cooldown to expire (higher-rank providers recover first by
+    /// priority order) instead of failing fast. Zero restores fast-fail.
+    #[serde(default = "default_availability_wait_seconds")]
+    pub availability_wait_seconds: u64,
     #[serde(default)]
     pub chrome_profile_dir: String,
 }
@@ -52,6 +58,7 @@ impl Default for ServerConfig {
         Self {
             port: default_port(),
             gateway_poll_tick_ms: default_gateway_poll_tick_ms(),
+            availability_wait_seconds: default_availability_wait_seconds(),
             chrome_profile_dir: String::new(),
         }
     }
@@ -205,6 +212,9 @@ impl AppConfig {
         }
         if !(50..=5_000).contains(&self.server.gateway_poll_tick_ms) {
             anyhow::bail!("server.gateway_poll_tick_ms must be between 50 and 5000 milliseconds");
+        }
+        if self.server.availability_wait_seconds > 600 {
+            anyhow::bail!("server.availability_wait_seconds must be between 0 and 600 seconds");
         }
         if self.memory.max_tokens == 0 {
             anyhow::bail!("memory.max_tokens must be greater than zero");
@@ -385,6 +395,9 @@ fn default_port() -> u16 {
 fn default_gateway_poll_tick_ms() -> u64 {
     350
 }
+fn default_availability_wait_seconds() -> u64 {
+    30
+}
 fn default_priority() -> u32 {
     99
 }
@@ -461,6 +474,22 @@ mod tests {
         let configured = config("server:\n  gateway_poll_tick_ms: 200\nproviders: []\n");
         assert_eq!(configured.server.gateway_poll_tick_ms, 200);
         assert!(configured.validate().is_ok());
+    }
+
+    #[test]
+    fn availability_wait_has_safe_default_and_validates_bounds() {
+        let defaults = config("providers: []\n");
+        assert_eq!(defaults.server.availability_wait_seconds, 30);
+        assert!(defaults.validate().is_ok());
+
+        let legacy = config("server:\n  availability_wait_seconds: 0\nproviders: []\n");
+        assert_eq!(legacy.server.availability_wait_seconds, 0);
+        assert!(legacy.validate().is_ok());
+        let configured = config("server:\n  availability_wait_seconds: 120\nproviders: []\n");
+        assert_eq!(configured.server.availability_wait_seconds, 120);
+        assert!(configured.validate().is_ok());
+        let too_long = config("server:\n  availability_wait_seconds: 601\nproviders: []\n");
+        assert!(too_long.validate().is_err());
     }
 
     #[test]
