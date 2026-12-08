@@ -32,6 +32,11 @@ struct StreamingAttempt {
     request_started: Instant,
     provider_started: Instant,
     completion_timeout: std::time::Duration,
+    /// OpenAI-visible model identity. Equals the requested model except for
+    /// `auto`, which resolves to the serving provider and its default alias
+    /// so the client can see who actually served the request. Persistence
+    /// keeps the-requested model; only wire rendering uses this.
+    response_model: String,
     queue_ms: u64,
     prompt_tokens: u64,
     permit: browser::pool::ObscuraPermit,
@@ -64,6 +69,8 @@ struct JsonAttempt<'a> {
     request_started: Instant,
     provider_started: Instant,
     completion_timeout: std::time::Duration,
+    /// OpenAI-visible model identity (see StreamingAttempt).
+    response_model: String,
     queue_ms: u64,
     prompt_tokens: u64,
     receiver:
@@ -182,6 +189,22 @@ mod safe_attempt_phase_tests {
             assert!(!category.contains("secret"));
         }
     }
+}
+
+/// OpenAI-visible model identity: the requested model, except `auto`,
+/// which resolves to the serving provider and its default alias so the
+/// client can see who actually served the request. Headers already carry
+/// the provider; the body echo is what clients (and retry logs) display.
+fn serving_model(state: &AppState, provider: &str, req_model: &str) -> String {
+    if req_model.trim().eq_ignore_ascii_case("auto") {
+        let alias = state
+            .cfg
+            .provider(provider)
+            .and_then(|config| config.models.first().cloned())
+            .unwrap_or_else(|| "auto".to_owned());
+        return format!("{provider}/{alias}");
+    }
+    req_model.to_owned()
 }
 
 pub(super) async fn run(
@@ -493,6 +516,7 @@ pub(super) async fn run(
                     diagnostics,
                     diagnostic_epoch,
                     idle_timeout: provider_idle_timeout,
+                    response_model: serving_model(&state, &provider_name, &req.model),
                 });
             }
 
@@ -520,6 +544,7 @@ pub(super) async fn run(
                 diagnostics,
                 diagnostic_epoch,
                 idle_timeout: provider_idle_timeout,
+                response_model: serving_model(&state, &provider_name, &req.model),
             })
             .await;
             match response {

@@ -13,7 +13,7 @@ pub(super) async fn json_provider_response(
         snapshot_identity,
         provider,
         model,
-        provider_model,
+        provider_model: _provider_model,
         conversation_id,
         request_id,
         request_started,
@@ -26,6 +26,7 @@ pub(super) async fn json_provider_response(
         mut diagnostics,
         diagnostic_epoch,
         idle_timeout,
+        response_model,
     } = attempt;
     let collected = state
         .chat_service
@@ -136,10 +137,10 @@ pub(super) async fn json_provider_response(
     let body = json_completion_body(
         &CompletionIdentity::new(),
         conversation_id,
-        model,
+        &response_model,
         &full,
         prompt_tokens,
     );
-    let headers = completion_response_headers(conversation_id, provider, provider_model, false);
+    let headers = completion_response_headers(conversation_id, provider, &response_model, false);
     Ok((headers, Json(body)).into_response())
 }
