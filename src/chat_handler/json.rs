@@ -25,6 +25,7 @@ pub(super) async fn json_provider_response(
         thread_observation,
         mut diagnostics,
         diagnostic_epoch,
+        idle_timeout,
     } = attempt;
     let collected = state
         .chat_service
@@ -32,6 +33,7 @@ pub(super) async fn json_provider_response(
             receiver,
             provider_started,
             completion_timeout,
+            idle_timeout,
             &mut diagnostics,
         )
         .await;

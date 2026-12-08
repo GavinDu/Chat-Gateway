@@ -24,6 +24,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         first_chunk,
         diagnostics,
         diagnostic_epoch,
+        idle_timeout: idle_timeout_c,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
@@ -35,6 +36,10 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         let mut accumulator = chat_service::ResponseAccumulator::new(provider_started_c);
         let completion_deadline =
             chat_service::completion_deadline(provider_started_c, completion_timeout_c);
+        // Stall cutoff: absolute cap, tightening to last-content + idle once
+        // the response starts flowing, so a silent provider stops holding its
+        // exclusive slot long before the full provider timeout burns.
+        let mut progress = chat_service::ProgressDeadline::new(completion_deadline, idle_timeout_c);
         // OpenAI-compatible clients expect the assistant role on the
         // first stream chunk, before content deltas.
         let role = sse_completion_chunk(
@@ -51,7 +56,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             Some(item) => Some(item),
             None => chat_service::recv_with_deadline(
                 &mut rx,
-                completion_deadline,
+                progress.deadline(),
                 Some(&mut diagnostics),
             ).await,
         } {
@@ -61,6 +66,9 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             match update {
                 chat_service::StreamUpdate::Delta(content)
                 | chat_service::StreamUpdate::CompleteWithDelta(content) => {
+                    if !content.is_empty() {
+                        progress.note_progress();
+                    }
                     let data = sse_completion_chunk(
                         &identity,
                         &model_c,

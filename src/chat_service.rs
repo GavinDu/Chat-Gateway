@@ -586,7 +586,13 @@ mod attempt_diagnostics_tests {
         drop(tx);
 
         let collected = service
-            .collect_with_timeout_observed(rx, started, Duration::from_secs(2), &mut observed)
+            .collect_with_timeout_observed(
+                rx,
+                started,
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+                &mut observed,
+            )
             .await;
         assert_eq!(collected.content, "first");
         assert!(collected.error.is_some());
@@ -780,6 +786,42 @@ pub struct CollectedResponse {
 /// Keep this constant shared by JSON and SSE consumers.
 pub const INCOMPLETE_PROVIDER_STREAM: &str = "provider stream closed before terminal completion";
 pub const EMPTY_PROVIDER_RESPONSE: &str = "provider completed without response content";
+
+/// Idle-aware completion deadline: an absolute cap plus an idle cutoff that
+/// only arms after the first content, so slow first bytes (large TTFT) never
+/// trip it but a stalled mid-response fails fast instead of burning the whole
+/// provider timeout. A provider that emits 727 bytes then goes silent for
+/// 80s must not hold its exclusive slot for the full configured timeout
+/// while pool retries wait behind it.
+pub(crate) struct ProgressDeadline {
+    absolute: tokio::time::Instant,
+    idle: Duration,
+    last_progress: Option<tokio::time::Instant>,
+}
+
+impl ProgressDeadline {
+    pub(crate) fn new(absolute: tokio::time::Instant, idle: Duration) -> Self {
+        Self {
+            absolute,
+            idle,
+            last_progress: None,
+        }
+    }
+
+    pub(crate) fn note_progress(&mut self) {
+        self.last_progress = Some(tokio::time::Instant::now());
+    }
+
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        match self.last_progress {
+            Some(last) => last
+                .checked_add(self.idle)
+                .unwrap_or(self.absolute)
+                .min(self.absolute),
+            None => self.absolute,
+        }
+    }
+}
 
 /// Convert a provider timeout into one absolute deadline, failing closed
 /// on an unrepresentably large configured duration instead of panicking.
@@ -995,6 +1037,7 @@ pub(crate) struct CandidateAttempt {
     pub(crate) prompt: String,
     pub(crate) thread_url: Option<String>,
     pub(crate) timeout: Duration,
+    pub(crate) idle_timeout: Duration,
 }
 
 pub(crate) enum CandidateAttemptError {
@@ -1118,6 +1161,7 @@ pub(crate) async fn prepare_candidate_attempt(
         prompt,
         thread_url,
         timeout: Duration::from_secs(config.timeout_seconds),
+        idle_timeout: Duration::from_millis(config.completion_idle_ms),
     })
 }
 
@@ -2064,7 +2108,7 @@ impl ChatService {
         events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
         attempt_started: Instant,
     ) -> CollectedResponse {
-        self.collect_inner(events, attempt_started, None, None)
+        self.collect_inner(events, attempt_started, None, None, None)
             .await
     }
 
@@ -2076,21 +2120,29 @@ impl ChatService {
         attempt_started: Instant,
         max_wait: Duration,
     ) -> CollectedResponse {
-        self.collect_inner(events, attempt_started, Some(max_wait), None)
+        self.collect_inner(events, attempt_started, Some(max_wait), None, None)
             .await
     }
 
-    /// Production JSON collection uses the same reducer and absolute deadline.
+    /// Production JSON collection uses the same reducer and absolute deadline,
+    /// plus an idle cutoff once content starts flowing (see ProgressDeadline).
     /// Dropping the consumer closes its receiver; this is not worker cleanup proof.
     pub(crate) async fn collect_with_timeout_observed(
         &self,
         events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
         attempt_started: Instant,
         max_wait: Duration,
+        idle: Duration,
         diagnostics: &mut AttemptDiagnostics,
     ) -> CollectedResponse {
-        self.collect_inner(events, attempt_started, Some(max_wait), Some(diagnostics))
-            .await
+        self.collect_inner(
+            events,
+            attempt_started,
+            Some(max_wait),
+            Some(idle),
+            Some(diagnostics),
+        )
+        .await
     }
 
     async fn collect_inner(
@@ -2098,13 +2150,20 @@ impl ChatService {
         mut events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
         attempt_started: Instant,
         max_wait: Option<Duration>,
+        idle: Option<Duration>,
         mut diagnostics: Option<&mut AttemptDiagnostics>,
     ) -> CollectedResponse {
         let mut accumulator = ResponseAccumulator::new(attempt_started);
-        let deadline = max_wait.map(|budget| completion_deadline(attempt_started, budget));
+        let absolute = max_wait.map(|budget| completion_deadline(attempt_started, budget));
+        let mut progress =
+            absolute.map(|absolute| ProgressDeadline::new(absolute, idle.unwrap_or(Duration::MAX)));
         loop {
-            let next = if let Some(deadline) = deadline {
-                recv_with_deadline(&mut events, deadline, diagnostics.as_deref_mut()).await
+            let next = if let Some(deadline) = absolute {
+                let current = progress
+                    .as_ref()
+                    .map(ProgressDeadline::deadline)
+                    .unwrap_or(deadline);
+                recv_with_deadline(&mut events, current, diagnostics.as_deref_mut()).await
             } else {
                 let next = events.recv().await;
                 if let (Some(observed), Some(event)) = (diagnostics.as_deref_mut(), next.as_ref()) {
@@ -2115,7 +2174,16 @@ impl ChatService {
             let Some(item) = next else {
                 break;
             };
-            if !matches!(accumulator.push(item), StreamUpdate::Delta(_)) {
+            let update = accumulator.push(item);
+            if let StreamUpdate::Delta(content) | StreamUpdate::CompleteWithDelta(content) = &update
+            {
+                if !content.is_empty() {
+                    if let Some(tracker) = progress.as_mut() {
+                        tracker.note_progress();
+                    }
+                }
+            }
+            if !matches!(update, StreamUpdate::Delta(_)) {
                 break;
             }
         }
@@ -2137,6 +2205,80 @@ mod tests {
     use anyhow::Result;
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn progress_deadline_arms_idle_only_after_first_content() {
+        use super::ProgressDeadline;
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let absolute = now + Duration::from_secs(120);
+        let tracker = ProgressDeadline::new(absolute, Duration::from_secs(15));
+        // Slow first bytes never trip the idle cutoff.
+        assert_eq!(tracker.deadline(), absolute);
+    }
+
+    #[test]
+    fn progress_deadline_tightens_to_last_content_plus_idle() {
+        use super::ProgressDeadline;
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let absolute = now + Duration::from_secs(120);
+        let mut tracker = ProgressDeadline::new(absolute, Duration::from_secs(15));
+        tracker.note_progress();
+        let deadline = tracker.deadline();
+        assert!(deadline < absolute);
+        // The cutoff sits ~15s after the noted progress, far below the cap.
+        assert!(deadline > now + Duration::from_secs(14));
+        assert!(deadline <= now + Duration::from_secs(16));
+    }
+
+    #[test]
+    fn progress_deadline_overflow_falls_back_to_absolute_cap() {
+        use super::ProgressDeadline;
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let absolute = now + Duration::from_secs(120);
+        let mut tracker = ProgressDeadline::new(absolute, Duration::MAX);
+        tracker.note_progress();
+        assert_eq!(tracker.deadline(), absolute);
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_fails_on_idle_without_burning_full_timeout() {
+        use super::AttemptTransport;
+        // One partial delta, then silence with the sender held open: the
+        // absolute cap (120s) must not decide; the 200ms idle cutoff must.
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Ok(ChatEvent {
+            content: "partial".to_owned(),
+            done: false,
+        }))
+        .await
+        .unwrap();
+        let now = std::time::Instant::now();
+        let mut diagnostics = super::AttemptDiagnostics::new(
+            uuid::Uuid::new_v4().to_string(),
+            "test-provider".to_owned(),
+            now,
+            AttemptTransport::Json,
+        );
+        let collected = ChatService::new(Arc::new(FakeBackend))
+            .collect_with_timeout_observed(
+                rx,
+                now,
+                std::time::Duration::from_secs(120),
+                std::time::Duration::from_millis(200),
+                &mut diagnostics,
+            )
+            .await;
+        drop(tx);
+        assert!(collected.error.is_some());
+        assert_eq!(collected.content, "partial");
+        assert!(
+            now.elapsed() < std::time::Duration::from_secs(10),
+            "idle cutoff must fire far before the absolute cap"
+        );
+    }
 
     #[test]
     fn context_egress_is_checked_for_both_classes_before_admission() {
