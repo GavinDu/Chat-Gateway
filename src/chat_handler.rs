@@ -250,164 +250,138 @@ pub(super) async fn run(
     };
 
     let candidate_count = candidates.len();
-    let mut busy_count = 0usize;
-    let mut last_err: Option<String> = None;
-    for provider_name in candidates {
-        // Newer request IDs fence late failures from older same-provider work.
-        // No upstream text or credential values are used for diagnostics.
-        state.provider_sessions.begin_request_attempt_in_epoch(
-            diagnostic_epoch,
-            &provider_name,
-            &request_id,
-        );
-        let chat_service::CandidateAttempt {
-            permit,
-            queue_ms,
-            prompt: provider_prompt,
-            thread_url,
-            timeout: provider_timeout,
-        } = match chat_service::prepare_candidate_attempt(chat_service::CandidateAttemptRequest {
-            state: &state,
-            provider: &provider_name,
-            owner_key_id: &owner_key_id,
-            conversation_id: conversation_id.as_deref(),
-            admission_identity: &snapshot_identity,
-            model: &req.model,
-            dispatch_evidence: &dispatch_evidence,
-            token_budget: context_token_budget,
-            replay_prompt: &prompt,
-            policy: &memory_egress_policy,
-            personal_memory_items: &personal_memory_items,
-        })
-        .await
-        {
-            Ok(attempt) => attempt,
-            Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
-                if busy {
-                    busy_count += 1;
-                }
-                record_safe_attempt_failure(
-                    &state.provider_sessions,
-                    diagnostic_epoch,
-                    &request_id,
-                    &provider_name,
-                    "candidate_admission",
-                    if busy {
-                        "provider_busy"
-                    } else {
-                        "candidate_skipped"
-                    },
-                    request_started,
-                );
-                last_err = Some(message);
-                continue;
-            }
-            Err(chat_service::CandidateAttemptError::Fatal(response)) => return *response,
-        };
-
-        let provider_started = Instant::now();
-        let mut diagnostics = chat_service::AttemptDiagnostics::new(
-            request_id.clone(),
-            provider_name.clone(),
-            provider_started,
-            if req.stream {
-                chat_service::AttemptTransport::Sse
-            } else {
-                chat_service::AttemptTransport::Json
-            },
-        )
-        .with_diagnostic_epoch(diagnostic_epoch)
-        .with_execution_receipt_required(
-            state
-                .chat_service
-                .requires_execution_receipt(&provider_name),
-        );
-        let backend_admission_started = Instant::now();
-        let backend_admission = state
-            .chat_service
-            .observed_stream_with_timeout(
-                BackendRequest {
-                    provider: match ProviderId::new(provider_name.clone()) {
-                        Some(provider) => provider,
-                        None => {
-                            last_err = Some(
-                                "provider router returned an invalid provider identifier"
-                                    .to_owned(),
-                            );
-                            continue;
-                        }
-                    },
-                    prompt: provider_prompt.clone(),
-                    model: provider_model.clone(),
-                    has_history: has_history && thread_url.is_some(),
-                    thread_url,
+    // Pool loop: when a full candidate pass admits nothing, wait for the
+    // earliest recoverable provider instead of failing fast, up to the
+    // configured availability budget. Candidates stay in rank order, so the
+    // next pass retries the highest-rank recovered provider first and the
+    // pool head fails back to it automatically.
+    let availability_budget =
+        std::time::Duration::from_secs(state.cfg.server.availability_wait_seconds);
+    let availability_deadline = request_started + availability_budget;
+    // Assigned at the top of every pool pass before any break; the loop
+    // always executes its body at least once.
+    let mut busy_count: usize;
+    let mut last_err: Option<String>;
+    let pool_all_busy = 'pool: loop {
+        busy_count = 0;
+        last_err = None;
+        for provider_name in candidates.clone() {
+            // Newer request IDs fence late failures from older same-provider work.
+            // No upstream text or credential values are used for diagnostics.
+            state.provider_sessions.begin_request_attempt_in_epoch(
+                diagnostic_epoch,
+                &provider_name,
+                &request_id,
+            );
+            let chat_service::CandidateAttempt {
+                permit,
+                queue_ms,
+                prompt: provider_prompt,
+                thread_url,
+                timeout: provider_timeout,
+            } = match chat_service::prepare_candidate_attempt(
+                chat_service::CandidateAttemptRequest {
+                    state: &state,
+                    provider: &provider_name,
+                    owner_key_id: &owner_key_id,
+                    conversation_id: conversation_id.as_deref(),
+                    admission_identity: &snapshot_identity,
+                    model: &req.model,
+                    dispatch_evidence: &dispatch_evidence,
+                    token_budget: context_token_budget,
+                    replay_prompt: &prompt,
+                    policy: &memory_egress_policy,
+                    personal_memory_items: &personal_memory_items,
                 },
-                provider_timeout,
-                diagnostics.correlation(),
             )
-            .await;
-        state.metrics.record_chat_phase(
-            &provider_name,
-            "backend_admission",
-            backend_admission_started
-                .elapsed()
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-        );
-        let chat_backend::ObservedChatStream {
-            events: mut rx,
-            thread_observation,
-            worker_receipts,
-        } = match backend_admission {
-            Ok(stream) => stream,
-            Err(e) => {
-                diagnostics.backend_admission_failed(&e);
-                chat_service::record_backend_admission_error(
-                    &state.provider_sessions,
-                    &state.metrics,
-                    &mut diagnostics,
-                    &e,
-                    queue_ms,
-                    provider_started,
-                    request_started,
-                );
-                record_safe_attempt_failure(
-                    &state.provider_sessions,
-                    diagnostic_epoch,
-                    &request_id,
-                    &provider_name,
-                    "backend_admission",
-                    safe_backend_reason(Some(e.kind)),
-                    provider_started,
-                );
-                last_err = Some(e.to_string());
-                continue;
-            }
-        };
-
-        diagnostics.attach_worker_receipts(worker_receipts);
-        diagnostics.backend_admitted();
-
-        let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
-        if req.stream {
-            let first_chunk_timeout = provider_timeout.saturating_sub(provider_started.elapsed());
-            let first_event = first_event(&mut rx, first_chunk_timeout).await;
-            let first_failure_reason = match &first_event {
-                chat_service::FirstEvent::Timeout => "timeout",
-                chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
-                chat_service::FirstEvent::EmptyCompletion => "empty_completion",
-                chat_service::FirstEvent::Closed => "stream_closed_before_content",
-                chat_service::FirstEvent::Chunk(_) => "unclassified",
+            .await
+            {
+                Ok(attempt) => attempt,
+                Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
+                    if busy {
+                        busy_count += 1;
+                    }
+                    record_safe_attempt_failure(
+                        &state.provider_sessions,
+                        diagnostic_epoch,
+                        &request_id,
+                        &provider_name,
+                        "candidate_admission",
+                        if busy {
+                            "provider_busy"
+                        } else {
+                            "candidate_skipped"
+                        },
+                        request_started,
+                    );
+                    last_err = Some(message);
+                    continue;
+                }
+                Err(chat_service::CandidateAttemptError::Fatal(response)) => return *response,
             };
-            diagnostics.observe_first_event(&first_event);
-            let first = match chat_service::classify_initial_stream_event(first_event) {
-                Ok(chunk) => chunk,
-                Err((message, gateway_error)) => {
-                    record_attempt_error(
+
+            let provider_started = Instant::now();
+            let mut diagnostics = chat_service::AttemptDiagnostics::new(
+                request_id.clone(),
+                provider_name.clone(),
+                provider_started,
+                if req.stream {
+                    chat_service::AttemptTransport::Sse
+                } else {
+                    chat_service::AttemptTransport::Json
+                },
+            )
+            .with_diagnostic_epoch(diagnostic_epoch)
+            .with_execution_receipt_required(
+                state
+                    .chat_service
+                    .requires_execution_receipt(&provider_name),
+            );
+            let backend_admission_started = Instant::now();
+            let backend_admission = state
+                .chat_service
+                .observed_stream_with_timeout(
+                    BackendRequest {
+                        provider: match ProviderId::new(provider_name.clone()) {
+                            Some(provider) => provider,
+                            None => {
+                                last_err = Some(
+                                    "provider router returned an invalid provider identifier"
+                                        .to_owned(),
+                                );
+                                continue;
+                            }
+                        },
+                        prompt: provider_prompt.clone(),
+                        model: provider_model.clone(),
+                        has_history: has_history && thread_url.is_some(),
+                        thread_url,
+                    },
+                    provider_timeout,
+                    diagnostics.correlation(),
+                )
+                .await;
+            state.metrics.record_chat_phase(
+                &provider_name,
+                "backend_admission",
+                backend_admission_started
+                    .elapsed()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            );
+            let chat_backend::ObservedChatStream {
+                events: mut rx,
+                thread_observation,
+                worker_receipts,
+            } = match backend_admission {
+                Ok(stream) => stream,
+                Err(e) => {
+                    diagnostics.backend_admission_failed(&e);
+                    chat_service::record_backend_admission_error(
                         &state.provider_sessions,
                         &state.metrics,
                         &mut diagnostics,
-                        gateway_error.as_ref(),
+                        &e,
                         queue_ms,
                         provider_started,
                         request_started,
@@ -417,88 +391,175 @@ pub(super) async fn run(
                         diagnostic_epoch,
                         &request_id,
                         &provider_name,
-                        "first_stream_event",
-                        first_failure_reason,
+                        "backend_admission",
+                        safe_backend_reason(Some(e.kind)),
                         provider_started,
                     );
-                    last_err = Some(message);
+                    last_err = Some(e.to_string());
                     continue;
                 }
             };
-            state.metrics.record_request_first_content(
-                &provider_name,
+
+            diagnostics.attach_worker_receipts(worker_receipts);
+            diagnostics.backend_admitted();
+
+            let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
+            if req.stream {
+                let first_chunk_timeout =
+                    provider_timeout.saturating_sub(provider_started.elapsed());
+                let first_event = first_event(&mut rx, first_chunk_timeout).await;
+                let first_failure_reason = match &first_event {
+                    chat_service::FirstEvent::Timeout => "timeout",
+                    chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
+                    chat_service::FirstEvent::EmptyCompletion => "empty_completion",
+                    chat_service::FirstEvent::Closed => "stream_closed_before_content",
+                    chat_service::FirstEvent::Chunk(_) => "unclassified",
+                };
+                diagnostics.observe_first_event(&first_event);
+                let first = match chat_service::classify_initial_stream_event(first_event) {
+                    Ok(chunk) => chunk,
+                    Err((message, gateway_error)) => {
+                        record_attempt_error(
+                            &state.provider_sessions,
+                            &state.metrics,
+                            &mut diagnostics,
+                            gateway_error.as_ref(),
+                            queue_ms,
+                            provider_started,
+                            request_started,
+                        );
+                        record_safe_attempt_failure(
+                            &state.provider_sessions,
+                            diagnostic_epoch,
+                            &request_id,
+                            &provider_name,
+                            "first_stream_event",
+                            first_failure_reason,
+                            provider_started,
+                        );
+                        last_err = Some(message);
+                        continue;
+                    }
+                };
+                state.metrics.record_request_first_content(
+                    &provider_name,
+                    request_kind,
+                    true,
+                    request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                );
+                first_stream_chunk = Some(first);
+            }
+
+            let new_conv_id = conversation_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+            if req.stream {
+                return streamed_provider_response(StreamingAttempt {
+                    state: state.clone(),
+                    owner_key_id: owner_key_id.clone(),
+                    windowed: windowed.clone(),
+                    snapshot_marker: snapshot_marker.clone(),
+                    snapshot_identity: snapshot_identity.clone(),
+                    provider: provider_name.clone(),
+                    model: req.model.clone(),
+                    provider_model: provider_model.clone(),
+                    conversation_id: new_conv_id,
+                    request_id: request_id.clone(),
+                    request_started,
+                    provider_started,
+                    completion_timeout: provider_timeout,
+                    queue_ms,
+                    prompt_tokens: estimate_tokens(&provider_prompt),
+                    permit,
+                    receiver: rx,
+                    thread_observation,
+                    first_chunk: first_stream_chunk
+                        .expect("streaming path prefetches its first chunk"),
+                    diagnostics,
+                    diagnostic_epoch,
+                });
+            }
+
+            // Keep the exclusive provider permit until the JSON attempt has fully
+            // finished. Only an error before the first content can use failover.
+            let response = json_provider_response(JsonAttempt {
                 request_kind,
-                true,
-                request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-            );
-            first_stream_chunk = Some(first);
-        }
-
-        let new_conv_id = conversation_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-        if req.stream {
-            return streamed_provider_response(StreamingAttempt {
-                state: state.clone(),
-                owner_key_id: owner_key_id.clone(),
-                windowed: windowed.clone(),
-                snapshot_marker: snapshot_marker.clone(),
-                snapshot_identity: snapshot_identity.clone(),
-                provider: provider_name.clone(),
-                model: req.model.clone(),
-                provider_model: provider_model.clone(),
-                conversation_id: new_conv_id,
-                request_id: request_id.clone(),
+                state: &state,
+                owner_key_id: &owner_key_id,
+                windowed: &windowed,
+                snapshot_marker: &snapshot_marker,
+                snapshot_identity: &snapshot_identity,
+                provider: &provider_name,
+                model: &req.model,
+                provider_model: &provider_model,
+                conversation_id: &new_conv_id,
+                request_id: &request_id,
                 request_started,
                 provider_started,
                 completion_timeout: provider_timeout,
                 queue_ms,
                 prompt_tokens: estimate_tokens(&provider_prompt),
-                permit,
                 receiver: rx,
                 thread_observation,
-                first_chunk: first_stream_chunk.expect("streaming path prefetches its first chunk"),
                 diagnostics,
                 diagnostic_epoch,
-            });
-        }
-
-        // Keep the exclusive provider permit until the JSON attempt has fully
-        // finished. Only an error before the first content can use failover.
-        let response = json_provider_response(JsonAttempt {
-            request_kind,
-            state: &state,
-            owner_key_id: &owner_key_id,
-            windowed: &windowed,
-            snapshot_marker: &snapshot_marker,
-            snapshot_identity: &snapshot_identity,
-            provider: &provider_name,
-            model: &req.model,
-            provider_model: &provider_model,
-            conversation_id: &new_conv_id,
-            request_id: &request_id,
-            request_started,
-            provider_started,
-            completion_timeout: provider_timeout,
-            queue_ms,
-            prompt_tokens: estimate_tokens(&provider_prompt),
-            receiver: rx,
-            thread_observation,
-            diagnostics,
-            diagnostic_epoch,
-        })
-        .await;
-        match response {
-            Ok(response) => return response,
-            Err(message) => {
-                last_err = Some(message);
-                continue;
+            })
+            .await;
+            match response {
+                Ok(response) => return response,
+                Err(message) => {
+                    last_err = Some(message);
+                    continue;
+                }
             }
         }
-    }
 
-    if candidate_count > 0 && busy_count == candidate_count {
+        // A full pool pass admitted nothing. Wait for the earliest
+        // recoverable provider while inside the availability budget;
+        // otherwise fall through to the historical error mapping below.
+        let all_busy = candidate_count > 0 && busy_count == candidate_count;
+        let pool_head = candidates.first().map(String::as_str).unwrap_or("pool");
+        match chat_service::availability_decision(&state, &candidates) {
+            chat_service::AvailabilityDecision::Admit => {
+                // Apparent availability but the pass admitted nothing
+                // (permit race, pacing, worker flap). Back off briefly so a
+                // tight loop cannot hot-spin inside the budget.
+                const ADMIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+                let remaining = availability_deadline.saturating_duration_since(Instant::now());
+                if remaining < ADMIT_BACKOFF {
+                    break 'pool all_busy;
+                }
+                let step = ADMIT_BACKOFF.min(remaining);
+                state.metrics.record_chat_phase(
+                    pool_head,
+                    "availability_wait",
+                    step.as_millis().min(u64::MAX as u128) as u64,
+                );
+                tokio::time::sleep(step).await;
+            }
+            chat_service::AvailabilityDecision::Wait(wait) => {
+                let remaining = availability_deadline.saturating_duration_since(Instant::now());
+                let step = wait.min(remaining);
+                if step.is_zero() {
+                    break 'pool all_busy;
+                }
+                tracing::info!(
+                    request_id = %request_id,
+                    wait_ms = step.as_millis().min(u64::MAX as u128) as u64,
+                    "all pool providers cooling down; waiting for recovery before retry"
+                );
+                state.metrics.record_chat_phase(
+                    pool_head,
+                    "availability_wait",
+                    step.as_millis().min(u64::MAX as u128) as u64,
+                );
+                tokio::time::sleep(step).await;
+            }
+            chat_service::AvailabilityDecision::Exhausted => break 'pool all_busy,
+        }
+    };
+    if pool_all_busy {
         // The typed backend boundary preserves the historical OpenAI error
         // code, message, and Retry-After without duplicating HTTP rendering.
         return chat_backend::GatewayError::provider_busy("provider slots exhausted")

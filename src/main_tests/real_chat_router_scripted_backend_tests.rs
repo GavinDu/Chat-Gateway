@@ -60,8 +60,34 @@ fn fixture_with_chat_store(
     memory: Arc<UnifiedMemory>,
     chat_store: Arc<dyn crate::memory::ChatConversationStore>,
 ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+    fixture_with_server_config(
+        providers,
+        scripted,
+        allowed,
+        memory,
+        chat_store,
+        // Legacy fast-fail contract for the existing suite; pool-wait
+        // coverage uses fixture_with_server_config with an explicit budget.
+        config::ServerConfig {
+            availability_wait_seconds: 0,
+            ..config::ServerConfig::default()
+        },
+    )
+}
+
+/// Fixture variant with an explicit server config (e.g., a nonzero
+/// `availability_wait_seconds` to exercise pool recovery waits). Existing
+/// fixtures keep the legacy zero-wait contract.
+pub(super) fn fixture_with_server_config(
+    providers: &[&str],
+    scripted: Vec<ScriptedSend>,
+    allowed: Option<Vec<String>>,
+    memory: Arc<UnifiedMemory>,
+    chat_store: Arc<dyn crate::memory::ChatConversationStore>,
+    server: config::ServerConfig,
+) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
     let cfg = Arc::new(AppConfig {
-        server: config::ServerConfig::default(),
+        server,
         memory: config::MemoryConfig::default(),
         obscura: config::ObscuraConfig::default(),
         auth: config::AuthConfig::default(),
@@ -588,6 +614,70 @@ async fn real_router_json_success_commits_one_canonical_turn() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].content, "synthetic prompt");
     assert_eq!(messages[1].content, "synthetic answer");
+}
+
+#[tokio::test]
+async fn real_router_pool_waits_out_degraded_cooldown_then_recovers() {
+    // The pool must hold a request through a degraded cooldown and retry
+    // instead of failing fast, so transient provider outages do not surface
+    // to clients that would otherwise have to implement their own backoff.
+    let server = config::ServerConfig::default();
+    assert!(
+        server.availability_wait_seconds >= 15,
+        "the default pool budget must cover one degraded cooldown"
+    );
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _state, backend) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![
+            ScriptedSend::Events(vec![Err(GatewayError::provider_failure(
+                "synthetic failure",
+            ))]),
+            response_events("recovered"),
+        ],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let started = std::time::Instant::now();
+    let response = send(app, false, "chatgpt/fake-model", "pool_wait_001").await;
+    let waited = started.elapsed();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["choices"][0]["message"]["content"], "recovered");
+    assert_eq!(backend.observed_requests().await.len(), 2);
+    assert!(
+        waited >= std::time::Duration::from_secs(10),
+        "pool must wait out the cooldown instead of failing fast, waited {waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn real_router_pool_fails_fast_when_only_login_is_missing() {
+    // No wait can recover an unlinked session; the pool must fail fast with
+    // the historical contract instead of holding the request for nothing.
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, _) = fixture_with_server_config(
+        &["chatgpt"],
+        Vec::new(),
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig::default(),
+    );
+    state.provider_sessions.record_needs_login("chatgpt");
+    let started = std::time::Instant::now();
+    let response = send(app, false, "chatgpt/fake-model", "pool_login_001").await;
+    let waited = started.elapsed();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("provider_unavailable"));
+    assert!(
+        waited < std::time::Duration::from_secs(10),
+        "login-gated pools must not wait, waited {waited:?}"
+    );
 }
 
 #[tokio::test]
