@@ -793,17 +793,29 @@ pub const EMPTY_PROVIDER_RESPONSE: &str = "provider completed without response c
 /// provider timeout. A provider that emits 727 bytes then goes silent for
 /// 80s must not hold its exclusive slot for the full configured timeout
 /// while pool retries wait behind it.
+///
+/// The cutoff is the provider quiet period plus STALL_CUTOFF_MARGIN. The
+/// margin is load-bearing: the browser worker owns the first window and
+/// declares terminal after `completion_idle` of stable text, so a gateway
+/// cutoff at exactly `completion_idle` would race it and kill healthy
+/// responses that the worker was milliseconds away from completing.
+pub(crate) const STALL_CUTOFF_MARGIN: Duration = Duration::from_secs(30);
+
 pub(crate) struct ProgressDeadline {
     absolute: tokio::time::Instant,
-    idle: Duration,
+    cutoff: Duration,
     last_progress: Option<tokio::time::Instant>,
 }
 
 impl ProgressDeadline {
     pub(crate) fn new(absolute: tokio::time::Instant, idle: Duration) -> Self {
+        Self::with_margin(absolute, idle, STALL_CUTOFF_MARGIN)
+    }
+
+    fn with_margin(absolute: tokio::time::Instant, idle: Duration, margin: Duration) -> Self {
         Self {
             absolute,
-            idle,
+            cutoff: idle.checked_add(margin).unwrap_or(Duration::MAX),
             last_progress: None,
         }
     }
@@ -815,7 +827,7 @@ impl ProgressDeadline {
     pub(crate) fn deadline(&self) -> tokio::time::Instant {
         match self.last_progress {
             Some(last) => last
-                .checked_add(self.idle)
+                .checked_add(self.cutoff)
                 .unwrap_or(self.absolute)
                 .min(self.absolute),
             None => self.absolute,
@@ -2222,14 +2234,34 @@ mod tests {
         use super::ProgressDeadline;
         use std::time::Duration;
         let now = tokio::time::Instant::now();
-        let absolute = now + Duration::from_secs(120);
-        let mut tracker = ProgressDeadline::new(absolute, Duration::from_secs(15));
+        let absolute = now + Duration::from_secs(300);
+        // Zero margin keeps the arithmetic exact; production adds
+        // STALL_CUTOFF_MARGIN so the worker fallback always wins first.
+        let mut tracker =
+            ProgressDeadline::with_margin(absolute, Duration::from_secs(15), Duration::ZERO);
         tracker.note_progress();
         let deadline = tracker.deadline();
         assert!(deadline < absolute);
         // The cutoff sits ~15s after the noted progress, far below the cap.
         assert!(deadline > now + Duration::from_secs(14));
         assert!(deadline <= now + Duration::from_secs(16));
+    }
+
+    #[test]
+    fn progress_deadline_margin_keeps_worker_fallback_first() {
+        use super::{ProgressDeadline, STALL_CUTOFF_MARGIN};
+        use std::time::Duration;
+        assert!(STALL_CUTOFF_MARGIN >= Duration::from_secs(30));
+        let now = tokio::time::Instant::now();
+        let absolute = now + Duration::from_secs(300);
+        let mut tracker = ProgressDeadline::new(absolute, Duration::from_secs(15));
+        tracker.note_progress();
+        let deadline = tracker.deadline();
+        // Production cutoff lands ~45s after progress: the worker's own
+        // ~15s stable-text fallback must win healthy responses first.
+        assert!(deadline > now + Duration::from_secs(44));
+        assert!(deadline <= now + Duration::from_secs(46));
+        assert!(deadline < absolute);
     }
 
     #[test]
@@ -2247,7 +2279,9 @@ mod tests {
     async fn stalled_stream_fails_on_idle_without_burning_full_timeout() {
         use super::AttemptTransport;
         // One partial delta, then silence with the sender held open: the
-        // absolute cap (120s) must not decide; the 200ms idle cutoff must.
+        // 120s absolute cap must not decide. Production adds a 30s margin so
+        // the worker fallback wins healthy responses first; the cutoff lands
+        // ~30s after the stall instead of at the 120s cap.
         let (tx, rx) = mpsc::channel(4);
         tx.send(Ok(ChatEvent {
             content: "partial".to_owned(),
@@ -2275,7 +2309,7 @@ mod tests {
         assert!(collected.error.is_some());
         assert_eq!(collected.content, "partial");
         assert!(
-            now.elapsed() < std::time::Duration::from_secs(10),
+            now.elapsed() < std::time::Duration::from_secs(60),
             "idle cutoff must fire far before the absolute cap"
         );
     }
