@@ -123,14 +123,14 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             );
         }
         let stream_error = provider_gateway_error.as_ref().map(|error| {
-            // Name the failed provider: clients retry whole requests and
-            // operators correlate per-provider, so the terminal chunk must
-            // say which leg failed. Provider names are configuration, never
-            // credentials or account data.
+            // Name the failed provider and its stable error category: the
+            // terminal chunk is what a retrying client actually reads.
+            // Provider names and fixed categories are safe to expose.
+            let reason = safe_backend_reason(Some(error.kind));
             if error.message == chat_service::INCOMPLETE_PROVIDER_STREAM {
-                format!("provider stream closed before terminal completion on {provider_c}; partial response was not committed")
+                format!("provider stream closed before terminal completion on {provider_c} [{reason}]; partial response was not committed")
             } else {
-                format!("provider stream failed on {provider_c}; partial response was not committed")
+                format!("provider stream failed on {provider_c} [{reason}]; partial response was not committed")
             }
         });
 

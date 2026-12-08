@@ -702,7 +702,7 @@ async fn real_router_pool_exhaustion_advertises_retry_after() {
     );
     state.provider_sessions.record_probe_failure("chatgpt");
     let response = send(app, false, "chatgpt/fake-model", "pool_retry_after_001").await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let retry_after: u64 = response
         .headers()
         .get("retry-after")
@@ -797,7 +797,7 @@ async fn real_router_pool_exhaustion_names_tried_providers() {
         server,
     );
     let response = send(app, false, "fake-model", "pool_attribution_001").await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(response.headers().get("retry-after").is_some());
     let body = to_bytes(response.into_body(), 65_536).await.unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -806,10 +806,77 @@ async fn real_router_pool_exhaustion_names_tried_providers() {
         payload["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("tried: chatgpt, metaai"),
-        "exhaustion must name the failover path: {payload}"
+            .contains("tried: chatgpt[provider_failure@json_completion], metaai[provider_failure@json_completion]"),
+        "exhaustion must name the failover path with per-provider reasons: {payload}"
     );
     assert_eq!(backend.observed_requests().await.len(), 2);
+}
+
+#[tokio::test]
+async fn real_router_pool_exhaustion_names_skipped_providers() {
+    // A provider skipped without admission still appears in the trail with
+    // its skip reason, so clients can tell cooling-down apart from login.
+    // Zero budget: skip once, then fail fast with the remaining cooldown.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 0,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, _) = fixture_with_server_config(
+        &["chatgpt"],
+        Vec::new(),
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    state.provider_sessions.record_probe_failure("chatgpt");
+    let response = send(app, false, "chatgpt/fake-model", "pool_skipped_001").await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().get("retry-after").is_some());
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "provider_unavailable");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skipped: chatgpt[candidate_skipped@candidate_admission]"),
+        "skipped providers must show their skip reason: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn real_router_pool_exhaustion_marks_login_gated_skips() {
+    // A login-gated skip is terminal information, not a cooldown: no
+    // Retry-After, and the trail says needs_login instead of skipped.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 0,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, _) = fixture_with_server_config(
+        &["chatgpt"],
+        Vec::new(),
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    state.provider_sessions.record_needs_login("chatgpt");
+    let response = send(app, false, "chatgpt/fake-model", "pool_login_skip_001").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(response.headers().get("retry-after").is_none());
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "provider_unavailable");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skipped: chatgpt[needs_login@candidate_admission]"),
+        "login-gated skips must be distinguishable from cooldowns: {payload}"
+    );
 }
 
 #[tokio::test]
@@ -836,8 +903,8 @@ async fn real_router_stream_error_names_failed_provider() {
     let body = to_bytes(response.into_body(), 65_536).await.unwrap();
     let text = String::from_utf8_lossy(&body);
     assert!(
-        text.contains("provider stream failed on chatgpt"),
-        "terminal chunk must name the failed provider: {text}"
+        text.contains("provider stream failed on chatgpt [provider_failure]; partial response was not committed"),
+        "terminal chunk must name the failed provider and its error code: {text}"
     );
     assert!(text.contains("[DONE]"));
 }
@@ -870,8 +937,8 @@ async fn real_router_json_partial_error_names_failed_provider() {
         payload["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("on chatgpt"),
-        "partial error must name the failed provider: {payload}"
+            .contains("on chatgpt [provider_failure]"),
+        "partial error must name the failed provider and its error code: {payload}"
     );
 }
 
@@ -1511,7 +1578,9 @@ async fn real_router_first_content_failure_reason_distinguishes_empty_from_close
             let model = format!("{provider}/fake-model");
             let id = "router_first_content_failure_001";
             let response = send(app, true, &model, id).await;
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            // A failed first event degrades the pool with a known cooldown:
+            // 429 invites the retry after recovery instead of a flat 502.
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
             let request_id = response.headers()["x-request-id"]
                 .to_str()
                 .unwrap()
@@ -1737,7 +1806,9 @@ async fn real_router_session_health_uses_typed_errors_not_upstream_text() {
         None,
     );
     let failed = send(app, false, "chatgpt/fake-model", "typed_failure_001").await;
-    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    // A degraded pool with a known cooldown is rate limiting, not an
+    // unrecoverable backend failure (see the 429 pool-exhaustion contract).
+    assert_eq!(failed.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         state.provider_sessions.status("chatgpt").state,
         provider_state::ProviderSessionState::Degraded
@@ -1815,7 +1886,7 @@ async fn real_router_json_failure_retains_typed_request_diagnostic() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let diagnostic = state
         .provider_sessions
         .last_failed_request("chatgpt")

@@ -2220,24 +2220,29 @@ async fn chat_completions(
 fn unavailable_provider_response(
     _last_upstream_error: Option<&str>,
     retry_after_secs: Option<u64>,
-    attempted: &[String],
+    pool_trail: Option<&str>,
 ) -> Response {
-    // Name every provider that held a permit for this request so clients
-    // and operators can see the failover path. Provider names are
-    // configuration, never credentials or account data.
+    // Name every provider that held a permit for this request, with its
+    // terminal stage and reason, so clients and operators can see the
+    // failover path. Provider names are configuration, never credentials
+    // or account data; stage/reason use only fixed safe categories.
     let mut message = "all configured providers failed; check provider session status".to_owned();
-    if !attempted.is_empty() {
-        message = format!(
-            "all configured providers failed (tried: {}); check provider session status",
-            attempted.join(", ")
-        );
+    if let Some(trail) = pool_trail {
+        message =
+            format!("all configured providers failed ({trail}); check provider session status");
     }
-    let mut response = api_error(
-        axum::http::StatusCode::BAD_GATEWAY,
-        "provider_error",
-        "provider_unavailable",
-        &message,
-    );
+    // Pool exhaustion with a known recovery horizon is rate limiting, not a
+    // backend failure: 429 makes OpenAI-compatible clients honor the
+    // Retry-After hint (their 5xx path has no retry-after extraction), so a
+    // retry lands after the cooldown instead of hot-looping against it.
+    // Without a recovery horizon (login-gated), keep the 502: waiting cannot
+    // help and must not be invited.
+    let status = if retry_after_secs.is_some() {
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    } else {
+        axum::http::StatusCode::BAD_GATEWAY
+    };
+    let mut response = api_error(status, "provider_error", "provider_unavailable", &message);
     // Tell OpenAI-compatible clients when to come back instead of letting
     // them hot-loop. The value is advisory: the earliest pool cooldown
     // observed at failure time, so a retry then has the best chance of
@@ -2262,7 +2267,7 @@ mod provider_failure_redaction_tests {
         let raw_upstream_error = "cookie=session-secret; Authorization: Bearer sensitive-token";
         // The public response must never serialize an arbitrary upstream
         // error, even if it resembles a credential or cookie.
-        let response = unavailable_provider_response(Some(raw_upstream_error), None, &[]);
+        let response = unavailable_provider_response(Some(raw_upstream_error), None, None);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
