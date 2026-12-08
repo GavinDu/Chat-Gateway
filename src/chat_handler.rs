@@ -42,6 +42,9 @@ struct StreamingAttempt {
     first_chunk: chat_backend::ChatEvent,
     diagnostics: chat_service::AttemptDiagnostics,
     diagnostic_epoch: Option<uuid::Uuid>,
+    /// Mid-response stall cutoff (provider completion_idle_ms); only arms
+    /// after the first content so slow first bytes never trip it.
+    idle_timeout: std::time::Duration,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -69,6 +72,9 @@ struct JsonAttempt<'a> {
         Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
     diagnostics: chat_service::AttemptDiagnostics,
     diagnostic_epoch: Option<uuid::Uuid>,
+    /// Mid-response stall cutoff (provider completion_idle_ms); only arms
+    /// after the first content so slow first bytes never trip it.
+    idle_timeout: std::time::Duration,
 }
 
 // Stable fixed labels only: never put untrusted browser/provider error text
@@ -279,6 +285,7 @@ pub(super) async fn run(
                 prompt: provider_prompt,
                 thread_url,
                 timeout: provider_timeout,
+                idle_timeout: provider_idle_timeout,
             } = match chat_service::prepare_candidate_attempt(
                 chat_service::CandidateAttemptRequest {
                     state: &state,
@@ -478,6 +485,7 @@ pub(super) async fn run(
                         .expect("streaming path prefetches its first chunk"),
                     diagnostics,
                     diagnostic_epoch,
+                    idle_timeout: provider_idle_timeout,
                 });
             }
 
@@ -504,6 +512,7 @@ pub(super) async fn run(
                 thread_observation,
                 diagnostics,
                 diagnostic_epoch,
+                idle_timeout: provider_idle_timeout,
             })
             .await;
             match response {
