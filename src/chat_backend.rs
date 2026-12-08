@@ -1101,6 +1101,9 @@ mod tests {
             assert_eq!(
                 response.headers().get(header::RETRY_AFTER).is_some(),
                 kind == GatewayErrorKind::ProviderBusy,
+                // Scoped to the typed error boundary: the pool routing layer
+                // may additionally advertise a degraded cooldown on its
+                // exhaustion response (see the pool Retry-After handler tests).
                 "Retry-After must be exclusive to the provider-busy response",
             );
             let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();

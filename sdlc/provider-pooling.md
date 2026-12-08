@@ -51,9 +51,14 @@ before changing anything in the chat path.
 
 ## Failure semantics (stable contract)
 
-- All candidates busy → `429 provider_busy`.
-- All attempts failed / budget exhausted → `502 provider_unavailable`
-  (or `partial_response` when content was observed — retryable).
+- All candidates busy → `429 provider_busy` + `Retry-After: 1`.
+- Budget exhausted with recovery expected → `502 provider_unavailable` +
+  `Retry-After: <earliest pool cooldown, seconds>`. Additive only: status
+  and code are unchanged, so existing clients keep working;
+  OpenAI-compatible clients should back off for the hinted duration
+  instead of hot-looping.
+- Login-gated exhaustion → `502 provider_unavailable` with no hint
+  (waiting cannot help).
 - `Timeout` errors are retryable; `needs_login` never waits; login-gated
   pools fail fast immediately.
 - Pool waits are logged (`all pool providers cooling down…`) with

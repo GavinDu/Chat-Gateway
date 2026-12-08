@@ -580,12 +580,30 @@ pub(super) async fn run(
     // to the API client, since it can contain account/session metadata or
     // credentials. The request ID and per-provider outcome metrics provide
     // safe correlation without exposing raw upstream diagnostics.
+    //
+    // Tell OpenAI-compatible clients when to come back: the pool already
+    // tracks each degraded provider's cooldown, so publish the earliest
+    // one. A retry then has the best chance of admission instead of
+    // hot-looping against a cooling pool.
+    let retry_after_secs = match chat_service::availability_decision(&state, &candidates) {
+        chat_service::AvailabilityDecision::Wait(wait) => {
+            Some(wait.as_secs().saturating_add(1).max(1))
+        }
+        chat_service::AvailabilityDecision::Admit
+        | chat_service::AvailabilityDecision::Exhausted => None,
+    };
+
+    // The final attempt error may originate from a provider HTML page, a
+    // browser driver, or a transient transport failure. Never echo it back
+    // to the API client, since it can contain account/session metadata or
+    // credentials. The request ID and per-provider outcome metrics provide
+    // safe correlation without exposing raw upstream diagnostics.
     tracing::warn!(
         request_id = %request_id,
         had_provider_error = last_err.is_some(),
         "all eligible provider attempts exhausted"
     );
-    unavailable_provider_response(last_err.as_deref())
+    unavailable_provider_response(last_err.as_deref(), retry_after_secs)
 }
 
 #[cfg(test)]
