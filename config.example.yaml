@@ -42,7 +42,7 @@ providers:
   - name: metaai
     enabled: false
     priority: 2
-    timeout_seconds: 120
+    timeout_seconds: 300 # absolute cap only; long generations need headroom (stalls fail fast via the completion_idle cutoff, not here)
     queue_timeout_seconds: 30
     session_pool_size: 1
     min_request_interval_ms: 5000

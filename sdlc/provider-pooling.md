@@ -36,7 +36,7 @@ before changing anything in the chat path.
 |------|---------|-------|--------|
 | `server.availability_wait_seconds` | 30 | 0–600 | Server-side hold when no candidate is routable; retries after the earliest cooldown. `0` = legacy fast-fail (use for provider debugging). |
 | `completion_idle_ms` (per provider) | 15000 | 1000–60000 | Stable-text fallback in the worker **plus** gateway stall cutoff (quiet period + 30s margin, only after first content). |
-| `timeout_seconds` (per provider) | 120 / 150 | — | Absolute cap per attempt. A healthy-but-long generation dies here; a stall dies at the idle cutoff first. |
+| `timeout_seconds` (per provider) | 120 / 150 / 300 (metaai) | — | Absolute cap per attempt. Slow-but-alive generations die here, so size it above the longest expected task; a stall dies at the idle cutoff first. |
 | `queue_timeout_seconds` | 30 | — | Per-acquire wait on the provider permit. |
 | `min_request_interval_ms` | 5000 | — | Pacing between requests to one provider. |
 
