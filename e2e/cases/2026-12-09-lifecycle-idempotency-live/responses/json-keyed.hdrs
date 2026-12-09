@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+content-type: application/json
+x-conversation-id: 6dee5955-1f85-4a03-862a-7d8660808a25
+x-gateway-provider: metaai
+x-gateway-model: metaai/meta-ai
+x-request-id: ee4ffc2d-a2e6-4259-b0ae-01ec14bd389a
+x-idempotency-key: lifecycle-proof-001
+content-length: 431
+date: Wed, 09 Dec 2026 14:25:03 GMT
+

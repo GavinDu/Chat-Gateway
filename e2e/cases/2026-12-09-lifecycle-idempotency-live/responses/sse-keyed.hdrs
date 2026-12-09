@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+content-type: text/event-stream
+cache-control: no-cache
+x-conversation-id: a8eb3bfa-989d-45a8-aa52-113b4f44d9a9
+x-accel-buffering: no
+x-gateway-provider: metaai
+x-gateway-model: metaai/meta-ai
+x-request-id: 8b205400-57c5-4fa1-9311-d35fb003ab8f
+x-idempotency-key: lifecycle-proof-001
+transfer-encoding: chunked
+date: Wed, 09 Dec 2026 14:26:19 GMT
+
