@@ -2211,7 +2211,10 @@ pub(crate) async fn run_send_with_terminal_url(
     loop {
         if chunks.is_closed() {
             cancel_generation_if_trusted(adapter.as_ref(), page);
-            tracing::debug!(
+            // Warn, not debug: a cancelled send loop is always an
+            // unfinished generation, and the snapshot is the only record of
+            // what the page last showed. Volume is bounded by failure rate.
+            tracing::warn!(
                 provider = adapter.name(),
                 polls = poll_count,
                 stable_ticks,
@@ -2220,7 +2223,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 saw_generation = fresh_stop.saw_fresh_generation(),
                 response_node_detected,
                 saw_unpopulated_placeholder,
-                "client disconnected; requested generation stop"
+                "send loop cancelled before terminal completion"
             );
             return;
         }
