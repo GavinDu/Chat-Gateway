@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+content-type: application/json
+x-conversation-id: 069cdc28-a7fe-4bca-a7a9-f3d5b7175993
+x-gateway-provider: chatgpt
+x-gateway-model: chatgpt/gpt
+x-request-id: a68f035c-13b0-4ddf-8b4f-e55659beff47
+content-length: 408
+date: Wed, 09 Dec 2026 13:44:10 GMT
+
