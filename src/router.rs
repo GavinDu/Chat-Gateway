@@ -1,17 +1,28 @@
 use crate::config::AppConfig;
 use crate::memory::{ConversationStore, UnifiedMemory};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 /// Provider priority + failover routing. Explicit model names must resolve;
 /// only "auto" opts into routing across all enabled providers.
 #[derive(Clone)]
 pub struct ProviderRouter {
     cfg: Arc<AppConfig>,
+    /// Round-robin offset shared by all clones: each resolution advances the
+    /// starting provider so sustained load spreads across the pool instead
+    /// of hammering the rank head. Only used when
+    /// `server.pool_strategy == "round_robin"`.
+    rotation: Arc<AtomicUsize>,
 }
 
 impl ProviderRouter {
     pub fn new(cfg: Arc<AppConfig>) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            rotation: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// Resolve an explicit model to providers that advertise that exact model.
@@ -80,32 +91,42 @@ impl ProviderRouter {
 
     fn resolve_without_affinity(&self, model: &str) -> Vec<String> {
         let model_lc = model.trim().to_lowercase();
-        if model_lc == "auto" {
-            return self.enabled_in_priority_order();
-        }
-        let (pinned_provider, requested_model) = match model_lc.split_once('/') {
-            Some((provider, requested)) if !provider.is_empty() && !requested.is_empty() => {
-                (Some(provider), requested)
-            }
-            _ => (None, model_lc.as_str()),
+        let mut candidates: Vec<String> = if model_lc == "auto" {
+            self.enabled_in_priority_order()
+        } else {
+            let (pinned_provider, requested_model) = match model_lc.split_once('/') {
+                Some((provider, requested)) if !provider.is_empty() && !requested.is_empty() => {
+                    (Some(provider), requested)
+                }
+                _ => (None, model_lc.as_str()),
+            };
+            self.cfg
+                .providers
+                .iter()
+                .filter(|provider| provider.enabled)
+                .filter(|provider| {
+                    pinned_provider
+                        .map(|name| provider.name.eq_ignore_ascii_case(name))
+                        .unwrap_or(true)
+                })
+                .filter(|provider| {
+                    provider
+                        .models
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(requested_model))
+                })
+                .map(|provider| provider.name.clone())
+                .collect()
         };
-        self.cfg
-            .providers
-            .iter()
-            .filter(|provider| provider.enabled)
-            .filter(|provider| {
-                pinned_provider
-                    .map(|name| provider.name.eq_ignore_ascii_case(name))
-                    .unwrap_or(true)
-            })
-            .filter(|provider| {
-                provider
-                    .models
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(requested_model))
-            })
-            .map(|provider| provider.name.clone())
-            .collect()
+        // Round-robin rotates the starting provider across resolutions so
+        // sustained load spreads over the pool instead of hammering the rank
+        // head on every request. Affinity still moves a pinned conversation
+        // to the front afterwards; admission still skips unroutable entries.
+        if self.cfg.server.pool_strategy == "round_robin" && candidates.len() > 1 {
+            let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % candidates.len();
+            candidates.rotate_left(shift);
+        }
+        candidates
     }
 
     async fn with_affinity_async<T>(
@@ -153,8 +174,16 @@ mod tests {
     };
 
     fn router() -> ProviderRouter {
+        router_with_strategy("priority")
+    }
+
+    fn router_with_strategy(strategy: &str) -> ProviderRouter {
+        let server = ServerConfig {
+            pool_strategy: strategy.to_owned(),
+            ..ServerConfig::default()
+        };
         let cfg = AppConfig {
-            server: ServerConfig::default(),
+            server,
             memory: MemoryConfig::default(),
             obscura: ObscuraConfig::default(),
             auth: AuthConfig::default(),
@@ -282,6 +311,45 @@ mod tests {
         assert_eq!(
             r.resolve("auto", None, &memory).unwrap(),
             vec!["claude", "chatgpt"]
+        );
+        // The default strategy never rotates: repeated resolutions keep the
+        // rank head first.
+        assert_eq!(
+            r.resolve("auto", None, &memory).unwrap(),
+            vec!["claude", "chatgpt"]
+        );
+    }
+
+    #[test]
+    fn round_robin_rotates_the_starting_provider() {
+        let r = router_with_strategy("round_robin");
+        let memory = UnifiedMemory::new(1000);
+        assert_eq!(
+            r.resolve("auto", None, &memory).unwrap(),
+            vec!["claude", "chatgpt"]
+        );
+        assert_eq!(
+            r.resolve("auto", None, &memory).unwrap(),
+            vec!["chatgpt", "claude"]
+        );
+        assert_eq!(
+            r.resolve("auto", None, &memory).unwrap(),
+            vec!["claude", "chatgpt"]
+        );
+    }
+
+    #[test]
+    fn round_robin_leaves_pinned_singletons_alone() {
+        let r = router_with_strategy("round_robin");
+        let memory = UnifiedMemory::new(1000);
+        // One candidate cannot rotate; pinned requests are unaffected.
+        assert_eq!(
+            r.resolve("chatgpt/gpt-4o", None, &memory).unwrap(),
+            vec!["chatgpt"]
+        );
+        assert_eq!(
+            r.resolve("chatgpt/gpt-4o", None, &memory).unwrap(),
+            vec!["chatgpt"]
         );
     }
 }

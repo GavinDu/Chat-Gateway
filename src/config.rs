@@ -49,6 +49,13 @@ pub struct ServerConfig {
     /// priority order) instead of failing fast. Zero restores fast-fail.
     #[serde(default = "default_availability_wait_seconds")]
     pub availability_wait_seconds: u64,
+    /// Pool candidate order: "priority" tries providers by configured
+    /// priority every request; "round_robin" rotates the starting provider
+    /// across requests so sustained load spreads instead of hammering the
+    /// rank head (useful when a provider rate-limits a hot account).
+    /// Conversation affinity still pins follow-ups to their provider.
+    #[serde(default = "default_pool_strategy")]
+    pub pool_strategy: String,
     #[serde(default)]
     pub chrome_profile_dir: String,
 }
@@ -59,6 +66,7 @@ impl Default for ServerConfig {
             port: default_port(),
             gateway_poll_tick_ms: default_gateway_poll_tick_ms(),
             availability_wait_seconds: default_availability_wait_seconds(),
+            pool_strategy: default_pool_strategy(),
             chrome_profile_dir: String::new(),
         }
     }
@@ -215,6 +223,9 @@ impl AppConfig {
         }
         if self.server.availability_wait_seconds > 600 {
             anyhow::bail!("server.availability_wait_seconds must be between 0 and 600 seconds");
+        }
+        if !["priority", "round_robin"].contains(&self.server.pool_strategy.as_str()) {
+            anyhow::bail!("server.pool_strategy must be \"priority\" or \"round_robin\"");
         }
         if self.memory.max_tokens == 0 {
             anyhow::bail!("memory.max_tokens must be greater than zero");
@@ -398,6 +409,9 @@ fn default_gateway_poll_tick_ms() -> u64 {
 fn default_availability_wait_seconds() -> u64 {
     30
 }
+fn default_pool_strategy() -> String {
+    "priority".to_owned()
+}
 fn default_priority() -> u32 {
     99
 }
@@ -490,6 +504,18 @@ mod tests {
         assert!(configured.validate().is_ok());
         let too_long = config("server:\n  availability_wait_seconds: 601\nproviders: []\n");
         assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    fn pool_strategy_defaults_to_priority_and_validates_names() {
+        let defaults = config("providers: []\n");
+        assert_eq!(defaults.server.pool_strategy, "priority");
+        assert!(defaults.validate().is_ok());
+        let round_robin = config("server:\n  pool_strategy: round_robin\nproviders: []\n");
+        assert_eq!(round_robin.server.pool_strategy, "round_robin");
+        assert!(round_robin.validate().is_ok());
+        let unknown = config("server:\n  pool_strategy: random\nproviders: []\n");
+        assert!(unknown.validate().is_err());
     }
 
     #[test]
