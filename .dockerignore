@@ -18,6 +18,8 @@ config.*.local.yaml
 *.pfx
 data
 sessions
+# Investigation evidence lives in git, never in the release image.
+e2e
 browser
 screenshots
 playwright-report

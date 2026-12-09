@@ -45,7 +45,7 @@ before the error — it names the broken step:
 | `model_selection_failed` | Model picker could not match the requested model. With `model=auto` this was systematic (no UI option is literally named "auto") — fixed by treating `auto` as keep-provider-default. |
 | `input_rejected` / `input_dispatch failed` / `draft_not_retained` | Composer ate the prompt (SPA re-render, modal, stuck generation). Page-state flake; check for concurrent traffic first. |
 | `operation_gate_deadline` → `provider_busy` | The worker's **single global operation gate** (one browser op at a time across ALL providers, 30s deadline) was held — usually by another provider's long generation, not by your code. |
-| `CompletionDeadline` with `last_observed_ms` far behind elapsed | Provider went silent mid-response (observed: 727 bytes by 38s, then 82s of nothing). Stall, not slowness. |
+| `CompletionDeadline` with `last_observed_ms` far behind elapsed | Provider went silent mid-response (observed: 727 bytes by 38s, then 82s of nothing). Stall, not slowness. Read the worker `provider send timed out without terminal response` snapshot: `last_streaming_seen=true` with frozen text = provider-side stall; `false`/absent = terminal-detection gap, not a stall. |
 | `page_changed` | Readiness probe ran while the SPA navigated. Retryable by design; the exact-URL binding is a security contract (see development.md §6), not a bug to loosen. |
 | `document_denied` (HTTP 403) | Provider bot protection refused the embedded browser. Transient; retry after cooldown. |
 

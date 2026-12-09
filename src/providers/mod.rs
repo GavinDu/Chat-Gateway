@@ -2204,12 +2204,22 @@ pub(crate) async fn run_send_with_terminal_url(
     let mut response_node_detected = false;
     let mut saw_unpopulated_placeholder = false;
     let mut poll_count = 0u32;
+    // Last observed streaming-indicator state, for the terminal stall
+    // snapshot below. Counts only, never response text.
+    let mut last_streaming: Option<bool> = None;
 
     loop {
         if chunks.is_closed() {
             cancel_generation_if_trusted(adapter.as_ref(), page);
             tracing::debug!(
                 provider = adapter.name(),
+                polls = poll_count,
+                stable_ticks,
+                last_streaming_seen = ?last_streaming,
+                secs_since_last_delta = last_delta_at.map(|at| at.elapsed().as_secs()),
+                saw_generation = fresh_stop.saw_fresh_generation(),
+                response_node_detected,
+                saw_unpopulated_placeholder,
                 "client disconnected; requested generation stop"
             );
             return;
@@ -2222,6 +2232,21 @@ pub(crate) async fn run_send_with_terminal_url(
             // committing stale or incomplete assistant turns.
             let phase = common::ProviderTimeoutPhase::after_submission(last_delta_at.is_some());
             metrics.record_provider_timeout(adapter.name(), phase.as_str());
+            // Sanitized stall snapshot: fixed-shape poll counters only, never
+            // response text. A frozen streaming indicator with static text is
+            // a provider-side stall; a missing indicator with static text that
+            // never completed points at terminal detection instead.
+            tracing::warn!(
+                provider = adapter.name(),
+                polls = poll_count,
+                stable_ticks,
+                last_streaming_seen = ?last_streaming,
+                secs_since_last_delta = last_delta_at.map(|at| at.elapsed().as_secs()),
+                saw_generation = fresh_stop.saw_fresh_generation(),
+                response_node_detected,
+                saw_unpopulated_placeholder,
+                "provider send timed out without terminal response"
+            );
             // The request is terminal, but the remote composer may still be
             // generating. Stop it before another send reuses this warm page.
             // Cancellation is best effort; the timeout remains an error.
@@ -2360,6 +2385,7 @@ pub(crate) async fn run_send_with_terminal_url(
         }
 
         let streaming = probe.streaming;
+        last_streaming = Some(streaming);
         if !probe.post_answer_affordance {
             saw_post_answer_affordance_absent = true;
         }
