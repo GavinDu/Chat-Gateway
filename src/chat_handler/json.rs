@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) async fn json_provider_response(
     attempt: JsonAttempt<'_>,
-) -> std::result::Result<Response, String> {
+) -> std::result::Result<Response, (String, Option<crate::chat_backend::GatewayErrorKind>)> {
     let JsonAttempt {
         request_kind,
         state,
@@ -84,7 +84,7 @@ pub(super) async fn json_provider_response(
         );
         if full.is_empty() {
             tracing::warn!(request_id = %request_id, provider = %provider, error_kind = ?error.kind, retryable = error.retryable, "provider failed before output; considering fallback");
-            return Err(message);
+            return Err((message, Some(error.kind)));
         }
         tracing::warn!(request_id = %request_id, provider = %provider, error_kind = ?error.kind, retryable = error.retryable, "provider failed after partial output");
         return Ok(api_error(
@@ -92,7 +92,8 @@ pub(super) async fn json_provider_response(
             "provider_error",
             "partial_response",
             format!(
-                "provider failed after emitting a partial response on {provider}; the turn was not committed"
+                "provider failed after emitting a partial response on {provider} [{}]; the turn was not committed",
+                safe_backend_reason(Some(error.kind))
             ),
         ));
     }

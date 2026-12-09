@@ -84,6 +84,71 @@ struct JsonAttempt<'a> {
     idle_timeout: std::time::Duration,
 }
 
+/// One provider's last outcome in the pool loop, for the human-readable
+/// failover trail. Stage and reason use only fixed safe categories — never
+/// upstream text, which can carry credentials or account data.
+#[derive(Debug, Clone)]
+struct PoolAttemptOutcome {
+    provider: String,
+    stage: &'static str,
+    reason: &'static str,
+    admitted: bool,
+}
+
+/// Record a pool outcome, keeping the most informative one per provider:
+/// an admitted attempt is never overwritten by a later skip, so a provider
+/// that failed and then cooled down still reports its real failure.
+fn note_pool_attempt(
+    outcomes: &mut Vec<PoolAttemptOutcome>,
+    provider: &str,
+    stage: &'static str,
+    reason: &'static str,
+    admitted: bool,
+) {
+    if let Some(existing) = outcomes.iter_mut().find(|o| o.provider == provider) {
+        if admitted {
+            *existing = PoolAttemptOutcome {
+                provider: provider.to_owned(),
+                stage,
+                reason,
+                admitted,
+            };
+        }
+        return;
+    }
+    outcomes.push(PoolAttemptOutcome {
+        provider: provider.to_owned(),
+        stage,
+        reason,
+        admitted,
+    });
+}
+
+/// Render the tried/skipped trail for the final error message, e.g.
+/// `tried: metaai[timeout@json_completion]; skipped: chatgpt[needs_login@candidate_admission]`.
+fn pool_attempt_trail(outcomes: &[PoolAttemptOutcome]) -> Option<String> {
+    let mut tried = Vec::new();
+    let mut skipped = Vec::new();
+    for outcome in outcomes {
+        let entry = format!("{}[{}@{}]", outcome.provider, outcome.reason, outcome.stage);
+        if outcome.admitted {
+            tried.push(entry);
+        } else {
+            skipped.push(entry);
+        }
+    }
+    match (tried.is_empty(), skipped.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!("tried: {}", tried.join(", "))),
+        (true, false) => Some(format!("skipped: {}", skipped.join(", "))),
+        (false, false) => Some(format!(
+            "tried: {}; skipped: {}",
+            tried.join(", "),
+            skipped.join(", ")
+        )),
+    }
+}
+
 // Stable fixed labels only: never put untrusted browser/provider error text
 // in request-correlated logs, even if an upstream response contains secrets.
 fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static str {
@@ -288,11 +353,11 @@ pub(super) async fn run(
         std::time::Duration::from_secs(state.cfg.server.availability_wait_seconds);
     let availability_deadline = request_started + availability_budget;
     // Assigned at the top of every pool pass before any break; the loop
-    // always executes its body at least once. `attempted` accumulates across
-    // passes (deduped) so the final error can name every provider tried.
+    // always executes its body at least once. `attempted` accumulates the
+    // per-provider trail across passes (admissions win over later skips).
     let mut busy_count: usize;
     let mut last_err: Option<String>;
-    let mut attempted: Vec<String> = Vec::new();
+    let mut attempted: Vec<PoolAttemptOutcome> = Vec::new();
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
         last_err = None;
@@ -333,6 +398,24 @@ pub(super) async fn run(
                     if busy {
                         busy_count += 1;
                     }
+                    // Distinguish a login-gated skip from a cooling-down one:
+                    // the former can never recover by waiting.
+                    let skip_reason = if busy {
+                        "provider_busy"
+                    } else if state.provider_sessions.status(&provider_name).state
+                        == crate::provider_state::ProviderSessionState::NeedsLogin
+                    {
+                        "needs_login"
+                    } else {
+                        "candidate_skipped"
+                    };
+                    note_pool_attempt(
+                        &mut attempted,
+                        &provider_name,
+                        "candidate_admission",
+                        skip_reason,
+                        false,
+                    );
                     record_safe_attempt_failure(
                         &state.provider_sessions,
                         diagnostic_epoch,
@@ -353,9 +436,6 @@ pub(super) async fn run(
             };
             // A claimed permit means this provider was genuinely tried
             // (backend admission may still fail after this point).
-            if !attempted.iter().any(|p| p == &provider_name) {
-                attempted.push(provider_name.clone());
-            }
 
             let provider_started = Instant::now();
             let mut diagnostics = chat_service::AttemptDiagnostics::new(
@@ -423,13 +503,21 @@ pub(super) async fn run(
                         provider_started,
                         request_started,
                     );
+                    let admission_reason = safe_backend_reason(Some(e.kind));
+                    note_pool_attempt(
+                        &mut attempted,
+                        &provider_name,
+                        "backend_admission",
+                        admission_reason,
+                        true,
+                    );
                     record_safe_attempt_failure(
                         &state.provider_sessions,
                         diagnostic_epoch,
                         &request_id,
                         &provider_name,
                         "backend_admission",
-                        safe_backend_reason(Some(e.kind)),
+                        admission_reason,
                         provider_started,
                     );
                     last_err = Some(e.to_string());
@@ -464,6 +552,13 @@ pub(super) async fn run(
                             queue_ms,
                             provider_started,
                             request_started,
+                        );
+                        note_pool_attempt(
+                            &mut attempted,
+                            &provider_name,
+                            "first_stream_event",
+                            first_failure_reason,
+                            true,
                         );
                         record_safe_attempt_failure(
                             &state.provider_sessions,
@@ -549,7 +644,14 @@ pub(super) async fn run(
             .await;
             match response {
                 Ok(response) => return response,
-                Err(message) => {
+                Err((message, kind)) => {
+                    note_pool_attempt(
+                        &mut attempted,
+                        &provider_name,
+                        "json_completion",
+                        safe_backend_reason(kind),
+                        true,
+                    );
                     last_err = Some(message);
                     continue;
                 }
@@ -637,7 +739,11 @@ pub(super) async fn run(
         attempted_providers = ?attempted,
         "all eligible provider attempts exhausted"
     );
-    unavailable_provider_response(last_err.as_deref(), retry_after_secs, &attempted)
+    unavailable_provider_response(
+        last_err.as_deref(),
+        retry_after_secs,
+        pool_attempt_trail(&attempted).as_deref(),
+    )
 }
 
 #[cfg(test)]
