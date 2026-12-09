@@ -178,8 +178,10 @@ mod tests {
     }
 
     fn router_with_strategy(strategy: &str) -> ProviderRouter {
-        let mut server = ServerConfig::default();
-        server.pool_strategy = strategy.to_owned();
+        let server = ServerConfig {
+            pool_strategy: strategy.to_owned(),
+            ..ServerConfig::default()
+        };
         let cfg = AppConfig {
             server,
             memory: MemoryConfig::default(),
