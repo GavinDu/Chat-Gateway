@@ -79,6 +79,32 @@ impl AttemptHealthScope {
             }
         }
     }
+
+    /// Post-admission variant of [`Self::publish`]: the attempt was
+    /// dispatched to the provider, so a failure escalates the degraded
+    /// cooldown instead of merely re-arming the base one. Epoch gating is
+    /// identical: stale receipts are dropped, never recorded.
+    pub(crate) fn publish_post_admission(
+        self,
+        registry: &crate::provider_state::ProviderSessionRegistry,
+        provider: &str,
+        result: Result<(), &GatewayError>,
+    ) {
+        match self {
+            Self::Legacy => match result {
+                Ok(()) => registry.record_success(provider),
+                Err(error) => registry.record_post_admission_failure(provider, error),
+            },
+            Self::Worker(Some(epoch)) => {
+                if !registry.record_post_admission_health_if_current(provider, epoch, result) {
+                    tracing::debug!(provider, "stale execution health publication ignored");
+                }
+            }
+            Self::Worker(None) => {
+                tracing::debug!(provider, "health publication lacks execution receipt");
+            }
+        }
+    }
 }
 
 pub(crate) struct AttemptDiagnostics {
@@ -967,7 +993,9 @@ pub(crate) fn record_attempt_error(
     // login. An absent typed error is a generic failed attempt, never an
     // inferred authentication failure from substrings in a page or exception.
     let generic_failure = GatewayError::provider_failure("provider attempt failed");
-    diagnostics.health_scope().publish(
+    // First-event failures happen after backend admission, so they count
+    // toward consecutive-failure backoff (unlike admission rejections).
+    diagnostics.health_scope().publish_post_admission(
         provider_sessions,
         &diagnostics.provider,
         Err(typed_error.unwrap_or(&generic_failure)),

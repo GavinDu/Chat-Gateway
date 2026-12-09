@@ -13,8 +13,10 @@ before changing anything in the chat path.
 - **One permit per provider.** Concurrent requests to the same provider
   serialize on the provider semaphore (`queue_timeout_seconds`, default
   30s).
-- **Degraded cooldown is 15s** with a single half-open retry claim. A
-  claimed-but-failed admission extends the cooldown without serving.
+- **Degraded cooldown escalates on consecutive post-admission failures**:
+  15s, then 120s, then a 300s cap. Admission-stage failures (busy slot,
+  rejected input, unreachable backend) always re-arm the base 15s.
+  A claimed-but-failed admission extends the cooldown without serving.
 
 ## Ordering: rank, then affinity (failover and failback are structural)
 
@@ -52,13 +54,13 @@ before changing anything in the chat path.
 ## Failure semantics (stable contract)
 
 - All candidates busy → `429 provider_busy` + `Retry-After: 1`.
-- Budget exhausted with recovery expected → `502 provider_unavailable` +
-  `Retry-After: <earliest pool cooldown, seconds>`. Additive only: status
-  and code are unchanged, so existing clients keep working;
-  OpenAI-compatible clients should back off for the hinted duration
-  instead of hot-looping.
-- Login-gated exhaustion → `502 provider_unavailable` with no hint
-  (waiting cannot help).
+- Budget exhausted with recovery expected → **`429`** with
+  `Retry-After: <earliest pool cooldown, seconds>` (escalated up to 300s
+  after consecutive post-admission failures; code stays
+  `provider_unavailable`). 429 is deliberate: OpenAI clients honor the
+  hint on 429 and ignore it on 5xx, so this is what actually stops the
+  hot-loop. Login-gated exhaustion stays `502` with no hint, since waiting
+  cannot help.
 - `Timeout` errors are retryable; `needs_login` never waits; login-gated
   pools fail fast immediately.
 - Pool waits are logged (`all pool providers cooling down…`) with
