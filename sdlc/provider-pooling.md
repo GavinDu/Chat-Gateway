@@ -37,6 +37,7 @@ before changing anything in the chat path.
 | Knob | Default | Range | Effect |
 |------|---------|-------|--------|
 | `server.availability_wait_seconds` | 30 | 0–600 | Server-side hold when no candidate is routable; retries after the earliest cooldown. `0` = legacy fast-fail (use for provider debugging). |
+| `server.pool_strategy` | `priority` | `priority`, `round_robin` | Candidate order. `priority` tries rank head first every request; `round_robin` rotates the starting provider so sustained load spreads across the pool (useful against per-account provider rate limits). Affinity still pins follow-ups; admission still skips unroutable entries. |
 | `completion_idle_ms` (per provider) | 15000 | 1000–60000 | Stable-text fallback in the worker **plus** gateway stall cutoff (quiet period + 30s margin, only after first content). |
 | `timeout_seconds` (per provider) | 120 / 150 / 300 (metaai) | — | Absolute cap per attempt. Slow-but-alive generations die here, so size it above the longest expected task; a stall dies at the idle cutoff first. |
 | `queue_timeout_seconds` | 30 | — | Per-acquire wait on the provider permit. |

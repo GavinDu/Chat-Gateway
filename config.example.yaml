@@ -12,6 +12,12 @@ server:
   # a Retry-After hint (earliest pool cooldown); login-gated pools fail fast
   # with no hint. Debug a single provider with a pinned model + 0 here.
   availability_wait_seconds: 30
+  # Pool candidate order: "priority" tries providers by configured priority
+  # every request; "round_robin" rotates the starting provider across requests
+  # so sustained load spreads over the pool instead of hammering the rank head
+  # (useful when a provider rate-limits a hot account). Conversation affinity
+  # still pins follow-ups to their provider; admission still skips unroutable entries.
+  pool_strategy: priority
   chrome_profile_dir: ""
 
 memory:
