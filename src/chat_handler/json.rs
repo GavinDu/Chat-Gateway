@@ -57,9 +57,11 @@ pub(super) async fn json_provider_response(
     let provider_work_ms = provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let total_ms = request_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     if let Some(error) = failed {
-        diagnostics
-            .health_scope()
-            .publish(&state.provider_sessions, provider, Err(&error));
+        diagnostics.health_scope().publish_post_admission(
+            &state.provider_sessions,
+            provider,
+            Err(&error),
+        );
         record_safe_attempt_failure(
             &state.provider_sessions,
             diagnostic_epoch,

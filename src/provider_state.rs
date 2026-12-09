@@ -37,6 +37,17 @@ pub struct ProviderSessionStatus {
 const DEGRADED_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 const CREDENTIAL_PROOF_TTL: Duration = Duration::from_secs(300);
 
+/// Cooldown after consecutive post-admission failures: the first keeps the
+/// standard pause so a flaky attempt retries quickly; the second sidelines
+/// the provider long enough for a client retry interval to fail over; the
+/// third and beyond cap the backoff. Success or a fresh auth domain clears
+/// the streak. Admission-stage failures never escalate.
+const POST_ADMISSION_COOLDOWNS: [Duration; 3] = [
+    DEGRADED_RETRY_COOLDOWN,
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+
 const LAST_FAILED_REQUEST_TTL: Duration = Duration::from_secs(300);
 
 /// Diagnostics for a gateway-generated request, not an upstream session.
@@ -168,6 +179,9 @@ impl ExecutionEpochs {
 #[derive(Debug, Default)]
 struct LifecycleStore {
     states: HashMap<String, ProviderSessionStatus>,
+    /// Consecutive post-admission failures per provider. Admission-stage
+    /// failures never touch it; any success or a fresh auth domain clears it.
+    consecutive_failures: HashMap<String, u32>,
     credential_proofs: CredentialProofStore,
     execution_epochs: ExecutionEpochs,
 }
@@ -520,6 +534,7 @@ impl ProviderSessionRegistry {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
             lifecycle.credential_proofs.by_provider.remove(provider);
             lifecycle.rotate_execution_epoch(provider);
+            lifecycle.consecutive_failures.remove(provider);
             self.clear_last_request(provider);
             lifecycle.states.insert(
                 provider.to_owned(),
@@ -536,6 +551,8 @@ impl ProviderSessionRegistry {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
             lifecycle.credential_proofs.by_provider.remove(provider);
             lifecycle.rotate_execution_epoch(provider);
+            // A fresh auth domain starts a fresh streak.
+            lifecycle.consecutive_failures.remove(provider);
             Self::record_error_state(&mut lifecycle.states, provider, true, None);
         }
     }
@@ -568,6 +585,9 @@ impl ProviderSessionRegistry {
             .lock()
             .map_err(|_| anyhow::anyhow!("provider state unavailable"))?;
         lifecycle.states.remove(provider);
+        // An operator reset starts a fresh streak: the next request probes
+        // with the base cooldown, not an inherited escalation.
+        lifecycle.consecutive_failures.remove(provider);
         // A retry reset revokes current account proof, not the former live
         // context's replay safety. Only explicit logout/known auth rejection
         // or worker disposal may release this fail-closed latch.
@@ -624,6 +644,42 @@ impl ProviderSessionRegistry {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
             Self::apply_attempt_result(&mut lifecycle, provider, Err(error));
         }
+    }
+
+    /// A backend-admitted attempt failed: the provider took the prompt but
+    /// did not serve a completion. Consecutive failures escalate the
+    /// degraded cooldown so the pool fails over to the next provider
+    /// instead of re-hammering one that cannot complete work. Admission
+    /// failures (busy slots, rejected input) keep the base cooldown via
+    /// [`Self::record_gateway_error`].
+    pub fn record_post_admission_failure(&self, provider: &str, error: &GatewayError) {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            let cooldown = Self::escalated_cooldown(&mut lifecycle, provider);
+            Self::apply_attempt_result_with_cooldown(
+                &mut lifecycle,
+                provider,
+                Err(error),
+                cooldown,
+            );
+        }
+    }
+
+    /// Bump the consecutive post-admission failure streak and return the
+    /// cooldown it earns: base, then long enough to divert a client retry
+    /// interval at the next provider, then capped.
+    fn escalated_cooldown(lifecycle: &mut LifecycleStore, provider: &str) -> Duration {
+        let streak = lifecycle
+            .consecutive_failures
+            .get(provider)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        lifecycle
+            .consecutive_failures
+            .insert(provider.to_owned(), streak);
+        POST_ADMISSION_COOLDOWNS[(streak as usize)
+            .saturating_sub(1)
+            .min(POST_ADMISSION_COOLDOWNS.len() - 1)]
     }
 
     /// Weak URL/composer probes are not account authentication. Promote only
@@ -684,13 +740,58 @@ impl ProviderSessionRegistry {
         true
     }
 
+    /// Epoch-gated variant of [`Self::record_post_admission_failure`]:
+    /// a stale execution receipt is dropped without touching health or streak.
+    pub(crate) fn record_post_admission_health_if_current(
+        &self,
+        provider: &str,
+        expected: ExecutionEpoch,
+        result: Result<(), &GatewayError>,
+    ) -> bool {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lifecycle.execution_epochs.for_provider(provider).copied() != Some(expected) {
+            return false;
+        }
+        match result {
+            Ok(()) => Self::apply_attempt_result(&mut lifecycle, provider, Ok(())),
+            Err(error) => {
+                let cooldown = Self::escalated_cooldown(&mut lifecycle, provider);
+                Self::apply_attempt_result_with_cooldown(
+                    &mut lifecycle,
+                    provider,
+                    Err(error),
+                    cooldown,
+                );
+            }
+        }
+        true
+    }
+
     fn apply_attempt_result(
         lifecycle: &mut LifecycleStore,
         provider: &str,
         result: Result<(), &GatewayError>,
     ) {
+        Self::apply_attempt_result_with_cooldown(
+            lifecycle,
+            provider,
+            result,
+            DEGRADED_RETRY_COOLDOWN,
+        );
+    }
+
+    fn apply_attempt_result_with_cooldown(
+        lifecycle: &mut LifecycleStore,
+        provider: &str,
+        result: Result<(), &GatewayError>,
+        degraded_cooldown: Duration,
+    ) {
         let error = match result {
             Ok(()) => {
+                // Any success clears the consecutive-failure streak.
+                lifecycle.consecutive_failures.remove(provider);
                 lifecycle.states.insert(
                     provider.to_owned(),
                     ProviderSessionStatus {
@@ -707,6 +808,8 @@ impl ProviderSessionRegistry {
             GatewayErrorKind::SessionExpired => {
                 lifecycle.credential_proofs.by_provider.remove(provider);
                 lifecycle.rotate_execution_epoch(provider);
+                // Fresh credentials mean a fresh streak.
+                lifecycle.consecutive_failures.remove(provider);
                 Self::record_error_state(&mut lifecycle.states, provider, true, None);
                 return;
             }
@@ -745,7 +848,7 @@ impl ProviderSessionRegistry {
             ProviderSessionStatus {
                 state: ProviderSessionState::Degraded,
                 last_error: Some(notice.to_owned()),
-                retry_after: SystemTime::now().checked_add(DEGRADED_RETRY_COOLDOWN),
+                retry_after: SystemTime::now().checked_add(degraded_cooldown),
             },
         );
     }
@@ -761,6 +864,21 @@ impl ProviderSessionRegistry {
         expired: bool,
         retry_after: Option<SystemTime>,
     ) {
+        // Never shorten an in-progress backoff: a concurrent probe failure
+        // must not collapse an escalated consecutive-failure cooldown.
+        // A login transition always clears it instead.
+        let retry_after = if expired {
+            None
+        } else {
+            match (
+                map.get(provider).and_then(|status| status.retry_after),
+                retry_after,
+            ) {
+                (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
+                (None, incoming) => incoming,
+                (existing, None) => existing,
+            }
+        };
         map.insert(
             provider.to_owned(),
             ProviderSessionStatus {
@@ -855,6 +973,103 @@ impl ProviderSessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_secs(registry: &ProviderSessionRegistry, provider: &str) -> u64 {
+        registry
+            .time_until_routable(provider)
+            .expect("cooldown")
+            .as_secs()
+    }
+
+    #[test]
+    fn post_admission_failures_escalate_cooldown_then_fail_over() {
+        let registry = ProviderSessionRegistry::default();
+        let error = GatewayError::provider_failure("synthetic stall");
+        // First consecutive failure keeps the standard degraded pause so a
+        // flaky attempt retries quickly.
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+        // Second consecutive failure sidelines the provider long enough for
+        // a client retry interval to fail over instead of re-hammering it.
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((100..=125).contains(&wait_secs(&registry, "chatgpt")));
+        // Third and beyond cap the backoff; recovery is still probed after.
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((270..=305).contains(&wait_secs(&registry, "chatgpt")));
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((270..=305).contains(&wait_secs(&registry, "chatgpt")));
+    }
+
+    #[test]
+    fn post_admission_streak_resets_on_success_and_fresh_start() {
+        let registry = ProviderSessionRegistry::default();
+        let error = GatewayError::provider_failure("synthetic stall");
+        registry.record_post_admission_failure("chatgpt", &error);
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((100..=125).contains(&wait_secs(&registry, "chatgpt")));
+
+        registry.record_success("chatgpt");
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+
+        registry.record_post_admission_failure("chatgpt", &error);
+        registry.record_needs_login("chatgpt");
+        registry.record_success("chatgpt");
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+
+        registry.record_post_admission_failure("chatgpt", &error);
+        registry.record_unlinked("chatgpt");
+        assert_eq!(registry.time_until_routable("chatgpt"), None);
+
+        registry.record_post_admission_failure("chatgpt", &error);
+        registry.reset_for_retry("chatgpt").unwrap();
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+    }
+
+    #[test]
+    fn admission_path_never_escalates() {
+        let registry = ProviderSessionRegistry::default();
+        let error = GatewayError::provider_failure("synthetic admission failure");
+        // record_gateway_error is the admission/permit path: every failure
+        // re-arms the base cooldown, never the escalated one.
+        for _ in 0..3 {
+            registry.record_gateway_error("chatgpt", &error);
+            assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+        }
+    }
+
+    #[test]
+    fn concurrent_probe_failure_preserves_escalated_cooldown() {
+        let registry = ProviderSessionRegistry::default();
+        let error = GatewayError::provider_failure("synthetic stall");
+        registry.record_post_admission_failure("chatgpt", &error);
+        registry.record_post_admission_failure("chatgpt", &error);
+        assert!((100..=125).contains(&wait_secs(&registry, "chatgpt")));
+        // A concurrent worker probe failure must not collapse the escalation.
+        registry.record_probe_failure("chatgpt");
+        let remaining = registry.time_until_routable("chatgpt").expect("cooldown");
+        assert!(
+            remaining > Duration::from_secs(60),
+            "escalation must survive concurrent probe failures: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn post_admission_epoch_gate_drops_stale_receipts() {
+        let registry = ProviderSessionRegistry::default();
+        let error = GatewayError::provider_failure("synthetic stall");
+        let epoch = registry.execution_epoch("chatgpt").unwrap();
+        assert!(registry.record_post_admission_health_if_current("chatgpt", epoch, Err(&error)));
+        assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+        // A stale receipt is dropped without touching health or streak.
+        let stale = crate::provider_state::ExecutionEpoch(uuid::Uuid::new_v4());
+        assert!(!registry.record_post_admission_health_if_current("chatgpt", stale, Err(&error)));
+        // The next current-epoch failure is the second consecutive one.
+        assert!(registry.record_post_admission_health_if_current("chatgpt", epoch, Err(&error)));
+        assert!((100..=125).contains(&wait_secs(&registry, "chatgpt")));
+    }
 
     #[test]
     fn time_until_routable_never_claims_the_half_open_slot() {

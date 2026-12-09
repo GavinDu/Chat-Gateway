@@ -160,10 +160,15 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         if let Some(message) = stream_error {
             // Only typed provider authentication failures require
             // re-login. Never infer that from arbitrary upstream text.
+            // A terminal stream error means an admitted attempt failed, so
+            // it escalates the degraded cooldown like other post-admission
+            // failures instead of merely re-arming the base one.
             if let Some(error) = provider_gateway_error.as_ref() {
-                diagnostics
-                    .health_scope()
-                    .publish(&state_c.provider_sessions, &provider_c, Err(error));
+                diagnostics.health_scope().publish_post_admission(
+                    &state_c.provider_sessions,
+                    &provider_c,
+                    Err(error),
+                );
             }
             let error = serde_json::json!({
                 "error": { "message": message, "type": "provider_error", "code": "stream_failed" }

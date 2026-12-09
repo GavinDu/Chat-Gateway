@@ -655,6 +655,81 @@ async fn real_router_pool_waits_out_degraded_cooldown_then_recovers() {
 }
 
 #[tokio::test]
+async fn real_router_pool_fails_over_after_consecutive_post_admission_failures() {
+    // A failed head provider must not be re-hammered while a healthy
+    // candidate stands by: the next pass skips the cooling provider and
+    // admits the next one immediately. The 15s cooldown still applies to a
+    // lone-provider pool; escalation only lengthens it.
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let failing =
+        || ScriptedSend::Events(vec![Err(GatewayError::provider_failure("synthetic stall"))]);
+    let (app, _, backend) = fixture_with_server_config(
+        &["metaai", "chatgpt"],
+        vec![failing(), response_events("recovered-via-chatgpt")],
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig::default(),
+    );
+    let started = std::time::Instant::now();
+    let response = send(app, false, "auto", "pool_failover_001").await;
+    let waited = started.elapsed();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        payload["choices"][0]["message"]["content"],
+        "recovered-via-chatgpt"
+    );
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].provider.as_str(), "metaai");
+    assert_eq!(requests[1].provider.as_str(), "chatgpt");
+    // Immediate failover: only the 1s admit-backoff, no cooldown wait, and
+    // no second metaai attempt while it cools down.
+    assert!(
+        waited < std::time::Duration::from_secs(15),
+        "healthy failover must not wait out the cooldown, waited {waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn real_router_pool_advertises_escalated_retry_after() {
+    // After two consecutive post-admission failures the Retry-After hint
+    // must reflect the escalated cooldown (~120s), not the base one, so a
+    // client backs off past the whole sideline instead of hot-looping it.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 30,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let failing =
+        || ScriptedSend::Events(vec![Err(GatewayError::provider_failure("synthetic stall"))]);
+    let (app, _, _) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![failing(), failing()],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let response = send(app, false, "chatgpt/fake-model", "pool_escalated_001").await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response
+        .headers()
+        .get("retry-after")
+        .expect("escalated pool must advertise recovery")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (90..=125).contains(&retry_after),
+        "retry-after must reflect the escalated cooldown, got {retry_after}"
+    );
+}
+
+#[tokio::test]
 async fn real_router_pool_fails_fast_when_only_login_is_missing() {
     // No wait can recover an unlinked session; the pool must fail fast with
     // the historical contract instead of holding the request for nothing.
