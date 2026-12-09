@@ -1,0 +1,66 @@
+{
+  "status": "ok",
+  "build": {
+    "version": "2.0.0-obscura-native",
+    "source_sha": "8b628e8c068e44ef3393e8f34bc5bc899cf369dd",
+    "build_timestamp_utc": "2026-12-09T00:43:22Z"
+  },
+  "providers": [
+    {
+      "name": "qwen",
+      "session_state": "unknown",
+      "routable": false,
+      "successful_chat_observed": false,
+      "last_session_error": null
+    },
+    {
+      "name": "metaai",
+      "session_state": "degraded",
+      "routable": true,
+      "successful_chat_observed": true,
+      "last_session_error": "provider request failed; retry may succeed"
+    },
+    {
+      "name": "claude",
+      "session_state": "unknown",
+      "routable": false,
+      "successful_chat_observed": false,
+      "last_session_error": null
+    },
+    {
+      "name": "chatgpt",
+      "session_state": "degraded",
+      "routable": true,
+      "successful_chat_observed": true,
+      "last_session_error": "provider composer rejected input; check embedded browser compatibility"
+    },
+    {
+      "name": "gemini",
+      "session_state": "unknown",
+      "routable": false,
+      "successful_chat_observed": false,
+      "last_session_error": null
+    },
+    {
+      "name": "grok",
+      "session_state": "unknown",
+      "routable": false,
+      "successful_chat_observed": false,
+      "last_session_error": null
+    },
+    {
+      "name": "mistral",
+      "session_state": "unknown",
+      "routable": false,
+      "successful_chat_observed": false,
+      "last_session_error": null
+    },
+    {
+      "name": "perplexity",
+      "session_state": "unknown",
+      "routable": false,
+      "successful_chat_observed": false,
+      "last_session_error": null
+    }
+  ]
+}
