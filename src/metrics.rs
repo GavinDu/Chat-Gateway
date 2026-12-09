@@ -131,6 +131,7 @@ struct MetricData {
     provider_outcomes: BTreeMap<(String, String), u64>,
     provider_timeout_phases: BTreeMap<(String, String), u64>,
     browser_worker_restarts: u64,
+    chat_lifecycles: BTreeMap<String, u64>,
 }
 
 /// Per-gateway metrics. Clones share counters; independent gateways remain isolated.
@@ -220,6 +221,19 @@ impl MetricsRegistry {
                     },
                 ))
                 .or_default() += 1;
+        }
+    }
+
+    /// Terminal outcome of one gateway chat request lifecycle, independent of
+    /// per-provider attempts. Bounded vocabulary only; the request ID and
+    /// idempotency key live in logs, never in labels.
+    pub(crate) fn record_chat_lifecycle(&self, outcome: &str) {
+        let outcome = match outcome {
+            "success" | "error" | "busy" | "validation_error" | "dispatched_stream" => outcome,
+            _ => "unclassified",
+        };
+        if let Ok(mut data) = self.data.lock() {
+            *data.chat_lifecycles.entry(outcome.to_owned()).or_default() += 1;
         }
     }
 
@@ -467,6 +481,13 @@ impl MetricsRegistry {
         for ((kind, transport), count) in &data.chat_kinds {
             let _ = writeln!(out, "gateway_chat_input_requests_total{{kind=\"{kind}\",transport=\"{transport}\"}} {count}");
         }
+        let _ = writeln!(out, "# TYPE gateway_chat_lifecycle_total counter");
+        for (outcome, count) in &data.chat_lifecycles {
+            let _ = writeln!(
+                out,
+                "gateway_chat_lifecycle_total{{outcome=\"{outcome}\"}} {count}"
+            );
+        }
         let _ = writeln!(
             out,
             "# TYPE gateway_provider_completion_decisions_total counter"
@@ -593,6 +614,19 @@ mod tests {
     }
 
     #[test]
+    fn chat_lifecycle_uses_bounded_outcome_vocabulary() {
+        let registry = MetricsRegistry::default();
+        registry.record_chat_lifecycle("success");
+        registry.record_chat_lifecycle("dispatched_stream");
+        registry.record_chat_lifecycle("injected-outcome");
+        let text = registry.render_with_provider_states(&[]);
+        assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"success\"} 1"));
+        assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"dispatched_stream\"} 1"));
+        assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"unclassified\"} 1"));
+        assert!(!text.contains("injected-outcome"));
+    }
+
+    #[test]
     fn browser_worker_restart_metric_counts_successful_restarts() {
         let registry = MetricsRegistry::default();
         registry.record_browser_worker_restart();
@@ -694,6 +728,7 @@ mod tests {
             "# TYPE gateway_relay_session_import_phase_ms histogram\n",
             "# TYPE gateway_chat_phase_duration_ms histogram\n",
             "# TYPE gateway_chat_input_requests_total counter\n",
+            "# TYPE gateway_chat_lifecycle_total counter\n",
             "# TYPE gateway_provider_completion_decisions_total counter\n",
             "# TYPE gateway_poll_tick_ms histogram\n",
             "# TYPE gateway_poll_evaluations_total counter\n",

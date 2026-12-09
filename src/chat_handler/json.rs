@@ -16,6 +16,7 @@ pub(super) async fn json_provider_response(
         provider_model: _provider_model,
         conversation_id,
         request_id,
+        idempotency_key,
         request_started,
         provider_started,
         completion_timeout,
@@ -62,20 +63,22 @@ pub(super) async fn json_provider_response(
             provider,
             Err(&error),
         );
-        record_safe_attempt_failure(
-            &state.provider_sessions,
+        record_safe_attempt_failure(AttemptFailure {
+            provider_sessions: &state.provider_sessions,
             diagnostic_epoch,
             request_id,
+            idempotency_key,
             provider,
-            "json_completion",
-            safe_backend_reason(Some(error.kind)),
+            stage: "json_completion",
+            reason: safe_backend_reason(Some(error.kind)),
             provider_started,
-        );
+        });
         let message = error.to_string();
         chat_service::record_provider_outcome(
             &state.metrics,
             chat_service::ProviderOutcome {
                 request_id,
+                idempotency_key,
                 provider,
                 outcome: "error",
                 queue_ms,
@@ -85,10 +88,10 @@ pub(super) async fn json_provider_response(
             },
         );
         if full.is_empty() {
-            tracing::warn!(request_id = %request_id, provider = %provider, error_kind = ?error.kind, retryable = error.retryable, "provider failed before output; considering fallback");
+            tracing::warn!(request_id = %request_id, idempotency_key = ?idempotency_key, provider = %provider, error_kind = ?error.kind, retryable = error.retryable, "provider failed before output; considering fallback");
             return Err((message, Some(error.kind)));
         }
-        tracing::warn!(request_id = %request_id, provider = %provider, error_kind = ?error.kind, retryable = error.retryable, "provider failed after partial output");
+        tracing::warn!(request_id = %request_id, idempotency_key = ?idempotency_key, provider = %provider, error_kind = ?error.kind, retryable = error.retryable, "provider failed after partial output");
         return Ok(api_error(
             StatusCode::BAD_GATEWAY,
             "provider_error",
@@ -112,6 +115,7 @@ pub(super) async fn json_provider_response(
             snapshot_marker,
             snapshot_identity,
             request_id,
+            idempotency_key,
             provider,
             queue_ms,
             ttft_ms,
@@ -125,6 +129,7 @@ pub(super) async fn json_provider_response(
     if let Some(error) = persist_error {
         tracing::error!(
             request_id,
+            idempotency_key = ?idempotency_key,
             provider,
             failure_category = persistence_failure_log_category(&error),
             "conversation persistence failed"
@@ -140,6 +145,7 @@ pub(super) async fn json_provider_response(
     let body = json_completion_body(
         &CompletionIdentity::new(),
         conversation_id,
+        request_id,
         &response_model,
         &full,
         prompt_tokens,

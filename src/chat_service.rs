@@ -116,6 +116,7 @@ pub(crate) struct AttemptDiagnostics {
     worker_receipts: Option<mpsc::Receiver<crate::chat_backend::WorkerReceipt>>,
     worker_receipt: Option<crate::chat_backend::WorkerReceipt>,
     request_id: String,
+    idempotency_key: Option<String>,
     provider: String,
     started: Instant,
     content_events: usize,
@@ -143,6 +144,7 @@ impl AttemptDiagnostics {
             worker_receipts: None,
             worker_receipt: None,
             request_id,
+            idempotency_key: None,
             provider,
             started,
             content_events: 0,
@@ -163,6 +165,13 @@ impl AttemptDiagnostics {
 
     pub(crate) fn with_execution_receipt_required(mut self, required: bool) -> Self {
         self.requires_execution_receipt = required;
+        self
+    }
+
+    /// Client idempotency key for cross-retry grouping. Already validated at
+    /// the HTTP boundary; `None` means the client sent none.
+    pub(crate) fn with_idempotency_key(mut self, key: Option<String>) -> Self {
+        self.idempotency_key = key;
         self
     }
 
@@ -292,6 +301,7 @@ impl AttemptDiagnostics {
         self.drain_worker_receipts();
         tracing::info!(
             request_id = %self.request_id,
+            idempotency_key = ?self.idempotency_key,
             attempt_id = %self.attempt_id,
             diagnostic_epoch = ?self.diagnostic_epoch,
             worker_receipt = ?self.worker_receipt,
@@ -750,6 +760,7 @@ mod attempt_diagnostics_tests {
 /// because stream errors carry additional session-expiry classification.
 pub(crate) struct ProviderOutcome<'a> {
     pub(crate) request_id: &'a str,
+    pub(crate) idempotency_key: Option<&'a str>,
     pub(crate) provider: &'a str,
     pub(crate) outcome: &'a str,
     pub(crate) queue_ms: u64,
@@ -785,6 +796,7 @@ pub(crate) fn record_provider_outcome(
     );
     tracing::info!(
         request_id = %outcome.request_id,
+        idempotency_key = ?outcome.idempotency_key,
         provider = %outcome.provider,
         queue_ms = outcome.queue_ms,
         ttft_ms = ?outcome.ttft_ms,
@@ -1246,6 +1258,7 @@ pub(crate) struct AttemptTelemetry<'a> {
     pub(crate) snapshot_marker: &'a str,
     pub(crate) snapshot_identity: &'a crate::memory::AdmissionIdentity,
     pub(crate) request_id: &'a str,
+    pub(crate) idempotency_key: Option<&'a str>,
     pub(crate) provider: &'a str,
     pub(crate) queue_ms: u64,
     pub(crate) ttft_ms: Option<u64>,
@@ -1320,6 +1333,7 @@ pub(crate) async fn finalize_provider_attempt(
         &state.metrics,
         ProviderOutcome {
             request_id: telemetry.request_id,
+            idempotency_key: telemetry.idempotency_key,
             provider: telemetry.provider,
             outcome: completed_chat_outcome(telemetry.stream_failed, persist_error.is_some()),
             queue_ms: telemetry.queue_ms,

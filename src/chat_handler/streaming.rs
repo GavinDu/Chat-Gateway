@@ -13,6 +13,9 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         provider_model: _provider_model_c,
         conversation_id: conv_stream,
         request_id: request_id_c,
+        idempotency_key: idempotency_key_c,
+        attempt_trail: attempt_trail_c,
+        attempt_count: attempt_count_c,
         request_started: request_started_c,
         provider_started: provider_started_c,
         completion_timeout: completion_timeout_c,
@@ -91,7 +94,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 }
                 chat_service::StreamUpdate::Complete => break,
                 chat_service::StreamUpdate::Failed => {
-                    tracing::warn!(request_id = %request_id_c, provider = %provider_c, "provider stream failed; partial response not committed");
+                    tracing::warn!(request_id = %request_id_c, idempotency_key = ?idempotency_key_c, provider = %provider_c, "provider stream failed; partial response not committed");
                     break;
                 }
             }
@@ -112,15 +115,16 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         // Publish the observed reducer failure before awaiting finalization.
         // Dropped bodies without a reducer failure are not provider errors.
         if let Some(error) = provider_gateway_error.as_ref() {
-            record_safe_attempt_failure(
-                &state_c.provider_sessions,
+            record_safe_attempt_failure(AttemptFailure {
+                provider_sessions: &state_c.provider_sessions,
                 diagnostic_epoch,
-                &request_id_c,
-                &provider_c,
-                "sse_completion",
-                safe_backend_reason(Some(error.kind)),
-                provider_started_c,
-            );
+                request_id: &request_id_c,
+                idempotency_key: idempotency_key_c.as_deref(),
+                provider: &provider_c,
+                stage: "sse_completion",
+                reason: safe_backend_reason(Some(error.kind)),
+                provider_started: provider_started_c,
+            });
         }
         let stream_error = provider_gateway_error.as_ref().map(|error| {
             // Name the failed provider and its stable error category: the
@@ -147,6 +151,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 snapshot_marker: &snapshot_marker_c,
                 snapshot_identity: &snapshot_identity_c,
                 request_id: &request_id_c,
+                idempotency_key: idempotency_key_c.as_deref(),
                 provider: &provider_c,
                 queue_ms: queue_ms_c,
                 ttft_ms,
@@ -157,6 +162,22 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             },
         )
         .await;
+        let lifecycle_outcome = if stream_error.is_some() || persist_error.is_some() {
+            "error"
+        } else {
+            "success"
+        };
+        log_chat_lifecycle(ChatLifecycle {
+            metrics: &state_c.metrics,
+            request_id: &request_id_c,
+            idempotency_key: idempotency_key_c.as_deref(),
+            model: &model_c,
+            stream: true,
+            outcome: lifecycle_outcome,
+            attempts: attempt_count_c,
+            trail: attempt_trail_c.as_deref(),
+            total_ms: request_started_c.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        });
         if let Some(message) = stream_error {
             // Only typed provider authentication failures require
             // re-login. Never infer that from arbitrary upstream text.
@@ -171,13 +192,14 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 );
             }
             let error = serde_json::json!({
-                "error": { "message": message, "type": "provider_error", "code": "stream_failed" }
+                "error": { "message": message, "type": "provider_error", "code": "stream_failed", "request_id": request_id_c }
             });
             yield Ok(Event::default().data(error.to_string()));
         } else {
             if let Some(error) = persist_error {
                 tracing::error!(
                     request_id = %request_id_c,
+                    idempotency_key = ?idempotency_key_c,
                     provider = %provider_c,
                     failure_category = persistence_failure_log_category(&error),
                     "conversation persistence failed after stream"
@@ -202,6 +224,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 "total_tokens": prompt_tokens_c + completion_tokens,
             });
             finish["x_usage_estimated"] = serde_json::json!(true);
+            finish["x_request_id"] = serde_json::json!(request_id_c);
             yield Ok(Event::default().data(finish.to_string()));
         }
         yield Ok(Event::default().data("[DONE]"));

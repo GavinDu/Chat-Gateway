@@ -61,9 +61,12 @@ pub(crate) fn sse_completion_chunk(
 
 /// Pure response construction: the live handler controls persistence and
 /// success metrics, while this helper only renders the OpenAI JSON envelope.
+/// `request_id` is the gateway-generated `x-request-id` for this HTTP
+/// request, so the body carries the same correlation ID as the logs.
 pub(crate) fn json_completion_body(
     identity: &CompletionIdentity,
     conversation_id: &str,
+    request_id: &str,
     model: &str,
     content: &str,
     prompt_tokens: u64,
@@ -82,6 +85,7 @@ pub(crate) fn json_completion_body(
         },
         "x_usage_estimated": true,
         "conversation_id": conversation_id,
+        "x_request_id": request_id,
     })
 }
 
@@ -95,7 +99,14 @@ mod tests {
             id: "chatcmpl-synthetic".to_owned(),
             created: 1,
         };
-        let json = json_completion_body(&identity, "conversation_a", "model", "answer", 1);
+        let json = json_completion_body(
+            &identity,
+            "conversation_a",
+            "request-123",
+            "model",
+            "answer",
+            1,
+        );
         let sse = sse_completion_chunk(&identity, "model", serde_json::json!({}), Some("stop"));
         assert_eq!(json["created"], 1);
         assert_eq!(sse["created"], 1);

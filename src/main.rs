@@ -1124,11 +1124,42 @@ mod relay_http_log_level_tests {
     }
 }
 
+/// Client-supplied idempotency key for cross-retry correlation. The gateway
+/// stays stateless (no dedup or replay): a valid key is normalized, logged,
+/// and echoed so retries sharing one key can be grouped in logs and evidence.
+/// Anything outside the bounded charset is ignored, never logged or forwarded.
+pub(crate) fn normalize_idempotency_key(value: &str) -> Option<String> {
+    let key = value.trim();
+    if !(8..=128).contains(&key.len()) || !key.is_ascii() {
+        return None;
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(key.to_owned())
+}
+
 /// Add a gateway-generated request ID to every response, including security
 /// middleware rejections, so callers can correlate failures with server logs
-/// without trusting arbitrary client-supplied IDs.
+/// without trusting arbitrary client-supplied IDs. A valid client
+/// `Idempotency-Key` (or `X-Idempotency-Key` alias) is echoed back as
+/// `x-idempotency-key` for the same purpose.
 async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
+    let idempotency_key = req
+        .headers()
+        .get("idempotency-key")
+        .or_else(|| req.headers().get("x-idempotency-key"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(normalize_idempotency_key);
+    if let Some(key) = idempotency_key.as_deref() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(key) {
+            req.headers_mut().insert("x-idempotency-key", value);
+        }
+    }
     let method = req.method().to_string();
     let route = metrics::normalize_route(req.uri().path());
     let metrics_registry = req.extensions().get::<metrics::MetricsRegistry>().cloned();
@@ -1147,6 +1178,7 @@ async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
     match http_request_log_level(&route, response.status()) {
         HttpRequestLogLevel::Debug => tracing::debug!(
             request_id = %request_id,
+            idempotency_key = ?idempotency_key,
             method = %method,
             route = %route,
             status = response.status().as_u16(),
@@ -1155,6 +1187,7 @@ async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
         ),
         HttpRequestLogLevel::Warn => tracing::warn!(
             request_id = %request_id,
+            idempotency_key = ?idempotency_key,
             method = %method,
             route = %route,
             status = response.status().as_u16(),
@@ -1163,6 +1196,7 @@ async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
         ),
         HttpRequestLogLevel::Info => tracing::info!(
             request_id = %request_id,
+            idempotency_key = ?idempotency_key,
             method = %method,
             route = %route,
             status = response.status().as_u16(),
@@ -1186,7 +1220,49 @@ async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
     if let Ok(value) = axum::http::HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
     }
+    if let Some(key) = idempotency_key.as_deref() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(key) {
+            response.headers_mut().insert("x-idempotency-key", value);
+        }
+    }
     response
+}
+
+#[cfg(test)]
+mod idempotency_key_tests {
+    use super::normalize_idempotency_key;
+
+    #[test]
+    fn valid_keys_are_preserved_verbatim() {
+        for key in [
+            "123e4567-e89b-42d3-a456-426614174000",
+            "opencode-retry-0001",
+            "session.42_attempt-7",
+        ] {
+            assert_eq!(normalize_idempotency_key(key).as_deref(), Some(key));
+        }
+    }
+
+    #[test]
+    fn invalid_keys_are_ignored_not_logged_or_forwarded() {
+        for key in [
+            "",
+            "short",
+            &"k".repeat(129),
+            "has space inside",
+            "semi;colon",
+            "quote\"break",
+            "back\\slash",
+            "unicode-é-key",
+            "bearer secret-token",
+        ] {
+            assert_eq!(normalize_idempotency_key(key), None, "key: {key}");
+        }
+        assert_eq!(
+            normalize_idempotency_key("  padded-ok-key-123  ").as_deref(),
+            Some("padded-ok-key-123")
+        );
+    }
 }
 
 fn hash_api_key(secret: &str) -> String {
