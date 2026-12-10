@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-3fda9da9-2677-4ed8-81bb-1d57b04877a1","object":"chat.completion.chunk","created":1796905337,"model":"metaai/meta-ai","choices":[{"delta":{"role":"assistant"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-3fda9da9-2677-4ed8-81bb-1d57b04877a1","object":"chat.completion.chunk","created":1796905337,"model":"metaai/meta-ai","choices":[{"delta":{"content":"Here is the requested sentence containing the exact token FROBNICATE-123."},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-3fda9da9-2677-4ed8-81bb-1d57b04877a1","object":"chat.completion.chunk","created":1796905337,"model":"metaai/meta-ai","choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":186,"completion_tokens":19,"total_tokens":205},"x_usage_estimated":true,"x_request_id":"8df0b2c3-da0d-4bf0-a40b-631c3c0ce77c"}
+
+data: [DONE]
+
