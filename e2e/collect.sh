@@ -23,8 +23,8 @@ curl -sS --max-time 10 "$ORIGIN/metrics" \
 # timings. Full request IDs are truncated to 8 chars on write.
 docker logs --since "${BACK}m" chat-gateway 2>&1 \
   | sed 's/\x1b\[[0-9;]*m//g' \
-  | grep -E "provider request completed|provider attempt failed|cooling down|all eligible provider attempts|chat request lifecycle completed|chat request dispatched to stream|provider send timed out without terminal response|send loop cancelled before terminal completion" \
-  | sed -E 's/request_id="?([a-f0-9]{8})[a-f0-9-]*"?/request_id=\1/g; s/attempt_id=[a-f0-9-]+/attempt_id=<redacted>/g' \
+  | grep -E "provider request completed|provider attempt failed|cooling down|all eligible provider attempts|chat request lifecycle completed|chat request dispatched to stream|provider send timed out without terminal response|send loop cancelled before terminal completion|generation complete" \
+  | sed -E 's/request_id="?([a-f0-9]{8})[a-f0-9-]*"?/request_id=\1/g; s/request_id=Some\("([a-f0-9]{8})[a-f0-9-]*"\)/request_id=\1/g; s/attempt_id=[a-f0-9-]+/attempt_id=<redacted>/g' \
   | cut -c1-420 \
   > "$CASE_DIR/requests.log" || true
 
