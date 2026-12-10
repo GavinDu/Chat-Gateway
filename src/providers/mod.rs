@@ -2290,6 +2290,9 @@ pub(crate) async fn run_send_with_terminal_url(
     // content: splits "empty code shell" from "content present but
     // unrendered" when extracted text lacks the code.
     let mut max_code_text_len = 0usize;
+    // Latest structural snapshot of code text present in the DOM but absent
+    // from extraction (epic #1815 #A). Structure and lengths only.
+    let mut last_code_blindness: Option<String> = None;
 
     loop {
         if chunks.is_closed() {
@@ -2307,6 +2310,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 rejected_polls,
                 max_code_nodes,
                 max_code_text_len,
+                code_blindness = last_code_blindness.as_deref(),
                 saw_generation = fresh_stop.saw_fresh_generation(),
                 response_node_detected,
                 saw_unpopulated_placeholder,
@@ -2336,6 +2340,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 rejected_polls,
                 max_code_nodes,
                 max_code_text_len,
+                code_blindness = last_code_blindness.as_deref(),
                 saw_generation = fresh_stop.saw_fresh_generation(),
                 response_node_detected,
                 saw_unpopulated_placeholder,
@@ -2394,6 +2399,9 @@ pub(crate) async fn run_send_with_terminal_url(
         observation::poll(&probe, identical_answer_fallback.as_deref());
         max_code_nodes = max_code_nodes.max(probe.code_nodes);
         max_code_text_len = max_code_text_len.max(probe.code_text_len);
+        if probe.code_blindness.is_some() {
+            last_code_blindness.clone_from(&probe.code_blindness);
+        }
         metrics.record_browser_poll(
             adapter.name(),
             1,
@@ -2761,6 +2769,9 @@ pub(crate) async fn run_send_with_terminal_url(
                 );
                 max_code_nodes = max_code_nodes.max(final_probe.code_nodes);
                 max_code_text_len = max_code_text_len.max(final_probe.code_text_len);
+                // The final probe is authoritative: blindness that cleared
+                // before completion must not be reported as current.
+                last_code_blindness.clone_from(&final_probe.code_blindness);
                 if probe_has_challenge(&final_probe) {
                     if let Some(error) = untrusted_challenge_probe_origin_error(
                         adapter.name(),
@@ -2899,6 +2910,20 @@ pub(crate) async fn run_send_with_terminal_url(
         total_ms = start.elapsed().as_millis(),
         "generation complete"
     );
+    if let Some(snapshot) = last_code_blindness.as_deref() {
+        // A completed turn whose code text never reached extraction is a
+        // silent truncation. Warn with the structural snapshot so the cause
+        // (which ancestor or child the engine withheld) is diagnosable from
+        // logs alone, without capturing page markup or user content.
+        tracing::warn!(
+            provider = adapter.name(),
+            request_id = ?loop_request_id,
+            max_code_nodes,
+            max_code_text_len,
+            code_blindness = snapshot,
+            "code text present in DOM but missing from extracted response"
+        );
+    }
 }
 
 #[cfg(test)]

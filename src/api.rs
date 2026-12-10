@@ -31,7 +31,56 @@ pub(crate) struct ChatReq {
 #[serde(deny_unknown_fields)]
 struct WireTextMessage {
     role: String,
-    content: String,
+    content: serde_json::Value,
+}
+
+/// Separator placed between consecutive OpenAI text content parts. Clients
+/// split parts at semantic boundaries (instructions vs. pasted file text), so
+/// a bare concatenation could fuse two words; a newline keeps them apart
+/// without inventing content.
+const TEXT_PART_SEPARATOR: &str = "\n";
+
+/// Accept `content` as a string or as an array made ONLY of
+/// `{"type":"text","text":...}` parts (the OpenAI content-part shape many
+/// clients send even for plain text). Any other part type (image_url,
+/// input_audio, file, ...) or extra part field is rejected with its exact
+/// position: the browser backends can only type text, so accepting it would
+/// silently drop what the caller attached (epic #1815 #C).
+fn wire_content_to_text(index: usize, content: serde_json::Value) -> Result<String, String> {
+    match content {
+        serde_json::Value::String(text) => Ok(text),
+        serde_json::Value::Array(parts) => {
+            let mut texts = Vec::with_capacity(parts.len());
+            for (part_index, part) in parts.into_iter().enumerate() {
+                let at = format!("messages[{index}].content[{part_index}]");
+                let serde_json::Value::Object(mut part) = part else {
+                    return Err(format!("{at} must be a content-part object"));
+                };
+                let part_type = match part.remove("type") {
+                    Some(serde_json::Value::String(part_type)) => part_type,
+                    _ => return Err(format!("{at}.type must be a string")),
+                };
+                if part_type != "text" {
+                    return Err(format!(
+                        "{at}: unsupported content part type '{part_type}'; \
+                         only 'text' parts are supported by browser providers"
+                    ));
+                }
+                let text = match part.remove("text") {
+                    Some(serde_json::Value::String(text)) => text,
+                    _ => return Err(format!("{at}.text must be a string")),
+                };
+                if let Some(field) = part.keys().next() {
+                    return Err(format!("{at}: unsupported content part field '{field}'"));
+                }
+                texts.push(text);
+            }
+            Ok(texts.join(TEXT_PART_SEPARATOR))
+        }
+        _ => Err(format!(
+            "messages[{index}].content must be a string or an array of text parts"
+        )),
+    }
 }
 
 fn deserialize_chat_messages<'de, D>(deserializer: D) -> Result<Vec<ChatMessage>, D::Error>
@@ -39,13 +88,17 @@ where
     D: serde::Deserializer<'de>,
 {
     let messages = <Vec<WireTextMessage> as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(messages
+    messages
         .into_iter()
-        .map(|message| ChatMessage {
-            role: message.role,
-            content: message.content,
+        .enumerate()
+        .map(|(index, message)| {
+            Ok(ChatMessage {
+                role: message.role,
+                content: wire_content_to_text(index, message.content)
+                    .map_err(serde::de::Error::custom)?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Validate request semantics separately from JSON decoding so the contract
@@ -224,15 +277,86 @@ mod wire_chat_message_contract_tests {
     }
 
     #[test]
-    fn rejects_multimodal_content_instead_of_flattening_it_into_text() {
+    fn accepts_text_only_content_parts_as_plain_text() {
         let request = serde_json::json!({
             "model": "auto",
             "messages": [{
                 "role": "user",
-                "content": [{"type": "text", "text": "hello"}]
+                "content": [
+                    {"type": "text", "text": "Summarize this file:"},
+                    {"type": "text", "text": "fn main() {}"}
+                ]
             }]
         });
-        assert!(serde_json::from_value::<ChatReq>(request).is_err());
+        let request = serde_json::from_value::<ChatReq>(request).unwrap();
+        assert_eq!(
+            request.messages[0].content,
+            "Summarize this file:\nfn main() {}"
+        );
+    }
+
+    // Amended from `rejects_multimodal_content_instead_of_flattening_it_into_text`
+    // (epic #1815 #C): a text-only part array is not multimodal and carries
+    // nothing a browser provider cannot type, so it is accepted above. Every
+    // non-text part is still rejected, never flattened or dropped, and the
+    // error names the exact part so the caller can see what was refused.
+    #[test]
+    fn rejects_multimodal_content_instead_of_flattening_it_into_text() {
+        for (part, expected) in [
+            (
+                serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}),
+                "messages[0].content[1]: unsupported content part type 'image_url'",
+            ),
+            (
+                serde_json::json!({"type": "file", "file": {"filename": "notes.txt"}}),
+                "messages[0].content[1]: unsupported content part type 'file'",
+            ),
+            (
+                serde_json::json!({"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}),
+                "messages[0].content[1]: unsupported content part type 'input_audio'",
+            ),
+            (
+                serde_json::json!({"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}),
+                "messages[0].content[1]: unsupported content part field 'cache_control'",
+            ),
+            (
+                serde_json::json!({"type": "text", "text": 7}),
+                "messages[0].content[1].text must be a string",
+            ),
+            (
+                serde_json::json!("bare string part"),
+                "messages[0].content[1] must be a content-part object",
+            ),
+        ] {
+            let request = serde_json::json!({
+                "model": "auto",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}, part]
+                }]
+            });
+            let error = serde_json::from_value::<ChatReq>(request)
+                .err()
+                .expect("non-text content must be refused, not flattened");
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected:?}, got {error}"
+            );
+        }
+        for content in [
+            serde_json::json!(null),
+            serde_json::json!({"text": "x"}),
+            serde_json::json!(3),
+        ] {
+            let request = serde_json::json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": content}]
+            });
+            let error = serde_json::from_value::<ChatReq>(request).err().unwrap();
+            assert!(error
+                .to_string()
+                .contains("messages[0].content must be a string or an array of text parts"));
+        }
     }
 
     #[test]
