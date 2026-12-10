@@ -242,8 +242,33 @@ pub struct ResponseProbe {
     /// never content: splits "empty code shell" (provider stub) from
     /// "content present but unrendered" (extraction blindness).
     pub code_text_len: usize,
+    /// Structural snapshot taken only when a code container's text is in the
+    /// DOM but absent from the extracted text (extraction blindness). Tag
+    /// names, class attributes, computed display/visibility/opacity, inline
+    /// display, hidden/aria-hidden/inert flags, rect counts and text LENGTHS
+    /// for the container, its ancestors up to the response root, and its
+    /// direct children. Never text content. Compact JSON, capped at
+    /// `CODE_BLINDNESS_MAX_BYTES`.
+    pub code_blindness: Option<String>,
     pub url: String,
     pub challenge: bool,
+}
+
+/// Upper bound for the logged code-blindness snapshot.
+pub const CODE_BLINDNESS_MAX_BYTES: usize = 4096;
+
+fn decode_code_blindness(value: Option<&serde_json::Value>) -> Option<String> {
+    let value = value.filter(|value| value.is_object())?;
+    let mut encoded = serde_json::to_string(value).ok()?;
+    if encoded.len() > CODE_BLINDNESS_MAX_BYTES {
+        let mut cut = CODE_BLINDNESS_MAX_BYTES;
+        while !encoded.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        encoded.truncate(cut);
+        encoded.push_str("…[truncated]");
+    }
+    Some(encoded)
 }
 
 fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
@@ -283,6 +308,7 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
+        code_blindness: decode_code_blindness(value.get("codeBlindness")),
         streaming: value
             .get("streaming")
             .and_then(serde_json::Value::as_bool)
@@ -304,10 +330,48 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
 // Markdown blocks plus action buttons. Read only outermost visible answer
 // blocks; never treat controls, hidden clones or user echoes as model text.
 // The same expression is used by synchronous extraction and response polling.
+//
+// The pinned Obscura innerText collapses every whitespace run to one space,
+// even inside <pre>, so multi-line code arrives flattened onto one line.
+// withCodeWhitespace restores the source whitespace of a code container only
+// when ALL of its textContent is already in the rendered text (whitespace-
+// insensitive equality). Hidden descendants make that equality fail, so this
+// can never surface text innerText withheld. On engines that already keep
+// <pre> whitespace the rendered form equals the source and nothing changes.
 const RESPONSE_RENDERED_TEXT_JS: &str = r#"
+    const squashWhitespace = value => String(value || '').replace(/\s+/g, ' ').trim();
+    const withCodeWhitespace = (root, text) => {
+        let containers = [];
+        try {
+            const pres = Array.from(root.querySelectorAll('pre'));
+            if (root.matches && root.matches('pre')) pres.unshift(root);
+            for (const pre of pres) {
+                const outer = pre.parentElement && pre.parentElement.closest('pre');
+                if (outer && (outer === root || root.contains(outer))) continue;
+                // Prefer the <code> body: a <pre> may also hold a language
+                // label or toolbar laid out as separate blocks.
+                const codes = Array.from(pre.querySelectorAll('code'))
+                    .filter(code => !(code.parentElement && code.parentElement.closest('code')));
+                containers.push(...(codes.length ? codes : [pre]));
+            }
+        } catch (_) { return text; }
+        let out = '';
+        let cursor = 0;
+        for (const el of containers) {
+            const raw = String(el.textContent || '').replace(/^\n+|\s+$/g, '');
+            const shown = String(el.innerText || '').trim();
+            if (!raw || !shown || raw === shown) continue;
+            if (squashWhitespace(raw) !== squashWhitespace(shown)) continue;
+            const at = text.indexOf(shown, cursor);
+            if (at < 0) continue;
+            out += text.slice(cursor, at) + raw;
+            cursor = at + shown.length;
+        }
+        return cursor ? out + text.slice(cursor) : text;
+    };
     const renderedText = node => {
         const ordinary = () => node.querySelector('*')
-            ? (node.innerText || '')
+            ? withCodeWhitespace(node, node.innerText || '')
             : (node.textContent || '');
         if (!node.matches('[class*="DilResponseRoot-"]')) return ordinary();
         const blocks = Array.from(node.querySelectorAll('[class*="MarkdownRoot-"]'))
@@ -325,7 +389,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
                 return true;
             });
         return blocks.map(block => block.querySelector('*')
-            ? (block.innerText || '')
+            ? withCodeWhitespace(block, block.innerText || '')
             : (block.textContent || '')).join('\n\n');
     };
 "#;
@@ -516,16 +580,70 @@ pub fn response_probe(
             // code nodes present means the provider left the shell empty.
             let codeNodes = 0;
             let codeTextLen = 0;
+            const codeEls = [];
             try {{
                 if (lastResponseNode) {{
-                    const codeEls = [];
                     if (lastResponseNode.matches && lastResponseNode.matches("pre, code")) codeEls.push(lastResponseNode);
                     codeEls.push(...lastResponseNode.querySelectorAll("pre, code"));
                     codeNodes = codeEls.length;
                     for (const el of codeEls) codeTextLen += (el.textContent || "").length;
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen }};
+            // Extraction blindness forensics (epic #1815 #A): when a code
+            // container's text sits in the DOM but not in the extracted
+            // text, record WHY the engine withheld it. Structure only: tag,
+            // class attribute, computed styles, flags, rect counts and text
+            // lengths. Never code or response content.
+            let codeBlindness = null;
+            try {{
+                if (lastResponseNode && codeTextLen > 0) {{
+                    // Whitespace-free comparison: block layout inserts line
+                    // breaks between a language label and the code body that
+                    // textContent does not have, and vice versa.
+                    const dense = value => String(value || "").replace(/\s+/g, "");
+                    const extracted = dense(text);
+                    const outermost = codeEls.filter(el => {{
+                        const outer = el.parentElement && el.parentElement.closest("pre, code");
+                        return !(outer && (outer === lastResponseNode || lastResponseNode.contains(outer)));
+                    }});
+                    const missing = outermost.filter(el => {{
+                        const raw = dense(el.textContent);
+                        return raw && !extracted.includes(raw);
+                    }});
+                    if (missing.length) {{
+                        const describe = el => {{
+                            const style = window.getComputedStyle(el);
+                            return {{
+                                tag: String(el.tagName || "").toLowerCase(),
+                                cls: String(el.getAttribute("class") || "").slice(0, 160),
+                                display: style.display,
+                                visibility: style.visibility,
+                                opacity: style.opacity,
+                                inlineDisplay: el.style ? String(el.style.display || "") : "",
+                                hidden: el.hasAttribute("hidden"),
+                                ariaHidden: el.getAttribute("aria-hidden"),
+                                inert: el.hasAttribute("inert"),
+                                rects: el.getClientRects().length,
+                                textLen: String(el.textContent || "").length,
+                                shownLen: String(el.innerText || "").length,
+                            }};
+                        }};
+                        codeBlindness = {{
+                            missing: missing.length,
+                            of: outermost.length,
+                            samples: missing.slice(0, 2).map(el => {{
+                                const chain = [];
+                                for (let cur = el; cur && chain.length < 12; cur = cur.parentElement) {{
+                                    chain.push(describe(cur));
+                                    if (cur === lastResponseNode) break;
+                                }}
+                                return {{ chain, children: Array.from(el.children).slice(0, 8).map(describe) }};
+                            }}),
+                        }};
+                    }}
+                }}
+            }} catch (_) {{}}
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, codeBlindness }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -688,6 +806,115 @@ mod transparent_response_probe_tests {
         // textContent ignores layout: the hidden code's 46 bytes are
         // measurable without ever becoming response text.
         assert_eq!(probe.code_text_len, 46);
+        // Blindness forensics name the withholding element structurally.
+        let snapshot = probe
+            .code_blindness
+            .as_deref()
+            .expect("present-but-unextracted code must produce a structural snapshot");
+        let parsed: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+        assert_eq!(parsed["missing"], 1);
+        assert_eq!(parsed["samples"][0]["chain"][0]["tag"], "pre");
+        assert_eq!(parsed["samples"][0]["chain"][0]["hidden"], true);
+        assert_eq!(parsed["samples"][0]["chain"][0]["textLen"], 23);
+        assert!(
+            !snapshot.contains("FROBNICATE") && !snapshot.contains("print"),
+            "snapshot must carry structure and lengths only, got {snapshot}"
+        );
+    }
+
+    async fn probe_fixture(body: &str) -> super::ResponseProbe {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = format!("<html><body>{body}</body></html>");
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        response_probe(&page, &["div[data-testid=\"bot-message\"]"], false)
+    }
+
+    #[tokio::test]
+    async fn multiline_code_keeps_newlines_and_indentation() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Here is the helper:</p>\
+             <pre><div>Python</div><code>def frobnicate(n):\n    if n:\n        return n * 2\n    return 0\n\nprint(frobnicate(21))\n</code></pre>\
+             <p>Call it with any integer.</p></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            text.contains(
+                "def frobnicate(n):\n    if n:\n        return n * 2\n    return 0\n\nprint(frobnicate(21))"
+            ),
+            "code whitespace must survive extraction, got {text:?}"
+        );
+        assert!(text.starts_with("Here is the helper:"), "got {text:?}");
+        assert!(
+            text.trim_end().ends_with("Call it with any integer."),
+            "got {text:?}"
+        );
+        assert!(
+            text.contains("Python"),
+            "language label stays, got {text:?}"
+        );
+        assert_eq!(
+            probe.code_blindness, None,
+            "fully extracted code is not blindness"
+        );
+    }
+
+    #[tokio::test]
+    async fn highlighted_multiline_code_keeps_whitespace() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><pre><code>\
+             <span class=\"kw\">for</span> i <span class=\"kw\">in</span> <span class=\"fn\">range</span>(3):\n    \
+             <span class=\"fn\">print</span>(i)</code></pre></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("for i in range(3):\n    print(i)")
+        );
+    }
+
+    #[tokio::test]
+    async fn whitespace_restoration_never_reveals_hidden_code_descendants() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Snippet:</p>\
+             <pre><code>first_line()\n<span hidden>GHOST-SECRET-42</span>\nlast_line()</code></pre></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            !text.contains("GHOST-SECRET-42"),
+            "hidden descendant must never be extracted, got {text:?}"
+        );
+        assert!(
+            text.contains("first_line()") && text.contains("last_line()"),
+            "got {text:?}"
+        );
+        let snapshot = probe
+            .code_blindness
+            .expect("partially withheld code is reported");
+        assert!(!snapshot.contains("GHOST") && !snapshot.contains("first_line"));
+    }
+
+    #[tokio::test]
+    async fn prose_without_code_is_unchanged() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>One   spaced\nline.</p><p>Second paragraph.</p></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(text.contains("Second paragraph."), "got {text:?}");
+        assert!(
+            !text.contains("One   spaced"),
+            "prose whitespace stays engine-rendered, got {text:?}"
+        );
+        assert_eq!(probe.code_blindness, None);
     }
 
     #[tokio::test]
@@ -1932,6 +2159,7 @@ mod response_probe_tests {
                 post_answer_affordance: true,
                 code_nodes: 0,
                 code_text_len: 0,
+                code_blindness: None,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }
