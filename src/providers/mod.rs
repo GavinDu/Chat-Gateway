@@ -962,6 +962,10 @@ pub struct ProviderSendPolicy {
     pub completion_idle: Duration,
     pub provider_guard: crate::provider_guard::ProviderGuard,
     pub metrics: crate::metrics::MetricsRegistry,
+    /// Gateway request UUID for joining send-loop lines (completion,
+    /// stall/cancel snapshots) to chat lifecycle lines. Counted, never
+    /// content: the loop never sees prompts or responses as text.
+    pub request_id: Option<String>,
 }
 
 /// After any adapter accepts Send, a later redirect to an unrelated
@@ -1150,6 +1154,7 @@ mod response_origin_guard_tests {
                 completion_idle: std::time::Duration::from_millis(150),
                 provider_guard: guard.clone(),
                 metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
             },
             sender,
         )
@@ -1344,6 +1349,7 @@ mod baseline_provenance_before_send_tests {
                 completion_idle: Duration::from_millis(75),
                 provider_guard: guard.clone(),
                 metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
             },
             sender,
         )
@@ -1536,6 +1542,7 @@ mod closed_consumer_before_dispatch_tests {
                 completion_idle: Duration::from_millis(80),
                 provider_guard: crate::provider_guard::ProviderGuard::default(),
                 metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
             },
             sender,
         )
@@ -1804,6 +1811,7 @@ mod submission_timeout_cancellation_tests {
                 completion_idle: Duration::from_millis(40),
                 provider_guard: crate::provider_guard::ProviderGuard::default(),
                 metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
             },
             sender,
         )
@@ -2079,6 +2087,7 @@ pub(crate) async fn run_send_with_terminal_url(
         completion_idle,
         provider_guard,
         metrics,
+        request_id: loop_request_id,
     } = policy;
     // A disconnected HTTP consumer must never cause a new provider Send.
     // The later polling-loop check cannot undo a prompt already dispatched.
@@ -2267,6 +2276,13 @@ pub(crate) async fn run_send_with_terminal_url(
     // Last poll that sent anything (delta or keepalive), pacing keepalives.
     let mut last_chunk_at: Option<Instant> = None;
     let mut emitted_content_yet = false;
+    // Bytes actually sent this turn (sealed deltas + citation tail + terminal
+    // flush), for truncation forensics at completion.
+    let mut emitted_bytes = 0usize;
+    let mut flushed_bytes = 0usize;
+    // Last confirmed turn-level affordance, for the completion summary below.
+    // Assigned every poll; read at terminal completion.
+    let mut confirmed_post_answer_affordance: bool;
 
     loop {
         if chunks.is_closed() {
@@ -2276,6 +2292,7 @@ pub(crate) async fn run_send_with_terminal_url(
             // what the page last showed. Volume is bounded by failure rate.
             tracing::warn!(
                 provider = adapter.name(),
+                request_id = ?loop_request_id,
                 polls = poll_count,
                 stable_ticks,
                 last_streaming_seen = ?last_streaming,
@@ -2302,6 +2319,7 @@ pub(crate) async fn run_send_with_terminal_url(
             // never completed points at terminal detection instead.
             tracing::warn!(
                 provider = adapter.name(),
+                request_id = ?loop_request_id,
                 polls = poll_count,
                 stable_ticks,
                 last_streaming_seen = ?last_streaming,
@@ -2458,7 +2476,7 @@ pub(crate) async fn run_send_with_terminal_url(
         // the two-tick terminal signal. Earlier buttons may belong to a
         // previous response, or coexist with an ongoing generation.
         let current_completed_affordance = !streaming && probe.post_answer_affordance;
-        let confirmed_post_answer_affordance = confirm_consecutive_signal(
+        confirmed_post_answer_affordance = confirm_consecutive_signal(
             previous_post_answer_affordance,
             current_completed_affordance,
             saw_post_answer_affordance_absent,
@@ -2662,6 +2680,7 @@ pub(crate) async fn run_send_with_terminal_url(
                         last_delta_at = Some(Instant::now());
                         emitted_content_yet = true;
                         last_chunk_at = Some(Instant::now());
+                        emitted_bytes = emitted_bytes.saturating_add(delta.len());
                         if chunks
                             .send(Ok(ProviderChunk {
                                 content: delta,
@@ -2789,6 +2808,7 @@ pub(crate) async fn run_send_with_terminal_url(
                     if !delta.is_empty() {
                         observation::first_content();
                         last_delta_at = Some(Instant::now());
+                        flushed_bytes = flushed_bytes.saturating_add(delta.len());
                         if chunks
                             .send(Ok(ProviderChunk {
                                 content: delta,
@@ -2812,6 +2832,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 }
                 if let Some(filter) = citation_filter.as_mut() {
                     let suffix = filter.finish();
+                    emitted_bytes = emitted_bytes.saturating_add(suffix.len());
                     if !suffix.is_empty()
                         && chunks
                             .send(Ok(ProviderChunk {
@@ -2843,7 +2864,23 @@ pub(crate) async fn run_send_with_terminal_url(
         }
     }
 
-    tracing::info!(provider = adapter.name(), total_ms = %start.elapsed().as_millis(), "generation complete");
+    // Completion path forensics: stable_ticks distinguishes the 1s explicit
+    // done (Stop gone + confirmed affordance) from the 15s idle fallback;
+    // emitted/flushed bytes distinguish a true stub from a truncated turn.
+    tracing::info!(
+        provider = adapter.name(),
+        request_id = ?loop_request_id,
+        stable_ticks,
+        done_signal = ?done_signal,
+        saw_streaming = fresh_stop.saw_fresh_generation(),
+        post_affordance = confirmed_post_answer_affordance,
+        polls = poll_count,
+        emitted_bytes,
+        flushed_bytes,
+        rejected_polls,
+        total_ms = start.elapsed().as_millis(),
+        "generation complete"
+    );
 }
 
 #[cfg(test)]
@@ -4056,6 +4093,7 @@ mod timeout_terminal_regression_tests {
                     completion_idle: Duration::from_millis(100),
                     provider_guard: crate::provider_guard::ProviderGuard::default(),
                     metrics: metrics.clone(),
+                    request_id: None,
                 },
                 tx,
             ),
@@ -4136,6 +4174,7 @@ mod timeout_terminal_regression_tests {
                     completion_idle: Duration::from_millis(100),
                     provider_guard: crate::provider_guard::ProviderGuard::default(),
                     metrics: metrics.clone(),
+                    request_id: None,
                 },
                 tx,
             ),
@@ -4208,6 +4247,7 @@ mod timeout_terminal_regression_tests {
                     completion_idle: Duration::from_millis(100),
                     provider_guard: guard.clone(),
                     metrics: crate::metrics::MetricsRegistry::default(),
+                    request_id: None,
                 },
                 tx,
             ),
@@ -4300,6 +4340,7 @@ mod live_dom_send_tests {
                     completion_idle: Duration::from_millis(100),
                     provider_guard: crate::provider_guard::ProviderGuard::default(),
                     metrics: crate::metrics::MetricsRegistry::default(),
+                    request_id: None,
                 },
                 tx,
             ),
