@@ -2484,6 +2484,9 @@ pub(super) fn browser_thread(
                                             completion_idle,
                                             provider_guard,
                                             metrics: request_metrics.clone(),
+                                            request_id: trace
+                                                .correlation
+                                                .map(|c| c.request_id.to_string()),
                                         },
                                         save_tx,
                                         &mut terminal_url,
