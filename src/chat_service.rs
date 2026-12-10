@@ -2229,12 +2229,14 @@ impl ChatService {
                 break;
             };
             let update = accumulator.push(item);
-            if let StreamUpdate::Delta(content) | StreamUpdate::CompleteWithDelta(content) = &update
-            {
-                if !content.is_empty() {
-                    if let Some(tracker) = progress.as_mut() {
-                        tracker.note_progress();
-                    }
+            // Empty non-terminal deltas are provider keepalives: page churn
+            // with nothing safe to emit yet. They reset the stall cutoff
+            // like content does, carry nothing, and persist nothing. Only
+            // the provider loop sends them, and only after real content
+            // (channel order), so the idle cutoff still arms on content.
+            if let StreamUpdate::Delta(_) | StreamUpdate::CompleteWithDelta(_) = &update {
+                if let Some(tracker) = progress.as_mut() {
+                    tracker.note_progress();
                 }
             }
             if !matches!(update, StreamUpdate::Delta(_)) {

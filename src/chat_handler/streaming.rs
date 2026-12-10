@@ -78,9 +78,14 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             match update {
                 chat_service::StreamUpdate::Delta(content)
                 | chat_service::StreamUpdate::CompleteWithDelta(content) => {
-                    if !content.is_empty() {
+                    if content.is_empty() {
+                        // Provider keepalive: page text changed with
+                        // nothing safe to emit yet. Activity for the
+                        // stall cutoff, never client-visible noise.
                         progress.note_progress();
+                        continue;
                     }
+                    progress.note_progress();
                     let data = sse_completion_chunk(
                         &identity,
                         &response_model_c,

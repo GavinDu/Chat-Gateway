@@ -438,21 +438,60 @@ enum DeltaObservation {
     Stable,
 }
 
+/// Split rendered text into sealed blocks and the trailing still-rendering/// block. A block ends at a blank line; only sealed blocks are ever
+/// emitted. Providers re-render markdown in place while streaming (a closing
+/// `**` turns literal asterisks into bold, a ``` fence becomes a code
+/// block), and those rewrites land in the block still being written.
+/// Holding it back keeps the emitted prefix append-only by construction.
+/// Minimum gap between provider keepalives. Changed page text with nothing
+/// safe to emit still proves generation is ongoing; an empty not-done chunk
+/// carries that activity to the gateway stall cutoff without yielding noise.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+fn split_sealed_held(text: &str) -> (&str, &str) {
+    match text.rfind("\n\n") {
+        Some(idx) => text.split_at(idx + 2),
+        None => ("", text),
+    }
+}
+
 /// Tracks byte offsets without ever slicing a UTF-8 string at an invalid
 /// boundary. Baseline text is from the previous answer on a reused page.
+///
+/// Only sealed (blank-line-terminated) blocks are emitted; the trailing
+/// block is held back and replaced on every poll, then flushed when the
+/// provider turn completes. A rewrite of already-emitted text still yields
+/// `InvalidBoundary` — that path is now counted and warned on instead of
+/// passing as provider silence — but rewrites of the held block, the
+/// observed markdown failure mode, never reject.
 struct ResponseDeltaTracker {
     baseline: Option<String>,
-    // A byte count alone cannot detect same-length DOM rewrites. Keep the
-    // last emitted snapshot to require append-only growth before completion.
-    last_text: String,
+    // Prefix of the current snapshot already emitted this turn. Always a
+    // sealed prefix, so held-block rewrites cannot invalidate it.
+    emitted: String,
+    // Trailing still-rendering block: replaced on every poll, flushed once
+    // at completion. Never emitted piecemeal.
+    held: String,
+    // Last raw snapshot, for `Stable` detection. Completion needs static
+    // text; comparing against the raw snapshot (not the emitted prefix)
+    // preserves terminal detection while holding text back.
+    last_snapshot: String,
 }
 
 impl ResponseDeltaTracker {
     fn new(baseline: Option<String>) -> Self {
         Self {
             baseline,
-            last_text: String::new(),
+            emitted: String::new(),
+            held: String::new(),
+            last_snapshot: String::new(),
         }
+    }
+
+    /// Release the held trailing block for the terminal completion chunk.
+    /// Completion always follows static text, so the held block is final.
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
     }
 
     fn observe(&mut self, text: &str) -> DeltaObservation {
@@ -463,27 +502,39 @@ impl ResponseDeltaTracker {
             if text == baseline {
                 return DeltaObservation::WaitingForNewResponse;
             }
-            let delta = text
+            // Anchor the already-seen baseline so the previous answer is
+            // never re-emitted; only content past it can become output.
+            // When the baseline extends into the held block, nothing is
+            // sealed yet and the whole snapshot is held for later polls.
+            let base_len = text
                 .strip_prefix(baseline.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| text.to_string());
-            self.last_text = text.to_owned();
+                .map(|_| baseline.len())
+                .unwrap_or(0);
+            let (sealed, held) = split_sealed_held(text);
+            let emit_from = base_len.min(sealed.len());
+            let delta = sealed[emit_from..].to_string();
+            self.emitted = sealed.to_owned();
+            self.held = held.to_owned();
+            self.last_snapshot = text.to_owned();
             self.baseline = None;
             return DeltaObservation::Delta(delta);
         }
-        // A provider may replace or shorten partially rendered DOM text
-        // without increasing its length. Never treat such rewrites as stable,
-        // or append an unrelated suffix to already-streamed content. Retain
-        // the last valid snapshot so a transient rerender can recover.
-        if !text.starts_with(&self.last_text) {
+        if text == self.last_snapshot {
+            return DeltaObservation::Stable;
+        }
+        self.last_snapshot = text.to_owned();
+        let (sealed, held) = split_sealed_held(text);
+        // A provider may replace or shorten rendered DOM text. Never treat
+        // such sealed-region rewrites as stable, or append an unrelated
+        // suffix to already-streamed content. The held block is exempt:
+        // replacing it is the normal streaming path, not a boundary break.
+        if !sealed.starts_with(&self.emitted) {
             return DeltaObservation::InvalidBoundary;
         }
-        if text.len() > self.last_text.len() {
-            let delta = text[self.last_text.len()..].to_string();
-            self.last_text = text.to_owned();
-            return DeltaObservation::Delta(delta);
-        }
-        DeltaObservation::Stable
+        let delta = sealed[self.emitted.len()..].to_string();
+        self.emitted = sealed.to_owned();
+        self.held = held.to_owned();
+        DeltaObservation::Delta(delta)
     }
 }
 
@@ -2207,6 +2258,15 @@ pub(crate) async fn run_send_with_terminal_url(
     // Last observed streaming-indicator state, for the terminal stall
     // snapshot below. Counts only, never response text.
     let mut last_streaming: Option<bool> = None;
+    // Sealed-region rewrites the holdback cannot absorb. Counted for the
+    // stall/cancel snapshots so a capture bug can never again pass as
+    // provider silence.
+    let mut rejected_polls = 0u32;
+    // Last raw snapshot text, for keepalive detection below.
+    let mut last_poll_text: Option<String> = None;
+    // Last poll that sent anything (delta or keepalive), pacing keepalives.
+    let mut last_chunk_at: Option<Instant> = None;
+    let mut emitted_content_yet = false;
 
     loop {
         if chunks.is_closed() {
@@ -2220,6 +2280,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 stable_ticks,
                 last_streaming_seen = ?last_streaming,
                 secs_since_last_delta = last_delta_at.map(|at| at.elapsed().as_secs()),
+                rejected_polls,
                 saw_generation = fresh_stop.saw_fresh_generation(),
                 response_node_detected,
                 saw_unpopulated_placeholder,
@@ -2245,6 +2306,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 stable_ticks,
                 last_streaming_seen = ?last_streaming,
                 secs_since_last_delta = last_delta_at.map(|at| at.elapsed().as_secs()),
+                rejected_polls,
                 saw_generation = fresh_stop.saw_fresh_generation(),
                 response_node_detected,
                 saw_unpopulated_placeholder,
@@ -2404,13 +2466,46 @@ pub(crate) async fn run_send_with_terminal_url(
         previous_post_answer_affordance = current_completed_affordance;
 
         if let Some(txt) = probe.text {
+            // Changed text with nothing safe to emit yet (held-block churn
+            // or a sealed rewrite) still proves the provider is generating.
+            // A paced empty keepalive carries that activity to the gateway
+            // stall cutoff, which otherwise only sees emitted content.
+            // Empty + not-done never carries content and is never persisted.
+            let churned = last_poll_text.as_deref() != Some(txt.as_str());
+            last_poll_text = Some(txt.clone());
+            let keepalive_due = churned
+                && emitted_content_yet
+                && last_chunk_at.is_some_and(|at| at.elapsed() >= KEEPALIVE_INTERVAL);
             match tracker.observe(&txt) {
-                DeltaObservation::NoText | DeltaObservation::InvalidBoundary => {
+                DeltaObservation::NoText => {
                     // Only consecutive, valid response snapshots can accrue
-                    // completion confidence. A transient empty/shrunk view
+                    // completion confidence. A transient empty view
                     // invalidates both the idle grace and fast-done signal.
                     stable_ticks = 0;
                     previous_post_answer_affordance = false;
+                    continue;
+                }
+                DeltaObservation::InvalidBoundary => {
+                    // A sealed-region rewrite the holdback cannot absorb.
+                    // Counted for the stall/cancel snapshots (see fix #3):
+                    // repeated rejections are a capture bug, not silence.
+                    rejected_polls = rejected_polls.saturating_add(1);
+                    stable_ticks = 0;
+                    previous_post_answer_affordance = false;
+                    if keepalive_due {
+                        last_chunk_at = Some(Instant::now());
+                        if chunks
+                            .send(Ok(ProviderChunk {
+                                content: String::new(),
+                                done: false,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            cancel_generation_if_trusted(adapter.as_ref(), page);
+                            return;
+                        }
+                    }
                     continue;
                 }
                 DeltaObservation::WaitingForNewResponse => {
@@ -2565,18 +2660,34 @@ pub(crate) async fn run_send_with_terminal_url(
                     if !delta.is_empty() {
                         observation::first_content();
                         last_delta_at = Some(Instant::now());
-                    }
-                    if !delta.is_empty()
-                        && chunks
+                        emitted_content_yet = true;
+                        last_chunk_at = Some(Instant::now());
+                        if chunks
                             .send(Ok(ProviderChunk {
                                 content: delta,
                                 done: false,
                             }))
                             .await
                             .is_err()
-                    {
-                        cancel_generation_if_trusted(adapter.as_ref(), page);
-                        return; // receiver gone
+                        {
+                            cancel_generation_if_trusted(adapter.as_ref(), page);
+                            return; // receiver gone
+                        }
+                    } else if keepalive_due {
+                        // Held-block churn: the snapshot changed but nothing
+                        // is sealed yet. Keepalive (see above).
+                        last_chunk_at = Some(Instant::now());
+                        if chunks
+                            .send(Ok(ProviderChunk {
+                                content: String::new(),
+                                done: false,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            cancel_generation_if_trusted(adapter.as_ref(), page);
+                            return; // receiver gone
+                        }
                     }
                     continue;
                 }
@@ -2664,6 +2775,35 @@ pub(crate) async fn run_send_with_terminal_url(
                         && fresh_stop.saw_fresh_generation()
                         && confirmed_post_answer_affordance,
                 );
+                // Release the held trailing block before the terminal event.
+                // Completion follows static text, so the held block is final;
+                // without this flush, single-block answers would end silently.
+                let flushed = tracker.flush();
+                if !flushed.is_empty() {
+                    let mut delta = flushed;
+                    if let (Some(re), Some(filter)) =
+                        (citation_re.as_ref(), citation_filter.as_mut())
+                    {
+                        delta = filter.push(&delta, re);
+                    }
+                    if !delta.is_empty() {
+                        observation::first_content();
+                        last_delta_at = Some(Instant::now());
+                        if chunks
+                            .send(Ok(ProviderChunk {
+                                content: delta,
+                                done: false,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            cancel_generation_if_trusted(adapter.as_ref(), page);
+                            return;
+                        }
+                    }
+                }
+                // The tail runs from the last emitted content (now the flush,
+                // when present) to the terminal event.
                 if let Some(last_delta_at) = last_delta_at {
                     metrics.record_provider_tail(
                         adapter.name(),
@@ -2760,10 +2900,12 @@ mod response_delta_tracker_tests {
         // evidence even when the previous Stop was active.
         assert!(should_reset_response_tracker(false, 1, 2, 1, 2));
         tracker = ResponseDeltaTracker::new(None);
+        // Single-block answers are held until completion: nothing sealed yet.
         assert_eq!(
             tracker.observe("previous answer"),
-            DeltaObservation::Delta("previous answer".to_owned())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "previous answer");
     }
 
     #[test]
@@ -2796,8 +2938,9 @@ mod response_delta_tracker_tests {
         }
         assert_eq!(
             tracker.observe("same answer"),
-            DeltaObservation::Delta("same answer".to_string())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "same answer");
 
         // The DOM node remains present on later polls, but must not reset the
         // tracker again or cause the same complete answer to be emitted twice.
@@ -2823,8 +2966,9 @@ mod response_delta_tracker_tests {
         tracker = ResponseDeltaTracker::new(None);
         assert_eq!(
             tracker.observe("fresh"),
-            DeltaObservation::Delta("fresh".to_owned())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "fresh");
         assert_eq!(tracker.observe("fresh"), DeltaObservation::Stable);
         assert!(!should_reset_response_tracker(true, 1, 2, 1, 2));
 
@@ -2833,8 +2977,9 @@ mod response_delta_tracker_tests {
         tracker = ResponseDeltaTracker::new(None);
         assert_eq!(
             tracker.observe("old"),
-            DeltaObservation::Delta("old".to_owned())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "old");
         assert!(!has_unpopulated_new_response_placeholder(1, 1, 1, 1));
         assert!(!should_reset_response_tracker(false, 1, 1, 1, 1));
 
@@ -2873,65 +3018,149 @@ mod response_delta_tracker_tests {
         );
         assert_eq!(
             tracker.observe("same answer plus new text"),
-            DeltaObservation::Delta(" plus new text".to_string())
+            DeltaObservation::Delta(String::new())
         );
+        // Nothing sealed yet: the whole snapshot is held, and the previous
+        // answer is never re-emitted.
+        assert_eq!(tracker.flush(), "same answer plus new text");
+    }
+
+    #[test]
+    fn markdown_rewrite_in_held_block_never_rejects() {
+        // The reported MetaAI failure: a closing `**` re-renders earlier
+        // text, permanently breaking the append-only prefix. The rewrite
+        // lands in the held trailing block, so every poll is accepted and
+        // emitted + flushed bytes reconstruct the final text exactly.
+        let mut tracker = ResponseDeltaTracker::new(None);
+        assert_eq!(
+            tracker.observe("**Pla"),
+            DeltaObservation::Delta(String::new())
+        );
+        assert_eq!(
+            tracker.observe("**Plan**"),
+            DeltaObservation::Delta(String::new())
+        );
+        assert_eq!(
+            tracker.observe("**Plan**\n\nNext"),
+            DeltaObservation::Delta("**Plan**\n\n".to_string())
+        );
+        assert_eq!(
+            tracker.observe("**Plan**\n\nNext"),
+            DeltaObservation::Stable
+        );
+        assert_eq!(tracker.flush(), "Next");
+    }
+
+    #[test]
+    fn sealed_region_rewrite_still_rejected() {
+        // A rewrite of already-emitted text cannot be streamed or undone,
+        // so it stays rejected (and counted by the caller) instead of
+        // corrupting the emitted prefix.
+        let mut tracker = ResponseDeltaTracker::new(None);
+        assert_eq!(
+            tracker.observe("Intro\n\n**Pla"),
+            DeltaObservation::Delta("Intro\n\n".to_string())
+        );
+        assert_eq!(
+            tracker.observe("CHANGED\n\n**Pla"),
+            DeltaObservation::InvalidBoundary
+        );
+    }
+
+    #[test]
+    fn baseline_previous_answer_never_reemitted() {
+        // The previous answer anchors the prefix but is never sent again;
+        // only content past it becomes sealed output.
+        let mut tracker = ResponseDeltaTracker::new(Some("old answer".to_owned()));
+        assert_eq!(
+            tracker.observe("old answer\n\nnew tail"),
+            DeltaObservation::Delta("\n\n".to_string())
+        );
+        assert_eq!(tracker.flush(), "new tail");
+    }
+
+    #[test]
+    fn sealed_blocks_stream_incrementally_with_exact_reconstruction() {
+        let mut tracker = ResponseDeltaTracker::new(None);
+        let mut emitted = String::new();
+        for (snapshot, expected_delta) in [("A\n\nB", "A\n\n"), ("A\n\nB\n\nC", "B\n\n")] {
+            match tracker.observe(snapshot) {
+                DeltaObservation::Delta(delta) => {
+                    assert_eq!(delta, expected_delta);
+                    emitted.push_str(&delta);
+                }
+                other => panic!("expected delta, got {other:?}"),
+            }
+        }
+        // Unchanged text is stable (terminal detection still works).
+        assert_eq!(tracker.observe("A\n\nB\n\nC"), DeltaObservation::Stable);
+        emitted.push_str(&tracker.flush());
+        assert_eq!(emitted, "A\n\nB\n\nC");
     }
 
     #[test]
     fn emits_unicode_growth_without_splitting_utf8() {
         let mut tracker = ResponseDeltaTracker::new(None);
+        // Single-block growth is held (never sliced mid-char), then flushed whole.
         assert_eq!(
             tracker.observe("你好"),
-            DeltaObservation::Delta("你好".to_string())
+            DeltaObservation::Delta(String::new())
         );
         assert_eq!(
             tracker.observe("你好世界"),
-            DeltaObservation::Delta("世界".to_string())
+            DeltaObservation::Delta(String::new())
         );
         assert_eq!(tracker.observe("你好世界"), DeltaObservation::Stable);
+        assert_eq!(tracker.flush(), "你好世界");
     }
 
     #[test]
     fn emits_full_text_when_provider_replaces_instead_of_appending() {
         let mut tracker = ResponseDeltaTracker::new(Some("old answer".to_string()));
+        // No shared prefix: the whole snapshot is new, held until sealed.
         assert_eq!(
             tracker.observe("new answer"),
-            DeltaObservation::Delta("new answer".to_string())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "new answer");
     }
 
     #[test]
-    fn same_length_dom_rewrite_is_not_a_stable_response() {
+    fn held_block_rewrite_is_absorbed_never_completed_early() {
+        // Single-block rewrites land in the held block: absorbed, never
+        // rejected, and never mistaken for a stable (complete) response.
         let mut tracker = ResponseDeltaTracker::new(None);
         assert_eq!(
             tracker.observe("alpha"),
-            DeltaObservation::Delta("alpha".to_string())
+            DeltaObservation::Delta(String::new())
         );
-        assert_eq!(tracker.observe("bravo"), DeltaObservation::InvalidBoundary);
-        assert_eq!(tracker.observe("bravo"), DeltaObservation::InvalidBoundary);
-        // Only the original append-only text can resume a valid stream.
         assert_eq!(
-            tracker.observe("alpha!"),
-            DeltaObservation::Delta("!".to_string())
+            tracker.observe("bravo"),
+            DeltaObservation::Delta(String::new())
         );
-        assert_eq!(tracker.observe("alpha!"), DeltaObservation::Stable);
+        assert_eq!(tracker.observe("bravo"), DeltaObservation::Stable);
+        // The last snapshot wins; nothing stale was ever emitted.
+        assert_eq!(tracker.flush(), "bravo");
     }
 
     #[test]
     fn longer_dom_rewrite_must_not_append_suffix_to_prior_output() {
+        // Nothing is emitted until sealed, so a rewrite can never append a
+        // suffix to already-streamed content; only the final snapshot flushes.
         let mut tracker = ResponseDeltaTracker::new(None);
         assert_eq!(
             tracker.observe("short"),
-            DeltaObservation::Delta("short".to_string())
+            DeltaObservation::Delta(String::new())
         );
         assert_eq!(
             tracker.observe("rewritten answer"),
-            DeltaObservation::InvalidBoundary
+            DeltaObservation::Delta(String::new())
         );
         assert_eq!(
             tracker.observe("short answer"),
-            DeltaObservation::Delta(" answer".to_string())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "short answer");
     }
 
     #[test]
@@ -2940,8 +3169,9 @@ mod response_delta_tracker_tests {
         assert_eq!(tracker.observe(""), DeltaObservation::NoText);
         assert_eq!(
             tracker.observe("answer"),
-            DeltaObservation::Delta("answer".to_string())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "answer");
     }
 }
 
@@ -2956,20 +3186,32 @@ mod response_completion_tests {
     const DEFAULT_POLL_TICK: Duration = Duration::from_millis(350);
 
     #[test]
-    fn shortened_or_missing_response_cannot_be_mistaken_for_stable_completion() {
+    fn shortened_response_is_never_mistaken_for_stable_completion() {
         use super::{DeltaObservation, ResponseDeltaTracker};
         let mut tracker = ResponseDeltaTracker::new(None);
         assert_eq!(
             tracker.observe("long partial response"),
-            DeltaObservation::Delta("long partial response".to_owned())
+            DeltaObservation::Delta(String::new())
         );
-        assert_eq!(tracker.observe("short"), DeltaObservation::InvalidBoundary);
+        // A shrink lands in the held block: absorbed, never stable, so it
+        // can never trigger premature completion.
+        assert_eq!(
+            tracker.observe("short"),
+            DeltaObservation::Delta(String::new())
+        );
         assert_eq!(tracker.observe(""), DeltaObservation::NoText);
+        // Returning to the earlier text is a fresh change, not stability;
+        // only consecutive identical snapshots are stable.
+        assert_eq!(
+            tracker.observe("long partial response"),
+            DeltaObservation::Delta(String::new())
+        );
         assert_eq!(
             tracker.observe("long partial response"),
             DeltaObservation::Stable,
-            "only the original full snapshot may be considered stable"
+            "only consecutive identical snapshots may be considered stable"
         );
+        assert_eq!(tracker.flush(), "long partial response");
     }
 
     #[test]
@@ -3489,10 +3731,12 @@ mod completion_pause_regression_tests {
         // 10 seconds is 29 polling intervals at the production cadence;
         // the conservative fallback must remain incomplete until ~15 seconds.
         let mut tracker = ResponseDeltaTracker::new(None);
+        // Single-block content is held (nothing sealed yet), then static.
         assert_eq!(
             tracker.observe("partial answer"),
-            DeltaObservation::Delta("partial answer".into())
+            DeltaObservation::Delta(String::new())
         );
+        assert_eq!(tracker.flush(), "partial answer");
         let stable_ticks_during_pause = 29;
         assert_eq!(tracker.observe("partial answer"), DeltaObservation::Stable);
         assert!(!completion_ready(
@@ -3862,7 +4106,7 @@ mod timeout_terminal_regression_tests {
                 document.querySelector('#stop').hidden = false;
                 const answer = document.createElement('div');
                 answer.className = 'markdown-body';
-                answer.textContent = 'partial fixture answer';
+                answer.textContent = 'partial fixture\n\nanswer';
                 document.body.appendChild(answer);
               };
             </script></body></html>"#;
@@ -3905,7 +4149,8 @@ mod timeout_terminal_regression_tests {
             .expect("partial output is retained")
             .unwrap();
         assert!(!first.done);
-        assert_eq!(first.content, "partial fixture answer");
+        // Only the sealed block streams; the trailing block stays held.
+        assert_eq!(first.content, "partial fixture\n\n");
         let failure = rx
             .recv()
             .await
