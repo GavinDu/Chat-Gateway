@@ -234,6 +234,10 @@ pub struct ResponseProbe {
     pub populated_count: usize,
     pub streaming: bool,
     pub post_answer_affordance: bool,
+    /// Count of `pre,code` elements in the responding node. Counts only,
+    /// never code text: distinguishes "no code rendered" from "code rendered
+    /// but invisible to text extraction" in completion forensics.
+    pub code_nodes: usize,
     pub url: String,
     pub challenge: bool,
 }
@@ -261,6 +265,12 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .unwrap_or(0),
         populated_count: value
             .get("populatedCount")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
+        // Counts only; code text never leaves the page.
+        code_nodes: value
+            .get("codeNodes")
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
@@ -489,7 +499,17 @@ pub fn response_probe(
                 // An unrecognized turn root cannot safely borrow controls
                 // from an ancestor. Retain the conservative idle fallback.
             }}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge }};
+            // Code containers present without extractable text mean the
+            // response rendered something text extraction cannot see.
+            // Counts only, never markup or code content.
+            let codeNodes = 0;
+            try {{
+                if (lastResponseNode) {{
+                    if (lastResponseNode.matches && lastResponseNode.matches("pre, code")) codeNodes += 1;
+                    codeNodes += lastResponseNode.querySelectorAll("pre, code").length;
+                }}
+            }} catch (_) {{}}
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -584,6 +604,68 @@ mod transparent_response_probe_tests {
         assert!(
             visible.post_answer_affordance,
             "nonzero-opacity same-turn Copy remains completion evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_containers_are_counted_and_visible_code_is_extracted() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div data-testid="bot-message"><p>Python</p><pre><code>print("FROBNICATE-123")</code></pre></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+
+        // MetaAI-shaped assistant node: whole-container innerText extraction
+        // includes laid-out code text (fence markers are rendering, not text).
+        let probe = response_probe(&page, &["div[data-testid=\"bot-message\"]"], false);
+        assert!(
+            probe
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("FROBNICATE-123")),
+            "laid-out code content must be extractable, got {:?}",
+            probe.text
+        );
+        assert_eq!(
+            probe.code_nodes, 2,
+            "nested pre+code both count; counts only, never code text"
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_code_is_counted_but_not_extracted_as_response() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div data-testid="bot-message"><p>Python</p><pre hidden><code>print("FROBNICATE-123")</code></pre></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+
+        let probe = response_probe(&page, &["div[data-testid=\"bot-message\"]"], false);
+        assert!(
+            probe
+                .text
+                .as_deref()
+                .is_some_and(|t| !t.contains("FROBNICATE-123")),
+            "hidden code must not become response text, got {:?}",
+            probe.text
+        );
+        assert_eq!(
+            probe.code_nodes, 2,
+            "hidden code still counts: present-but-invisible at completion is diagnosable"
         );
     }
 
@@ -1827,6 +1909,7 @@ mod response_probe_tests {
                 populated_count: 0,
                 streaming: true,
                 post_answer_affordance: true,
+                code_nodes: 0,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }
@@ -1857,6 +1940,12 @@ mod response_probe_tests {
             decode_response_probe(serde_json::json!({"count": "4"})).count,
             0
         );
+        // Code-container counts are metadata only.
+        assert_eq!(
+            decode_response_probe(serde_json::json!({"codeNodes": 2.0})).code_nodes,
+            2
+        );
+        assert_eq!(decode_response_probe(serde_json::json!({})).code_nodes, 0);
     }
 }
 
