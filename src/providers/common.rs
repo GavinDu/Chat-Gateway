@@ -238,6 +238,10 @@ pub struct ResponseProbe {
     /// never code text: distinguishes "no code rendered" from "code rendered
     /// but invisible to text extraction" in completion forensics.
     pub code_nodes: usize,
+    /// Total `textContent` length of those code containers. A byte count,
+    /// never content: splits "empty code shell" (provider stub) from
+    /// "content present but unrendered" (extraction blindness).
+    pub code_text_len: usize,
     pub url: String,
     pub challenge: bool,
 }
@@ -268,9 +272,14 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
-        // Counts only; code text never leaves the page.
+        // Counts and byte lengths only; code text never leaves the page.
         code_nodes: value
             .get("codeNodes")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
+        code_text_len: value
+            .get("codeTextLen")
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
@@ -501,15 +510,22 @@ pub fn response_probe(
             }}
             // Code containers present without extractable text mean the
             // response rendered something text extraction cannot see.
-            // Counts only, never markup or code content.
+            // Counts and byte lengths only, never markup or code content.
+            // textContent ignores layout, so a positive length with static
+            // extracted text means present-but-unrendered; zero length with
+            // code nodes present means the provider left the shell empty.
             let codeNodes = 0;
+            let codeTextLen = 0;
             try {{
                 if (lastResponseNode) {{
-                    if (lastResponseNode.matches && lastResponseNode.matches("pre, code")) codeNodes += 1;
-                    codeNodes += lastResponseNode.querySelectorAll("pre, code").length;
+                    const codeEls = [];
+                    if (lastResponseNode.matches && lastResponseNode.matches("pre, code")) codeEls.push(lastResponseNode);
+                    codeEls.push(...lastResponseNode.querySelectorAll("pre, code"));
+                    codeNodes = codeEls.length;
+                    for (const el of codeEls) codeTextLen += (el.textContent || "").length;
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes }};
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -637,6 +653,8 @@ mod transparent_response_probe_tests {
             probe.code_nodes, 2,
             "nested pre+code both count; counts only, never code text"
         );
+        // print("FROBNICATE-123") is 23 chars in each of pre and code.
+        assert_eq!(probe.code_text_len, 46);
     }
 
     #[tokio::test]
@@ -667,6 +685,9 @@ mod transparent_response_probe_tests {
             probe.code_nodes, 2,
             "hidden code still counts: present-but-invisible at completion is diagnosable"
         );
+        // textContent ignores layout: the hidden code's 46 bytes are
+        // measurable without ever becoming response text.
+        assert_eq!(probe.code_text_len, 46);
     }
 
     #[tokio::test]
@@ -1910,6 +1931,7 @@ mod response_probe_tests {
                 streaming: true,
                 post_answer_affordance: true,
                 code_nodes: 0,
+                code_text_len: 0,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }
@@ -1944,6 +1966,10 @@ mod response_probe_tests {
         assert_eq!(
             decode_response_probe(serde_json::json!({"codeNodes": 2.0})).code_nodes,
             2
+        );
+        assert_eq!(
+            decode_response_probe(serde_json::json!({"codeTextLen": 24.0})).code_text_len,
+            24
         );
         assert_eq!(decode_response_probe(serde_json::json!({})).code_nodes, 0);
     }

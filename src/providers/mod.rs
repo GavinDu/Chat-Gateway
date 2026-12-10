@@ -2286,6 +2286,10 @@ pub(crate) async fn run_send_with_terminal_url(
     // Most code containers seen in any poll snapshot. Counts only, never
     // code text: present-but-invisible code at completion is diagnosable.
     let mut max_code_nodes = 0usize;
+    // Most code-container textContent bytes seen. A byte count, never
+    // content: splits "empty code shell" from "content present but
+    // unrendered" when extracted text lacks the code.
+    let mut max_code_text_len = 0usize;
 
     loop {
         if chunks.is_closed() {
@@ -2302,6 +2306,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 secs_since_last_delta = last_delta_at.map(|at| at.elapsed().as_secs()),
                 rejected_polls,
                 max_code_nodes,
+                max_code_text_len,
                 saw_generation = fresh_stop.saw_fresh_generation(),
                 response_node_detected,
                 saw_unpopulated_placeholder,
@@ -2330,6 +2335,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 secs_since_last_delta = last_delta_at.map(|at| at.elapsed().as_secs()),
                 rejected_polls,
                 max_code_nodes,
+                max_code_text_len,
                 saw_generation = fresh_stop.saw_fresh_generation(),
                 response_node_detected,
                 saw_unpopulated_placeholder,
@@ -2387,6 +2393,7 @@ pub(crate) async fn run_send_with_terminal_url(
         };
         observation::poll(&probe, identical_answer_fallback.as_deref());
         max_code_nodes = max_code_nodes.max(probe.code_nodes);
+        max_code_text_len = max_code_text_len.max(probe.code_text_len);
         metrics.record_browser_poll(
             adapter.name(),
             1,
@@ -2753,6 +2760,7 @@ pub(crate) async fn run_send_with_terminal_url(
                         .min(u64::MAX as u128) as u64,
                 );
                 max_code_nodes = max_code_nodes.max(final_probe.code_nodes);
+                max_code_text_len = max_code_text_len.max(final_probe.code_text_len);
                 if probe_has_challenge(&final_probe) {
                     if let Some(error) = untrusted_challenge_probe_origin_error(
                         adapter.name(),
@@ -2887,6 +2895,7 @@ pub(crate) async fn run_send_with_terminal_url(
         flushed_bytes,
         rejected_polls,
         max_code_nodes,
+        max_code_text_len,
         total_ms = start.elapsed().as_millis(),
         "generation complete"
     );
