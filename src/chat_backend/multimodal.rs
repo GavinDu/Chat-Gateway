@@ -125,6 +125,7 @@ pub enum ContentValidationError {
     InvalidFilename,
     InvalidImageMimeType,
     InvalidAudioMimeType,
+    AudioMimeMismatch,
     InvalidVideoMimeType,
     EmptyVideo,
     TooManyVideoFrames,
@@ -143,6 +144,7 @@ impl fmt::Display for ContentValidationError {
             Self::InvalidFilename => "file name is invalid",
             Self::InvalidImageMimeType => "image content requires an image MIME type",
             Self::InvalidAudioMimeType => "audio content requires an audio MIME type",
+            Self::AudioMimeMismatch => "audio MIME type does not match the declared audio format",
             Self::InvalidVideoMimeType => "video frames require an image MIME type",
             Self::EmptyVideo => "video must contain at least one frame",
             Self::TooManyVideoFrames => "video exceeds the frame count limit",
@@ -217,10 +219,19 @@ impl ContentPart {
                 if !valid_mime(mime_type) { return Err(ContentValidationError::InvalidMimeType); }
                 if !mime_type.starts_with("image/") { return Err(ContentValidationError::InvalidImageMimeType); }
             }
-            Self::Audio { source, mime_type, .. } => {
+            Self::Audio { source, mime_type, format, .. } => {
                 source.validate()?;
                 if !valid_mime(mime_type) { return Err(ContentValidationError::InvalidMimeType); }
                 if !mime_type.starts_with("audio/") { return Err(ContentValidationError::InvalidAudioMimeType); }
+                let format_matches = match format {
+                    AudioFormat::Pcm16 | AudioFormat::Pcm24 => matches!(mime_type.as_str(), "audio/pcm" | "audio/L16"),
+                    AudioFormat::Wav => matches!(mime_type.as_str(), "audio/wav" | "audio/x-wav"),
+                    AudioFormat::Mp3 => matches!(mime_type.as_str(), "audio/mpeg" | "audio/mp3"),
+                    AudioFormat::Flac => mime_type == "audio/flac",
+                    AudioFormat::Ogg => mime_type == "audio/ogg",
+                    AudioFormat::Aac => matches!(mime_type.as_str(), "audio/aac" | "audio/mp4"),
+                };
+                if !format_matches { return Err(ContentValidationError::AudioMimeMismatch); }
             }
             Self::Video { frames } => {
                 if frames.is_empty() { return Err(ContentValidationError::EmptyVideo); }
@@ -457,6 +468,8 @@ mod tests {
     fn content_validation_rejects_mime_mismatch_file_traversal_and_bad_video_order() {
         let image = ContentPart::Image { source: MediaSource::Inline { bytes: vec![1] }, mime_type: "audio/wav".into(), detail: ImageDetail::Auto };
         assert_eq!(image.validate(), Err(ContentValidationError::InvalidImageMimeType));
+        let audio = ContentPart::Audio { source: MediaSource::Inline { bytes: vec![1] }, mime_type: "audio/wav".into(), task: AudioTask::Transcription, format: AudioFormat::Mp3 };
+        assert_eq!(audio.validate(), Err(ContentValidationError::AudioMimeMismatch));
         let file = ContentPart::File { source: MediaSource::Inline { bytes: vec![1] }, mime_type: "application/pdf".into(), filename: "../secret.pdf".into() };
         assert_eq!(file.validate(), Err(ContentValidationError::InvalidFilename));
         let video = ContentPart::Video { frames: vec![
