@@ -4458,3 +4458,104 @@ mod live_dom_send_tests {
         exercise_composer(adapter,r#"<textarea id="autosizer" aria-hidden="true" style="visibility:hidden">DO_NOT_TOUCH</textarea><textarea aria-label="Ask Grok anything"></textarea>"#,r#"textarea[aria-label="Ask Grok anything"]"#).await;
     }
 }
+
+
+#[cfg(test)]
+mod image_only_send_terminal_tests {
+    use super::{AdapterSelectors, ProviderSendPolicy, SiteAdapter};
+    use crate::providers::common::{self, EffectiveSelectorSet, SelectorSet};
+    use anyhow::Result;
+    use obscura_core::Page;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
+
+    struct ImageOnlyAdapter {
+        cfg: crate::config::ProviderConfig,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SiteAdapter for ImageOnlyAdapter {
+        fn name(&self) -> &str {
+            "metaai"
+        }
+
+        fn aliases(&self) -> &[String] {
+            &self.cfg.models
+        }
+
+        async fn discover_models(&self, _page: &mut Page) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        async fn send_prompt(&self, page: &mut Page, _prompt: &str) -> Result<()> {
+            page.evaluate(
+                r#"document.body.insertAdjacentHTML('beforeend',
+                '<article><div class="answer"><img alt="synthetic private alt" src="data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=" style="width:128px;height:128px"></div></article>')"#,
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(())
+        }
+
+        fn response_text(&self, _page: &Page) -> Option<String> {
+            None
+        }
+
+        fn response_probe(&self, page: &Page, challenge: bool) -> common::ResponseProbe {
+            common::response_probe(page, &[".answer"], challenge)
+        }
+
+        fn selectors(&self) -> AdapterSelectors {
+            self.effective_selectors().adapter_selectors()
+        }
+
+        fn selector_set(&self) -> &SelectorSet {
+            &crate::providers::metaai::SELECTORS
+        }
+
+        fn effective_selectors(&self) -> EffectiveSelectorSet {
+            crate::providers::metaai::SELECTORS.effective(&self.cfg.selectors)
+        }
+    }
+
+    #[tokio::test]
+    async fn new_image_only_turn_returns_typed_error_instead_of_generation_timeout() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html data-chat-gateway-test-fixture><body><article><div class='answer'>old synthetic answer</div></article></body></html>")
+            .await
+            .unwrap();
+        let adapter: Arc<dyn SiteAdapter> = Arc::new(ImageOnlyAdapter {
+            cfg: serde_yaml::from_str("name: metaai").unwrap(),
+        });
+        let (sender, mut receiver) = mpsc::channel(8);
+        run_send(
+            adapter,
+            &mut page,
+            "synthetic image-only request".to_owned(),
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            ProviderSendPolicy {
+                completion_idle: Duration::from_millis(30),
+                provider_guard: crate::provider_guard::ProviderGuard::default(),
+                metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
+            },
+            sender,
+        )
+        .await;
+        let error = receiver
+            .recv()
+            .await
+            .expect("image-only turn must produce a terminal result")
+            .expect_err("image-only content must not be committed as an empty success");
+        assert!(error
+            .downcast_ref::<common::ProviderUnsupportedOutputError>()
+            .is_some());
+        assert!(!error.to_string().contains("synthetic private alt"));
+        assert!(!error.to_string().contains("data:image"));
+        assert!(receiver.try_recv().is_err());
+    }
+}
