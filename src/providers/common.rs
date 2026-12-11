@@ -502,7 +502,7 @@ pub fn response_probe(
             // exists; image counting remains scoped to that one turn.
             if (!lastResponseNode && latestVisibleResponseNode) {
                 lastResponseNode = latestVisibleResponseNode;
-                populatedCount = nodes.size ? populatedCount : 0;
+                populatedCount = Array.from(nodes).filter(item => renderedText(item).trim() || imageCountFor(item) > 0).length;
             }
             const imageCount = imageCountFor(lastResponseNode);
             // Hidden, disabled or unrelated Stop controls are not proof
