@@ -1232,7 +1232,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod unsupported_output_mapping_tests {
     use super::{map_backend_error, GatewayErrorKind};
