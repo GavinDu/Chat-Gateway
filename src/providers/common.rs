@@ -159,7 +159,9 @@ mod unsupported_output_error_tests {
     #[test]
     fn image_only_output_is_a_redacted_typed_terminal_error() {
         let error = anyhow::Error::new(ProviderUnsupportedOutputError::image_only("metaai"));
-        assert!(error.downcast_ref::<ProviderUnsupportedOutputError>().is_some());
+        assert!(error
+            .downcast_ref::<ProviderUnsupportedOutputError>()
+            .is_some());
         assert_eq!(
             error.to_string(),
             "provider 'metaai' returned image-only content unsupported by the text response API"
@@ -7525,7 +7527,6 @@ mod provider_fixture_selector_tests {
     }
 }
 
-
 #[cfg(test)]
 mod visible_response_image_tests {
     use super::response_probe;
@@ -7538,9 +7539,7 @@ mod visible_response_image_tests {
             .build()
             .unwrap();
         let mut page = browser.new_page().await.unwrap();
-        let document = format!(
-            "<html data-chat-gateway-test-fixture><body>{html}</body></html>"
-        );
+        let document = format!("<html data-chat-gateway-test-fixture><body>{html}</body></html>");
         let encoded: String = document
             .bytes()
             .map(|byte| format!("%{byte:02X}"))
