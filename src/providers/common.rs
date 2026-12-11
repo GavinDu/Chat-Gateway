@@ -7514,3 +7514,77 @@ mod provider_fixture_selector_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod visible_response_image_tests {
+    use super::response_probe;
+
+    const PIXEL_GIF: &str = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+
+    async fn probe(html: &str) -> super::ResponseProbe {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let document = format!(
+            "<html data-chat-gateway-test-fixture><body>{html}</body></html>"
+        );
+        let encoded: String = document
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        response_probe(&page, &[".answer"], false)
+    }
+
+    #[tokio::test]
+    async fn image_only_turn_is_detected_without_exposing_image_metadata() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><img alt="private synthetic alt" src="{PIXEL_GIF}" style="width:128px;height:128px"></div></article>"#
+        ))
+        .await;
+        assert!(result.text.is_none());
+        assert_eq!(result.image_count, 1);
+        assert_eq!(result.populated_count, 1);
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains(PIXEL_GIF));
+        assert!(!serialized.contains("private synthetic alt"));
+    }
+
+    #[tokio::test]
+    async fn mixed_text_and_image_preserves_text_and_counts_image() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><p>synthetic visible explanation</p><img alt="private synthetic alt" src="{PIXEL_GIF}" style="width:128px;height:128px"></div></article>"#
+        ))
+        .await;
+        assert_eq!(
+            result.text.as_deref(),
+            Some("synthetic visible explanation")
+        );
+        assert_eq!(result.image_count, 1);
+    }
+
+    #[tokio::test]
+    async fn hidden_images_and_tiny_icons_are_not_output_images() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><img src="{PIXEL_GIF}" hidden style="width:128px;height:128px"><img src="{PIXEL_GIF}" style="width:16px;height:16px"></div></article>"#
+        ))
+        .await;
+        assert!(result.text.is_none());
+        assert_eq!(result.image_count, 0);
+    }
+
+    #[tokio::test]
+    async fn prior_turn_image_cannot_be_borrowed_by_latest_text_turn() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><img src="{PIXEL_GIF}" style="width:128px;height:128px"></div></article><article><div class="answer">latest text response</div></article>"#
+        ))
+        .await;
+        assert_eq!(result.text.as_deref(), Some("latest text response"));
+        assert_eq!(result.image_count, 0);
+    }
+}
