@@ -4606,8 +4606,6 @@ mod image_only_send_terminal_tests {
     }
 }
 
-
-
 #[cfg(test)]
 mod modality_catalog_tests {
     use super::ADAPTERS;
@@ -4620,8 +4618,15 @@ mod modality_catalog_tests {
         assert_eq!(
             ids,
             [
-                "chatgpt", "claude", "gemini", "grok", "manus", "metaai", "mistral",
-                "perplexity", "qwen",
+                "chatgpt",
+                "claude",
+                "gemini",
+                "grok",
+                "manus",
+                "metaai",
+                "mistral",
+                "perplexity",
+                "qwen",
             ],
             "every registered provider must have exactly one explicit modality declaration"
         );
