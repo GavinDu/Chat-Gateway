@@ -123,6 +123,51 @@ impl std::fmt::Display for ProviderSubmissionUnacknowledgedError {
 
 impl std::error::Error for ProviderSubmissionUnacknowledgedError {}
 
+/// A provider produced a visible image-only assistant turn, which the current
+/// text-only chat response contract cannot represent. This is terminal and
+/// intentionally distinct from a generation timeout; no image URL or alt
+/// text is retained or exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderUnsupportedOutputError {
+    provider: &'static str,
+}
+
+impl ProviderUnsupportedOutputError {
+    pub fn image_only(provider: &'static str) -> Self {
+        Self { provider }
+    }
+}
+
+impl std::fmt::Display for ProviderUnsupportedOutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider '{}' returned image-only content unsupported by the text response API",
+            self.provider
+        )
+    }
+}
+
+impl std::error::Error for ProviderUnsupportedOutputError {}
+
+#[cfg(test)]
+mod unsupported_output_error_tests {
+    use super::ProviderUnsupportedOutputError;
+
+    #[test]
+    fn image_only_output_is_a_redacted_typed_terminal_error() {
+        let error = anyhow::Error::new(ProviderUnsupportedOutputError::image_only("metaai"));
+        assert!(error.downcast_ref::<ProviderUnsupportedOutputError>().is_some());
+        assert_eq!(
+            error.to_string(),
+            "provider 'metaai' returned image-only content unsupported by the text response API"
+        );
+        for private in ["https://", "data:image", "alt text", "secret"] {
+            assert!(!error.to_string().contains(private));
+        }
+    }
+}
+
 #[cfg(test)]
 mod provider_submission_unacknowledged_error_tests {
     use super::{ProviderSubmissionUnacknowledgedError, ProviderTimeoutError};
