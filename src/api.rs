@@ -193,11 +193,16 @@ pub(crate) fn validate_chat_req(req: &ChatReq) -> Result<(), (&'static str, Stri
         ));
     }
     if req.conversation_mode == Some(ConversationMode::Canonical) {
-        let valid_turn = req.messages.split_last().is_some_and(|(user, instructions)| {
-            user.role == "user"
-                && !user.content.trim().is_empty()
-                && instructions.iter().all(|message| matches!(message.role.as_str(), "system" | "developer"))
-        });
+        let valid_turn = req
+            .messages
+            .split_last()
+            .is_some_and(|(user, instructions)| {
+                user.role == "user"
+                    && !user.content.trim().is_empty()
+                    && instructions
+                        .iter()
+                        .all(|message| matches!(message.role.as_str(), "system" | "developer"))
+            });
         if !valid_turn {
             return Err((
                 "invalid_canonical_turn",
