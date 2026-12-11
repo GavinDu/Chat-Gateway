@@ -191,6 +191,8 @@ curl http://localhost:8080/v1/chat/completions \
 # and on failure the next eligible provider is tried.
 ```
 
+**Request content support:** browser-backed providers accept plain-text message content and arrays containing only `{"type":"text","text":"..."}` parts. Image, file, audio, and unknown non-text content parts are not supported: the gateway returns a structured HTTP 400 error identifying the exact `messages[i].content[j]` location before provider dispatch. This applies to both JSON and SSE chat requests. Attachment payloads, URLs, and filenames are not echoed in the error response. The gateway does not upload, inspect, or claim to process attachments; callers must provide supported text content only.
+
 Pass the `X-Conversation-Id` response header back on later turns to
 continue the conversation: context is rebuilt from the unified memory
 store (sliding window, ~8k tokens by default) and the conversation keeps
