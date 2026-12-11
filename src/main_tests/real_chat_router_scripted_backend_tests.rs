@@ -3026,7 +3026,12 @@ async fn real_router_sse_error_closes_backend_before_client_drains_body() {
 async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
     use futures_util::StreamExt;
 
-    async fn turn(app: Router, messages: serde_json::Value, stream: bool, conversation: Option<&str>) -> Response {
+    async fn turn(
+        app: Router,
+        messages: serde_json::Value,
+        stream: bool,
+        conversation: Option<&str>,
+    ) -> Response {
         let mut request = Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
@@ -3034,12 +3039,21 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
         if let Some(conversation) = conversation {
             request = request.header("X-Conversation-Id", conversation);
         }
-        app.oneshot(request.body(Body::from(serde_json::json!({
-            "model":"chatgpt/fake-model",
-            "conversation_mode":"canonical",
-            "stream":stream,
-            "messages":messages
-        }).to_string())).unwrap()).await.unwrap()
+        app.oneshot(
+            request
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "chatgpt/fake-model",
+                        "conversation_mode": "canonical",
+                        "stream": stream,
+                        "messages": messages
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
     }
 
     let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
@@ -3048,7 +3062,10 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
         vec![
             response_events("first-completed-answer"),
             ScriptedSend::PartialThenHold(
-                ChatEvent { content: "interrupted-partial-answer".into(), done: false },
+                ChatEvent {
+                    content: "interrupted-partial-answer".into(),
+                    done: false,
+                },
                 cancelled_tx,
             ),
             response_events("recovered-completed-answer"),
@@ -3056,19 +3073,34 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
         None,
     );
     let conversation = "opencode_canonical_fixture_001";
-    let first = turn(app.clone(), serde_json::json!([
-        {"role":"system","content":"first system instruction"},
-        {"role":"user","content":"first durable user request"}
-    ]), false, Some(conversation)).await;
+    let first = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "system", "content": "first system instruction"},
+            {"role": "user", "content": "first durable user request"}
+        ]),
+        false,
+        Some(conversation),
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::OK);
     let first_body = to_bytes(first.into_body(), 65_536).await.unwrap();
     assert!(String::from_utf8_lossy(&first_body).contains("first-completed-answer"));
-    let before = state.memory.conversation_messages_for_owner("local", conversation).unwrap();
+    let before = state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap();
     assert_eq!(before.len(), 2);
 
-    let cancelled = turn(app.clone(), serde_json::json!([
-        {"role":"user","content":"interrupted user request"}
-    ]), true, Some(conversation)).await;
+    let cancelled = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "user", "content": "interrupted user request"}
+        ]),
+        true,
+        Some(conversation),
+    )
+    .await;
     assert_eq!(cancelled.status(), StatusCode::OK);
     let mut stream = cancelled.into_body().into_data_stream();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -3078,26 +3110,55 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
             }
         }
         panic!("held stream closed without partial content");
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     drop(stream);
-    tokio::time::timeout(std::time::Duration::from_secs(2), cancelled_rx).await.unwrap().unwrap();
-    assert_eq!(state.memory.conversation_messages_for_owner("local", conversation).unwrap(), before);
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancelled_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap(),
+        before
+    );
 
-    let invalid = turn(app.clone(), serde_json::json!([
-        {"role":"user","content":"interrupted user request"},
-        {"role":"assistant","content":"interrupted-partial-answer"},
-        {"role":"user","content":"retry"}
-    ]), false, Some(conversation)).await;
+    let invalid = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "user", "content": "interrupted user request"},
+            {"role": "assistant", "content": "interrupted-partial-answer"},
+            {"role": "user", "content": "retry"}
+        ]),
+        false,
+        Some(conversation),
+    )
+    .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-    let missing_id = turn(app.clone(), serde_json::json!([
-        {"role":"user","content":"no identity"}
-    ]), false, None).await;
+    let missing_id = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "user", "content": "no identity"}
+        ]),
+        false,
+        None,
+    )
+    .await;
     assert_eq!(missing_id.status(), StatusCode::BAD_REQUEST);
 
-    let recovered = turn(app, serde_json::json!([
-        {"role":"developer","content":"changed current developer instruction"},
-        {"role":"user","content":"recall the first completed task"}
-    ]), false, Some(conversation)).await;
+    let recovered = turn(
+        app,
+        serde_json::json!([
+            {"role": "developer", "content": "changed current developer instruction"},
+            {"role": "user", "content": "recall the first completed task"}
+        ]),
+        false,
+        Some(conversation),
+    )
+    .await;
     assert_eq!(recovered.status(), StatusCode::OK);
     let recovered_body = to_bytes(recovered.into_body(), 65_536).await.unwrap();
     assert!(String::from_utf8_lossy(&recovered_body).contains("recovered-completed-answer"));
@@ -3113,7 +3174,10 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
     assert!(recovered_prompt.contains("recall the first completed task"));
     assert!(!recovered_prompt.contains("interrupted user request"));
     assert!(!recovered_prompt.contains("interrupted-partial-answer"));
-    let after = state.memory.conversation_messages_for_owner("local", conversation).unwrap();
+    let after = state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap();
     assert_eq!(after.len(), 4);
     assert_eq!(after[2].content, "recall the first completed task");
     assert_eq!(after[3].content, "recovered-completed-answer");
