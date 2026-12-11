@@ -16,10 +16,18 @@ pub(crate) struct ChatReq {
     pub(crate) stream: bool,
     #[serde(default)]
     pub(crate) temperature: Option<f32>,
+    #[serde(default)]
+    pub(crate) conversation_mode: Option<ConversationMode>,
     // Capture unknown OpenAI-style fields so validation can return a clear
     // unsupported_parameter error instead of misreporting them as malformed JSON.
     #[serde(flatten)]
     pub(crate) unsupported_fields: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConversationMode {
+    Canonical,
 }
 
 /// Only canonical text messages are supported by browser adapters. Parsing
@@ -183,6 +191,24 @@ pub(crate) fn validate_chat_req(req: &ChatReq) -> Result<(), (&'static str, Stri
             "unsupported_parameter",
             format!("unsupported request parameter(s): {}", fields.join(", ")),
         ));
+    }
+    if req.conversation_mode == Some(ConversationMode::Canonical) {
+        let valid_turn = req
+            .messages
+            .split_last()
+            .is_some_and(|(user, instructions)| {
+                user.role == "user"
+                    && !user.content.trim().is_empty()
+                    && instructions
+                        .iter()
+                        .all(|message| matches!(message.role.as_str(), "system" | "developer"))
+            });
+        if !valid_turn {
+            return Err((
+                "invalid_canonical_turn",
+                "canonical mode requires one current user message, preceded only by optional system or developer instructions".to_string(),
+            ));
+        }
     }
     Ok(())
 }
