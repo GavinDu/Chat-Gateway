@@ -1601,6 +1601,7 @@ pub(crate) async fn prepare_chat_context(
 const CANONICAL_CONTEXT_BUDGET: usize = 8000;
 const PERSONAL_MEMORY_BUDGET: usize = 512;
 
+#[cfg(test)]
 async fn prepare_chat_context_with_policy(
     state: &AppState,
     owner_key_id: &str,
