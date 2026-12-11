@@ -105,7 +105,7 @@ export async function startOwnerTunnel(gatewayPort, testHooks = {}) {
         try { helper.kill('SIGTERM'); } catch { done(); }
       });
     }
-    for (const client of clients) client.destroy();
+    for (const client of clients) client.end();
     for (const child of children) child.kill('SIGTERM');
     await new Promise(resolve => server.close(resolve));
     await rm(temp,{recursive:true,force:true});
