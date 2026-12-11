@@ -4224,6 +4224,76 @@ async fn real_router_stale_sse_completion_invalidates_mapping_after_json_handoff
 }
 
 #[tokio::test]
+async fn real_router_chatgpt_followup_recalls_marker_without_cross_conversation_leakage() {
+    let (app, state, backend) = fixture_with_backend(
+        &["chatgpt"],
+        vec![
+            response_events("marker stored in conversation A"),
+            response_events("A recall acknowledged"),
+            response_events("conversation B answer"),
+        ],
+        None,
+    );
+    let a = "router_chatgpt_recall_isolation_a";
+    let b = "router_chatgpt_recall_isolation_b";
+    let marker = "SYNTHETIC_RANDOMIZED_RECALL_MARKER_7F3C91";
+
+    let first = send_prompt(
+        app.clone(),
+        false,
+        "chatgpt/fake-model",
+        a,
+        &format!("Remember this exact marker for the next turn: {marker}"),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let recall = send_prompt(
+        app.clone(),
+        false,
+        "chatgpt/fake-model",
+        a,
+        &format!("Repeat the exact marker from our prior turn: {marker}"),
+    )
+    .await;
+    assert_eq!(recall.status(), StatusCode::OK);
+
+    let isolated = send_prompt(
+        app,
+        false,
+        "chatgpt/fake-model",
+        b,
+        "This is an independent conversation; do not reuse another conversation's memory.",
+    )
+    .await;
+    assert_eq!(isolated.status(), StatusCode::OK);
+
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].provider.as_str(), "chatgpt");
+    assert_eq!(requests[1].provider.as_str(), "chatgpt");
+    assert_eq!(requests[2].provider.as_str(), "chatgpt");
+    assert!(requests[1].prompt.contains(marker));
+    assert!(requests[1].prompt.contains("marker stored in conversation A"));
+    assert!(requests[1].prompt.contains("Repeat the exact marker"));
+    assert!(!requests[2].prompt.contains(marker));
+    assert!(!requests[2].prompt.contains("marker stored in conversation A"));
+
+    let history_a = state
+        .memory
+        .conversation_messages_for_owner("local", a)
+        .unwrap();
+    let history_b = state
+        .memory
+        .conversation_messages_for_owner("local", b)
+        .unwrap();
+    assert_eq!(history_a.len(), 4);
+    assert_eq!(history_b.len(), 2);
+    assert!(history_a.iter().any(|message| message.content.contains(marker)));
+    assert!(history_b.iter().all(|message| !message.content.contains(marker)));
+}
+
+#[tokio::test]
 async fn real_router_interleaved_conversations_never_send_other_threads_context() {
     let (app, state, backend) = fixture_with_backend(
         &["chatgpt"],
