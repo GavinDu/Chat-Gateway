@@ -69,12 +69,14 @@ impl fmt::Debug for ContentPart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text { text } => f.debug_struct("Text").field("bytes", &text.len()).finish(),
-            Self::Image { source, mime_type, detail } => f.debug_struct("Image")
+            Self::Image { source, mime_type, detail } => f
+                .debug_struct("Image")
                 .field("source", source)
                 .field("mime_type", mime_type)
                 .field("detail", detail)
                 .finish(),
-            Self::File { source, mime_type, filename } => f.debug_struct("File")
+            Self::File { source, mime_type, filename } => f
+                .debug_struct("File")
                 .field("source", source)
                 .field("mime_type", mime_type)
                 .field("filename_bytes", &filename.len())
@@ -116,7 +118,8 @@ impl MediaSource {
     pub fn validate(&self) -> Result<(), ContentValidationError> {
         match self {
             Self::HttpsUrl { url } => {
-                let parsed = url::Url::parse(url).map_err(|_| ContentValidationError::InvalidUrl)?;
+                let parsed =
+                    url::Url::parse(url).map_err(|_| ContentValidationError::InvalidUrl)?;
                 if url.len() > MAX_MEDIA_URL_BYTES
                     || parsed.scheme() != "https"
                     || parsed.host_str().is_none()
@@ -138,9 +141,9 @@ impl MediaSource {
             Self::GatewayFile { file_id } => {
                 if !(16..=MAX_FILE_REFERENCE_BYTES).contains(&file_id.len())
                     || !file_id.is_ascii()
-                    || !file_id.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
-                    })
+                    || !file_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 {
                     return Err(ContentValidationError::InvalidFileReference);
                 }
@@ -183,7 +186,9 @@ impl ContentPart {
                     return Err(ContentValidationError::EmptyText);
                 }
             }
-            Self::Image { source, mime_type, .. } => {
+            Self::Image {
+                source, mime_type, ..
+            } => {
                 source.validate()?;
                 if !valid_mime(mime_type) {
                     return Err(ContentValidationError::InvalidMimeType);
@@ -192,7 +197,11 @@ impl ContentPart {
                     return Err(ContentValidationError::InvalidImageMimeType);
                 }
             }
-            Self::File { source, mime_type, filename } => {
+            Self::File {
+                source,
+                mime_type,
+                filename,
+            } => {
                 source.validate()?;
                 if !valid_mime(mime_type) {
                     return Err(ContentValidationError::InvalidMimeType);
@@ -222,9 +231,13 @@ mod tests {
     #[test]
     fn text_image_and_file_variants_round_trip_without_flattening() {
         let cases = [
-            ContentPart::Text { text: "hello".into() },
+            ContentPart::Text {
+                text: "hello".into(),
+            },
             ContentPart::Image {
-                source: MediaSource::HttpsUrl { url: "https://media.example/image.png".into() },
+                source: MediaSource::HttpsUrl {
+                    url: "https://media.example/image.png".into(),
+                },
                 mime_type: "image/png".into(),
                 detail: ImageDetail::High,
             },
@@ -244,13 +257,17 @@ mod tests {
 
     #[test]
     fn modality_is_explicit_for_each_supported_content_variant() {
-        assert_eq!(ContentPart::Text { text: "x".into() }.modality(), Modality::Text);
+        assert_eq!(
+            ContentPart::Text { text: "x".into() }.modality(),
+            Modality::Text
+        );
         assert_eq!(
             ContentPart::Image {
                 source: MediaSource::Inline { bytes: vec![1] },
                 mime_type: "image/png".into(),
                 detail: ImageDetail::Auto,
-            }.modality(),
+            }
+            .modality(),
             Modality::Image
         );
         assert_eq!(
@@ -285,16 +302,24 @@ mod tests {
     #[test]
     fn source_validation_enforces_inline_size_and_opaque_file_reference() {
         assert_eq!(
-            MediaSource::Inline { bytes: vec![0; super::MAX_INLINE_MEDIA_BYTES + 1] }.validate(),
+            MediaSource::Inline {
+                bytes: vec![0; super::MAX_INLINE_MEDIA_BYTES + 1]
+            }
+            .validate(),
             Err(ContentValidationError::InlineMediaTooLarge)
         );
         for file_id in ["short", "contains/slash-123", "file_with spaces_123"] {
             assert_eq!(
-                MediaSource::GatewayFile { file_id: file_id.into() }.validate(),
+                MediaSource::GatewayFile {
+                    file_id: file_id.into()
+                }
+                .validate(),
                 Err(ContentValidationError::InvalidFileReference)
             );
         }
-        MediaSource::GatewayFile { file_id: file_id() }.validate().unwrap();
+        MediaSource::GatewayFile { file_id: file_id() }
+            .validate()
+            .unwrap();
     }
 
     #[test]
@@ -304,7 +329,10 @@ mod tests {
             mime_type: "application/pdf".into(),
             detail: ImageDetail::Low,
         };
-        assert_eq!(image.validate(), Err(ContentValidationError::InvalidImageMimeType));
+        assert_eq!(
+            image.validate(),
+            Err(ContentValidationError::InvalidImageMimeType)
+        );
 
         let file = ContentPart::File {
             source: MediaSource::Inline { bytes: vec![1] },
@@ -324,7 +352,9 @@ mod tests {
     #[test]
     fn diagnostics_redact_urls_payloads_file_ids_and_names() {
         let image = ContentPart::Image {
-            source: MediaSource::HttpsUrl { url: "https://private.example/secret".into() },
+            source: MediaSource::HttpsUrl {
+                url: "https://private.example/secret".into(),
+            },
             mime_type: "image/png".into(),
             detail: ImageDetail::Auto,
         };
