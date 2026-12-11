@@ -214,7 +214,6 @@ impl ContentPart {
 #[cfg(test)]
 mod tests {
     use super::{ContentPart, ContentValidationError, ImageDetail, MediaSource, Modality};
-    use serde_json;
 
     fn file_id() -> String {
         "file_0123456789abcdef".to_owned()
