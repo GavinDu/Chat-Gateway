@@ -6,6 +6,7 @@
 //! extractor stays in `main.rs` and is exercised by the existing real-router
 //! scripted-backend tests.
 use super::*;
+use crate::api::ConversationMode;
 use crate::chat_render::{
     completion_response_headers, json_completion_body, sse_completion_chunk, CompletionIdentity,
 };
@@ -388,6 +389,7 @@ pub(super) async fn run(
             });
         };
 
+    let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
     let chat_service::PreparedChatContext {
         memory_egress_policy,
         personal_memory_items,
@@ -402,6 +404,7 @@ pub(super) async fn run(
         &owner_key_id,
         conversation_id.as_deref(),
         &req.messages,
+        canonical_only,
     )
     .await
     {
@@ -622,6 +625,9 @@ pub(super) async fn run(
                     continue;
                 }
             };
+            // Current OpenCode instructions are replayed from gateway history on
+            // every turn; never certify or reuse an upstream thread for this mode.
+            let thread_observation = if canonical_only { None } else { thread_observation };
 
             diagnostics.attach_worker_receipts(worker_receipts);
             diagnostics.backend_admitted();
