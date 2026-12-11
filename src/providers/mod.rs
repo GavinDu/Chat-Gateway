@@ -9,6 +9,7 @@ pub mod mistral;
 pub mod perplexity;
 pub mod qwen;
 
+use crate::chat_backend::multimodal::Modality;
 use crate::config::{AppConfig, ProviderConfig};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -284,6 +285,8 @@ pub struct AdapterSpec {
     pub streaming: StreamSignal,
     pub done: DoneSignal,
     pub threads: ThreadSupport,
+    pub input_modalities: &'static [Modality],
+    pub output_modalities: &'static [Modality],
     pub typing: TypingStrategy,
     factory: AdapterFactory,
 }
@@ -295,6 +298,8 @@ const fn adapter_spec(
     strip_citations: bool,
     done: DoneSignal,
     threads: ThreadSupport,
+    input_modalities: &'static [Modality],
+    output_modalities: &'static [Modality],
     factory: AdapterFactory,
 ) -> AdapterSpec {
     AdapterSpec {
@@ -307,6 +312,8 @@ const fn adapter_spec(
         streaming: StreamSignal::SharedStopControl,
         done,
         threads,
+        input_modalities,
+        output_modalities,
         typing: TypingStrategy::SharedComposer,
         factory,
     }
@@ -320,6 +327,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         false,
         DoneSignal::StableResponseText,
         ThreadSupport::None,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(qwen::QwenAdapter { cfg }),
     ),
     adapter_spec(
@@ -329,6 +338,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         false,
         DoneSignal::StableResponseText,
         ThreadSupport::SidebarClick,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(metaai::MetaAIAdapter { cfg }),
     ),
     adapter_spec(
@@ -338,6 +349,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         false,
         DoneSignal::StopControlDisappeared,
         ThreadSupport::UrlAddressable,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(claude::ClaudeAdapter { cfg }),
     ),
     adapter_spec(
@@ -347,6 +360,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         false,
         DoneSignal::StopControlDisappeared,
         ThreadSupport::UrlAddressable,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(chatgpt::ChatGPTAdapter { cfg }),
     ),
     adapter_spec(
@@ -356,6 +371,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         false,
         DoneSignal::StableResponseText,
         ThreadSupport::None,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(gemini::GeminiAdapter { cfg }),
     ),
     adapter_spec(
@@ -365,6 +382,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         false,
         DoneSignal::StableResponseText,
         ThreadSupport::None,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(grok::GrokAdapter { cfg }),
     ),
     adapter_spec(
@@ -375,6 +394,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         DoneSignal::StableResponseText,
         // A Manus task URL is not a verified resumable chat thread.
         ThreadSupport::None,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(manus::ManusAdapter { cfg }),
     ),
     adapter_spec(
@@ -384,6 +405,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         false,
         DoneSignal::StableResponseText,
         ThreadSupport::None,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(mistral::MistralAdapter { cfg }),
     ),
     adapter_spec(
@@ -393,6 +416,8 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         true,
         DoneSignal::StableResponseText,
         ThreadSupport::None,
+        &[Modality::Text],
+        &[Modality::Text],
         |cfg| Arc::new(perplexity::PerplexityAdapter { cfg }),
     ),
 ];
@@ -4556,5 +4581,33 @@ mod image_only_send_terminal_tests {
         assert!(!error.to_string().contains("synthetic private alt"));
         assert!(!error.to_string().contains("data:image"));
         assert!(receiver.try_recv().is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod modality_catalog_tests {
+    use super::{AdapterSpec, ADAPTERS};
+    use crate::chat_backend::multimodal::Modality;
+
+    #[test]
+    fn every_registered_adapter_declares_conservative_input_and_output_modalities() {
+        assert_eq!(ADAPTERS.len(), 9, "adapter catalog coverage changed; update this test deliberately");
+        for adapter in ADAPTERS {
+            assert_eq!(adapter.input_modalities, &[Modality::Text], "{} input capability must remain explicit and conservative", adapter.id);
+            assert_eq!(adapter.output_modalities, &[Modality::Text], "{} output capability must remain explicit and conservative", adapter.id);
+            assert!(!adapter.input_modalities.contains(&Modality::Image));
+            assert!(!adapter.input_modalities.contains(&Modality::File));
+            assert!(!adapter.output_modalities.contains(&Modality::Image));
+            assert!(!adapter.output_modalities.contains(&Modality::File));
+        }
+    }
+
+    #[test]
+    fn adapter_spec_requires_explicit_modality_declarations() {
+        fn assert_explicit(_spec: &AdapterSpec) {}
+        for adapter in ADAPTERS {
+            assert_explicit(adapter);
+        }
     }
 }
