@@ -1589,7 +1589,8 @@ pub(crate) async fn prepare_chat_context(
     )
     .await?;
     if canonical_only {
-        prepared.prompt = context::render_prompt_with_turn_instructions(&prepared.windowed, instructions);
+        prepared.prompt =
+            context::render_prompt_with_turn_instructions(&prepared.windowed, instructions);
         prepared.dispatch_evidence.delta_prompt = None;
         // Persist only this successful current user/assistant pair; prior history
         // was loaded into the prompt from the owner-scoped gateway transcript.
@@ -1609,7 +1610,15 @@ async fn prepare_chat_context_with_policy(
     incoming_messages: &[ChatMessage],
     memory_egress_policy: memory_egress::MemoryEgressPolicy,
 ) -> Result<PreparedChatContext, Box<Response>> {
-    prepare_chat_context_with_budget(state, owner_key_id, conversation_id, incoming_messages, memory_egress_policy, CANONICAL_CONTEXT_BUDGET).await
+    prepare_chat_context_with_budget(
+        state,
+        owner_key_id,
+        conversation_id,
+        incoming_messages,
+        memory_egress_policy,
+        CANONICAL_CONTEXT_BUDGET,
+    )
+    .await
 }
 
 async fn prepare_chat_context_with_budget(
@@ -1681,11 +1690,8 @@ async fn prepare_chat_context_with_budget(
             .await
             .map_err(|_| Box::new(conversation_context_read_error(conversation_id)))?;
             let (prompt, windowed, has_history, stored_messages) = snapshot.context;
-            let evidence = DispatchEvidence::from_history(
-                &stored_messages,
-                incoming_messages,
-                history_budget,
-            );
+            let evidence =
+                DispatchEvidence::from_history(&stored_messages, incoming_messages, history_budget);
             (prompt, windowed, has_history, evidence, snapshot.identity)
         };
     if prompt.is_empty() {
