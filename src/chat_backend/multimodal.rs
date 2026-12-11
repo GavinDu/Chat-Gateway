@@ -296,6 +296,22 @@ impl Default for ProviderCapabilities {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CapabilityRequirements {
+    pub input: BTreeSet<Modality>,
+    pub output: BTreeSet<Modality>,
+    pub input_mime_types: BTreeSet<String>,
+    pub output_mime_types: BTreeSet<String>,
+    pub streaming: bool,
+    pub realtime: bool,
+    pub tools: bool,
+    pub structured_output: bool,
+    pub input_bytes: Option<usize>,
+    pub output_bytes: Option<usize>,
+    pub context_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+}
+
 impl ProviderCapabilities {
     pub fn text_only(streaming: bool) -> Self {
         Self {
@@ -346,6 +362,25 @@ impl CapabilityProfile {
             return None;
         }
         Some(Self { provider, model, evidence, capabilities })
+    }
+
+    pub fn is_eligible_for(&self, required: &CapabilityRequirements) -> bool {
+        if !matches!(self.evidence, CapabilityEvidence::FixtureTested | CapabilityEvidence::LiveVerified) {
+            return false;
+        }
+        let capabilities = &self.capabilities;
+        required.input.is_subset(&capabilities.input)
+            && required.output.is_subset(&capabilities.output)
+            && required.input_mime_types.is_subset(&capabilities.input_mime_types)
+            && required.output_mime_types.is_subset(&capabilities.output_mime_types)
+            && (!required.streaming || capabilities.streaming)
+            && (!required.realtime || capabilities.realtime)
+            && (!required.tools || capabilities.tools)
+            && (!required.structured_output || capabilities.structured_output)
+            && required.input_bytes.is_none_or(|value| capabilities.max_input_bytes.is_some_and(|limit| value <= limit))
+            && required.output_bytes.is_none_or(|value| capabilities.max_output_bytes.is_some_and(|limit| value <= limit))
+            && required.context_tokens.is_none_or(|value| capabilities.context_tokens.is_some_and(|limit| value <= limit))
+            && required.output_tokens.is_none_or(|value| capabilities.output_tokens.is_some_and(|limit| value <= limit))
     }
 }
 
@@ -444,6 +479,39 @@ mod tests {
         assert!(CapabilityProfile::new("chatgpt", "gpt-unknown", CapabilityEvidence::NotTested, text).is_some());
         assert!(CapabilityProfile::new("chatgpt", "*", CapabilityEvidence::FixtureTested, ProviderCapabilities::default()).is_none());
         assert!(CapabilityProfile::new("bad/provider", "model", CapabilityEvidence::NotTested, ProviderCapabilities::default()).is_none());
+    }
+
+    #[test]
+    fn capability_eligibility_requires_every_modality_format_and_transport_constraint() {
+        let mut capabilities = ProviderCapabilities::text_only(true);
+        capabilities.input.insert(Modality::Image);
+        capabilities.input_mime_types.insert("image/png".into());
+        capabilities.max_input_bytes = Some(1024);
+        capabilities.context_tokens = Some(8192);
+        let profile = CapabilityProfile::new(
+            "chatgpt", "model-exact", CapabilityEvidence::FixtureTested, capabilities
+        ).unwrap();
+        let mut required = CapabilityRequirements::default();
+        required.input.insert(Modality::Text);
+        required.input.insert(Modality::Image);
+        required.input_mime_types.insert("image/png".into());
+        required.streaming = true;
+        required.input_bytes = Some(1024);
+        required.context_tokens = Some(4096);
+        assert!(profile.is_eligible_for(&required));
+        required.output.insert(Modality::Image);
+        assert!(!profile.is_eligible_for(&required));
+        required.output.clear();
+        required.input_mime_types.insert("image/webp".into());
+        assert!(!profile.is_eligible_for(&required));
+        required.input_mime_types.remove("image/webp");
+        required.input_bytes = Some(1025);
+        assert!(!profile.is_eligible_for(&required));
+        let untested = CapabilityProfile::new(
+            "chatgpt", "model-exact", CapabilityEvidence::NotTested,
+            ProviderCapabilities::default()
+        ).unwrap();
+        assert!(!untested.is_eligible_for(&required));
     }
 
     #[test]
