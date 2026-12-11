@@ -93,7 +93,7 @@ for (const name of ['init','register','activate','status','dispatch']) {
   }
  };
 }
-import { appendFile } from 'node:fs/promises';
+import { appendFile, readFile } from 'node:fs/promises';
 const launch = chromium.launchPersistentContext.bind(chromium);
 chromium.launchPersistentContext = async (...args) => {
  const context = await launch(...args);
