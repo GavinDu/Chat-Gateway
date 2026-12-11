@@ -2440,7 +2440,12 @@ pub(crate) fn session_state_hash(file: &SessionFile) -> Result<String> {
 mod session_state_hash_canonical_cookie_tests {
     use super::*;
 
-    fn cookie(secure: bool, http_only: bool, expires: Option<f64>, same_site: Option<&str>) -> Cookie {
+    fn cookie(
+        secure: bool,
+        http_only: bool,
+        expires: Option<f64>,
+        same_site: Option<&str>,
+    ) -> Cookie {
         Cookie {
             name: "same-name".into(),
             value: "same-synthetic-value".into(),
@@ -2455,7 +2460,10 @@ mod session_state_hash_canonical_cookie_tests {
 
     fn snapshot(cookies: Vec<Cookie>, entries: &[(&str, &str)], ts: &str) -> SessionFile {
         SessionFile {
-            local_storage: entries.iter().map(|(key, value)| ((*key).into(), (*value).into())).collect(),
+            local_storage: entries
+                .iter()
+                .map(|(key, value)| ((*key).into(), (*value).into()))
+                .collect(),
             cookies,
             ts: ts.into(),
         }
@@ -2475,7 +2483,10 @@ mod session_state_hash_canonical_cookie_tests {
             &[("a-key", "a-value"), ("z-key", "z-value")],
             "different-timestamp",
         );
-        assert_eq!(session_state_hash(&left).unwrap(), session_state_hash(&right).unwrap());
+        assert_eq!(
+            session_state_hash(&left).unwrap(),
+            session_state_hash(&right).unwrap()
+        );
     }
 
     #[test]
