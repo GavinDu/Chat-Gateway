@@ -4224,7 +4224,7 @@ async fn real_router_stale_sse_completion_invalidates_mapping_after_json_handoff
 }
 
 #[tokio::test]
-async fn real_router_chatgpt_followup_recalls_marker_without_cross_conversation_leakage() {
+async fn real_router_chatgpt_followup_recall_is_conversation_isolated() {
     let (app, state, backend) = fixture_with_backend(
         &["chatgpt"],
         vec![
@@ -4253,7 +4253,7 @@ async fn real_router_chatgpt_followup_recalls_marker_without_cross_conversation_
         false,
         "chatgpt/fake-model",
         a,
-        &format!("Repeat the exact marker from our prior turn: {marker}"),
+        "Repeat the exact marker from our prior turn.",
     )
     .await;
     assert_eq!(recall.status(), StatusCode::OK);
@@ -4263,7 +4263,7 @@ async fn real_router_chatgpt_followup_recalls_marker_without_cross_conversation_
         false,
         "chatgpt/fake-model",
         b,
-        "This is an independent conversation; do not reuse another conversation's memory.",
+        "Independent conversation; do not reuse other conversation memory.",
     )
     .await;
     assert_eq!(isolated.status(), StatusCode::OK);
@@ -4289,8 +4289,16 @@ async fn real_router_chatgpt_followup_recalls_marker_without_cross_conversation_
         .unwrap();
     assert_eq!(history_a.len(), 4);
     assert_eq!(history_b.len(), 2);
-    assert!(history_a.iter().any(|message| message.content.contains(marker)));
-    assert!(history_b.iter().all(|message| !message.content.contains(marker)));
+    assert!(
+        history_a
+            .iter()
+            .any(|message| message.content.contains(marker))
+    );
+    assert!(
+        history_b
+            .iter()
+            .all(|message| !message.content.contains(marker))
+    );
 }
 
 #[tokio::test]
