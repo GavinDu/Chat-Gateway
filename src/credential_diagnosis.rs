@@ -588,7 +588,15 @@ pub(crate) fn diagnose_file(path: &Path) -> anyhow::Result<String> {
 #[cfg(all(test, unix))]
 mod evidence_file_identity_tests {
     use super::*;
-    use std::{ffi::CString, os::unix::{ffi::OsStrExt, fs::symlink}, sync::mpsc, time::Duration};
+    use std::{
+        ffi::CString,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::symlink,
+        },
+        sync::mpsc,
+        time::Duration,
+    };
 
     #[test]
     fn checked_file_and_replaced_symlink_have_different_file_ids_before_read() {
@@ -643,7 +651,12 @@ mod evidence_file_identity_tests {
         fs::rename(&fifo, &fifo_original).unwrap();
         let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         let mkfifo_result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
-        assert_eq!(mkfifo_result, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            mkfifo_result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
 
         let (tx, rx) = mpsc::channel();
         let fifo_path = fifo.clone();
