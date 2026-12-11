@@ -524,10 +524,7 @@ fn checked_evidence_file_identity(
 /// Open only the object that passed the pathname preflight. On Unix,
 /// O_NOFOLLOW rejects even a same-inode symlink and O_NONBLOCK ensures a
 /// pathname swapped to a FIFO cannot stall this offline diagnostic.
-fn open_checked_evidence_file(
-    path: &Path,
-    inspected: &fs::Metadata,
-) -> anyhow::Result<fs::File> {
+fn open_checked_evidence_file(path: &Path, inspected: &fs::Metadata) -> anyhow::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -660,10 +657,7 @@ mod evidence_file_identity_tests {
         let fifo_result = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("opening a substituted FIFO must not block");
-        assert_eq!(
-            fifo_result.unwrap_err(),
-            "credential evidence unavailable"
-        );
+        assert_eq!(fifo_result.unwrap_err(), "credential evidence unavailable");
 
         // A swapped plain file (no symlink involved) must also fail closed.
         fs::remove_file(&checked).unwrap();
