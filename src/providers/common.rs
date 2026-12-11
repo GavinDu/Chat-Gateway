@@ -7554,7 +7554,7 @@ mod visible_response_image_tests {
         assert!(result.text.is_none());
         assert_eq!(result.image_count, 1);
         assert_eq!(result.populated_count, 1);
-        let serialized = serde_json::to_string(&result).unwrap();
+        let serialized = format!("{result:?}");
         assert!(!serialized.contains(PIXEL_GIF));
         assert!(!serialized.contains("private synthetic alt"));
     }
