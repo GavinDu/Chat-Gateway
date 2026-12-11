@@ -3170,6 +3170,7 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
     let recovered_prompt = &requests[2].prompt;
     assert!(recovered_prompt.contains("first durable user request"));
     assert!(recovered_prompt.contains("first-completed-answer"));
+    assert!(!recovered_prompt.contains("first system instruction"));
     assert!(recovered_prompt.contains("changed current developer instruction"));
     assert!(recovered_prompt.contains("recall the first completed task"));
     assert!(!recovered_prompt.contains("interrupted user request"));
