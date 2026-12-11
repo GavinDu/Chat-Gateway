@@ -381,7 +381,7 @@ pub fn validate_event_sequence(events: &[SequencedChatEvent]) -> Result<(), Even
         if previous.is_some_and(|value| item.sequence <= value) {
             return Err(EventSequenceError::NonIncreasingSequence);
         }
-        terminal = matches!(item.event, ChatOutputEvent::Completed | ChatOutputEvent::Cancelled);
+        terminal = matches!(&item.event, ChatOutputEvent::Completed | ChatOutputEvent::Cancelled);
         previous = Some(item.sequence);
     }
     Ok(())
