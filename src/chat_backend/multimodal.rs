@@ -335,8 +335,8 @@ impl CapabilityProfile {
         let model = model.into();
         if provider.is_empty() || model.is_empty()
             || provider.len() > 64 || model.len() > 256
-            || !provider.is_ascii() || provider.chars().any(char::is_control)
-            || model.chars().any(char::is_control)
+            || !provider.is_ascii() || !provider.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || model == "*" || model.chars().any(char::is_control)
         {
             return None;
         }
@@ -417,8 +417,8 @@ mod tests {
         assert!(!text.supports_input(Modality::Image));
         assert!(!text.supports_output(Modality::Image));
         assert!(CapabilityProfile::new("chatgpt", "gpt-unknown", CapabilityEvidence::NotTested, text).is_some());
-        assert!(CapabilityProfile::new("chatgpt", "*", CapabilityEvidence::FixtureTested, ProviderCapabilities::default()).is_some());
-        assert!(CapabilityProfile::new("bad/provider", "model", CapabilityEvidence::NotTested, ProviderCapabilities::default()).is_some());
+        assert!(CapabilityProfile::new("chatgpt", "*", CapabilityEvidence::FixtureTested, ProviderCapabilities::default()).is_none());
+        assert!(CapabilityProfile::new("bad/provider", "model", CapabilityEvidence::NotTested, ProviderCapabilities::default()).is_none());
     }
 
     #[test]
