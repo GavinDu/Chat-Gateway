@@ -2474,6 +2474,25 @@ pub(crate) async fn run_send_with_terminal_url(
             response_node_detected = true;
             tracker = ResponseDeltaTracker::new(None);
         }
+
+        // A visible image-only response is a terminal unsupported-output
+        // condition, not provider silence. Require evidence of a new turn:
+        // a newly populated response root or an image absent from baseline.
+        // Mixed text/image replies continue through the ordinary text path.
+        let new_image_only_turn = probe.text.is_none()
+            && probe.image_count > 0
+            && (response_node_detected
+                || probe.populated_count > baseline_populated_count
+                || probe.image_count > baseline_probe.image_count);
+        if new_image_only_turn {
+            let _ = chunks
+                .send(Err(anyhow::Error::new(
+                    common::ProviderUnsupportedOutputError::image_only(adapter.name()),
+                )))
+                .await;
+            return;
+        }
+
         if stale_baseline_after_disappearing_placeholder(
             saw_unpopulated_placeholder,
             response_node_detected,
