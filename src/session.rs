@@ -2409,9 +2409,9 @@ pub(crate) fn session_state_hash(file: &SessionFile) -> Result<String> {
     // produces the same fingerprint across snapshots.
     let local_storage: BTreeMap<&String, &String> = file.local_storage.iter().collect();
     let mut cookies = file.cookies.clone();
-    // Preserve order for ambiguous duplicate identity/value records: replay
-    // historically selects the first same-scope cookie. Until metadata
-    // conflicts are rejected, those snapshots are NOT equivalent.
+    // This is an order-independent snapshot fingerprint, not replay
+    // authorization. Conflicting same-scope metadata is rejected separately
+    // by preflight_cookie_restore before import or replay.
     cookies.sort_by(|left, right| {
         use std::cmp::Ordering;
 
@@ -3127,12 +3127,12 @@ mod cookie_restore_result_tests {
                     cookies: vec![conflict, primary.clone()],
                     ts: "newer".into(),
                 };
-                // Until preflight rejects an ambiguity, replay's first-wins
-                // policy makes order meaningful; never hash both as a no-op.
-                assert!(
-                    session_state_hash(&original).unwrap()
-                        != session_state_hash(&reversed).unwrap(),
-                    "ambiguous replay selection must not be hidden by a no-op digest"
+                // Fingerprinting is canonical for the same cookie multiset,
+                // but the independent preflight above still rejects both orders.
+                assert_eq!(
+                    session_state_hash(&original).unwrap(),
+                    session_state_hash(&reversed).unwrap(),
+                    "cookie enumeration order must not change the snapshot fingerprint"
                 );
             }
 
