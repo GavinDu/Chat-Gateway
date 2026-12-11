@@ -2830,6 +2830,97 @@ mod http_api_regression_tests {
     }
 
     #[tokio::test]
+    async fn http_chat_refuses_non_text_parts_before_json_or_sse_provider_dispatch() {
+        let cases = [
+            (
+                serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": "https://private.example/secret-image.png"}
+                }),
+                "image_url",
+            ),
+            (
+                serde_json::json!({
+                    "type": "file",
+                    "file": {"filename": "private-notes.txt", "file_data": "PRIVATE_ATTACHMENT"}
+                }),
+                "file",
+            ),
+            (
+                serde_json::json!({
+                    "type": "input_audio",
+                    "input_audio": {"data": "PRIVATE_AUDIO", "format": "wav"}
+                }),
+                "input_audio",
+            ),
+            (
+                serde_json::json!({"type": "future_binary_part", "payload": "PRIVATE_PAYLOAD"}),
+                "future_binary_part",
+            ),
+        ];
+
+        // The same request boundary must reject attachments before provider
+        // dispatch for both OpenAI JSON and SSE clients. Put the part in a
+        // later message and after a valid text part to verify exact indexing.
+        for stream in [false, true] {
+            for (part, part_type) in &cases {
+                let (app, _, backend) =
+                    super::real_chat_router_scripted_backend_tests::fixture_with_memory(
+                        &["chatgpt"],
+                        vec![],
+                        None,
+                        Arc::new(UnifiedMemory::new(8000)),
+                    );
+                let payload = serde_json::json!({
+                    "model": "auto",
+                    "stream": stream,
+                    "messages": [
+                        {"role": "user", "content": "prior context"},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": "latest request"},
+                            part
+                        ]}
+                    ]
+                });
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = json_body(response).await;
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert_eq!(body["error"]["code"], "invalid_json");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("messages[1].content[1]"),
+                    "missing exact content-part index: {message}"
+                );
+                assert!(
+                    message.contains(part_type),
+                    "missing refused part type {part_type}: {message}"
+                );
+                let serialized = body.to_string();
+                assert!(!serialized.contains("private.example"));
+                assert!(!serialized.contains("PRIVATE_ATTACHMENT"));
+                assert!(!serialized.contains("PRIVATE_AUDIO"));
+                assert!(!serialized.contains("PRIVATE_PAYLOAD"));
+                assert!(
+                    backend.observed_requests().await.is_empty(),
+                    "invalid attachment request reached provider dispatch"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn oversized_chat_body_keeps_structured_error_and_request_id() {
         let oversized = "x".repeat(1024 * 1024 + 1);
         let response = real_chat_app()
