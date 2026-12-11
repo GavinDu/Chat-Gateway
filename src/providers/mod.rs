@@ -4462,7 +4462,7 @@ mod live_dom_send_tests {
 
 #[cfg(test)]
 mod image_only_send_terminal_tests {
-    use super::{AdapterSelectors, ProviderSendPolicy, SiteAdapter};
+    use super::{run_send, AdapterSelectors, ProviderSendPolicy, SiteAdapter};
     use crate::providers::common::{self, EffectiveSelectorSet, SelectorSet};
     use anyhow::Result;
     use obscura_core::Page;
