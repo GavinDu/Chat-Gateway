@@ -480,22 +480,22 @@ pub fn response_probe(
             // innerText is empty. Text-only roots are safe and preserve exact
             // newlines in the pinned embedded Obscura runtime.
             {response_text_js}
-            const imageCountFor = node => {
+            const imageCountFor = node => {{
                 if (!node) return 0;
                 let images = [];
-                try {
+                try {{
                     if (node.matches && node.matches('img')) images.push(node);
                     images.push(...node.querySelectorAll('img'));
-                } catch (_) { return 0; }
-                return images.filter(image => {
-                    try {
+                }} catch (_) {{ return 0; }}
+                return images.filter(image => {{
+                    try {{
                         const rect = image.getBoundingClientRect();
                         return visible(image) && !image.closest('button, [role="button"]') &&
                             image.complete && image.naturalWidth > 0 && image.naturalHeight > 0 &&
                             rect.width >= 64 && rect.height >= 64;
-                    } catch (_) { return false; }
-                }).length;
-            };
+                    }} catch (_) {{ return false; }}
+                }}).length;
+            }};
             const nodes = new Set();
             let text = null;
             let lastResponseNode = null;
