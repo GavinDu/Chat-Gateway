@@ -4274,18 +4274,14 @@ async fn real_router_chatgpt_followup_recall_is_conversation_isolated() {
     assert_eq!(requests[1].provider.as_str(), "chatgpt");
     assert_eq!(requests[2].provider.as_str(), "chatgpt");
     assert!(requests[1].prompt.contains(marker));
-    assert!(
-        requests[1]
-            .prompt
-            .contains("marker stored in conversation A")
-    );
+    assert!(requests[1]
+        .prompt
+        .contains("marker stored in conversation A"));
     assert!(requests[1].prompt.contains("Repeat the exact marker"));
     assert!(!requests[2].prompt.contains(marker));
-    assert!(
-        !requests[2]
-            .prompt
-            .contains("marker stored in conversation A")
-    );
+    assert!(!requests[2]
+        .prompt
+        .contains("marker stored in conversation A"));
 
     let history_a = state
         .memory
@@ -4297,16 +4293,12 @@ async fn real_router_chatgpt_followup_recall_is_conversation_isolated() {
         .unwrap();
     assert_eq!(history_a.len(), 4);
     assert_eq!(history_b.len(), 2);
-    assert!(
-        history_a
-            .iter()
-            .any(|message| message.content.contains(marker))
-    );
-    assert!(
-        history_b
-            .iter()
-            .all(|message| !message.content.contains(marker))
-    );
+    assert!(history_a
+        .iter()
+        .any(|message| message.content.contains(marker)));
+    assert!(history_b
+        .iter()
+        .all(|message| !message.content.contains(marker)));
 }
 
 #[tokio::test]
