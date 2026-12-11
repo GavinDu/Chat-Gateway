@@ -627,7 +627,11 @@ pub(super) async fn run(
             };
             // Current OpenCode instructions are replayed from gateway history on
             // every turn; never certify or reuse an upstream thread for this mode.
-            let thread_observation = if canonical_only { None } else { thread_observation };
+            let thread_observation = if canonical_only {
+                None
+            } else {
+                thread_observation
+            };
 
             diagnostics.attach_worker_receipts(worker_receipts);
             diagnostics.backend_admitted();
