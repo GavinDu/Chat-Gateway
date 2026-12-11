@@ -2413,16 +2413,104 @@ pub(crate) fn session_state_hash(file: &SessionFile) -> Result<String> {
     // historically selects the first same-scope cookie. Until metadata
     // conflicts are rejected, those snapshots are NOT equivalent.
     cookies.sort_by(|left, right| {
-        (&left.domain, &left.name, &left.path, &left.value).cmp(&(
-            &right.domain,
-            &right.name,
-            &right.path,
-            &right.value,
-        ))
+        use std::cmp::Ordering;
+
+        // The fingerprint serializes every Cookie field. Identity/value alone
+        // is not a total order: equal-key cookies with different security or
+        // expiry metadata would otherwise retain input order and hash
+        // differently when the jar enumeration is permuted.
+        (&left.domain, &left.name, &left.path, &left.value)
+            .cmp(&(&right.domain, &right.name, &right.path, &right.value))
+            .then_with(|| left.secure.cmp(&right.secure))
+            .then_with(|| left.http_only.cmp(&right.http_only))
+            .then_with(|| match (left.expires, right.expires) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(left), Some(right)) => left.total_cmp(&right),
+            })
+            .then_with(|| left.same_site.cmp(&right.same_site))
     });
     let serialized = Zeroizing::new(serde_json::to_vec(&(local_storage, cookies))?);
     let digest = Sha256::digest(&*serialized);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod session_state_hash_canonical_cookie_tests {
+    use super::*;
+
+    fn cookie(secure: bool, http_only: bool, expires: Option<f64>, same_site: Option<&str>) -> Cookie {
+        Cookie {
+            name: "same-name".into(),
+            value: "same-synthetic-value".into(),
+            domain: ".example.test".into(),
+            path: "/".into(),
+            secure,
+            http_only,
+            expires,
+            same_site: same_site.map(str::to_owned),
+        }
+    }
+
+    fn snapshot(cookies: Vec<Cookie>, entries: &[(&str, &str)], ts: &str) -> SessionFile {
+        SessionFile {
+            local_storage: entries.iter().map(|(key, value)| ((*key).into(), (*value).into())).collect(),
+            cookies,
+            ts: ts.into(),
+        }
+    }
+
+    #[test]
+    fn cookie_permutations_and_timestamp_or_map_order_do_not_change_fingerprint() {
+        let first = cookie(true, true, Some(1_900_000_000.25), Some("Strict"));
+        let second = cookie(false, false, Some(1_900_000_000.5), Some("Lax"));
+        let left = snapshot(
+            vec![first.clone(), second.clone()],
+            &[("z-key", "z-value"), ("a-key", "a-value")],
+            "first-timestamp",
+        );
+        let right = snapshot(
+            vec![second, first],
+            &[("a-key", "a-value"), ("z-key", "z-value")],
+            "different-timestamp",
+        );
+        assert_eq!(session_state_hash(&left).unwrap(), session_state_hash(&right).unwrap());
+    }
+
+    #[test]
+    fn every_serialized_cookie_metadata_field_changes_fingerprint() {
+        let baseline_cookie = cookie(true, true, Some(1_900_000_000.25), Some("Strict"));
+        let baseline = snapshot(vec![baseline_cookie.clone()], &[], "same-timestamp");
+        let baseline_hash = session_state_hash(&baseline).unwrap();
+
+        for changed in [
+            cookie(false, true, Some(1_900_000_000.25), Some("Strict")),
+            cookie(true, false, Some(1_900_000_000.25), Some("Strict")),
+            cookie(true, true, Some(1_900_000_001.25), Some("Strict")),
+            cookie(true, true, Some(1_900_000_000.25), Some("Lax")),
+        ] {
+            let changed = snapshot(vec![changed], &[], "same-timestamp");
+            assert_ne!(session_state_hash(&changed).unwrap(), baseline_hash);
+        }
+
+        // total_cmp supplies a deterministic total ordering even for the
+        // distinct IEEE-754 encodings of negative and positive zero.
+        let negative_zero = snapshot(
+            vec![cookie(true, true, Some(-0.0), Some("Strict"))],
+            &[],
+            "same-timestamp",
+        );
+        let positive_zero = snapshot(
+            vec![cookie(true, true, Some(0.0), Some("Strict"))],
+            &[],
+            "same-timestamp",
+        );
+        assert_ne!(
+            session_state_hash(&negative_zero).unwrap(),
+            session_state_hash(&positive_zero).unwrap()
+        );
+    }
 }
 
 /// Capturing storage from a redirected SSO/challenge document would save a
