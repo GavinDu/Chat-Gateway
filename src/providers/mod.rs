@@ -4585,29 +4585,38 @@ mod image_only_send_terminal_tests {
 }
 
 
+
 #[cfg(test)]
 mod modality_catalog_tests {
-    use super::{AdapterSpec, ADAPTERS};
+    use super::ADAPTERS;
     use crate::chat_backend::multimodal::Modality;
 
     #[test]
     fn every_registered_adapter_declares_conservative_input_and_output_modalities() {
-        assert_eq!(ADAPTERS.len(), 9, "adapter catalog coverage changed; update this test deliberately");
-        for adapter in ADAPTERS {
-            assert_eq!(adapter.input_modalities, &[Modality::Text], "{} input capability must remain explicit and conservative", adapter.id);
-            assert_eq!(adapter.output_modalities, &[Modality::Text], "{} output capability must remain explicit and conservative", adapter.id);
-            assert!(!adapter.input_modalities.contains(&Modality::Image));
-            assert!(!adapter.input_modalities.contains(&Modality::File));
-            assert!(!adapter.output_modalities.contains(&Modality::Image));
-            assert!(!adapter.output_modalities.contains(&Modality::File));
-        }
-    }
+        let mut ids: Vec<_> = ADAPTERS.iter().map(|adapter| adapter.id).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "chatgpt", "claude", "gemini", "grok", "manus", "metaai", "mistral",
+                "perplexity", "qwen",
+            ],
+            "every registered provider must have exactly one explicit modality declaration"
+        );
 
-    #[test]
-    fn adapter_spec_requires_explicit_modality_declarations() {
-        fn assert_explicit(_spec: &AdapterSpec) {}
         for adapter in ADAPTERS {
-            assert_explicit(adapter);
+            assert_eq!(
+                adapter.input_modalities,
+                &[Modality::Text],
+                "{} input capability must remain explicit and conservative",
+                adapter.id
+            );
+            assert_eq!(
+                adapter.output_modalities,
+                &[Modality::Text],
+                "{} output capability must remain explicit and conservative",
+                adapter.id
+            );
         }
     }
 }
