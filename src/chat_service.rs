@@ -1683,7 +1683,7 @@ async fn prepare_chat_context_with_budget(
             let evidence = DispatchEvidence::from_history(
                 &stored_messages,
                 incoming_messages,
-                context_token_budget,
+                history_budget,
             );
             (prompt, windowed, has_history, evidence, snapshot.identity)
         };
