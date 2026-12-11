@@ -306,6 +306,55 @@ mod current_chatgpt_dom_tests {
         );
     }
 
+    /// Characterization for the independent review (2026-12-11): the
+    /// retained-draft check reads Obscura `innerText`, which collapses
+    /// whitespace even under `white-space: pre-wrap` and turns `<p>` lines
+    /// into blank-line-separated paragraphs. A visible, correctly retained
+    /// multi-line or indented draft must not be reported as rejected.
+    #[tokio::test]
+    async fn retained_multiline_and_indented_drafts_are_recognized() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&page_url(
+            r#"<html><body>
+                <form data-chatgpt-composer>
+                  <div id="text" class="ProseMirror" contenteditable="true" role="textbox" style="white-space: pre-wrap"></div>
+                </form>
+                <form data-chatgpt-composer>
+                  <div id="paras" class="ProseMirror" contenteditable="true" role="textbox" style="white-space: pre-wrap"></div>
+                </form>
+              </body></html>"#,
+        ))
+        .await
+        .unwrap();
+        let prompt = "def f():\n    return  1\nend";
+        // One text node holding the prompt verbatim.
+        page.evaluate(&format!(
+            "document.querySelector('#text').textContent = {}",
+            serde_json::to_string(prompt).unwrap()
+        ));
+        // One <p> per line, the shape a ProseMirror paste produces.
+        page.evaluate(&format!(
+            "(() => {{ const el = document.querySelector('#paras'); for (const line of {}.split('\\n')) {{ el.appendChild(document.createElement('p')).textContent = line; }} }})()",
+            serde_json::to_string(prompt).unwrap()
+        ));
+        for selector in ["#text", "#paras"] {
+            assert!(
+                common::composer_retains_prompt(&page, selector, prompt).unwrap(),
+                "{selector}: visible retained draft reported as rejected"
+            );
+        }
+        // Fail closed: a draft whose whitespace really differs is rejected.
+        page.evaluate("document.querySelector('#text').textContent = 'def f():\\n return 1\\nend'");
+        assert!(!common::composer_retains_prompt(&page, "#text", prompt).unwrap());
+        // Fail closed: hidden text never authorizes a send.
+        page.evaluate("document.querySelector('#paras').firstChild.style.display = 'none'");
+        assert!(!common::composer_retains_prompt(&page, "#paras", prompt).unwrap());
+    }
+
     #[tokio::test]
     async fn form_composer_rejects_multiple_visible_candidates_and_dialogs() {
         let browser = obscura_core::Browser::builder()

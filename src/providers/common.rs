@@ -1860,8 +1860,9 @@ mod pointer_inert_composer_ancestors_tests {
 /// value. All other actionable contenteditables must prove *visible* text.
 /// This expression is reused at typing, Send, and submission snapshot time.
 fn composer_draft_expression(element: &str) -> String {
+    let reader = include_str!("composer_text.js").trim();
     format!(
-        "({element}.tagName === 'TEXTAREA' || {element}.tagName === 'INPUT' ? {element}.value : ({element}.innerText ?? {element}.textContent ?? ''))"
+        "({element}.tagName === 'TEXTAREA' || {element}.tagName === 'INPUT' ? {element}.value : ({reader})({element}))"
     )
 }
 
@@ -6233,8 +6234,12 @@ mod composer_rejected_input_tests {
         let expression = super::composer_draft_expression("input");
         assert!(expression.contains("input.tagName === 'TEXTAREA'"));
         assert!(expression.contains("input.tagName === 'INPUT'"));
-        assert!(expression.contains("input.innerText ?? input.textContent"));
+        // Contenteditables are read through the visible-text reader, which
+        // honors white-space instead of Obscura's collapsing innerText.
+        assert!(expression.contains(include_str!("composer_text.js").trim()));
+        assert!(expression.ends_with("(input))"));
         assert!(!expression.contains("'value' in"));
+        assert!(!expression.contains("input.value : (input.value"));
     }
 
     #[tokio::test]

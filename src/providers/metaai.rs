@@ -275,10 +275,9 @@ line two</div>
         page.evaluate(&format!(
             "document.querySelector('#editor span').textContent={value}"
         ));
-        assert!(
-            !common::composer_retains_prompt(&page, "#editor", expected).unwrap(),
-            "fixture must reproduce rendered whitespace collapse"
-        );
+        // The shared reader no longer collapses pre-wrap whitespace, so it
+        // agrees with the Meta AI reader on this retained draft.
+        assert!(common::composer_retains_prompt(&page, "#editor", expected).unwrap());
         assert!(common::metaai_composer_retains_prompt(&page, "#editor", expected).unwrap());
         assert!(!common::metaai_composer_retains_prompt(
             &page,
