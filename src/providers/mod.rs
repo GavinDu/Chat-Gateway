@@ -4459,7 +4459,6 @@ mod live_dom_send_tests {
     }
 }
 
-
 #[cfg(test)]
 mod image_only_send_terminal_tests {
     use super::{run_send, AdapterSelectors, ProviderSendPolicy, SiteAdapter};
