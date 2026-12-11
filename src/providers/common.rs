@@ -492,8 +492,11 @@ pub fn response_probe(
                 return images.filter(image => {{
                     try {{
                         const rect = image.getBoundingClientRect();
+                        // A visible, large image element is still an image-only
+                        // output candidate when its URL is absent or failed to
+                        // load. Fail closed with unsupported_output instead of
+                        // waiting for a generic generation timeout.
                         return visible(image) && !image.closest('button, [role="button"]') &&
-                            image.complete && image.naturalWidth > 0 && image.naturalHeight > 0 &&
                             rect.width >= 64 && rect.height >= 64;
                     }} catch (_) {{ return false; }}
                 }}).length;
@@ -7583,6 +7586,16 @@ mod visible_response_image_tests {
         .await;
         assert!(result.text.is_none());
         assert_eq!(result.image_count, 0);
+    }
+
+    #[tokio::test]
+    async fn visible_image_without_a_source_url_is_still_unsupported_output() {
+        let result = probe(
+            r#"<article><div class="answer"><img alt="synthetic image without source" style="width:128px;height:128px"></div></article>"#,
+        )
+        .await;
+        assert!(result.text.is_none());
+        assert_eq!(result.image_count, 1);
     }
 
     #[tokio::test]
