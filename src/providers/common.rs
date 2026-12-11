@@ -549,10 +549,10 @@ pub fn response_probe(
             // be treated as silence until the generic generation timeout.
             // Select the latest visible response root only when no text root
             // exists; image counting remains scoped to that one turn.
-            if (!lastResponseNode && latestVisibleResponseNode) {
+            if (!lastResponseNode && latestVisibleResponseNode) {{
                 lastResponseNode = latestVisibleResponseNode;
                 populatedCount = Array.from(nodes).filter(item => renderedText(item).trim() || imageCountFor(item) > 0).length;
-            }
+            }}
             const imageCount = imageCountFor(lastResponseNode);
             // Hidden, disabled or unrelated Stop controls are not proof
             // of active streaming, just as hidden response nodes are not
