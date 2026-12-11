@@ -3119,6 +3119,7 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
     assert_eq!(after[3].content, "recovered-completed-answer");
 }
 
+#[tokio::test]
 async fn real_router_drop_after_content_cancels_before_independent_retry() {
     use futures_util::StreamExt;
 
