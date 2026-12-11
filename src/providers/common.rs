@@ -242,6 +242,9 @@ pub struct ResponseProbe {
     /// never content: splits "empty code shell" (provider stub) from
     /// "content present but unrendered" (extraction blindness).
     pub code_text_len: usize,
+    /// Count of visible, nontrivial image elements in the latest assistant turn.
+    /// This is a count only; image URLs and alt text never leave the page.
+    pub image_count: usize,
     /// Structural snapshot taken only when a code container's text is in the
     /// DOM but absent from the extracted text (extraction blindness). Tag
     /// names, class attributes, computed display/visibility/opacity, inline
@@ -305,6 +308,11 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .unwrap_or(0),
         code_text_len: value
             .get("codeTextLen")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
+        image_count: value
+            .get("imageCount")
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
@@ -427,9 +435,26 @@ pub fn response_probe(
             // innerText is empty. Text-only roots are safe and preserve exact
             // newlines in the pinned embedded Obscura runtime.
             {response_text_js}
+            const imageCountFor = node => {
+                if (!node) return 0;
+                let images = [];
+                try {
+                    if (node.matches && node.matches('img')) images.push(node);
+                    images.push(...node.querySelectorAll('img'));
+                } catch (_) { return 0; }
+                return images.filter(image => {
+                    try {
+                        const rect = image.getBoundingClientRect();
+                        return visible(image) && !image.closest('button, [role="button"]') &&
+                            image.complete && image.naturalWidth > 0 && image.naturalHeight > 0 &&
+                            rect.width >= 64 && rect.height >= 64;
+                    } catch (_) { return false; }
+                }).length;
+            };
             const nodes = new Set();
             let text = null;
             let lastResponseNode = null;
+            let latestVisibleResponseNode = null;
             let populatedCount = 0;
             for (const selector of selectors) {{
                 try {{
@@ -448,6 +473,7 @@ pub fn response_probe(
                     }}
                     matches = matches.filter(visible);
                     matches.forEach(node => nodes.add(node));
+                    if (matches.length) latestVisibleResponseNode = matches[matches.length - 1];
                     if (text === null && matches.length) {{
                         // Frameworks can append a visible but empty assistant
                         // placeholder after a completed reply. Select the last
@@ -463,13 +489,22 @@ pub fn response_probe(
                                 // that actually supplied text. A different
                                 // fallback selector must never certify the
                                 // old text as a fresh response.
-                                populatedCount = matches.filter(item => renderedText(item).trim()).length;
+                                populatedCount = matches.filter(item => renderedText(item).trim() || imageCountFor(item) > 0).length;
                                 break;
                             }}
                         }}
                     }}
                 }} catch (_) {{}}
             }}
+            // An image-only assistant turn has no rendered text, but must not
+            // be treated as silence until the generic generation timeout.
+            // Select the latest visible response root only when no text root
+            // exists; image counting remains scoped to that one turn.
+            if (!lastResponseNode && latestVisibleResponseNode) {
+                lastResponseNode = latestVisibleResponseNode;
+                populatedCount = nodes.size ? populatedCount : 0;
+            }
+            const imageCount = imageCountFor(lastResponseNode);
             // Hidden, disabled or unrelated Stop controls are not proof
             // of active streaming, just as hidden response nodes are not
             // evidence of a new provider answer.
@@ -643,7 +678,7 @@ pub fn response_probe(
                     }}
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, codeBlindness }};
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
