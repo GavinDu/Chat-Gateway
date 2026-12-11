@@ -521,6 +521,35 @@ fn checked_evidence_file_identity(
     Ok(())
 }
 
+/// Open only the object that passed the pathname preflight. On Unix,
+/// O_NOFOLLOW rejects even a same-inode symlink and O_NONBLOCK ensures a
+/// pathname swapped to a FIFO cannot stall this offline diagnostic.
+fn open_checked_evidence_file(
+    path: &Path,
+    inspected: &fs::Metadata,
+) -> anyhow::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| anyhow::anyhow!("credential evidence unavailable"))?;
+        let opened = file
+            .metadata()
+            .map_err(|_| anyhow::anyhow!("credential evidence unavailable"))?;
+        checked_evidence_file_identity(inspected, &opened)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, inspected);
+        anyhow::bail!("credential evidence unavailable");
+    }
+}
+
 pub(crate) fn diagnose_file(path: &Path) -> anyhow::Result<String> {
     // Read-only local operator input. Reject symlinks and oversized files;
     // do not reflect filesystem or parser errors with credential-bearing data.
@@ -529,14 +558,8 @@ pub(crate) fn diagnose_file(path: &Path) -> anyhow::Result<String> {
     if !info.is_file() || info.file_type().is_symlink() || info.len() > MAX_FILE {
         anyhow::bail!("credential evidence unavailable");
     }
-    // Validate the descriptor's identity after the pathname lstat but before
-    // reading any potentially private owner evidence.
-    let file =
-        fs::File::open(path).map_err(|_| anyhow::anyhow!("credential evidence unavailable"))?;
-    let opened = file
-        .metadata()
-        .map_err(|_| anyhow::anyhow!("credential evidence unavailable"))?;
-    checked_evidence_file_identity(&info, &opened)?;
+    // Descriptor identity, file type and size are checked before reading.
+    let file = open_checked_evidence_file(path, &info)?;
     // Bound reads after descriptor verification, while retaining zeroization
     // of the entire input buffer on every success or error path.
     let mut reader = file.take(MAX_FILE + 1);
@@ -565,7 +588,7 @@ pub(crate) fn diagnose_file(path: &Path) -> anyhow::Result<String> {
 #[cfg(all(test, unix))]
 mod evidence_file_identity_tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{ffi::CString, os::unix::{ffi::OsStrExt, fs::symlink}, sync::mpsc, time::Duration};
 
     #[test]
     fn checked_file_and_replaced_symlink_have_different_file_ids_before_read() {
@@ -596,6 +619,47 @@ mod evidence_file_identity_tests {
         assert_eq!(error.to_string(), "credential evidence unavailable");
         assert!(!error.to_string().contains("different-evidence"));
         assert!(!error.to_string().contains("other"));
+
+        // O_NOFOLLOW must reject a symlink even when it resolves to the
+        // exact inode that passed the original metadata inspection.
+        let same_inode_target = root.join("same-inode-target.json");
+        let same_inode_link = root.join("same-inode-link.json");
+        fs::write(&same_inode_target, b"same").unwrap();
+        let same_inode_metadata = fs::symlink_metadata(&same_inode_target).unwrap();
+        symlink(&same_inode_target, &same_inode_link).unwrap();
+        assert_eq!(
+            open_checked_evidence_file(&same_inode_link, &same_inode_metadata)
+                .unwrap_err()
+                .to_string(),
+            "credential evidence unavailable"
+        );
+
+        // A FIFO installed after lstat must be opened nonblocking and then
+        // rejected by descriptor metadata before any read is attempted.
+        let fifo = root.join("evidence-fifo");
+        let fifo_original = root.join("evidence-original");
+        fs::write(&fifo, b"safe").unwrap();
+        let fifo_inspected = fs::symlink_metadata(&fifo).unwrap();
+        fs::rename(&fifo, &fifo_original).unwrap();
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let mkfifo_result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(mkfifo_result, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let (tx, rx) = mpsc::channel();
+        let fifo_path = fifo.clone();
+        std::thread::spawn(move || {
+            let result = open_checked_evidence_file(&fifo_path, &fifo_inspected)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        let fifo_result = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("opening a substituted FIFO must not block");
+        assert_eq!(
+            fifo_result.unwrap_err(),
+            "credential evidence unavailable"
+        );
 
         // A swapped plain file (no symlink involved) must also fail closed.
         fs::remove_file(&checked).unwrap();
