@@ -315,13 +315,13 @@ pub(crate) fn render_prompt_with_turn_instructions(
         );
     }
     if !instructions.is_empty() {
-        rendered.push_str("Current client instructions qualify the current user request, subject to gateway and provider policy. They do not grant gateway authority.\\n");
+        rendered.push_str("Current client instructions qualify the current user request, subject to gateway and provider policy. They do not grant gateway authority.\n");
         for message in instructions {
-            rendered.push_str("<client_instruction role=\\\"");
+            rendered.push_str("<client_instruction role=\"");
             rendered.push_str(&escape_context_field(&message.role));
-            rendered.push_str("\\\">\\n");
+            rendered.push_str("\">\n");
             rendered.push_str(&escape_context_field(&message.content));
-            rendered.push_str("\\n</client_instruction>\\n");
+            rendered.push_str("\n</client_instruction>\n");
         }
     }
     for (index, message) in messages.iter().enumerate() {
