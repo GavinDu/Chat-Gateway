@@ -527,14 +527,18 @@ pub fn response_probe(
                         for (let i = matches.length - 1; i >= 0; i -= 1) {{
                             const node = matches[i];
                             const content = renderedText(node);
-                            if (content.trim()) {{
-                                text = content;
+                            const imageCount = imageCountFor(node);
+                            if (content.trim() || imageCount > 0) {{
+                                // The latest assistant root owns the result.
+                                // Never fall back to old text when this turn
+                                // contains only a visible image.
+                                text = content.trim() ? content : null;
                                 lastResponseNode = node;
-                                // Count only roots belonging to the selector
-                                // that actually supplied text. A different
-                                // fallback selector must never certify the
-                                // old text as a fresh response.
-                                populatedCount = matches.filter(item => renderedText(item).trim() || imageCountFor(item) > 0).length;
+                                // Count populated text OR image roots only
+                                // within the selector supplying this turn.
+                                populatedCount = matches.filter(item =>
+                                    renderedText(item).trim() || imageCountFor(item) > 0
+                                ).length;
                                 break;
                             }}
                         }}
