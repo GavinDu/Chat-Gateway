@@ -123,6 +123,55 @@ impl std::fmt::Display for ProviderSubmissionUnacknowledgedError {
 
 impl std::error::Error for ProviderSubmissionUnacknowledgedError {}
 
+/// A provider produced a visible image-only assistant turn, which the current
+/// text-only chat response contract cannot represent. This is terminal and
+/// intentionally distinct from a generation timeout; no image URL or alt
+/// text is retained or exposed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderUnsupportedOutputError {
+    provider: String,
+}
+
+impl ProviderUnsupportedOutputError {
+    pub fn image_only(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderUnsupportedOutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider '{}' returned image-only content unsupported by the text response API",
+            self.provider
+        )
+    }
+}
+
+impl std::error::Error for ProviderUnsupportedOutputError {}
+
+#[cfg(test)]
+mod unsupported_output_error_tests {
+    use super::ProviderUnsupportedOutputError;
+
+    #[test]
+    fn image_only_output_is_a_redacted_typed_terminal_error() {
+        let error = anyhow::Error::new(ProviderUnsupportedOutputError::image_only("metaai"));
+        assert!(error
+            .downcast_ref::<ProviderUnsupportedOutputError>()
+            .is_some());
+        assert_eq!(
+            error.to_string(),
+            "provider 'metaai' returned image-only content unsupported by the text response API"
+        );
+        for private in ["https://", "data:image", "alt text", "secret"] {
+            assert!(!error.to_string().contains(private));
+        }
+    }
+}
+
 #[cfg(test)]
 mod provider_submission_unacknowledged_error_tests {
     use super::{ProviderSubmissionUnacknowledgedError, ProviderTimeoutError};
@@ -242,6 +291,9 @@ pub struct ResponseProbe {
     /// never content: splits "empty code shell" (provider stub) from
     /// "content present but unrendered" (extraction blindness).
     pub code_text_len: usize,
+    /// Count of visible, nontrivial image elements in the latest assistant turn.
+    /// This is a count only; image URLs and alt text never leave the page.
+    pub image_count: usize,
     /// Structural snapshot taken only when a code container's text is in the
     /// DOM but absent from the extracted text (extraction blindness). Tag
     /// names, class attributes, computed display/visibility/opacity, inline
@@ -305,6 +357,11 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .unwrap_or(0),
         code_text_len: value
             .get("codeTextLen")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
+        image_count: value
+            .get("imageCount")
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
@@ -427,9 +484,29 @@ pub fn response_probe(
             // innerText is empty. Text-only roots are safe and preserve exact
             // newlines in the pinned embedded Obscura runtime.
             {response_text_js}
+            const imageCountFor = node => {{
+                if (!node) return 0;
+                let images = [];
+                try {{
+                    if (node.matches && node.matches('img')) images.push(node);
+                    images.push(...node.querySelectorAll('img'));
+                }} catch (_) {{ return 0; }}
+                return images.filter(image => {{
+                    try {{
+                        const rect = image.getBoundingClientRect();
+                        // A visible, large image element is still an image-only
+                        // output candidate when its URL is absent or failed to
+                        // load. Fail closed with unsupported_output instead of
+                        // waiting for a generic generation timeout.
+                        return visible(image) && !image.closest('button, [role="button"]') &&
+                            rect.width >= 64 && rect.height >= 64;
+                    }} catch (_) {{ return false; }}
+                }}).length;
+            }};
             const nodes = new Set();
             let text = null;
             let lastResponseNode = null;
+            let latestVisibleResponseNode = null;
             let populatedCount = 0;
             for (const selector of selectors) {{
                 try {{
@@ -448,6 +525,7 @@ pub fn response_probe(
                     }}
                     matches = matches.filter(visible);
                     matches.forEach(node => nodes.add(node));
+                    if (matches.length) latestVisibleResponseNode = matches[matches.length - 1];
                     if (text === null && matches.length) {{
                         // Frameworks can append a visible but empty assistant
                         // placeholder after a completed reply. Select the last
@@ -456,20 +534,33 @@ pub fn response_probe(
                         for (let i = matches.length - 1; i >= 0; i -= 1) {{
                             const node = matches[i];
                             const content = renderedText(node);
-                            if (content.trim()) {{
-                                text = content;
+                            const imageCount = imageCountFor(node);
+                            if (content.trim() || imageCount > 0) {{
+                                // The latest assistant root owns the result.
+                                // Never fall back to old text when this turn
+                                // contains only a visible image.
+                                text = content.trim() ? content : null;
                                 lastResponseNode = node;
-                                // Count only roots belonging to the selector
-                                // that actually supplied text. A different
-                                // fallback selector must never certify the
-                                // old text as a fresh response.
-                                populatedCount = matches.filter(item => renderedText(item).trim()).length;
+                                // Count populated text OR image roots only
+                                // within the selector supplying this turn.
+                                populatedCount = matches.filter(item =>
+                                    renderedText(item).trim() || imageCountFor(item) > 0
+                                ).length;
                                 break;
                             }}
                         }}
                     }}
                 }} catch (_) {{}}
             }}
+            // An image-only assistant turn has no rendered text, but must not
+            // be treated as silence until the generic generation timeout.
+            // Select the latest visible response root only when no text root
+            // exists; image counting remains scoped to that one turn.
+            if (!lastResponseNode && latestVisibleResponseNode) {{
+                lastResponseNode = latestVisibleResponseNode;
+                populatedCount = Array.from(nodes).filter(item => renderedText(item).trim() || imageCountFor(item) > 0).length;
+            }}
+            const imageCount = imageCountFor(lastResponseNode);
             // Hidden, disabled or unrelated Stop controls are not proof
             // of active streaming, just as hidden response nodes are not
             // evidence of a new provider answer.
@@ -643,7 +734,7 @@ pub fn response_probe(
                     }}
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, codeBlindness }};
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -2159,6 +2250,7 @@ mod response_probe_tests {
                 post_answer_affordance: true,
                 code_nodes: 0,
                 code_text_len: 0,
+                image_count: 0,
                 code_blindness: None,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
@@ -7432,5 +7524,86 @@ mod provider_fixture_selector_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod visible_response_image_tests {
+    use super::response_probe;
+
+    const PIXEL_GIF: &str = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+
+    async fn probe(html: &str) -> super::ResponseProbe {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let document = format!("<html data-chat-gateway-test-fixture><body>{html}</body></html>");
+        let encoded: String = document
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        response_probe(&page, &[".answer"], false)
+    }
+
+    #[tokio::test]
+    async fn image_only_turn_is_detected_without_exposing_image_metadata() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><img alt="private synthetic alt" src="{PIXEL_GIF}" style="width:128px;height:128px"></div></article>"#
+        ))
+        .await;
+        assert!(result.text.is_none());
+        assert_eq!(result.image_count, 1);
+        assert_eq!(result.populated_count, 1);
+        let serialized = format!("{result:?}");
+        assert!(!serialized.contains(PIXEL_GIF));
+        assert!(!serialized.contains("private synthetic alt"));
+    }
+
+    #[tokio::test]
+    async fn mixed_text_and_image_preserves_text_and_counts_image() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><p>synthetic visible explanation</p><img alt="private synthetic alt" src="{PIXEL_GIF}" style="width:128px;height:128px"></div></article>"#
+        ))
+        .await;
+        assert_eq!(
+            result.text.as_deref(),
+            Some("synthetic visible explanation")
+        );
+        assert_eq!(result.image_count, 1);
+    }
+
+    #[tokio::test]
+    async fn hidden_images_and_tiny_icons_are_not_output_images() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><img src="{PIXEL_GIF}" hidden style="width:128px;height:128px"><img src="{PIXEL_GIF}" style="width:16px;height:16px"></div></article>"#
+        ))
+        .await;
+        assert!(result.text.is_none());
+        assert_eq!(result.image_count, 0);
+    }
+
+    #[tokio::test]
+    async fn visible_image_without_a_source_url_is_still_unsupported_output() {
+        let result = probe(
+            r#"<article><div class="answer"><img alt="synthetic image without source" style="width:128px;height:128px"></div></article>"#,
+        )
+        .await;
+        assert!(result.text.is_none());
+        assert_eq!(result.image_count, 1);
+    }
+
+    #[tokio::test]
+    async fn prior_turn_image_cannot_be_borrowed_by_latest_text_turn() {
+        let result = probe(&format!(
+            r#"<article><div class="answer"><img src="{PIXEL_GIF}" style="width:128px;height:128px"></div></article><article><div class="answer">latest text response</div></article>"#
+        ))
+        .await;
+        assert_eq!(result.text.as_deref(), Some("latest text response"));
+        assert_eq!(result.image_count, 0);
     }
 }

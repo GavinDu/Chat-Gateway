@@ -116,6 +116,7 @@ fn safe_failure_reason(reason: &str) -> &'static str {
         "asset_blocked" => "asset_blocked",
         "document_denied" => "document_denied",
         "input_rejected" => "input_rejected",
+        "unsupported_output" => "unsupported_output",
         "backend_unavailable" => "backend_unavailable",
         "candidate_skipped" => "candidate_skipped",
         "empty_completion" => "empty_completion",
@@ -829,7 +830,8 @@ impl ProviderSessionRegistry {
             GatewayErrorKind::InvalidRequest
             | GatewayErrorKind::ModelNotFound
             | GatewayErrorKind::ProviderBusy
-            | GatewayErrorKind::Memory => return,
+            | GatewayErrorKind::Memory
+            | GatewayErrorKind::UnsupportedOutput => return,
             GatewayErrorKind::ProviderAssetBlocked => {
                 "provider JavaScript assets blocked (HTTP 403); check network and browser compatibility"
             }

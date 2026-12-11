@@ -1,5 +1,7 @@
 //! Canonical chat execution contract independent of the browser engine.
-use crate::providers::common::{ProviderComposerInputRejectedError, ProviderTimeoutError};
+use crate::providers::common::{
+    ProviderComposerInputRejectedError, ProviderTimeoutError, ProviderUnsupportedOutputError,
+};
 use crate::providers::metaai::MetaAiDocumentDeniedError;
 use crate::providers::mistral::MistralAssetBlockedError;
 use crate::{
@@ -194,6 +196,7 @@ pub enum GatewayErrorKind {
     ProviderAssetBlocked,
     ProviderDocumentDenied,
     ProviderInputRejected,
+    UnsupportedOutput,
     BackendUnavailable,
 }
 
@@ -333,6 +336,12 @@ impl axum::response::IntoResponse for GatewayError {
                 "provider_input_rejected",
                 "provider composer did not accept the prompt; check browser compatibility",
             ),
+            GatewayErrorKind::UnsupportedOutput => (
+                StatusCode::BAD_GATEWAY,
+                "provider_error",
+                "unsupported_output",
+                "provider returned output that the text chat API cannot represent",
+            ),
             GatewayErrorKind::ProviderFailure | GatewayErrorKind::BackendUnavailable => (
                 StatusCode::BAD_GATEWAY,
                 "provider_error",
@@ -448,6 +457,16 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
         return GatewayError::typed(
             GatewayErrorKind::ProviderInputRejected,
             "provider composer rejected input after framework render",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<ProviderUnsupportedOutputError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::UnsupportedOutput,
+            "provider returned output unsupported by the text chat API",
             false,
         );
     }
@@ -1210,5 +1229,27 @@ mod tests {
         let unavailable = GatewayError::backend_unavailable("worker restarting");
         assert_eq!(unavailable.kind, GatewayErrorKind::BackendUnavailable);
         assert!(unavailable.retryable);
+    }
+}
+
+#[cfg(test)]
+mod unsupported_output_mapping_tests {
+    use super::{map_backend_error, GatewayErrorKind};
+    use crate::providers::common::ProviderUnsupportedOutputError;
+
+    #[test]
+    fn image_only_output_maps_to_stable_nonretryable_api_error() {
+        let mapped = map_backend_error(anyhow::Error::new(
+            ProviderUnsupportedOutputError::image_only("metaai"),
+        ));
+        assert_eq!(mapped.kind, GatewayErrorKind::UnsupportedOutput);
+        assert!(!mapped.retryable);
+        assert_eq!(
+            mapped.message,
+            "provider returned output unsupported by the text chat API"
+        );
+        for private in ["metaai", "image", "https://", "alt"] {
+            assert!(!mapped.message.contains(private));
+        }
     }
 }
