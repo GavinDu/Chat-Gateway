@@ -337,6 +337,11 @@ impl CapabilityProfile {
             || provider.len() > 64 || model.len() > 256
             || !provider.is_ascii() || !provider.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             || model == "*" || model.chars().any(char::is_control)
+            || (matches!(evidence, CapabilityEvidence::NotTested | CapabilityEvidence::Unsupported)
+                && (!capabilities.input.is_empty() || !capabilities.output.is_empty()
+                    || !capabilities.input_mime_types.is_empty() || !capabilities.output_mime_types.is_empty()
+                    || capabilities.streaming || capabilities.realtime || capabilities.tools
+                    || capabilities.structured_output))
         {
             return None;
         }
@@ -360,6 +365,26 @@ pub enum ChatOutputEvent {
 pub struct SequencedChatEvent {
     pub sequence: u64,
     pub event: ChatOutputEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventSequenceError {
+    NonIncreasingSequence,
+    EventAfterTerminal,
+}
+
+pub fn validate_event_sequence(events: &[SequencedChatEvent]) -> Result<(), EventSequenceError> {
+    let mut previous = None;
+    let mut terminal = false;
+    for item in events {
+        if terminal { return Err(EventSequenceError::EventAfterTerminal); }
+        if previous.is_some_and(|value| item.sequence <= value) {
+            return Err(EventSequenceError::NonIncreasingSequence);
+        }
+        terminal = matches!(item.event, ChatOutputEvent::Completed | ChatOutputEvent::Cancelled);
+        previous = Some(item.sequence);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -430,6 +455,33 @@ mod tests {
         let debug = format!("{source:?}");
         assert!(!debug.contains("7, 7"));
         assert!(debug.contains("100 bytes"));
+    }
+
+    #[test]
+    fn capability_profiles_do_not_advertise_unverified_support() {
+        assert!(CapabilityProfile::new(
+            "chatgpt", "gpt-4o", CapabilityEvidence::NotTested,
+            ProviderCapabilities::text_only(true)
+        ).is_none());
+        assert!(CapabilityProfile::new(
+            "chatgpt", "gpt-4o", CapabilityEvidence::Unsupported,
+            ProviderCapabilities::default()
+        ).is_some());
+        assert!(CapabilityProfile::new(
+            "chatgpt", "gpt-4o", CapabilityEvidence::FixtureTested,
+            ProviderCapabilities::text_only(true)
+        ).is_some());
+    }
+
+    #[test]
+    fn event_sequence_rejects_reordering_and_events_after_terminal() {
+        let completed = SequencedChatEvent { sequence: 2, event: ChatOutputEvent::Completed };
+        let cancelled = SequencedChatEvent { sequence: 2, event: ChatOutputEvent::Cancelled };
+        let delta = SequencedChatEvent { sequence: 3, event: ChatOutputEvent::TextDelta { text: "late".into() } };
+        assert_eq!(validate_event_sequence(&[completed.clone(), delta.clone()]), Err(EventSequenceError::EventAfterTerminal));
+        assert_eq!(validate_event_sequence(&[completed.clone(), cancelled]), Err(EventSequenceError::EventAfterTerminal));
+        assert_eq!(validate_event_sequence(&[delta.clone(), delta]), Err(EventSequenceError::NonIncreasingSequence));
+        assert!(validate_event_sequence(&[]).is_ok());
     }
 
     #[test]
