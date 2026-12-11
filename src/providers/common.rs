@@ -2245,6 +2245,7 @@ mod response_probe_tests {
                 post_answer_affordance: true,
                 code_nodes: 0,
                 code_text_len: 0,
+                image_count: 0,
                 code_blindness: None,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
