@@ -4274,10 +4274,18 @@ async fn real_router_chatgpt_followup_recall_is_conversation_isolated() {
     assert_eq!(requests[1].provider.as_str(), "chatgpt");
     assert_eq!(requests[2].provider.as_str(), "chatgpt");
     assert!(requests[1].prompt.contains(marker));
-    assert!(requests[1].prompt.contains("marker stored in conversation A"));
+    assert!(
+        requests[1]
+            .prompt
+            .contains("marker stored in conversation A")
+    );
     assert!(requests[1].prompt.contains("Repeat the exact marker"));
     assert!(!requests[2].prompt.contains(marker));
-    assert!(!requests[2].prompt.contains("marker stored in conversation A"));
+    assert!(
+        !requests[2]
+            .prompt
+            .contains("marker stored in conversation A")
+    );
 
     let history_a = state
         .memory
