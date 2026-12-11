@@ -127,14 +127,16 @@ impl std::error::Error for ProviderSubmissionUnacknowledgedError {}
 /// text-only chat response contract cannot represent. This is terminal and
 /// intentionally distinct from a generation timeout; no image URL or alt
 /// text is retained or exposed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderUnsupportedOutputError {
-    provider: &'static str,
+    provider: String,
 }
 
 impl ProviderUnsupportedOutputError {
-    pub fn image_only(provider: &'static str) -> Self {
-        Self { provider }
+    pub fn image_only(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+        }
     }
 }
 
