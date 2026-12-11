@@ -18,6 +18,7 @@ const playwrightModule = join(dirname(createRequire(import.meta.url).resolve('pl
 const temp = await mkdtemp('/tmp/cg-embedded-smoke-');
 const source = resolve(root, '..');
 const results = [];
+const stallRecoveryScreencast = process.argv.includes('--stall-recovery-screencast');
 let gateway, owner, page, tunnel;
 let controlDiagnostics = [];
 let stage = 'initialization';
@@ -99,9 +100,30 @@ chromium.launchPersistentContext = async (...args) => {
  await appendFile(${JSON.stringify(join(temp, 'events'))}, 'context-created\\n');
  await appendFile(${JSON.stringify(join(temp, 'events'))},
    'fixture-profile:'+process.env.CHAT_GATEWAY_LOGIN_TMPDIR+'\\n');
+ // Suppress only the replacement worker's push frames in the targeted
+ // regression. Acknowledge them normally to retain Chromium's protocol.
+ const eventLog = ${JSON.stringify(join(temp, 'events'))};
+ const stallRecovery = ${stallRecoveryScreencast};
+ if (stallRecovery && (await readFile(eventLog, 'utf8')).includes('fixture-stall-recovery')) {
+  const createSession = context.newCDPSession.bind(context);
+  context.newCDPSession = async (...args) => {
+   const session = await createSession(...args);
+   const on = session.on.bind(session);
+   session.on = (event, listener) => {
+    if (event !== 'Page.screencastFrame') return on(event, listener);
+    return on(event, frame => {
+     void session.send('Page.screencastFrameAck', {sessionId:frame.sessionId}).catch(() => {});
+    });
+   };
+   return session;
+  };
+ }
  await context.route('**/*', async route => {
   const u = new URL(route.request().url());
-  if (u.pathname === '/worker-stop') process.exit(23);
+  if (u.pathname === '/worker-stop') {
+   if (stallRecovery) await appendFile(eventLog, 'fixture-stall-recovery\\n');
+   process.exit(23);
+  }
   if (u.pathname === '/redirect-escape') return route.fulfill({status:302,headers:{location:'https://not-approved.invalid/'}});
   if (u.pathname === '/challenge-redirect') return route.fulfill({status:302,headers:{location:'https://not-approved.invalid/'}});
   return route.fulfill({contentType:'text/html',body:\`<!doctype html><html><body style="margin:0;background:#fff;color:#111;font:20px sans-serif;height:2000px">
