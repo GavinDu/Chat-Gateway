@@ -272,7 +272,7 @@ pub enum CapabilityEvidence {
 }
 
 /// Input and output capability sets are intentionally independent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     pub input: BTreeSet<Modality>,
     pub output: BTreeSet<Modality>,
@@ -284,41 +284,6 @@ pub struct ProviderCapabilities {
     pub structured_output: bool,
     pub max_input_bytes: Option<usize>,
     pub max_output_bytes: Option<usize>,
-    pub context_tokens: Option<u32>,
-    pub output_tokens: Option<u32>,
-}
-
-impl Default for ProviderCapabilities {
-    fn default() -> Self {
-        Self {
-            input: BTreeSet::new(),
-            output: BTreeSet::new(),
-            input_mime_types: BTreeSet::new(),
-            output_mime_types: BTreeSet::new(),
-            streaming: false,
-            realtime: false,
-            tools: false,
-            structured_output: false,
-            max_input_bytes: None,
-            max_output_bytes: None,
-            context_tokens: None,
-            output_tokens: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CapabilityRequirements {
-    pub input: BTreeSet<Modality>,
-    pub output: BTreeSet<Modality>,
-    pub input_mime_types: BTreeSet<String>,
-    pub output_mime_types: BTreeSet<String>,
-    pub streaming: bool,
-    pub realtime: bool,
-    pub tools: bool,
-    pub structured_output: bool,
-    pub input_bytes: Option<usize>,
-    pub output_bytes: Option<usize>,
     pub context_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
 }
