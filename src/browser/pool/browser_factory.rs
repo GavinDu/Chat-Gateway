@@ -605,6 +605,33 @@ mod engine_regression_tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn native_dispatch_reports_missing_scope_separately_from_missing_callback_claim() {
+        use obscura_js::ops::{
+            receipt_fixture_dispatch_binding, with_native_receipt_attempt, ObscuraState,
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        let owner = Rc::new(RefCell::new(ObscuraState::new()));
+        tokio::task::LocalSet::new()
+            .run_until(with_native_receipt_attempt(Some(1), async {
+                assert_eq!(
+                    receipt_fixture_dispatch_binding(&owner),
+                    Some("callback_unclaimed")
+                );
+                let separate_task_owner = owner.clone();
+                tokio::task::spawn_local(async move {
+                    assert_eq!(
+                        receipt_fixture_dispatch_binding(&separate_task_owner),
+                        Some("no_attempt_scope")
+                    );
+                })
+                .await
+                .unwrap();
+            }))
+            .await;
+    }
+
     #[test]
     fn native_receipt_document_fence_rejects_stale_replacement_and_borrow() {
         use obscura_js::ops::{receipt_fixture_document_fence, ObscuraState};
@@ -1926,6 +1953,7 @@ mod engine_regression_tests {
         let before_demand = receipts.events();
         assert_eq!(before_demand.len(), 2, "{before_demand:?}");
         assert_eq!(before_demand[0]["stage"], "headers_observed");
+        assert_eq!(before_demand[0]["dispatch_binding"], "claimed");
         assert_eq!(before_demand[1]["stage"], "resource_allocated");
         assert_eq!(before_demand[1]["reads"], 0);
         assert_eq!(before_demand[1]["peak"], 0);
