@@ -3983,9 +3983,11 @@ const _innerTextBlockDisplays = new Set([
   'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
 ]);
 
-function _collectInnerText(node, items, inheritedVisibility = 'visible') {
+function _collectInnerText(node, items, inheritedVisibility = 'visible', inheritedWhiteSpace = 'normal') {
   if (node.nodeType === 3) {
-    if (inheritedVisibility === 'visible') items.push(node.data ?? '');
+    if (inheritedVisibility === 'visible') {
+      items.push({ text: node.data ?? '', whiteSpace: inheritedWhiteSpace });
+    }
     return;
   }
   if (node.nodeType !== 1) return;
@@ -3994,6 +3996,7 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
   const display = style.display;
   if (display === 'none') return;
   const visibility = style.visibility || inheritedVisibility;
+  const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
   if (visibility === 'visible' && node.tagName === 'BR') {
     items.push('\n');
     return;
@@ -4003,7 +4006,7 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
     : 0;
   if (breaks) items.push(breaks);
   for (const child of node.childNodes) {
-    _collectInnerText(child, items, visibility);
+    _collectInnerText(child, items, visibility, whiteSpace);
   }
   if (visibility !== 'visible') return;
   if (display === 'table-cell') items.push('\t');
@@ -4013,26 +4016,67 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
 
 function _renderedInnerText(element) {
   const items = [];
+  const whiteSpace = getComputedStyle(element).whiteSpace || 'normal';
   for (const child of element.childNodes) {
-    _collectInnerText(child, items);
+    _collectInnerText(child, items, 'visible', whiteSpace);
   }
   let result = '';
   let pendingBreaks = 0;
+  let pendingSpace = false;
+  const flushBreaks = () => {
+    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
+    pendingBreaks = 0;
+    pendingSpace = false;
+  };
+  const flushSpace = () => {
+    if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
+    pendingSpace = false;
+  };
   for (const item of items) {
     if (typeof item === 'number') {
       pendingBreaks = Math.max(pendingBreaks, item);
       continue;
     }
-    const text = item === '\n' || item === '\t'
-      ? item
-      : String(item).replace(/[\t\n\f\r ]+/g, ' ');
-    if (!text || (pendingBreaks && text === ' ')) continue;
-    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
-    pendingBreaks = 0;
-    result += text;
+    if (typeof item === 'string') {
+      if (!item) continue;
+      flushBreaks();
+      if (item === '\n') {
+        pendingSpace = false;
+        result += '\n';
+      } else {
+        flushSpace();
+        result += item;
+      }
+      continue;
+    }
+    const mode = item.whiteSpace;
+    const preserve = mode === 'pre' || mode === 'pre-wrap' || mode === 'break-spaces';
+    if (preserve) {
+      if (item.text) {
+        flushBreaks();
+        flushSpace();
+        result += item.text;
+      }
+      continue;
+    }
+    const preLine = mode === 'pre-line';
+    const text = String(item.text).replace(/\r\n?/g, '\n');
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index];
+      if (preLine && char === '\n') {
+        flushBreaks();
+        pendingSpace = false;
+        result += '\n';
+      } else if (/[ \t\f\n\r]/.test(char)) {
+        pendingSpace = true;
+      } else {
+        flushBreaks();
+        flushSpace();
+        result += char;
+      }
+    }
   }
-  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
-    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
+  return result;
 }
 
 const _elementStyles = new WeakMap();
