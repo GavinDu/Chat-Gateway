@@ -169,9 +169,9 @@
 +  }
 +  return result;
 +}
- 
- const _elementStyles = new WeakMap();
- const _elementStyleGet = _elementStyles.get.bind(_elementStyles);
+       pendingBreaks = Math.max(pendingBreaks, item);
+       continue;
+     }
 @@ -8462,6 +8462,142 @@
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
@@ -460,6 +460,7 @@
      "#).await;
      assert_eq!(out,json!([1,0,"email",true,false]));
  }
++
 +async fn inner_text_probe(html: &str, selector: &str) -> Value {
 +    let mut rt = ObscuraJsRuntime::new();
 +    rt.set_dom(obscura_dom::parse_html(html));
@@ -513,7 +514,6 @@
 +    );
 +    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
-+
 
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
