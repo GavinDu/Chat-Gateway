@@ -118,7 +118,7 @@
 -    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
 +  return result;
  }
-@@ -8462,6 +8462,142 @@
+@@ -8462,6 +8506,142 @@
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
  
@@ -261,7 +261,7 @@
  const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
    init = init || {};
    const request = input instanceof Request ? input : null;
-@@ -8549,13 +8685,33 @@
+@@ -8549,13 +8729,33 @@
    });
    _attachResponseAbort(response, signal);
    if (typeof parsed.bodyRid === 'number') {
@@ -302,7 +302,7 @@
    } else cleanup();
    if (parsed.requestId) {
      Object.defineProperty(response, "__obscuraRequestId", {
-@@ -9037,13 +9193,20 @@
+@@ -9037,13 +9237,20 @@
        this._bodyStream = null;
        this._bodyUsed = false;
        this._fetchBody = null;
@@ -323,7 +323,7 @@
      }
      get body() {
        if (this._bodyNull) return null;
-@@ -9052,6 +9215,7 @@
+@@ -9052,6 +9259,7 @@
          this._bodyStream = new ReadableStream({
            start: (controller) => {
              if (this._bodyAborted) { controller.error(this._bodyAbortReason); return; }
@@ -331,7 +331,7 @@
              const deliver = (bytes) => {
                if (bytes.length) controller.enqueue(bytes);
                controller.close();
-@@ -9061,6 +9225,7 @@
+@@ -9061,6 +9269,7 @@
            },
            cancel: () => {
              this._bodyUsed = true;
@@ -339,7 +339,7 @@
              if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
                __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
              }
-@@ -9072,9 +9237,38 @@
+@@ -9072,9 +9281,38 @@
          const response = this;
          const stream = this._bodyStream;
          const getReader = stream.getReader.bind(stream);
@@ -379,7 +379,7 @@
          };
          stream.releaseLock = function () {
            response._bodyUsed = true;
-@@ -9084,12 +9278,16 @@
+@@ -9084,12 +9322,16 @@
        return this._bodyStream;
      }
      get bodyUsed() { return this._bodyUsed; }
