@@ -4647,3 +4647,63 @@ mod modality_catalog_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod support_matrix_tests {
+    use super::ADAPTERS;
+    use crate::chat_backend::multimodal::Modality;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const MATRIX: &str = include_str!("../../docs/MULTIMODAL_SUPPORT_MATRIX.md");
+
+    fn modality_name(modality: &Modality) -> String {
+        serde_json::to_value(modality)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .expect("modality serializes as a string")
+    }
+
+    fn set(cell: &str) -> BTreeSet<String> {
+        cell.split(',')
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// The published support matrix is documentation users rely on to
+    /// decide what to send. It must never claim more (or less) than the
+    /// adapter contracts the router actually enforces.
+    #[test]
+    fn declared_modalities_match_adapter_contracts() {
+        let (_, rest) = MATRIX
+            .split_once("<!-- adapter-modalities:begin -->")
+            .expect("matrix begin marker");
+        let (table, _) = rest
+            .split_once("<!-- adapter-modalities:end -->")
+            .expect("matrix end marker");
+        let mut documented = BTreeMap::new();
+        for row in table.lines().filter(|line| line.starts_with('|')).skip(2) {
+            let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+            assert_eq!(cells.len(), 3, "malformed matrix row: {row}");
+            let previous = documented.insert(cells[0].to_owned(), (set(cells[1]), set(cells[2])));
+            assert!(previous.is_none(), "duplicate matrix row: {}", cells[0]);
+        }
+
+        let declared: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = ADAPTERS
+            .iter()
+            .map(|spec| {
+                (
+                    spec.id.to_owned(),
+                    (
+                        spec.input_modalities.iter().map(modality_name).collect(),
+                        spec.output_modalities.iter().map(modality_name).collect(),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            documented, declared,
+            "docs/MULTIMODAL_SUPPORT_MATRIX.md must list exactly the adapter modality contracts"
+        );
+    }
+}
