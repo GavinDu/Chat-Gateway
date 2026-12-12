@@ -29,7 +29,13 @@ for relative in sorted(manifest):
         patch.extend(difflib.unified_diff(
             before.decode().splitlines(True), after.decode().splitlines(True),
             fromfile="a/" + relative, tofile="b/" + relative))
-assert "".join(patch) == (vendor / "changes.patch").read_text(), "native review patch differs"
+expected_patch = "".join(patch)
+actual_patch = (vendor / "changes.patch").read_text()
+if expected_patch != actual_patch:
+    sys.stderr.write("".join(difflib.unified_diff(
+        expected_patch.splitlines(True), actual_patch.splitlines(True),
+        fromfile="generated-review-patch", tofile="carried-review-patch")))
+    raise AssertionError("native review patch differs")
 config = tomllib.loads((root / "Cargo.toml").read_text())
 revision = config["dependencies"]["obscura-core"]["rev"]
 assert revision == "0e2ee76383b95a14e51203799c4abc6790d6c7df"
