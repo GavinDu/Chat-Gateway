@@ -31,7 +31,7 @@ pub enum ImageDetail {
 /// A source handle, not a promise that the gateway has fetched or authorized it.
 /// Any future fetch/storage layer must apply its own ownership and SSRF controls.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "source", rename_all = "snake_case")]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaSource {
     HttpsUrl { url: String },
     Inline { bytes: Vec<u8> },
@@ -50,7 +50,10 @@ impl fmt::Debug for MediaSource {
 
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+// Unknown fields are refused rather than ignored, matching the wire layer's
+// indexed refusal: a dropped field (e.g. cache_control) would silently change
+// the request's meaning.
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContentPart {
     Text {
         text: String,
@@ -180,6 +183,33 @@ fn valid_mime(value: &str) -> bool {
     };
     token(kind) && token(subtype) && !subtype.contains('/')
 }
+/// Bidirectional overrides/isolates and zero-width characters render
+/// invisibly, so a name such as `report\u{202E}fdp.exe` can display as a
+/// different extension than the one it carries.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// A file name is a display label, never a path: no separators, no `.`/`..`
+/// path components, no control or invisible formatting characters.
+fn valid_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename.len() <= MAX_FILENAME_BYTES
+        && filename != "."
+        && filename != ".."
+        && !filename.contains(['/', '\\'])
+        && !filename
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format_char(c))
+}
+
 impl ContentPart {
     pub fn modality(&self) -> Modality {
         match self {
@@ -203,7 +233,11 @@ impl ContentPart {
                 if !valid_mime(mime_type) {
                     return Err(ContentValidationError::InvalidMimeType);
                 }
-                if !mime_type.starts_with("image/") {
+                // RFC 2045 §5.1: type and subtype names are case-insensitive.
+                if !mime_type
+                    .split_once('/')
+                    .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("image"))
+                {
                     return Err(ContentValidationError::InvalidImageMimeType);
                 }
             }
@@ -216,12 +250,7 @@ impl ContentPart {
                 if !valid_mime(mime_type) {
                     return Err(ContentValidationError::InvalidMimeType);
                 }
-                if filename.is_empty()
-                    || filename.len() > MAX_FILENAME_BYTES
-                    || filename.chars().any(char::is_control)
-                    || filename.contains('/')
-                    || filename.contains('\\')
-                {
+                if !valid_filename(filename) {
                     return Err(ContentValidationError::InvalidFilename);
                 }
             }
@@ -363,6 +392,89 @@ mod tests {
         assert_eq!(
             file.validate(),
             Err(ContentValidationError::InvalidFilename)
+        );
+    }
+
+    #[test]
+    fn image_mime_type_is_case_insensitive() {
+        for mime_type in ["IMAGE/PNG", "Image/Jpeg", "image/WEBP"] {
+            ContentPart::Image {
+                source: MediaSource::Inline { bytes: vec![1] },
+                mime_type: mime_type.into(),
+                detail: ImageDetail::Auto,
+            }
+            .validate()
+            .unwrap_or_else(|error| panic!("{mime_type}: {error}"));
+        }
+        // A type merely prefixed with "image" is still not an image.
+        assert_eq!(
+            ContentPart::Image {
+                source: MediaSource::Inline { bytes: vec![1] },
+                mime_type: "imagex/png".into(),
+                detail: ImageDetail::Auto,
+            }
+            .validate(),
+            Err(ContentValidationError::InvalidImageMimeType)
+        );
+    }
+
+    #[test]
+    fn filenames_reject_path_components_and_invisible_formatting() {
+        let file = |filename: &str| ContentPart::File {
+            source: MediaSource::Inline { bytes: vec![1] },
+            mime_type: "application/pdf".into(),
+            filename: filename.into(),
+        };
+        for filename in [
+            "",
+            ".",
+            "..",
+            "a/b.pdf",
+            "a\\b.pdf",
+            "nul\u{0}.pdf",
+            "report\u{202E}fdp.exe",
+            "zero\u{200B}width.pdf",
+            "isolate\u{2066}x.pdf",
+            "bom\u{FEFF}.pdf",
+        ] {
+            assert_eq!(
+                file(filename).validate(),
+                Err(ContentValidationError::InvalidFilename),
+                "{filename:?}"
+            );
+        }
+        assert_eq!(
+            file(&"a".repeat(super::MAX_FILENAME_BYTES + 1)).validate(),
+            Err(ContentValidationError::InvalidFilename)
+        );
+        for filename in [".env.example", "...pdf", "résumé 2026.pdf", "数据.csv"] {
+            file(filename)
+                .validate()
+                .unwrap_or_else(|error| panic!("{filename:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn unknown_part_types_fields_and_sources_fail_closed_at_deserialization() {
+        for json in [
+            // Deferred modalities are not representable (#1827/#1828).
+            r#"{"type":"audio","source":{"source":"inline","bytes":[1]}}"#,
+            r#"{"type":"video","source":{"source":"inline","bytes":[1]}}"#,
+            // An ignored field would silently change the request's meaning.
+            r#"{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}"#,
+            r#"{"type":"image","source":{"source":"inline","bytes":[1],"extra":1},"mime_type":"image/png","detail":"auto"}"#,
+            r#"{"type":"image","source":{"source":"data_url","url":"data:,x"},"mime_type":"image/png","detail":"auto"}"#,
+            r#"{"type":"image","source":{"source":"inline","bytes":[1]},"mime_type":"image/png","detail":"ultra"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ContentPart>(json).is_err(),
+                "must not deserialize: {json}"
+            );
+        }
+        assert!(serde_json::from_str::<Modality>(r#""audio""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<ContentPart>(r#"{"type":"text","text":"x"}"#).unwrap(),
+            ContentPart::Text { text: "x".into() }
         );
     }
 
