@@ -9,6 +9,7 @@ pub mod mistral;
 pub mod perplexity;
 pub mod qwen;
 
+use crate::chat_backend::multimodal::Modality;
 use crate::config::{AppConfig, ProviderConfig};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -284,17 +285,26 @@ pub struct AdapterSpec {
     pub streaming: StreamSignal,
     pub done: DoneSignal,
     pub threads: ThreadSupport,
+    pub input_modalities: &'static [Modality],
+    pub output_modalities: &'static [Modality],
     pub typing: TypingStrategy,
     factory: AdapterFactory,
+}
+
+#[derive(Clone, Copy)]
+struct AdapterContract {
+    strip_citations: bool,
+    done: DoneSignal,
+    threads: ThreadSupport,
+    input_modalities: &'static [Modality],
+    output_modalities: &'static [Modality],
 }
 
 const fn adapter_spec(
     provider: Provider,
     id: &'static str,
     selectors: &'static common::SelectorSet,
-    strip_citations: bool,
-    done: DoneSignal,
-    threads: ThreadSupport,
+    contract: AdapterContract,
     factory: AdapterFactory,
 ) -> AdapterSpec {
     AdapterSpec {
@@ -303,10 +313,12 @@ const fn adapter_spec(
         url: selectors.url,
         selectors,
         model_pairs: selectors.model_pairs,
-        strip_citations,
+        strip_citations: contract.strip_citations,
         streaming: StreamSignal::SharedStopControl,
-        done,
-        threads,
+        done: contract.done,
+        threads: contract.threads,
+        input_modalities: contract.input_modalities,
+        output_modalities: contract.output_modalities,
         typing: TypingStrategy::SharedComposer,
         factory,
     }
@@ -317,82 +329,117 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         Provider::Qwen,
         "qwen",
         &qwen::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(qwen::QwenAdapter { cfg }),
     ),
     adapter_spec(
         Provider::MetaAI,
         "metaai",
         &metaai::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::SidebarClick,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::SidebarClick,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(metaai::MetaAIAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Claude,
         "claude",
         &claude::SELECTORS,
-        false,
-        DoneSignal::StopControlDisappeared,
-        ThreadSupport::UrlAddressable,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StopControlDisappeared,
+            threads: ThreadSupport::UrlAddressable,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(claude::ClaudeAdapter { cfg }),
     ),
     adapter_spec(
         Provider::ChatGPT,
         "chatgpt",
         &chatgpt::SELECTORS,
-        false,
-        DoneSignal::StopControlDisappeared,
-        ThreadSupport::UrlAddressable,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StopControlDisappeared,
+            threads: ThreadSupport::UrlAddressable,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(chatgpt::ChatGPTAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Gemini,
         "gemini",
         &gemini::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(gemini::GeminiAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Grok,
         "grok",
         &grok::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(grok::GrokAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Manus,
         "manus",
         &manus::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        // A Manus task URL is not a verified resumable chat thread.
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(manus::ManusAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Mistral,
         "mistral",
         &mistral::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(mistral::MistralAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Perplexity,
         "perplexity",
         &perplexity::SELECTORS,
-        true,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: true,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(perplexity::PerplexityAdapter { cfg }),
     ),
 ];
@@ -4556,5 +4603,47 @@ mod image_only_send_terminal_tests {
         assert!(!error.to_string().contains("synthetic private alt"));
         assert!(!error.to_string().contains("data:image"));
         assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod modality_catalog_tests {
+    use super::ADAPTERS;
+    use crate::chat_backend::multimodal::Modality;
+
+    #[test]
+    fn every_registered_adapter_declares_conservative_input_and_output_modalities() {
+        let mut ids: Vec<_> = ADAPTERS.iter().map(|adapter| adapter.id).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "chatgpt",
+                "claude",
+                "gemini",
+                "grok",
+                "manus",
+                "metaai",
+                "mistral",
+                "perplexity",
+                "qwen",
+            ],
+            "every registered provider must have exactly one explicit modality declaration"
+        );
+
+        for adapter in ADAPTERS {
+            assert_eq!(
+                adapter.input_modalities,
+                &[Modality::Text],
+                "{} input capability must remain explicit and conservative",
+                adapter.id
+            );
+            assert_eq!(
+                adapter.output_modalities,
+                &[Modality::Text],
+                "{} output capability must remain explicit and conservative",
+                adapter.id
+            );
+        }
     }
 }

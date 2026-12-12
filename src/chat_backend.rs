@@ -1,4 +1,6 @@
 //! Canonical chat execution contract independent of the browser engine.
+
+pub mod multimodal;
 use crate::providers::common::{
     ProviderComposerInputRejectedError, ProviderTimeoutError, ProviderUnsupportedOutputError,
 };
