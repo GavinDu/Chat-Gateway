@@ -1411,3 +1411,178 @@
          })
      }
  
+
+--- a/obscura-js/js/bootstrap.js
++++ b/obscura-js/js/bootstrap.js
+@@ -3980,54 +3980,100 @@
+ const _innerTextBlockDisplays = new Set([
+   'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
+ ]);
+ 
+-function _collectInnerText(node, items, inheritedVisibility = 'visible') {
++function _collectInnerText(node, items, inheritedVisibility = 'visible', inheritedWhiteSpace = 'normal') {
+   if (node.nodeType === 3) {
+-    if (inheritedVisibility === 'visible') items.push(node.data ?? '');
++    if (inheritedVisibility === 'visible') {
++      items.push({ text: node.data ?? '', whiteSpace: inheritedWhiteSpace });
++    }
+     return;
+   }
+   if (node.nodeType !== 1) return;
+ 
+   const style = getComputedStyle(node);
+   const display = style.display;
+   if (display === 'none') return;
+   const visibility = style.visibility || inheritedVisibility;
++  const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
+   if (visibility === 'visible' && node.tagName === 'BR') {
+     items.push('\n');
+     return;
+@@
+   if (breaks) items.push(breaks);
+   for (const child of node.childNodes) {
+-    _collectInnerText(child, items, visibility);
++    _collectInnerText(child, items, visibility, whiteSpace);
+   }
+   if (visibility !== 'visible') return;
+   if (display === 'table-cell') items.push('\t');
+@@
+ function _renderedInnerText(element) {
+   const items = [];
++  const whiteSpace = getComputedStyle(element).whiteSpace || 'normal';
+   for (const child of element.childNodes) {
+-    _collectInnerText(child, items);
++    _collectInnerText(child, items, 'visible', whiteSpace);
+   }
+   let result = '';
+   let pendingBreaks = 0;
++  let pendingSpace = false;
++  const flushBreaks = () => {
++    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
++    pendingBreaks = 0;
++    pendingSpace = false;
++  };
++  const flushSpace = () => {
++    if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
++    pendingSpace = false;
++  };
+   for (const item of items) {
+     if (typeof item === 'number') {
+       pendingBreaks = Math.max(pendingBreaks, item);
+       continue;
+     }
+-    const text = item === '\n' || item === '\t'
+-      ? item
+-      : String(item).replace(/[\t\n\f\r ]+/g, ' ');
+-    if (!text || (pendingBreaks && text === ' ')) continue;
+-    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
+-    pendingBreaks = 0;
+-    result += text;
++    if (typeof item === 'string') {
++      if (!item) continue;
++      flushBreaks();
++      flushSpace();
++      result += item;
++      continue;
++    }
++    const mode = item.whiteSpace;
++    const preserve = mode === 'pre' || mode === 'pre-wrap' || mode === 'break-spaces';
++    if (preserve) {
++      if (item.text) {
++        flushBreaks();
++        flushSpace();
++        result += item.text;
++      }
++      continue;
++    }
++    const preLine = mode === 'pre-line';
++    const text = String(item.text).replace(/\r\n?/g, '\n');
++    for (let index = 0; index < text.length; index++) {
++      const char = text[index];
++      if (preLine && char === '\n') {
++        flushBreaks();
++        pendingSpace = false;
++        result += '\n';
++      } else if (/[ \t\f\n\r]/.test(char)) {
++        pendingSpace = true;
++      } else {
++        flushBreaks();
++        flushSpace();
++        result += char;
++      }
++    }
+   }
+-  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
+-    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
++  return result;
+ }
+
+--- a/obscura-js/src/lib.rs
++++ b/obscura-js/src/lib.rs
+@@ -10,6 +10,8 @@
+ #[cfg(test)]
+ mod indexed_db_tests;
++#[cfg(test)]
++mod inner_text_tests;
+ #[cfg(test)]
+ mod webcrypto_tests;
+ 
+--- /dev/null
++++ b/obscura-js/src/inner_text_tests.rs
+@@ -0,0 +1,65 @@
++use crate::runtime::ObscuraJsRuntime;
++use serde_json::{json, Value};
++
++async fn inner_text(html: &str, selector: &str) -> Value {
++    let mut rt = ObscuraJsRuntime::new();
++    rt.set_dom(obscura_dom::parse_html(html));
++    rt.set_url("https://inner-text.test/");
++    rt.run_page_init();
++    rt.execute_script(
++        "inner-text-regression",
++        &format!(
++            "globalThis.innerTextResult = document.querySelector({selector:?}).innerText;"
++        ),
++    )
++    .unwrap();
++    rt.run_event_loop_bounded(1000).await.unwrap();
++    rt.evaluate("innerTextResult").unwrap()
++}
++
++#[tokio::test]
++async fn inner_text_honors_computed_white_space_modes() {
++    let html = r#"
++        <div id="normal" style="white-space: normal">  alpha
++          beta  </div>
++        <div id="pre" style="white-space: pre">  alpha
++          beta  </div>
++        <div id="pre-wrap" style="white-space: pre-wrap">  alpha
++          beta  </div>
++        <div id="pre-line" style="white-space: pre-line">  alpha
++          beta  </div>
++        <div id="break-spaces" style="white-space: break-spaces">  alpha
++          beta  </div>
++    "#;
++    assert_eq!(inner_text(html, "#normal").await, json!("alpha beta"));
++    assert_eq!(inner_text(html, "#pre").await, json!("  alpha\n          beta  "));
++    assert_eq!(inner_text(html, "#pre-wrap").await, json!("  alpha\n          beta  "));
++    assert_eq!(inner_text(html, "#pre-line").await, json!("alpha\nbeta"));
++    assert_eq!(inner_text(html, "#break-spaces").await, json!("  alpha\n          beta  "));
++}
++
++#[tokio::test]
++async fn inner_text_preserves_nested_code_and_br_while_excluding_hidden_content() {
++    let html = r#"
++        <pre id="code"><code>  first
++    second<br>  third</code></pre>
++        <div id="paragraphs">
++          <p>one</p><p>two</p>
++          <span style="display:none">SYNTHETIC-HIDDEN-CODE</span>
++        </div>
++    "#;
++    assert_eq!(
++        inner_text(html, "#code").await,
++        json!("  first\n    second\n  third")
++    );
++    assert_eq!(inner_text(html, "#paragraphs").await, json!("one\n\ntwo"));
++}
