@@ -110,22 +110,31 @@ try {
   assert.deepEqual(await removed.json(),{ok:true,removed:false});
   assert.equal(await rejectedStream(ticket),401);
   pass('disabled-provider revocation is offline/idempotent and invalidates issued browser tickets');
-  stage = 'SQLite isolation';
-  const database = join(state,'conversations.sqlite3');
-  assert.equal((await stat(database)).mode & 0o777,0o600);
-  const check = spawnSync('python3',['-B','-c',
-    'import sqlite3,sys,json; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True); print(json.dumps([c.execute("pragma integrity_check").fetchone()[0],c.execute("pragma user_version").fetchone()[0]]))',database],
-    {encoding:'utf8',env:{PATH:process.env.PATH}});
-  assert.equal(check.status,0);
-  const [integrity,version] = JSON.parse(check.stdout);
-  assert.equal(integrity,'ok');assert(version>0);
-  pass('isolated SQLite integrity/schema and 0600 permissions');
   if (visual) {
     console.log('VISUAL_CHECK_READY port=8099; HTTP-only inspection, not provider E2E');
     await delay(40000);
   }
   await stop();assert.equal(child.exitCode,0);
   pass('native SIGTERM exit 0');
+  // Inspect the database only after a clean exit. The gateway closes its
+  // last connection on shutdown (and may between requests), and SQLite then
+  // removes the WAL -wal/-shm sidecars. Some SQLite builds (macOS system
+  // Python) refuse a mode=ro open of a WAL database without sidecars, so a
+  // check against the live process depended on connection timing. With the
+  // process stopped and no -wal left, the main file is complete and
+  // immutable=1 reads it exactly; a leftover -wal keeps plain mode=ro so its
+  // committed frames are still read.
+  stage = 'SQLite isolation';
+  const database = join(state,'conversations.sqlite3');
+  assert.equal((await stat(database)).mode & 0o777,0o600);
+  const check = spawnSync('python3',['-B','-c',
+    'import sqlite3,sys,json,os; p=sys.argv[1]; q="mode=ro" if os.path.exists(p+"-wal") else "mode=ro&immutable=1"; c=sqlite3.connect("file:"+p+"?"+q,uri=True); print(json.dumps([c.execute("pragma integrity_check").fetchone()[0],c.execute("pragma user_version").fetchone()[0]]))',database],
+    {encoding:'utf8',env:{PATH:process.env.PATH}});
+  assert.equal(check.status,0,'SQLite read-only check failed: '+check.stderr);
+  const [integrity,version] = JSON.parse(check.stdout);
+  assert.equal(integrity,'ok');assert(version>0);
+  assert.equal((await stat(database)).mode & 0o777,0o600);
+  pass('isolated SQLite integrity/schema and 0600 permissions');
   stage = 'explicit native-only Docker boundary';
   await start('native-only-image',keys,{CHAT_GATEWAY_EMBEDDED_BROWSER:'disabled'});
   await until(async()=>{try{return (await fetch(base+'/health')).status===200;}catch{return false;}});
