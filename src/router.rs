@@ -18,7 +18,6 @@ pub struct ProviderRouter {
     rotation: Arc<AtomicUsize>,
 }
 
-
 /// Retain candidates only when their declared adapter contract covers the
 /// complete request. A missing/unknown adapter is intentionally rejected.
 fn filter_compatible_candidates<F>(
@@ -33,8 +32,12 @@ fn filter_compatible_candidates<F>(
         let Some((input, output)) = capabilities_for(candidate) else {
             return false;
         };
-        required_input.iter().all(|modality| input.contains(modality))
-            && required_output.iter().all(|modality| output.contains(modality))
+        required_input
+            .iter()
+            .all(|modality| input.contains(modality))
+            && required_output
+                .iter()
+                .all(|modality| output.contains(modality))
     });
 }
 
@@ -194,17 +197,12 @@ impl ProviderRouter {
         // Unknown adapters fail closed. All required modalities must be
         // explicitly advertised in the adapter contract; model names are
         // never used as a capability heuristic.
-        filter_compatible_candidates(
-            &mut candidates,
-            required_input,
-            required_output,
-            |name| {
-                crate::providers::ADAPTERS
-                    .iter()
-                    .find(|spec| spec.id.eq_ignore_ascii_case(name))
-                    .map(|spec| (spec.input_modalities, spec.output_modalities))
-            },
-        );
+        filter_compatible_candidates(&mut candidates, required_input, required_output, |name| {
+            crate::providers::ADAPTERS
+                .iter()
+                .find(|spec| spec.id.eq_ignore_ascii_case(name))
+                .map(|spec| (spec.input_modalities, spec.output_modalities))
+        });
         // Round-robin rotates the starting provider across resolutions so
         // sustained load spreads over the pool instead of hammering the rank
         // head on every request. Affinity still moves a pinned conversation
@@ -310,8 +308,18 @@ mod tests {
     fn adapter_contracts_fail_closed_for_unsupported_and_unknown_modalities() {
         use crate::providers::ADAPTERS;
         for adapter in ADAPTERS {
-            assert_eq!(adapter.input_modalities, &[Modality::Text], "{}", adapter.id);
-            assert_eq!(adapter.output_modalities, &[Modality::Text], "{}", adapter.id);
+            assert_eq!(
+                adapter.input_modalities,
+                &[Modality::Text],
+                "{}",
+                adapter.id
+            );
+            assert_eq!(
+                adapter.output_modalities,
+                &[Modality::Text],
+                "{}",
+                adapter.id
+            );
         }
         let mut candidates = vec!["chatgpt".to_owned(), "not-registered".to_owned()];
         filter_compatible_candidates(
