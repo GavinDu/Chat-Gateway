@@ -1,3 +1,4 @@
+use crate::chat_backend::multimodal::Modality;
 use crate::config::AppConfig;
 use crate::memory::{ConversationStore, UnifiedMemory};
 use std::sync::{
@@ -15,6 +16,26 @@ pub struct ProviderRouter {
     /// of hammering the rank head. Only used when
     /// `server.pool_strategy == "round_robin"`.
     rotation: Arc<AtomicUsize>,
+}
+
+
+/// Retain candidates only when their declared adapter contract covers the
+/// complete request. A missing/unknown adapter is intentionally rejected.
+fn filter_compatible_candidates<F>(
+    candidates: &mut Vec<String>,
+    required_input: &[Modality],
+    required_output: &[Modality],
+    mut capabilities_for: F,
+) where
+    F: FnMut(&str) -> Option<(&'static [Modality], &'static [Modality])>,
+{
+    candidates.retain(|candidate| {
+        let Some((input, output)) = capabilities_for(candidate) else {
+            return false;
+        };
+        required_input.iter().all(|modality| input.contains(modality))
+            && required_output.iter().all(|modality| output.contains(modality))
+    });
 }
 
 impl ProviderRouter {
@@ -45,7 +66,29 @@ impl ProviderRouter {
         conversation_id: Option<&str>,
         memory: &UnifiedMemory,
     ) -> anyhow::Result<Vec<String>> {
-        let candidates = self.resolve_without_affinity(model);
+        self.resolve_for_owner_with_modalities(
+            owner_key_id,
+            model,
+            conversation_id,
+            memory,
+            &[Modality::Text],
+            &[Modality::Text],
+        )
+    }
+
+    /// Resolve only adapters that preserve every required input and output
+    /// modality. Capability filtering happens before round-robin and affinity,
+    /// so an incompatible sticky provider can never be promoted.
+    pub fn resolve_for_owner_with_modalities(
+        &self,
+        owner_key_id: &str,
+        model: &str,
+        conversation_id: Option<&str>,
+        memory: &UnifiedMemory,
+        required_input: &[Modality],
+        required_output: &[Modality],
+    ) -> anyhow::Result<Vec<String>> {
+        let candidates = self.resolve_without_affinity(model, required_input, required_output);
         self.with_affinity(owner_key_id, candidates, conversation_id, memory)
     }
 
@@ -84,12 +127,42 @@ impl ProviderRouter {
     where
         T: ConversationStore + ?Sized + 'static,
     {
-        let candidates = self.resolve_without_affinity(model);
+        self.resolve_for_owner_with_modalities_async(
+            owner_key_id,
+            model,
+            conversation_id,
+            memory,
+            &[Modality::Text],
+            &[Modality::Text],
+        )
+        .await
+    }
+
+    /// Async counterpart to the modality-aware resolver; it preserves the
+    /// non-blocking conversation-affinity read contract.
+    pub async fn resolve_for_owner_with_modalities_async<T>(
+        &self,
+        owner_key_id: &str,
+        model: &str,
+        conversation_id: Option<&str>,
+        memory: std::sync::Arc<T>,
+        required_input: &[Modality],
+        required_output: &[Modality],
+    ) -> anyhow::Result<Vec<String>>
+    where
+        T: ConversationStore + ?Sized + 'static,
+    {
+        let candidates = self.resolve_without_affinity(model, required_input, required_output);
         self.with_affinity_async(owner_key_id, candidates, conversation_id, memory)
             .await
     }
 
-    fn resolve_without_affinity(&self, model: &str) -> Vec<String> {
+    fn resolve_without_affinity(
+        &self,
+        model: &str,
+        required_input: &[Modality],
+        required_output: &[Modality],
+    ) -> Vec<String> {
         let model_lc = model.trim().to_lowercase();
         let mut candidates: Vec<String> = if model_lc == "auto" {
             self.enabled_in_priority_order()
@@ -118,6 +191,20 @@ impl ProviderRouter {
                 .map(|provider| provider.name.clone())
                 .collect()
         };
+        // Unknown adapters fail closed. All required modalities must be
+        // explicitly advertised in the adapter contract; model names are
+        // never used as a capability heuristic.
+        filter_compatible_candidates(
+            &mut candidates,
+            required_input,
+            required_output,
+            |name| {
+                crate::providers::ADAPTERS
+                    .iter()
+                    .find(|spec| spec.id.eq_ignore_ascii_case(name))
+                    .map(|spec| (spec.input_modalities, spec.output_modalities))
+            },
+        );
         // Round-robin rotates the starting provider across resolutions so
         // sustained load spreads over the pool instead of hammering the rank
         // head on every request. Affinity still moves a pinned conversation
@@ -217,6 +304,92 @@ mod tests {
             ],
         };
         ProviderRouter::new(Arc::new(cfg))
+    }
+
+    #[test]
+    fn adapter_contracts_fail_closed_for_unsupported_and_unknown_modalities() {
+        use crate::providers::ADAPTERS;
+        for adapter in ADAPTERS {
+            assert_eq!(adapter.input_modalities, &[Modality::Text], "{}", adapter.id);
+            assert_eq!(adapter.output_modalities, &[Modality::Text], "{}", adapter.id);
+        }
+        let mut candidates = vec!["chatgpt".to_owned(), "not-registered".to_owned()];
+        filter_compatible_candidates(
+            &mut candidates,
+            &[Modality::Image],
+            &[Modality::Text],
+            |name| {
+                ADAPTERS
+                    .iter()
+                    .find(|adapter| adapter.id.eq_ignore_ascii_case(name))
+                    .map(|adapter| (adapter.input_modalities, adapter.output_modalities))
+            },
+        );
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn modality_filter_requires_all_inputs_and_outputs() {
+        const TEXT: &[Modality] = &[Modality::Text];
+        const TEXT_IMAGE: &[Modality] = &[Modality::Text, Modality::Image];
+        const TEXT_IMAGE_OUTPUT: &[Modality] = &[Modality::Text, Modality::Image];
+        let mut candidates = vec![
+            "text-only".to_owned(),
+            "image-capable".to_owned(),
+            "missing-contract".to_owned(),
+        ];
+        filter_compatible_candidates(
+            &mut candidates,
+            &[Modality::Text, Modality::Image],
+            &[Modality::Text],
+            |name| match name {
+                "text-only" => Some((TEXT, TEXT)),
+                "image-capable" => Some((TEXT_IMAGE, TEXT_IMAGE_OUTPUT)),
+                _ => None,
+            },
+        );
+        assert_eq!(candidates, vec!["image-capable"]);
+    }
+
+    #[test]
+    fn incompatible_candidates_are_removed_before_affinity_and_rotation() {
+        const TEXT: &[Modality] = &[Modality::Text];
+        const IMAGE_TEXT: &[Modality] = &[Modality::Image, Modality::Text];
+        let mut candidates = vec![
+            "text-a".to_owned(),
+            "image-b".to_owned(),
+            "text-c".to_owned(),
+        ];
+        filter_compatible_candidates(
+            &mut candidates,
+            &[Modality::Image],
+            &[Modality::Text],
+            |name| match name {
+                "text-a" | "text-c" => Some((TEXT, TEXT)),
+                "image-b" => Some((IMAGE_TEXT, TEXT)),
+                _ => None,
+            },
+        );
+        assert_eq!(candidates, vec!["image-b"]);
+        candidates.rotate_left(1);
+        assert_eq!(candidates, vec!["image-b"]);
+    }
+
+    #[test]
+    fn image_requirement_excludes_text_only_pinned_provider() {
+        let r = router();
+        let memory = UnifiedMemory::new(1000);
+        assert!(r
+            .resolve_for_owner_with_modalities(
+                "local",
+                "chatgpt/gpt-4o",
+                None,
+                &memory,
+                &[Modality::Image],
+                &[Modality::Text],
+            )
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
