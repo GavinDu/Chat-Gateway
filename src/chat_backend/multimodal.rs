@@ -174,16 +174,12 @@ fn valid_mime(value: &str) -> bool {
     };
     let token = |part: &str| {
         !part.is_empty()
-            && part.bytes().all(|b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(
-                        b,
-                        b'!' | b'#' | b'
-            })
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     };
     token(kind) && token(subtype) && !subtype.contains('/')
 }
-
 impl ContentPart {
     pub fn modality(&self) -> Modality {
         match self {
