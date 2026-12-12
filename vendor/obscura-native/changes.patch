@@ -11,7 +11,118 @@
  # TLS fingerprint and client hints as stealth navigation.
 --- a/obscura-js/js/bootstrap.js
 +++ b/obscura-js/js/bootstrap.js
-@@ -8462,6 +8462,142 @@
+@@ -3983,9 +3983,11 @@
+   'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
+ ]);
+ 
+-function _collectInnerText(node, items, inheritedVisibility = 'visible') {
++function _collectInnerText(node, items, inheritedVisibility = 'visible', inheritedWhiteSpace = 'normal') {
+   if (node.nodeType === 3) {
+-    if (inheritedVisibility === 'visible') items.push(node.data ?? '');
++    if (inheritedVisibility === 'visible') {
++      items.push({ text: node.data ?? '', whiteSpace: inheritedWhiteSpace });
++    }
+     return;
+   }
+   if (node.nodeType !== 1) return;
+@@ -3994,6 +3996,7 @@
+   const display = style.display;
+   if (display === 'none') return;
+   const visibility = style.visibility || inheritedVisibility;
++  const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
+   if (visibility === 'visible' && node.tagName === 'BR') {
+     items.push('\n');
+     return;
+@@ -4003,7 +4006,7 @@
+     : 0;
+   if (breaks) items.push(breaks);
+   for (const child of node.childNodes) {
+-    _collectInnerText(child, items, visibility);
++    _collectInnerText(child, items, visibility, whiteSpace);
+   }
+   if (visibility !== 'visible') return;
+   if (display === 'table-cell') items.push('\t');
+@@ -4013,26 +4016,69 @@
+ 
+ function _renderedInnerText(element) {
+   const items = [];
++  const whiteSpace = getComputedStyle(element).whiteSpace || 'normal';
+   for (const child of element.childNodes) {
+-    _collectInnerText(child, items);
++    _collectInnerText(child, items, 'visible', whiteSpace);
+   }
+   let result = '';
+   let pendingBreaks = 0;
++  let pendingSpace = false;
++  const flushBreaks = () => {
++    if (pendingBreaks) {
++      if (result) result += '\n'.repeat(pendingBreaks);
++      pendingSpace = false;
++    }
++    pendingBreaks = 0;
++  };
++  const flushSpace = () => {
++    if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
++    pendingSpace = false;
++  };
+   for (const item of items) {
+     if (typeof item === 'number') {
+       pendingBreaks = Math.max(pendingBreaks, item);
+       continue;
+     }
+-    const text = item === '\n' || item === '\t'
+-      ? item
+-      : String(item).replace(/[\t\n\f\r ]+/g, ' ');
+-    if (!text || (pendingBreaks && text === ' ')) continue;
+-    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
+-    pendingBreaks = 0;
+-    result += text;
++    if (typeof item === 'string') {
++      if (!item) continue;
++      flushBreaks();
++      if (item === '\n') {
++        pendingSpace = false;
++        result += '\n';
++      } else {
++        flushSpace();
++        result += item;
++      }
++      continue;
++    }
++    const mode = item.whiteSpace;
++    const preserve = mode === 'pre' || mode === 'pre-wrap' || mode === 'break-spaces';
++    if (preserve) {
++      if (item.text) {
++        flushBreaks();
++        flushSpace();
++        result += item.text;
++      }
++      continue;
++    }
++    const preLine = mode === 'pre-line';
++    const text = String(item.text).replace(/\r\n?/g, '\n');
++    for (let index = 0; index < text.length; index++) {
++      const char = text[index];
++      if (preLine && char === '\n') {
++        flushBreaks();
++        pendingSpace = false;
++        result += '\n';
++      } else if (/[ \t\f\n\r]/.test(char)) {
++        pendingSpace = true;
++      } else {
++        flushBreaks();
++        flushSpace();
++        result += char;
++      }
++    }
+   }
+-  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
+-    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
++  return result;
+ }
+ 
+ const _elementStyles = new WeakMap();
+@@ -8462,6 +8506,142 @@
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
  
@@ -154,7 +265,7 @@
  const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
    init = init || {};
    const request = input instanceof Request ? input : null;
-@@ -8549,13 +8685,33 @@
+@@ -8549,13 +8729,33 @@
    });
    _attachResponseAbort(response, signal);
    if (typeof parsed.bodyRid === 'number') {
@@ -195,7 +306,7 @@
    } else cleanup();
    if (parsed.requestId) {
      Object.defineProperty(response, "__obscuraRequestId", {
-@@ -9037,13 +9193,20 @@
+@@ -9037,13 +9237,20 @@
        this._bodyStream = null;
        this._bodyUsed = false;
        this._fetchBody = null;
@@ -216,7 +327,7 @@
      }
      get body() {
        if (this._bodyNull) return null;
-@@ -9052,6 +9215,7 @@
+@@ -9052,6 +9259,7 @@
          this._bodyStream = new ReadableStream({
            start: (controller) => {
              if (this._bodyAborted) { controller.error(this._bodyAbortReason); return; }
@@ -224,7 +335,7 @@
              const deliver = (bytes) => {
                if (bytes.length) controller.enqueue(bytes);
                controller.close();
-@@ -9061,6 +9225,7 @@
+@@ -9061,6 +9269,7 @@
            },
            cancel: () => {
              this._bodyUsed = true;
@@ -232,7 +343,7 @@
              if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
                __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
              }
-@@ -9072,9 +9237,38 @@
+@@ -9072,9 +9281,38 @@
          const response = this;
          const stream = this._bodyStream;
          const getReader = stream.getReader.bind(stream);
@@ -272,7 +383,7 @@
          };
          stream.releaseLock = function () {
            response._bodyUsed = true;
-@@ -9084,12 +9278,16 @@
+@@ -9084,12 +9322,16 @@
        return this._bodyStream;
      }
      get bodyUsed() { return this._bodyUsed; }
@@ -293,6 +404,66 @@
        if (this._fetchBody) {
          const promise = this._fetchBody.promise.then(bytes => bytes.slice());
          promise.catch(() => {});
+--- a/obscura-js/src/indexed_db_tests.rs
++++ b/obscura-js/src/indexed_db_tests.rs
+@@ -340,3 +340,57 @@
+     "#).await;
+     assert_eq!(out,json!([1,0,"email",true,false]));
+ }
++
++async fn inner_text_probe(html: &str, selector: &str) -> Value {
++    let mut rt = ObscuraJsRuntime::new();
++    rt.set_dom(obscura_dom::parse_html(html));
++    rt.set_url("https://inner-text.test/");
++    rt.run_page_init();
++    rt.execute_script(
++        "inner-text-regression",
++        &format!(
++            "globalThis.innerTextResult = document.querySelector({selector:?}).innerText;"
++        ),
++    )
++    .unwrap();
++    rt.run_event_loop_bounded(1000).await.unwrap();
++    rt.evaluate("innerTextResult").unwrap()
++}
++
++#[tokio::test]
++async fn inner_text_honors_computed_white_space_modes() {
++    let html = r#"
++        <div id="normal" style="white-space: normal">  alpha
++          beta  </div>
++        <div id="pre" style="white-space: pre">  alpha
++          beta  </div>
++        <div id="pre-wrap" style="white-space: pre-wrap">  alpha
++          beta  </div>
++        <div id="pre-line" style="white-space: pre-line">  alpha
++          beta  </div>
++        <div id="break-spaces" style="white-space: break-spaces">  alpha
++          beta  </div>
++    "#;
++    assert_eq!(inner_text_probe(html, "#normal").await, json!("alpha beta"));
++    assert_eq!(inner_text_probe(html, "#pre").await, json!("  alpha\n          beta  "));
++    assert_eq!(inner_text_probe(html, "#pre-wrap").await, json!("  alpha\n          beta  "));
++    assert_eq!(inner_text_probe(html, "#pre-line").await, json!("alpha\nbeta"));
++    assert_eq!(inner_text_probe(html, "#break-spaces").await, json!("  alpha\n          beta  "));
++}
++
++#[tokio::test]
++async fn inner_text_preserves_nested_code_and_br_while_excluding_hidden_content() {
++    let html = r#"
++        <pre id="code"><code>  first
++    second<br>  third</code></pre>
++        <div id="paragraphs">
++          <p>one</p><p>two</p>
++          <span style="display:none">SYNTHETIC-HIDDEN-CODE</span>
++        </div>
++    "#;
++    assert_eq!(
++        inner_text_probe(html, "#code").await,
++        json!("  first\n    second\n  third")
++    );
++    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
++}
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -1065,6 +1065,501 @@
