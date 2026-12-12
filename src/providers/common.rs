@@ -7579,7 +7579,6 @@ mod visible_response_image_tests {
     }
 }
 
-
 #[cfg(test)]
 mod composer_reader_equivalence_tests {
     use obscura_core::Browser;
@@ -7592,7 +7591,9 @@ mod composer_reader_equivalence_tests {
             <div id="editor" contenteditable="true" style="white-space: pre-wrap">  alpha<br>    beta<span style="display:none">SYNTHETIC-HIDDEN-CODE</span></div>
         </body></html>"#;
         let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
-        page.goto(&format!("data:text/html,{encoded}")).await.unwrap();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
 
         let engine = page.evaluate("document.querySelector('#editor').innerText");
         let chatgpt = page.evaluate(&format!(
@@ -7605,7 +7606,13 @@ mod composer_reader_equivalence_tests {
         ));
 
         assert_eq!(engine.as_str(), Some("  alpha\n    beta"));
-        assert_eq!(chatgpt, engine, "ChatGPT composer reader must match engine rendering");
-        assert_eq!(metaai, engine, "Meta AI composer reader must match engine rendering");
+        assert_eq!(
+            chatgpt, engine,
+            "ChatGPT composer reader must match engine rendering"
+        );
+        assert_eq!(
+            metaai, engine,
+            "Meta AI composer reader must match engine rendering"
+        );
     }
 }
