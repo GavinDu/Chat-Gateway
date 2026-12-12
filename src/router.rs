@@ -349,7 +349,7 @@ mod tests {
         filter_compatible_candidates(
             &mut candidates,
             &[Modality::Text, Modality::Image],
-            &[Modality::Text],
+            &[Modality::Text, Modality::Image],
             |name| match name {
                 "text-only" => Some((TEXT, TEXT)),
                 "image-capable" => Some((TEXT_IMAGE, TEXT_IMAGE_OUTPUT)),
@@ -398,6 +398,69 @@ mod tests {
             )
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn incompatible_stored_affinity_is_not_promoted() {
+        use crate::memory::ChatMessage;
+
+        let router = router();
+        let memory = Arc::new(UnifiedMemory::new(1000));
+        memory
+            .clone()
+            .persist_turn(
+                "owner-a".into(),
+                "conversation-image-history".into(),
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "prior image request".into(),
+                }],
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "text response".into(),
+                },
+                "chatgpt".into(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let candidates = router
+            .resolve_for_owner_with_modalities_async(
+                "owner-a",
+                "auto",
+                Some("conversation-image-history"),
+                memory,
+                &[Modality::Image],
+                &[Modality::Text],
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            candidates.is_empty(),
+            "stored text-only affinity must not reintroduce an incompatible provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_modality_resolution_fails_closed_for_text_only_adapters() {
+        let router = router();
+        let memory = Arc::new(UnifiedMemory::new(1000));
+
+        let candidates = router
+            .resolve_for_owner_with_modalities_async(
+                "owner-a",
+                "auto",
+                None,
+                memory,
+                &[Modality::Text, Modality::Image],
+                &[Modality::Text],
+            )
+            .await
+            .unwrap();
+
+        assert!(candidates.is_empty());
     }
 
     #[test]
