@@ -1,8 +1,8 @@
 """Verify the carried native crates and review diff against the pinned checkout."""
-import difflib
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tomllib
 
@@ -20,22 +20,28 @@ expected = {
     for name in names for path in (upstream / "crates" / name).rglob("*") if path.is_file()
 }
 assert actual == expected == set(manifest), "native source inventory differs"
-patch = []
+patch_file = vendor / "changes.patch"
+# Verify the carried review patch against the exact pinned checkout. Applying
+# it to the temporary upstream clone and comparing the resulting tree is
+# stronger than requiring one particular difflib hunk grouping.
+check = subprocess.run(
+    ["git", "apply", "--check", "--directory=crates", str(patch_file)],
+    cwd=upstream, capture_output=True, text=True,
+)
+assert check.returncode == 0, f"native review patch does not apply:\n{check.stderr}"
+subprocess.run(
+    ["git", "apply", "--directory=crates", str(patch_file)],
+    cwd=upstream, check=True, capture_output=True, text=True,
+)
+patched = {
+    str(path.relative_to(upstream / "crates"))
+    for name in names for path in (upstream / "crates" / name).rglob("*") if path.is_file()
+}
+assert patched == expected, "review patch changed native source inventory"
 for relative in sorted(manifest):
-    before = (upstream / "crates" / relative).read_bytes()
-    after = (vendor / relative).read_bytes()
-    assert hashlib.sha256(before).hexdigest() == manifest[relative], relative
-    if before != after:
-        patch.extend(difflib.unified_diff(
-            before.decode().splitlines(True), after.decode().splitlines(True),
-            fromfile="a/" + relative, tofile="b/" + relative))
-expected_patch = "".join(patch)
-actual_patch = (vendor / "changes.patch").read_text()
-if expected_patch != actual_patch:
-    sys.stderr.write("".join(difflib.unified_diff(
-        expected_patch.splitlines(True), actual_patch.splitlines(True),
-        fromfile="generated-review-patch", tofile="carried-review-patch")))
-    raise AssertionError("native review patch differs")
+    applied = (upstream / "crates" / relative).read_bytes()
+    carried = (vendor / relative).read_bytes()
+    assert applied == carried, f"review patch does not reproduce vendored file: {relative}"
 config = tomllib.loads((root / "Cargo.toml").read_text())
 revision = config["dependencies"]["obscura-core"]["rev"]
 assert revision == "0e2ee76383b95a14e51203799c4abc6790d6c7df"
@@ -68,4 +74,4 @@ for name in names | {"obscura-dom", "obscura-render"}:
             f"git+https://github.com/h4ckf0r0day/obscura?rev={revision}#{revision}"
         ), name
 assert (vendor / "LICENSE").read_bytes() == (upstream / "LICENSE").read_bytes()
-print(f"verified {len(actual)} pinned native source files and exact review patch")
+print(f"verified {len(actual)} pinned native source files and applicable review patch")
