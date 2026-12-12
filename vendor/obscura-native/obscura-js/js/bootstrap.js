@@ -4024,9 +4024,11 @@ function _renderedInnerText(element) {
   let pendingBreaks = 0;
   let pendingSpace = false;
   const flushBreaks = () => {
-    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
+    if (pendingBreaks) {
+      if (result) result += '\n'.repeat(pendingBreaks);
+      pendingSpace = false;
+    }
     pendingBreaks = 0;
-    pendingSpace = false;
   };
   const flushSpace = () => {
     if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
