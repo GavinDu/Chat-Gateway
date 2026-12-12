@@ -1572,7 +1572,7 @@
 
 --- a/obscura-js/src/lib.rs
 +++ b/obscura-js/src/lib.rs
-@@ -14,4 +14,6 @@
+@@ -12,4 +12,6 @@
  #[cfg(test)]
  mod indexed_db_tests;
 +#[cfg(test)]
@@ -1582,7 +1582,7 @@
 
 --- /dev/null
 +++ b/obscura-js/src/inner_text_tests.rs
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +use crate::runtime::ObscuraJsRuntime;
 +use serde_json::{json, Value};
 +
