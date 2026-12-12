@@ -388,47 +388,13 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
 // blocks; never treat controls, hidden clones or user echoes as model text.
 // The same expression is used by synchronous extraction and response polling.
 //
-// The pinned Obscura innerText collapses every whitespace run to one space,
-// even inside <pre>, so multi-line code arrives flattened onto one line.
-// withCodeWhitespace restores the source whitespace of a code container only
-// when ALL of its textContent is already in the rendered text (whitespace-
-// insensitive equality). Hidden descendants make that equality fail, so this
-// can never surface text innerText withheld. On engines that already keep
-// <pre> whitespace the rendered form equals the source and nothing changes.
+// Obscura's pinned innerText now honors computed white-space. Keep response
+// extraction on the engine's rendered-text path: hidden and non-rendered
+// descendants remain excluded, while preformatted code retains its spacing.
 const RESPONSE_RENDERED_TEXT_JS: &str = r#"
-    const squashWhitespace = value => String(value || '').replace(/\s+/g, ' ').trim();
-    const withCodeWhitespace = (root, text) => {
-        let containers = [];
-        try {
-            const pres = Array.from(root.querySelectorAll('pre'));
-            if (root.matches && root.matches('pre')) pres.unshift(root);
-            for (const pre of pres) {
-                const outer = pre.parentElement && pre.parentElement.closest('pre');
-                if (outer && (outer === root || root.contains(outer))) continue;
-                // Prefer the <code> body: a <pre> may also hold a language
-                // label or toolbar laid out as separate blocks.
-                const codes = Array.from(pre.querySelectorAll('code'))
-                    .filter(code => !(code.parentElement && code.parentElement.closest('code')));
-                containers.push(...(codes.length ? codes : [pre]));
-            }
-        } catch (_) { return text; }
-        let out = '';
-        let cursor = 0;
-        for (const el of containers) {
-            const raw = String(el.textContent || '').replace(/^\n+|\s+$/g, '');
-            const shown = String(el.innerText || '').trim();
-            if (!raw || !shown || raw === shown) continue;
-            if (squashWhitespace(raw) !== squashWhitespace(shown)) continue;
-            const at = text.indexOf(shown, cursor);
-            if (at < 0) continue;
-            out += text.slice(cursor, at) + raw;
-            cursor = at + shown.length;
-        }
-        return cursor ? out + text.slice(cursor) : text;
-    };
     const renderedText = node => {
         const ordinary = () => node.querySelector('*')
-            ? withCodeWhitespace(node, node.innerText || '')
+            ? (node.innerText || '')
             : (node.textContent || '');
         if (!node.matches('[class*="DilResponseRoot-"]')) return ordinary();
         const blocks = Array.from(node.querySelectorAll('[class*="MarkdownRoot-"]'))
@@ -446,7 +412,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
                 return true;
             });
         return blocks.map(block => block.querySelector('*')
-            ? withCodeWhitespace(block, block.innerText || '')
+            ? (block.innerText || '')
             : (block.textContent || '')).join('\n\n');
     };
 "#;
@@ -7610,5 +7576,36 @@ mod visible_response_image_tests {
         .await;
         assert_eq!(result.text.as_deref(), Some("latest text response"));
         assert_eq!(result.image_count, 0);
+    }
+}
+
+
+#[cfg(test)]
+mod composer_reader_equivalence_tests {
+    use obscura_core::Browser;
+
+    #[tokio::test]
+    async fn composer_readers_match_engine_inner_text_for_pre_wrap_drafts() {
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="editor" contenteditable="true" style="white-space: pre-wrap">  alpha<br>    beta<span style="display:none">SYNTHETIC-HIDDEN-CODE</span></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}")).await.unwrap();
+
+        let engine = page.evaluate("document.querySelector('#editor').innerText");
+        let chatgpt = page.evaluate(&format!(
+            "({})(document.querySelector('#editor'))",
+            include_str!("composer_text.js")
+        ));
+        let metaai = page.evaluate(&format!(
+            "({})(document.querySelector('#editor'))",
+            include_str!("metaai_composer_text.js")
+        ));
+
+        assert_eq!(engine.as_str(), Some("  alpha\n    beta"));
+        assert_eq!(chatgpt, engine, "ChatGPT composer reader must match engine rendering");
+        assert_eq!(metaai, engine, "Meta AI composer reader must match engine rendering");
     }
 }
