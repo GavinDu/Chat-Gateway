@@ -31,7 +31,7 @@
    const visibility = style.visibility || inheritedVisibility;
 +  const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
    if (visibility === 'visible' && node.tagName === 'BR') {
-     items.push('\\n');
+     items.push('\n');
      return;
 @@ -4003,7 +4006,7 @@
      : 0;
@@ -41,7 +41,7 @@
 +    _collectInnerText(child, items, visibility, whiteSpace);
    }
    if (visibility !== 'visible') return;
-   if (display === 'table-cell') items.push('\\t');
+   if (display === 'table-cell') items.push('\t');
 @@ -4013,26 +4016,67 @@
  
  function _renderedInnerText(element) {
@@ -55,12 +55,12 @@
    let pendingBreaks = 0;
 +  let pendingSpace = false;
 +  const flushBreaks = () => {
-+    if (pendingBreaks && result) result += '\\n'.repeat(pendingBreaks);
++    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
 +    pendingBreaks = 0;
 +    pendingSpace = false;
 +  };
 +  const flushSpace = () => {
-+    if (pendingSpace && result && !result.endsWith('\\n')) result += ' ';
++    if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
 +    pendingSpace = false;
 +  };
    for (const item of items) {
@@ -68,19 +68,19 @@
        pendingBreaks = Math.max(pendingBreaks, item);
        continue;
      }
--    const text = item === '\\n' || item === '\\t'
+-    const text = item === '\n' || item === '\t'
 -      ? item
--      : String(item).replace(/[\\t\\n\\f\\r ]+/g, ' ');
+-      : String(item).replace(/[\t\n\f\r ]+/g, ' ');
 -    if (!text || (pendingBreaks && text === ' ')) continue;
--    if (pendingBreaks && result) result += '\\n'.repeat(pendingBreaks);
+-    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
 -    pendingBreaks = 0;
 -    result += text;
 +    if (typeof item === 'string') {
 +      if (!item) continue;
 +      flushBreaks();
-+      if (item === '\\n') {
++      if (item === '\n') {
 +        pendingSpace = false;
-+        result += '\\n';
++        result += '\n';
 +      } else {
 +        flushSpace();
 +        result += item;
@@ -98,14 +98,14 @@
 +      continue;
 +    }
 +    const preLine = mode === 'pre-line';
-+    const text = String(item.text).replace(/\\r\\n?/g, '\\n');
++    const text = String(item.text).replace(/\r\n?/g, '\n');
 +    for (let index = 0; index < text.length; index++) {
 +      const char = text[index];
-+      if (preLine && char === '\\n') {
++      if (preLine && char === '\n') {
 +        flushBreaks();
 +        pendingSpace = false;
-+        result += '\\n';
-+      } else if (/[ \\t\\f\\n\\r]/.test(char)) {
++        result += '\n';
++      } else if (/[ \t\f\n\r]/.test(char)) {
 +        pendingSpace = true;
 +      } else {
 +        flushBreaks();
@@ -114,8 +114,8 @@
 +      }
 +    }
    }
--  return result.replace(/ +/g, ' ').replace(/ *\\n */g, '\\n')
--    .replace(/^[ \\n\\t]+|[ \\n\\t]+$/g, '');
+-  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
+-    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
 +  return result;
  }
 @@ -8462,6 +8462,142 @@
