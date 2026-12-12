@@ -114,7 +114,6 @@
 +      }
 +    }
 +  }
--  }
 -  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
 -    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
 +  return result;
