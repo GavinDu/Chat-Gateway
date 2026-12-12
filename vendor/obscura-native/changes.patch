@@ -114,14 +114,14 @@
 +      }
 +    }
    }
+-  }
 -  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
 -    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
++  }
 +  return result;
-   }
  }
  
  const _elementStyles = new WeakMap();
- const _elementStyleGet = _elementStyles.get.bind(_elementStyles);
 @@ -8462,6 +8506,142 @@
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
