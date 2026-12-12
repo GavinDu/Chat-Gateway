@@ -1414,48 +1414,105 @@
 
 --- a/obscura-js/js/bootstrap.js
 +++ b/obscura-js/js/bootstrap.js
-@@ -3980,54 +3980,100 @@
- const _innerTextBlockDisplays = new Set([
-   'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
- ]);
- 
+@@ -3980,55 +3980,99 @@
+-const _innerTextBlockDisplays = new Set([
+-  'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
+-]);
+-
 -function _collectInnerText(node, items, inheritedVisibility = 'visible') {
-+function _collectInnerText(node, items, inheritedVisibility = 'visible', inheritedWhiteSpace = 'normal') {
-   if (node.nodeType === 3) {
+-  if (node.nodeType === 3) {
 -    if (inheritedVisibility === 'visible') items.push(node.data ?? '');
+-    return;
+-  }
+-  if (node.nodeType !== 1) return;
+-
+-  const style = getComputedStyle(node);
+-  const display = style.display;
+-  if (display === 'none') return;
+-  const visibility = style.visibility || inheritedVisibility;
+-  if (visibility === 'visible' && node.tagName === 'BR') {
+-    items.push('\n');
+-    return;
+-  }
+-  const breaks = visibility === 'visible'
+-    ? (node.tagName === 'P' ? 2 : (_innerTextBlockDisplays.has(display) ? 1 : 0))
+-    : 0;
+-  if (breaks) items.push(breaks);
+-  for (const child of node.childNodes) {
+-    _collectInnerText(child, items, visibility);
+-  }
+-  if (visibility !== 'visible') return;
+-  if (display === 'table-cell') items.push('\t');
+-  if (display === 'table-row') items.push('\n');
+-  if (breaks) items.push(breaks);
+-}
+-
+-function _renderedInnerText(element) {
+-  const items = [];
+-  for (const child of element.childNodes) {
+-    _collectInnerText(child, items);
+-  }
+-  let result = '';
+-  let pendingBreaks = 0;
+-  for (const item of items) {
+-    if (typeof item === 'number') {
+-      pendingBreaks = Math.max(pendingBreaks, item);
+-      continue;
+-    }
+-    const text = item === '\n' || item === '\t'
+-      ? item
+-      : String(item).replace(/[\t\n\f\r ]+/g, ' ');
+-    if (!text || (pendingBreaks && text === ' ')) continue;
+-    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
+-    pendingBreaks = 0;
+-    result += text;
+-  }
+-  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
+-    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
+-}
++const _innerTextBlockDisplays = new Set([
++  'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
++]);
++
++function _collectInnerText(node, items, inheritedVisibility = 'visible', inheritedWhiteSpace = 'normal') {
++  if (node.nodeType === 3) {
 +    if (inheritedVisibility === 'visible') {
 +      items.push({ text: node.data ?? '', whiteSpace: inheritedWhiteSpace });
 +    }
-     return;
-   }
-   if (node.nodeType !== 1) return;
- 
-   const style = getComputedStyle(node);
-   const display = style.display;
-   if (display === 'none') return;
-   const visibility = style.visibility || inheritedVisibility;
++    return;
++  }
++  if (node.nodeType !== 1) return;
++
++  const style = getComputedStyle(node);
++  const display = style.display;
++  if (display === 'none') return;
++  const visibility = style.visibility || inheritedVisibility;
 +  const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
-   if (visibility === 'visible' && node.tagName === 'BR') {
-     items.push('\n');
-     return;
-@@
-   if (breaks) items.push(breaks);
-   for (const child of node.childNodes) {
--    _collectInnerText(child, items, visibility);
++  if (visibility === 'visible' && node.tagName === 'BR') {
++    items.push('\n');
++    return;
++  }
++  const breaks = visibility === 'visible'
++    ? (node.tagName === 'P' ? 2 : (_innerTextBlockDisplays.has(display) ? 1 : 0))
++    : 0;
++  if (breaks) items.push(breaks);
++  for (const child of node.childNodes) {
 +    _collectInnerText(child, items, visibility, whiteSpace);
-   }
-   if (visibility !== 'visible') return;
-   if (display === 'table-cell') items.push('\t');
-@@
- function _renderedInnerText(element) {
-   const items = [];
++  }
++  if (visibility !== 'visible') return;
++  if (display === 'table-cell') items.push('\t');
++  if (display === 'table-row') items.push('\n');
++  if (breaks) items.push(breaks);
++}
++
++function _renderedInnerText(element) {
++  const items = [];
 +  const whiteSpace = getComputedStyle(element).whiteSpace || 'normal';
-   for (const child of element.childNodes) {
--    _collectInnerText(child, items);
++  for (const child of element.childNodes) {
 +    _collectInnerText(child, items, 'visible', whiteSpace);
-   }
-   let result = '';
-   let pendingBreaks = 0;
++  }
++  let result = '';
++  let pendingBreaks = 0;
 +  let pendingSpace = false;
 +  const flushBreaks = () => {
 +    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
@@ -1466,23 +1523,21 @@
 +    if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
 +    pendingSpace = false;
 +  };
-   for (const item of items) {
-     if (typeof item === 'number') {
-       pendingBreaks = Math.max(pendingBreaks, item);
-       continue;
-     }
--    const text = item === '\n' || item === '\t'
--      ? item
--      : String(item).replace(/[\t\n\f\r ]+/g, ' ');
--    if (!text || (pendingBreaks && text === ' ')) continue;
--    if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
--    pendingBreaks = 0;
--    result += text;
++  for (const item of items) {
++    if (typeof item === 'number') {
++      pendingBreaks = Math.max(pendingBreaks, item);
++      continue;
++    }
 +    if (typeof item === 'string') {
 +      if (!item) continue;
 +      flushBreaks();
-+      flushSpace();
-+      result += item;
++      if (item === '\n') {
++        pendingSpace = false;
++        result += '\n';
++      } else {
++        flushSpace();
++        result += item;
++      }
 +      continue;
 +    }
 +    const mode = item.whiteSpace;
@@ -1511,25 +1566,23 @@
 +        result += char;
 +      }
 +    }
-   }
--  return result.replace(/ +/g, ' ').replace(/ *\n */g, '\n')
--    .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
++  }
 +  return result;
- }
++}
 
 --- a/obscura-js/src/lib.rs
 +++ b/obscura-js/src/lib.rs
-@@ -10,6 +10,8 @@
+@@ -14,4 +14,6 @@
  #[cfg(test)]
  mod indexed_db_tests;
 +#[cfg(test)]
 +mod inner_text_tests;
  #[cfg(test)]
  mod webcrypto_tests;
- 
+
 --- /dev/null
 +++ b/obscura-js/src/inner_text_tests.rs
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,56 @@
 +use crate::runtime::ObscuraJsRuntime;
 +use serde_json::{json, Value};
 +
@@ -1586,3 +1639,4 @@
 +    );
 +    assert_eq!(inner_text(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
++
