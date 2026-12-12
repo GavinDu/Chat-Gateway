@@ -169,9 +169,9 @@
 +  }
 +  return result;
 +}
-       pendingBreaks = Math.max(pendingBreaks, item);
-       continue;
-     }
+ 
+ const _elementStyles = new WeakMap();
+ const _elementStyleGet = _elementStyles.get.bind(_elementStyles);
 @@ -8462,6 +8462,142 @@
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
