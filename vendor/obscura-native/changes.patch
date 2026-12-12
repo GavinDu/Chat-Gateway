@@ -42,7 +42,7 @@
    }
    if (visibility !== 'visible') return;
    if (display === 'table-cell') items.push('\t');
-@@ -4013,26 +4016,70 @@
+@@ -4013,26 +4016,69 @@
  
  function _renderedInnerText(element) {
    const items = [];
