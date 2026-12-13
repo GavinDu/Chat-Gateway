@@ -5032,3 +5032,77 @@ async fn real_router_metaai_delivers_multiple_deltas_before_terminal_commit() {
     assert_eq!(history[1].content, "gated-first-gated-second");
     assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
 }
+
+fn refusal() -> ScriptedSend {
+    ScriptedSend::Events(vec![Err(GatewayError::typed(
+        crate::chat_backend::GatewayErrorKind::ProviderRefused,
+        "provider declined to answer this request",
+        false,
+    ))])
+}
+
+#[tokio::test]
+async fn real_router_refused_request_is_not_retried_and_returns_400() {
+    // Live OpenCode loop: a refusal left provider health intact, so the
+    // availability loop re-sent the same prompt to the same provider every
+    // second for the whole budget, then answered 502, which the client
+    // retried. Queue extra refusals so any retry is observable.
+    for stream in [false, true] {
+        let server = config::ServerConfig {
+            availability_wait_seconds: 30,
+            ..config::ServerConfig::default()
+        };
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        let (app, _, backend) = fixture_with_server_config(
+            &["metaai"],
+            vec![refusal(), refusal(), refusal()],
+            None,
+            memory.clone(),
+            memory,
+            server,
+        );
+        let started = std::time::Instant::now();
+        let response = send(app, stream, "metaai/fake-model", "refused_no_retry_001").await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "stream={stream}"
+        );
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], "provider_refused", "{payload}");
+        assert_eq!(payload["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            1,
+            "a refused request must not be re-sent to the same provider (stream={stream})"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "must not wait out the availability budget: {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_router_refusal_still_fails_over_to_another_provider() {
+    let server = config::ServerConfig {
+        availability_wait_seconds: 30,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, backend) = fixture_with_server_config(
+        &["metaai", "chatgpt"],
+        vec![refusal(), response_events("served by the second provider")],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let response = send(app, false, "fake-model", "refused_failover_001").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("served by the second provider"));
+    assert_eq!(backend.observed_requests().await.len(), 2);
+}
