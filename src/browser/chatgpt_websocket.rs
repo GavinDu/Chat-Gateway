@@ -92,6 +92,8 @@ struct State {
     delivery_diagnostics: Option<DeliveryDiagnostics>,
     /// Owner-directed raw frame capture for this page's bridge, if enabled.
     raw_capture: Option<Arc<super::raw_capture::RawCaptureSink>>,
+    /// This bridge serves Meta AI (refusal frames are recognized only there).
+    metaai: bool,
 }
 
 impl State {
@@ -347,7 +349,13 @@ where
     drop(sockets);
     tokio::spawn(run_until_socket_released(
         shutdown,
-        drive_socket(socket, outgoing_rx, incoming_tx, state.raw_capture.clone()),
+        drive_socket(
+            socket,
+            outgoing_rx,
+            incoming_tx,
+            state.raw_capture.clone(),
+            state.metaai,
+        ),
     ));
     Some(id)
 }
@@ -365,11 +373,65 @@ async fn run_until_socket_released(
     }
 }
 
+/// Meta AI's gateway stream frames are an 8-byte header (type `0x0d`)
+/// followed by one protobuf message in field 1. A turn the provider declines
+/// (live: "Your request was blocked by our security system.") carries a
+/// field-10 sub-message holding the error text, which ordinary answer frames
+/// never contain. Structure only: the text itself is never inspected or
+/// logged, so a localized message is detected the same way.
+fn is_metaai_refusal_frame(frame: &[u8]) -> bool {
+    fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *bytes.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    /// Length-delimited field `number` inside `message`, if present.
+    fn field(message: &[u8], number: u64) -> Option<&[u8]> {
+        let mut at = 0;
+        while at < message.len() {
+            let key = varint(message, &mut at)?;
+            match key & 7 {
+                0 => {
+                    varint(message, &mut at)?;
+                }
+                1 => at = at.checked_add(8)?,
+                5 => at = at.checked_add(4)?,
+                2 => {
+                    let len = usize::try_from(varint(message, &mut at)?).ok()?;
+                    let end = at.checked_add(len)?;
+                    let value = message.get(at..end)?;
+                    if key >> 3 == number {
+                        return Some(value);
+                    }
+                    at = end;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+    if frame.len() < 9 || frame[0] != 0x0d {
+        return false;
+    }
+    field(&frame[8..], 1)
+        .and_then(|turn| field(turn, 10))
+        .and_then(|error| field(error, 1))
+        .is_some_and(|text| !text.is_empty())
+}
+
 async fn drive_socket<S>(
     socket: WebSocketStream<S>,
     mut outgoing_rx: mpsc::Receiver<Message>,
     incoming_tx: mpsc::Sender<Value>,
     raw_capture: Option<Arc<super::raw_capture::RawCaptureSink>>,
+    metaai: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -402,7 +464,12 @@ async fn drive_socket<S>(
                     Some(Ok(Message::Binary(bytes))) => {
                         tracing::debug!(provider="chatgpt", frame_bytes=bytes.len(), "ChatGPT WebSocket received binary");
                         if let Some(capture) = &raw_capture { capture.record_ws_frame("recv", None, Some(&bytes)); }
-                        json!({"type":"binary","data":STANDARD.encode(bytes)})
+                        if metaai && is_metaai_refusal_frame(&bytes) {
+                            tracing::warn!(provider="metaai", frame_bytes=bytes.len(), "Meta AI declined the turn (stream refusal frame)");
+                            json!({"type":"binary","data":STANDARD.encode(bytes),"provider_refusal":true})
+                        } else {
+                            json!({"type":"binary","data":STANDARD.encode(bytes)})
+                        }
                     },
                     Some(Ok(Message::Close(frame))) => {
                         let (code, reason) = frame.map(|f|(u16::from(f.code), f.reason.into_owned())).unwrap_or((1000,String::new()));
@@ -690,6 +757,7 @@ fn attach_for_site(browser: &Browser, page: &mut Page, metaai: bool) {
             if metaai { "metaai" } else { "chatgpt" },
             "websocket",
         ),
+        metaai,
         ..State::default()
     });
     let command_capacity = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_COMMANDS));
@@ -1619,5 +1687,53 @@ mod metaai_target_policy_tests {
             true
         )
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod metaai_refusal_frame_tests {
+    use super::is_metaai_refusal_frame;
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x0d, 0, 0, payload.len() as u8, 0, 0, 1, 0];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn len_field(number: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![(number << 3) | 2, value.len() as u8];
+        out.extend_from_slice(value);
+        out
+    }
+
+    /// Shape of the live refusal: field 1 > field 10 > field 1 (text),
+    /// followed by request UUID fields. Synthetic text only.
+    #[test]
+    fn refusal_frame_is_recognized_structurally() {
+        let error = [len_field(1, b"SYNTHETIC-REFUSAL"), len_field(4, b"uuid-a")].concat();
+        let turn = len_field(10, &error);
+        assert!(is_metaai_refusal_frame(&frame(&len_field(1, &turn))));
+    }
+
+    #[test]
+    fn answer_control_and_malformed_frames_are_not_refusals() {
+        // Ordinary delta/cumulative answer frame: field 1 > fields 4/1/2.
+        let answer = [len_field(
+            4,
+            &[len_field(1, b"delta"), len_field(2, b"cumulative")].concat(),
+        )]
+        .concat();
+        assert!(!is_metaai_refusal_frame(&frame(&len_field(1, &answer))));
+        // Control and ack frames.
+        assert!(!is_metaai_refusal_frame(
+            b"\x0f\x00\x00\x0c\x00\x00{\"code\":200}"
+        ));
+        assert!(!is_metaai_refusal_frame(&[0x0c, 0, 0, 2, 0, 0, 0, 0]));
+        assert!(!is_metaai_refusal_frame(b"\n"));
+        // Truncated length must not panic or match.
+        assert!(!is_metaai_refusal_frame(&frame(&[0x0a, 0x7f, 0x52])));
+        // Empty error text is not a refusal.
+        let empty = len_field(10, &len_field(1, b""));
+        assert!(!is_metaai_refusal_frame(&frame(&len_field(1, &empty))));
     }
 }

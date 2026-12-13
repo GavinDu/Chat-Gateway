@@ -199,6 +199,9 @@ pub enum GatewayErrorKind {
     ProviderDocumentDenied,
     ProviderInputRejected,
     UnsupportedOutput,
+    /// The provider declined this request (e.g. a safety filter). Not a
+    /// health signal; another provider may still answer it.
+    ProviderRefused,
     BackendUnavailable,
 }
 
@@ -344,6 +347,12 @@ impl axum::response::IntoResponse for GatewayError {
                 "unsupported_output",
                 "provider returned output that the text chat API cannot represent",
             ),
+            GatewayErrorKind::ProviderRefused => (
+                StatusCode::BAD_GATEWAY,
+                "provider_error",
+                "provider_refused",
+                "provider declined to answer this request (for example a safety filter); rephrase it or use another provider",
+            ),
             GatewayErrorKind::ProviderFailure | GatewayErrorKind::BackendUnavailable => (
                 StatusCode::BAD_GATEWAY,
                 "provider_error",
@@ -459,6 +468,16 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
         return GatewayError::typed(
             GatewayErrorKind::ProviderInputRejected,
             "provider composer rejected input after framework render",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<crate::providers::common::ProviderRefusedError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::ProviderRefused,
+            "provider declined to answer this request",
             false,
         );
     }

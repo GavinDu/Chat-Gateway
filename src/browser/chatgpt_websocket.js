@@ -97,6 +97,15 @@
         if (this._state === 3) break;
         if (packet.type === 'idle') continue;
         if (packet.type === 'close') { this._finish(packet.code,packet.reason,packet.clean); break; }
+        // The gateway recognized a provider refusal frame for this page.
+        // Count it so the send loop can end the turn at once instead of
+        // waiting for a reply that will never come. No content is kept.
+        if (packet.provider_refusal === true) {
+          try {
+            const count = Number(globalThis.__chatGatewayProviderRefusals) || 0;
+            Object.defineProperty(globalThis, '__chatGatewayProviderRefusals', {value: count + 1, configurable: true, writable: true, enumerable: false});
+          } catch (_) {}
+        }
         const data = packet.type === 'binary'
           ? (this._binaryType === 'arraybuffer' ? decode(packet.data).buffer : new Blob([decode(packet.data)]))
           : packet.data;
