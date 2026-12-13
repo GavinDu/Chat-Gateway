@@ -5106,3 +5106,138 @@ async fn real_router_refusal_still_fails_over_to_another_provider() {
     assert!(String::from_utf8_lossy(&body).contains("served by the second provider"));
     assert_eq!(backend.observed_requests().await.len(), 2);
 }
+
+fn scripted_failure(kind: crate::chat_backend::GatewayErrorKind, message: &str) -> ScriptedSend {
+    ScriptedSend::Events(vec![Err(GatewayError::typed(kind, message, false))])
+}
+
+#[tokio::test]
+async fn real_router_refusal_with_cooling_fallback_returns_400_not_retryable_5xx() {
+    // Live OpenCode build-agent loop: Meta AI refused the prompt while
+    // ChatGPT was cooling down, so the pool waited out the budget and
+    // answered 502; OpenCode re-sent the same refused prompt 9 times.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 2,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, backend) = fixture_with_server_config(
+        &["metaai", "chatgpt"],
+        vec![refusal(), refusal()],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    state.provider_sessions.record_probe_failure("chatgpt");
+    let response = send(app, false, "fake-model", "refused_cooling_001").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "provider_refused", "{payload}");
+    let message = payload["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("metaai[provider_refused@") && message.contains("skipped: chatgpt["),
+        "{payload}"
+    );
+    assert_eq!(backend.observed_requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn real_router_refusal_plus_input_rejection_is_final_without_retries() {
+    for stream in [false, true] {
+        let server = config::ServerConfig {
+            availability_wait_seconds: 30,
+            ..config::ServerConfig::default()
+        };
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        let (app, _, backend) = fixture_with_server_config(
+            &["metaai", "chatgpt"],
+            vec![
+                refusal(),
+                scripted_failure(
+                    crate::chat_backend::GatewayErrorKind::ProviderInputRejected,
+                    "provider composer rejected input",
+                ),
+                refusal(),
+                refusal(),
+            ],
+            None,
+            memory.clone(),
+            memory,
+            server,
+        );
+        let started = std::time::Instant::now();
+        let response = send(app, stream, "fake-model", "refused_rejected_001").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "stream={stream}"
+        );
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            2,
+            "neither provider may see the same request twice (stream={stream})"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[tokio::test]
+async fn real_router_input_rejection_is_not_resent_to_the_same_provider() {
+    let server = config::ServerConfig {
+        availability_wait_seconds: 30,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let rejected = || {
+        scripted_failure(
+            crate::chat_backend::GatewayErrorKind::ProviderInputRejected,
+            "provider composer rejected input",
+        )
+    };
+    let (app, _, backend) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![rejected(), rejected(), rejected()],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let started = std::time::Instant::now();
+    let response = send(app, false, "chatgpt/fake-model", "rejected_no_retry_001").await;
+    // Not a refusal: stays a provider error, but is never re-sent.
+    assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(backend.observed_requests().await.len(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn real_router_refusal_with_transient_fallback_failure_stays_retryable() {
+    // The other provider really ran and failed transiently: a client retry
+    // can succeed there, so this must not become a terminal 400.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 0,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, _) = fixture_with_server_config(
+        &["metaai", "chatgpt"],
+        vec![
+            refusal(),
+            scripted_failure(
+                crate::chat_backend::GatewayErrorKind::Timeout,
+                "provider timed out",
+            ),
+        ],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let response = send(app, false, "fake-model", "refused_transient_001").await;
+    assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response.status().is_server_error() || response.status() == StatusCode::TOO_MANY_REQUESTS
+    );
+}

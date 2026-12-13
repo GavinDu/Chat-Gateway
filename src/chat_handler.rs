@@ -213,13 +213,64 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
 
 /// Safe reason label of a provider that declined the request.
 const REFUSED_REASON: &str = "provider_refused";
+/// Safe reason label of a provider whose composer would not hold this prompt.
+const INPUT_REJECTED_REASON: &str = "input_rejected";
 
-/// HTTP 400 for a request every eligible provider declined. The trail holds
-/// only provider names and fixed reason labels, never upstream text.
+/// Request-scoped provider outcomes that a retry of the SAME request cannot
+/// change: an explicit refusal, or a composer that would not hold this exact
+/// prompt (live: ChatGPT drops a 15 KB OpenCode build-agent prompt every
+/// time). Provider health is tracked separately; this only stops the pool
+/// from re-sending one request to a provider that already rejected it.
+#[derive(Default)]
+struct RequestRejections {
+    refused: std::collections::HashSet<String>,
+    rejected: std::collections::HashSet<String>,
+}
+
+impl RequestRejections {
+    fn note(&mut self, provider: &str, reason: &str) {
+        if reason == REFUSED_REASON {
+            self.refused.insert(provider.to_owned());
+            self.rejected.insert(provider.to_owned());
+        } else if reason == INPUT_REJECTED_REASON {
+            self.rejected.insert(provider.to_owned());
+        }
+    }
+
+    fn contains(&self, provider: &str) -> bool {
+        self.rejected.contains(provider)
+    }
+
+    /// Every candidate already rejected this request: waiting cannot help.
+    fn covers_all(&self, candidates: &[String]) -> bool {
+        !candidates.is_empty() && candidates.iter().all(|name| self.contains(name))
+    }
+
+    /// A provider declined the request and no other candidate produced a
+    /// real attempt that a retry could repeat: each one either rejected this
+    /// request too or was never admitted (cooling down, needs login). A 5xx
+    /// here made OpenCode re-send the refused prompt every ~30 s for minutes
+    /// (live: 9 retries, each refused by Meta AI while ChatGPT cooled down).
+    fn refusal_is_final(&self, candidates: &[String], attempted: &[PoolAttemptOutcome]) -> bool {
+        !self.refused.is_empty()
+            && candidates.iter().all(|name| {
+                self.contains(name)
+                    || attempted
+                        .iter()
+                        .find(|outcome| &outcome.provider == name)
+                        .is_none_or(|outcome| !outcome.admitted)
+            })
+    }
+}
+
+/// HTTP 400 for a request a provider declined while no other provider could
+/// take it. The trail holds only provider names and fixed reason labels,
+/// never upstream text.
 fn all_providers_refused_response(trail: Option<&str>) -> Response {
     let mut message = String::from(
-        "every eligible provider declined to answer this request (for example a safety filter); \
-         rephrase the request or remove instructions the provider may reject",
+        "a provider declined to answer this request (for example a safety filter) and no other \
+         provider could take it; rephrase or shorten the request, or remove instructions the \
+         provider may reject",
     );
     if let Some(trail) = trail {
         message.push_str(" (");
@@ -471,16 +522,16 @@ pub(super) async fn run(
     let mut busy_count: usize;
     let mut last_err: Option<String>;
     let mut attempted: Vec<PoolAttemptOutcome> = Vec::new();
-    // Providers that explicitly declined THIS request. A refusal is
-    // deterministic for the same prompt and leaves provider health intact,
-    // so without this the availability loop re-sent it to the same provider
-    // every second until the budget expired (live: 4 refusals in 30 s).
-    let mut refused: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Providers that explicitly declined or could not take THIS request.
+    // Both are deterministic for the same prompt, so without this the
+    // availability loop re-sent it to the same provider every second until
+    // the budget expired (live: 4 refusals in 30 s).
+    let mut rejections = RequestRejections::default();
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
         last_err = None;
         for provider_name in candidates.clone() {
-            if refused.contains(&provider_name) {
+            if rejections.contains(&provider_name) {
                 continue;
             }
             // Newer request IDs fence late failures from older same-provider work.
@@ -636,9 +687,7 @@ pub(super) async fn run(
                         request_started,
                     );
                     let admission_reason = safe_backend_reason(Some(e.kind));
-                    if admission_reason == REFUSED_REASON {
-                        refused.insert(provider_name.clone());
-                    }
+                    rejections.note(&provider_name, admission_reason);
                     note_pool_attempt(
                         &mut attempted,
                         &provider_name,
@@ -696,9 +745,7 @@ pub(super) async fn run(
                             provider_started,
                             request_started,
                         );
-                        if first_failure_reason == REFUSED_REASON {
-                            refused.insert(provider_name.clone());
-                        }
+                        rejections.note(&provider_name, first_failure_reason);
                         note_pool_attempt(
                             &mut attempted,
                             &provider_name,
@@ -830,9 +877,7 @@ pub(super) async fn run(
                     return response;
                 }
                 Err((message, kind)) => {
-                    if safe_backend_reason(kind) == REFUSED_REASON {
-                        refused.insert(provider_name.clone());
-                    }
+                    rejections.note(&provider_name, safe_backend_reason(kind));
                     note_pool_attempt(
                         &mut attempted,
                         &provider_name,
@@ -846,8 +891,8 @@ pub(super) async fn run(
             }
         }
 
-        // Every candidate declined this request: waiting cannot change that.
-        if candidate_count > 0 && candidates.iter().all(|name| refused.contains(name)) {
+        // Every candidate rejected this request: waiting cannot change that.
+        if rejections.covers_all(&candidates) {
             break 'pool false;
         }
         // A full pool pass admitted nothing. Wait for the earliest
@@ -928,8 +973,9 @@ pub(super) async fn run(
         | chat_service::AvailabilityDecision::Exhausted => None,
     };
 
-    if candidate_count > 0 && candidates.iter().all(|name| refused.contains(name)) {
-        // Every eligible provider declined this exact request. Like an
+    if rejections.refusal_is_final(&candidates, &attempted) {
+        // An eligible provider declined this exact request and no other
+        // candidate made an attempt a retry could repeat. Like an
         // OpenAI content-policy refusal it is a 4xx: retrying the same
         // request cannot succeed, and clients do not retry 4xx (OpenCode
         // retried the previous 502 eleven times in seven minutes).

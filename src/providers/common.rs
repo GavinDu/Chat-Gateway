@@ -2954,17 +2954,47 @@ pub(crate) async fn human_type_with_provider(
                     }}));
                 }}
             }} catch (_) {{}}
+            // ChatGPT moves one long paste out of the editor (live: a 15 KB
+            // OpenCode prompt was retained for ~120 ms, then the draft was
+            // gone), so long text is pasted as consecutive bounded chunks.
+            // Each later paste lands at the caret the previous one left.
+            // Boundaries never split a surrogate pair or touch a newline,
+            // and exact verification of the whole draft still decides.
+            const pasteChunks = (full, limit) => {{
+                const out = [];
+                let start = 0;
+                while (full.length - start > limit) {{
+                    let end = start + limit;
+                    const unsafe = i => /[\n\r]/.test(full[i - 1]) || /[\n\r]/.test(full[i])
+                        || (full.charCodeAt(i) & 0xFC00) === 0xDC00;
+                    while (end > start + 1 && unsafe(end)) end--;
+                    if (end <= start + 1) {{
+                        end = start + limit;
+                        while (end < full.length && unsafe(end)) end++;
+                    }}
+                    out.push(full.slice(start, end));
+                    start = end;
+                }}
+                out.push(full.slice(start));
+                return out.filter(part => part.length > 0);
+            }};
             try {{
-                const clipboard = {{
-                    types: ['text/plain'], files: [], items: [],
-                    getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? {text} : ''; }}
-                }};
-                const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
-                Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
-                if (!el.dispatchEvent(paste)) return 'pasted';
+                let handled = 0;
+                for (const part of pasteChunks({text}, {chunk})) {{
+                    const clipboard = {{
+                        types: ['text/plain'], files: [], items: [],
+                        getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? part : ''; }}
+                    }};
+                    const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
+                    Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
+                    if (el.dispatchEvent(paste)) break;
+                    handled++;
+                }}
+                if (handled > 0) return 'pasted';
             }} catch (_) {{}}
         }}"#,
         text = text_js,
+        chunk = CHATGPT_PASTE_CHUNK_CHARS,
     );
     // Do not route framework-specific paste events through other adapters.
     // Data-URL fixtures can exercise the helper without a provider origin.
@@ -5620,6 +5650,44 @@ mod provider_submission_route_tests {
     }
 }
 
+/// Largest single synthetic paste into the ChatGPT composer, in UTF-16
+/// units. One paste of a ~15 KB prompt is moved out of the editor shortly
+/// after it lands; bounded consecutive pastes keep the draft in place.
+pub(crate) const CHATGPT_PASTE_CHUNK_CHARS: usize = 2_000;
+
+/// Content-free composer state when a retained draft later disappears:
+/// editor length and attachment-like tiles in the composer form (counts and
+/// booleans only). Distinguishes "moved into an attachment" from "cleared".
+fn composer_disappearance_forensics(page: &Page, selector: &str) -> Option<String> {
+    let selector_js = serde_json::to_string(selector).ok()?;
+    let el_js = visible_input_query(&selector_js);
+    let draft = composer_draft_expression("el");
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const el = {el_js};
+            const form = (el && el.closest('form')) || document.querySelector('form[data-chatgpt-composer]');
+            const count = q => {{ try {{ return form ? form.querySelectorAll(q).length : -1; }} catch (_) {{ return -1; }} }};
+            const formText = form ? String(form.innerText || form.textContent || '') : '';
+            return {{
+                editorPresent: !!el,
+                editorChars: el ? String({draft}).length : -1,
+                formPresent: !!form,
+                attachmentTestIds: count('[data-testid*="attachment" i],[data-testid*="file" i]'),
+                removeFileButtons: count('button[aria-label*="remove" i]'),
+                images: count('img'),
+                pastedTextLabel: /pasted text/i.test(formText),
+                fileInputsWithFiles: form ? Array.from(form.querySelectorAll('input[type=file]')).filter(i => i.files && i.files.length > 0).length : -1,
+            }};
+        }})()"#
+    ));
+    if value.is_null() {
+        return None;
+    }
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    encoded.truncate(512);
+    Some(encoded)
+}
+
 /// Wait for the input, type the prompt, click send (v1 send steps 1-3;
 /// the response stream is polled by providers::run_send).
 pub async fn send_prompt(
@@ -5709,10 +5777,18 @@ pub async fn send_prompt(
         composer_retains_prompt(page, input_sel, prompt)?
     };
     if !retained {
+        let mismatch = composer_mismatch_summary(page, input_sel, prompt)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let composer = composer_disappearance_forensics(page, input_sel).unwrap_or_default();
         tracing::warn!(
             provider = provider,
             stage = "framework_render",
             outcome = "draft_not_retained",
+            prompt_chars = prompt.chars().count(),
+            mismatch = mismatch.as_str(),
+            composer = composer.as_str(),
             "provider composer diagnostic"
         );
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
