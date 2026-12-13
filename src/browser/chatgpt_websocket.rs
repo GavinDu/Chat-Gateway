@@ -376,6 +376,11 @@ async fn drive_socket<S>(
             command = outgoing_rx.recv() => {
                 let Some(command) = command else { break };
                 tracing::debug!(provider="chatgpt", frame_bytes=command.len(), "ChatGPT WebSocket sending frame");
+                match &command {
+                    Message::Text(text) => super::raw_capture::record_ws_frame("send", Some(text), None),
+                    Message::Binary(bytes) => super::raw_capture::record_ws_frame("send", None, Some(bytes)),
+                    _ => {}
+                }
                 if !matches!(tokio::time::timeout(Duration::from_secs(10), write.send(command)).await, Ok(Ok(()))) {
                     let _ = incoming_tx.try_send(json!({"type":"close","code":1006,"reason":"","clean":false}));
                     break;
@@ -386,10 +391,12 @@ async fn drive_socket<S>(
                     Some(Ok(Message::Text(text))) => {
                         let json_error=serde_json::from_str::<Value>(&text).ok().is_some_and(|v|v.get("error").is_some() || v["type"]=="error");
                         tracing::debug!(provider="chatgpt", frame_bytes=text.len(), json_error, "ChatGPT WebSocket received text");
+                        super::raw_capture::record_ws_frame("recv", Some(&text), None);
                         json!({"type":"text","data":text})
                     },
                     Some(Ok(Message::Binary(bytes))) => {
                         tracing::debug!(provider="chatgpt", frame_bytes=bytes.len(), "ChatGPT WebSocket received binary");
+                        super::raw_capture::record_ws_frame("recv", None, Some(&bytes));
                         json!({"type":"binary","data":STANDARD.encode(bytes)})
                     },
                     Some(Ok(Message::Close(frame))) => {
