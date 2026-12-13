@@ -348,6 +348,9 @@ pub struct ResponseProbe {
     pub stream_reply_done: bool,
     /// Set by `adopt_stream_reply` when the adopted reply is complete.
     pub stream_done: bool,
+    /// Provider turn-complete notifications seen by this page (ChatGPT).
+    /// Compared against the pre-send baseline.
+    pub turn_completes: usize,
     pub url: String,
     pub challenge: bool,
 }
@@ -447,6 +450,11 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
         stream_done: false,
+        turn_completes: value
+            .get("turnCompletes")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
         streaming: value
             .get("streaming")
             .and_then(serde_json::Value::as_bool)
@@ -1191,6 +1199,7 @@ pub fn response_probe(
                 }}
             }} catch (_) {{}}
             const providerRefusals = Number(globalThis.__chatGatewayProviderRefusals) || 0;
+            const turnCompletes = Number(globalThis.__chatGatewayTurnCompletes) || 0;
             let streamReply = null;
             try {{
                 const reply = globalThis.__chatGatewayStreamReply;
@@ -1198,7 +1207,7 @@ pub fn response_probe(
                     streamReply = {{ id: reply.id, text: reply.text, done: reply.done === true }};
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals, streamReply }};
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals, streamReply, turnCompletes }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -2976,6 +2985,7 @@ mod response_probe_tests {
                 stream_reply: None,
                 stream_reply_done: false,
                 stream_done: false,
+                turn_completes: 0,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }

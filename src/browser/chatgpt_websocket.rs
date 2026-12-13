@@ -449,6 +449,30 @@ fn pb_varint_field(message: &[u8], number: u64) -> Option<u64> {
     None
 }
 
+/// ChatGPT's notification socket sends `{"type":"message","topic_id":
+/// "conversations","payload":{"type":"conversation-turn-complete",...}}`
+/// when a turn finishes server-side. Structure only; nothing is logged.
+fn is_chatgpt_turn_complete(text: &str) -> bool {
+    if !text.contains("conversation-turn-complete") {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let messages: Vec<&Value> = match &value {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    messages.iter().any(|message| {
+        message.get("topic_id").and_then(Value::as_str) == Some("conversations")
+            && message
+                .get("payload")
+                .and_then(|payload| payload.get("type"))
+                .and_then(Value::as_str)
+                == Some("conversation-turn-complete")
+    })
+}
+
 /// The turn message (field 1) after Meta AI's 8-byte frame header (type `0x0d`).
 fn metaai_turn(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 9 || frame[0] != 0x0d {
@@ -529,7 +553,13 @@ async fn drive_socket<S>(
                         let json_error=serde_json::from_str::<Value>(&text).ok().is_some_and(|v|v.get("error").is_some() || v["type"]=="error");
                         tracing::debug!(provider="chatgpt", frame_bytes=text.len(), json_error, "ChatGPT WebSocket received text");
                         if let Some(capture) = &raw_capture { capture.record_ws_frame("recv", Some(&text), None); }
-                        json!({"type":"text","data":text})
+                        // ChatGPT's conversations topic announces a finished
+                        // turn; flag it (no content) as an explicit done signal.
+                        if !metaai && is_chatgpt_turn_complete(&text) {
+                            json!({"type":"text","data":text,"turn_complete":true})
+                        } else {
+                            json!({"type":"text","data":text})
+                        }
                     },
                     Some(Ok(Message::Binary(bytes))) => {
                         tracing::debug!(provider="chatgpt", frame_bytes=bytes.len(), "ChatGPT WebSocket received binary");
@@ -1882,5 +1912,22 @@ mod metaai_refusal_frame_tests {
         .concat();
         let bare = metaai_answer_update(&frame(&bare)).unwrap();
         assert!(bare.done && bare.markdown.is_none());
+    }
+
+    #[test]
+    fn chatgpt_turn_complete_notifications_are_recognized() {
+        use super::is_chatgpt_turn_complete;
+        assert!(is_chatgpt_turn_complete(
+            r#"[{"type":"message","topic_id":"conversations","payload":{"type":"conversation-turn-complete","payload":{"conversation_id":"c","current_message_id":"m"}}}]"#
+        ));
+        assert!(!is_chatgpt_turn_complete(
+            r#"[{"type":"message","topic_id":"conversations","payload":{"type":"conversation-created","payload":{}}}]"#
+        ));
+        assert!(!is_chatgpt_turn_complete(
+            r#"[{"type":"message","topic_id":"other","payload":{"type":"conversation-turn-complete"}}]"#
+        ));
+        assert!(!is_chatgpt_turn_complete(
+            "conversation-turn-complete not json"
+        ));
     }
 }
