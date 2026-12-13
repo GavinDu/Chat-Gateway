@@ -3009,8 +3009,50 @@ mod picker_pointer_inert_ancestor_tests {
 /// native value setter branch instead of execCommand. Everything else
 /// uses editor-scoped Range selection + execCommand insertText. That dispatch
 /// does NOT establish valid visible draft retention by itself.
+/// Paste the remaining queued ChatGPT chunks one per event-loop turn, each
+/// at the caret the previous paste left. Returns `"pasted"` once the queue
+/// is drained, or `"editor-unsupported"` if the editor stopped handling
+/// pastes (the composer vanished or a paste was not consumed); exact draft
+/// verification still decides afterwards.
+async fn paste_queued_chunks(page: &mut Page, el_js: &str) -> serde_json::Value {
+    let next = paste_next_chunk_js(el_js);
+    loop {
+        drive_page(page, CHATGPT_PASTE_CHUNK_SETTLE).await;
+        let status = page.evaluate(&next);
+        if status.as_str() != Some("pasted-more") {
+            return status;
+        }
+    }
+}
+
+fn paste_next_chunk_js(el_js: &str) -> String {
+    format!(
+        r#"(() => {{
+            const queue = globalThis.__chatGatewayPasteQueue;
+            const done = () => {{ try {{ delete globalThis.__chatGatewayPasteQueue; }} catch (_) {{}} }};
+            if (!Array.isArray(queue)) return 'pasted';
+            const el = {el_js};
+            if (!el) {{ done(); return 'editor-unsupported'; }}
+            const part = queue.shift();
+            if (part === undefined) {{ done(); return 'pasted'; }}
+            const clipboard = {{
+                types: ['text/plain'], files: [], items: [],
+                getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? part : ''; }}
+            }};
+            const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
+            Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
+            if (el.dispatchEvent(paste)) {{ done(); return 'editor-unsupported'; }}
+            if (queue.length === 0) {{ done(); return 'pasted'; }}
+            return 'pasted-more';
+        }})()"#
+    )
+}
+
+/// Event-loop time between consecutive paste chunks.
+const CHATGPT_PASTE_CHUNK_SETTLE: Duration = Duration::from_millis(100);
+
 pub async fn human_type(page: &Page, selectors: &[&str], text: &str) -> anyhow::Result<()> {
-    human_type_with_provider(page, selectors, text, None).await
+    human_type_shared_with_provider(page, selectors, text, None).await
 }
 
 pub(crate) async fn submit_metaai_focused(page: &mut Page, prompt: &str) -> anyhow::Result<()> {
@@ -3098,12 +3140,52 @@ pub(crate) async fn type_provider_prompt(
     human_type_with_provider(page, selectors, text, provider).await
 }
 
+/// Everything needed to finish one typing attempt after its insertion script.
+struct TypingDispatch<'a> {
+    selector: &'a str,
+    el_js: String,
+    script: String,
+    preexisting_draft_chars: u64,
+}
+
+/// Typing with the page owned mutably: a long ChatGPT prompt is pasted one
+/// chunk per event-loop turn (#1864).
 pub(crate) async fn human_type_with_provider(
+    page: &mut Page,
+    selectors: &[&str],
+    text: &str,
+    expected_provider: Option<&str>,
+) -> anyhow::Result<()> {
+    let dispatch = prepare_typing(page, selectors, text, expected_provider).await?;
+    let mut typed = page.evaluate(&dispatch.script);
+    if typed.as_str() == Some("pasted-more") {
+        typed = paste_queued_chunks(page, &dispatch.el_js).await;
+    }
+    finish_typing(page, text, expected_provider, dispatch, typed).await
+}
+
+/// Typing into a shared page (login forms; short text). The page cannot be
+/// driven here, so any queued chunks are pasted back-to-back as before.
+pub(crate) async fn human_type_shared_with_provider(
     page: &Page,
     selectors: &[&str],
     text: &str,
     expected_provider: Option<&str>,
 ) -> anyhow::Result<()> {
+    let dispatch = prepare_typing(page, selectors, text, expected_provider).await?;
+    let mut typed = page.evaluate(&dispatch.script);
+    while typed.as_str() == Some("pasted-more") {
+        typed = page.evaluate(&paste_next_chunk_js(&dispatch.el_js));
+    }
+    finish_typing(page, text, expected_provider, dispatch, typed).await
+}
+
+async fn prepare_typing<'a>(
+    page: &Page,
+    selectors: &[&'a str],
+    text: &str,
+    expected_provider: Option<&str>,
+) -> anyhow::Result<TypingDispatch<'a>> {
     let selector = selectors
         .iter()
         .copied()
@@ -3188,19 +3270,25 @@ pub(crate) async fn human_type_with_provider(
                 out.push(full.slice(start));
                 return out.filter(part => part.length > 0);
             }};
+            // Only the first chunk is pasted here. A browser never delivers
+            // two pastes inside one task: ChatGPT's editor schedules React
+            // work after a paste (e.g. rendering a link node), and a second
+            // synchronous paste re-entered that render (live #1864: React
+            // #327, then a 30 s hang). The rest is queued and pasted one per
+            // event-loop turn by the caller.
             try {{
-                let handled = 0;
-                for (const part of pasteChunks({text}, {chunk})) {{
-                    const clipboard = {{
-                        types: ['text/plain'], files: [], items: [],
-                        getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? part : ''; }}
-                    }};
-                    const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
-                    Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
-                    if (el.dispatchEvent(paste)) break;
-                    handled++;
+                const parts = pasteChunks({text}, {chunk});
+                const first = parts.shift();
+                const clipboard = {{
+                    types: ['text/plain'], files: [], items: [],
+                    getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? first : ''; }}
+                }};
+                const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
+                Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
+                if (!el.dispatchEvent(paste)) {{
+                    Object.defineProperty(globalThis, '__chatGatewayPasteQueue', {{ value: parts, configurable: true, writable: true, enumerable: false }});
+                    return parts.length > 0 ? 'pasted-more' : 'pasted';
                 }}
-                if (handled > 0) return 'pasted';
             }} catch (_) {{}}
         }}"#,
         text = text_js,
@@ -3219,7 +3307,26 @@ pub(crate) async fn human_type_with_provider(
         text = text_js,
         el_js = el_js,
     );
-    let typed = page.evaluate(&js);
+    Ok(TypingDispatch {
+        selector,
+        el_js,
+        script: js,
+        preexisting_draft_chars,
+    })
+}
+
+async fn finish_typing(
+    page: &Page,
+    text: &str,
+    expected_provider: Option<&str>,
+    dispatch: TypingDispatch<'_>,
+    typed: serde_json::Value,
+) -> anyhow::Result<()> {
+    let TypingDispatch {
+        selector,
+        preexisting_draft_chars,
+        ..
+    } = dispatch;
     if typed.as_str() == Some("off-provider") {
         anyhow::bail!("provider left its chat origin before typing");
     }
@@ -5585,7 +5692,7 @@ mod all_provider_origin_fence_tests {
         let mut page = browser.new_page().await.unwrap();
         page.goto("data:text/html,<html><body><form><textarea id='prompt'></textarea><button id='send' type='button' onclick='window.sent=true'>Send</button></form></body></html>").await.unwrap();
         let error =
-            super::human_type_with_provider(&page, &["#prompt"], "private draft", Some("qwen"))
+            super::human_type_with_provider(&mut page, &["#prompt"], "private draft", Some("qwen"))
                 .await
                 .unwrap_err();
         assert!(error.to_string().contains("chat origin"));
