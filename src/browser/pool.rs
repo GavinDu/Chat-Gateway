@@ -35,6 +35,21 @@ mod worker;
 use browser_factory::build_browser;
 use diagnostics::verify_session_page;
 pub use diagnostics::ProviderSessionExpiredError;
+
+/// True when a session refresh saved nothing destructive because a live,
+/// already-authenticated ChatGPT/Meta AI page was preserved instead of
+/// replaying a changed snapshot into the shared cookie jar. This is the
+/// intended safety outcome, not an activation failure.
+pub(crate) fn is_live_replay_deferred(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<page_session::ReplayRequiresIsolatedContext>()
+        .is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn live_replay_deferred_error_for_test() -> anyhow::Error {
+    page_session::ReplayRequiresIsolatedContext.into()
+}
 use login_helpers::{
     build_login_view, login_active_info, sweep_login_pages, touch_login_meta, LoginMeta,
 };

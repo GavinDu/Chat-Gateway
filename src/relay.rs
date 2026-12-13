@@ -109,9 +109,17 @@ enum RelayActivationIssue {
     ManualVerification,
     SessionExpired,
     NoApplicableMaterial,
+    /// Informational, not a failure: the snapshot was saved, and the
+    /// provider's live authenticated page was preserved rather than replaced.
+    LiveSessionPreserved,
 }
 
 impl RelayActivationIssue {
+    /// Issues that leave the provider's browser session usable.
+    fn is_informational(self) -> bool {
+        matches!(self, Self::LiveSessionPreserved)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::WaitExpired => "wait_expired",
@@ -122,6 +130,59 @@ impl RelayActivationIssue {
             Self::ManualVerification => "manual_verification_required",
             Self::SessionExpired => "provider_session_expired",
             Self::NoApplicableMaterial => "provider_session_no_applicable_material",
+            Self::LiveSessionPreserved => "live_session_preserved",
+        }
+    }
+}
+
+/// HTTP outcome of a relay session import whose snapshot was persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayActivationReply {
+    Active,
+    /// The replay guard kept a live, authenticated ChatGPT/Meta AI page
+    /// instead of replaying changed cookies into the shared jar; the
+    /// snapshot is persisted for the next cold start. This must be a
+    /// success: a 500 made the extension skip caching the snapshot digest
+    /// and re-upload on every cookie rotation, deferred again each time.
+    LiveSessionPreserved,
+    Failed,
+    WaitExpired,
+}
+
+fn relay_activation_reply<J, E>(
+    activated: &Result<Result<anyhow::Result<()>, J>, E>,
+) -> RelayActivationReply {
+    match activated {
+        Ok(Ok(Ok(()))) => RelayActivationReply::Active,
+        Ok(Ok(Err(error))) if crate::browser::pool::is_live_replay_deferred(error) => {
+            RelayActivationReply::LiveSessionPreserved
+        }
+        Ok(Ok(Err(_))) | Ok(Err(_)) => RelayActivationReply::Failed,
+        Err(_) => RelayActivationReply::WaitExpired,
+    }
+}
+
+impl RelayActivationReply {
+    fn into_response(self, provider: &str) -> axum::response::Response {
+        match self {
+            Self::Active => {
+                Json(serde_json::json!({"ok":true,"provider":provider,"linked":true,"active":true}))
+                    .into_response()
+            }
+            Self::LiveSessionPreserved => Json(serde_json::json!({
+                "ok":true,"provider":provider,"linked":true,"active":true,"replay_deferred":true
+            }))
+            .into_response(),
+            Self::Failed => json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "session_refresh_failed",
+                "session was saved but could not be activated; retry or restart the gateway",
+            ),
+            Self::WaitExpired => json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "session_activation_timeout",
+                "session saved but activation timed out; check provider status before retrying",
+            ),
         }
     }
 }
@@ -129,7 +190,9 @@ impl RelayActivationIssue {
 /// Classify only typed upstream errors; never inspect or expose untrusted
 /// message strings, URLs, cookies, credentials, or error chains.
 fn relay_activation_error_kind(error: &anyhow::Error) -> RelayActivationIssue {
-    if error
+    if crate::browser::pool::is_live_replay_deferred(error) {
+        RelayActivationIssue::LiveSessionPreserved
+    } else if error
         .downcast_ref::<crate::browser::pool::BrowserWorkerUnavailableError>()
         .is_some()
     {
@@ -240,7 +303,7 @@ impl ProviderActivationStates {
             return;
         };
         if record.generation == generation && record.phase == RelayActivationPhase::Pending {
-            record.phase = if issue.is_none() {
+            record.phase = if issue.is_none_or(RelayActivationIssue::is_informational) {
                 RelayActivationPhase::Ready
             } else {
                 RelayActivationPhase::Failed
@@ -377,6 +440,93 @@ mod relay_activation_state_tests {
         assert_eq!(category, RelayActivationIssue::NoApplicableMaterial);
         assert_eq!(category.as_str(), "provider_session_no_applicable_material");
         assert!(!category.as_str().contains("private"));
+    }
+
+    #[test]
+    fn preserved_live_session_is_ready_not_a_failed_activation() {
+        let deferred = crate::browser::pool::live_replay_deferred_error_for_test();
+        assert_eq!(
+            relay_activation_error_kind(&deferred),
+            RelayActivationIssue::LiveSessionPreserved
+        );
+        let states = ProviderActivationStates::default();
+        let generation = states.begin("chatgpt");
+        states.finish(
+            "chatgpt",
+            generation,
+            Some(relay_activation_error_kind(&deferred)),
+        );
+        assert_eq!(
+            states.diagnostics("chatgpt"),
+            ("ready", Some("live_session_preserved"), None)
+        );
+        // Real failures still fail.
+        let generation = states.begin("chatgpt");
+        states.finish(
+            "chatgpt",
+            generation,
+            Some(relay_activation_error_kind(&anyhow::anyhow!("opaque"))),
+        );
+        assert_eq!(
+            states.diagnostics("chatgpt"),
+            ("failed", Some("refresh_failed"), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_import_reply_maps_deferral_to_success_and_keeps_real_failures() {
+        use super::{relay_activation_reply, RelayActivationReply};
+        type Activated = Result<Result<anyhow::Result<()>, ()>, ()>;
+        let cases: [(Activated, RelayActivationReply, u16, Option<&str>); 5] = [
+            (Ok(Ok(Ok(()))), RelayActivationReply::Active, 200, None),
+            (
+                Ok(Ok(Err(
+                    crate::browser::pool::live_replay_deferred_error_for_test(),
+                ))),
+                RelayActivationReply::LiveSessionPreserved,
+                200,
+                None,
+            ),
+            (
+                Ok(Ok(Err(anyhow::anyhow!("opaque")))),
+                RelayActivationReply::Failed,
+                500,
+                Some("session_refresh_failed"),
+            ),
+            (
+                Ok(Err(())),
+                RelayActivationReply::Failed,
+                500,
+                Some("session_refresh_failed"),
+            ),
+            (
+                Err(()),
+                RelayActivationReply::WaitExpired,
+                504,
+                Some("session_activation_timeout"),
+            ),
+        ];
+        for (activated, expected, status, code) in cases {
+            let reply = relay_activation_reply(&activated);
+            assert_eq!(reply, expected);
+            let response = reply.into_response("chatgpt");
+            assert_eq!(response.status().as_u16(), status, "{expected:?}");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            match code {
+                Some(code) => assert_eq!(body["error"]["code"], code),
+                None => {
+                    assert_eq!(body["ok"], true);
+                    assert_eq!(body["linked"], true);
+                    assert_eq!(
+                        body["replay_deferred"].as_bool().unwrap_or(false),
+                        expected == RelayActivationReply::LiveSessionPreserved
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -2303,44 +2453,35 @@ pub async fn import_session(
                     "total",
                     import_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 );
-                let response = match activated {
-                    Ok(Ok(Ok(()))) => {
-                        tracing::info!(
-                            provider,
-                            vault_ms,
-                            activation_ms = activation_started.elapsed().as_millis(),
-                            "browser relay session persisted and activation request completed"
-                        );
-                        Json(serde_json::json!({"ok":true,"provider":provider,"linked":true,"active":true}))
-                            .into_response()
-                    }
-                    Ok(Ok(Err(_))) | Ok(Err(_)) => {
-                        tracing::warn!(
-                            provider,
-                            vault_ms,
-                            activation_ms = activation_started.elapsed().as_millis(),
-                            "browser relay session saved but activation failed"
-                        );
-                        json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "session_refresh_failed",
-                            "session was saved but could not be activated; retry or restart the gateway",
-                        )
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            provider,
-                            vault_ms,
-                            activation_ms = activation_started.elapsed().as_millis(),
-                            "browser relay activation wait expired; saved credentials retained for retry"
-                        );
-                        json_error(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "session_activation_timeout",
-                            "session saved but activation timed out; check provider status before retrying",
-                        )
-                    }
-                };
+                let reply = relay_activation_reply(&activated);
+                let activation_ms = activation_started.elapsed().as_millis();
+                match reply {
+                    RelayActivationReply::Active => tracing::info!(
+                        provider,
+                        vault_ms,
+                        activation_ms,
+                        "browser relay session persisted and activation request completed"
+                    ),
+                    RelayActivationReply::LiveSessionPreserved => tracing::info!(
+                        provider,
+                        vault_ms,
+                        activation_ms,
+                        "browser relay session saved; live session preserved, replay deferred"
+                    ),
+                    RelayActivationReply::Failed => tracing::warn!(
+                        provider,
+                        vault_ms,
+                        activation_ms,
+                        "browser relay session saved but activation failed"
+                    ),
+                    RelayActivationReply::WaitExpired => tracing::warn!(
+                        provider,
+                        vault_ms,
+                        activation_ms,
+                        "browser relay activation wait expired; saved credentials retained for retry"
+                    ),
+                }
+                let response = reply.into_response(&provider);
                 (response, pending_refresh)
             }
             Err(error) => {
