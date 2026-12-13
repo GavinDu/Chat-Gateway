@@ -1983,6 +1983,61 @@ pub(crate) fn composer_retains_prompt(
         == Some(true))
 }
 
+/// Content-free summary of why a composer draft differs from the prompt.
+/// Reports lengths, the first differing UTF-16 index, a bounded list of
+/// typographic substitutions as code points ONLY when both characters are in
+/// a punctuation/space allowlist (e.g. `U+0022>U+201C`, an editor smart-quote
+/// rule), and a count of all other differing positions. Never prompt or
+/// draft text.
+pub(crate) fn composer_mismatch_summary(
+    page: &Page,
+    selector: &str,
+    prompt: &str,
+) -> anyhow::Result<Option<String>> {
+    let selector_js = serde_json::to_string(selector)?;
+    let el_js = visible_input_query(&selector_js);
+    let prompt_js = serde_json::to_string(prompt)?;
+    let draft = composer_draft_expression("el");
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const el = {el_js};
+            if (!el) return {{ missing: true }};
+            const draft = String({draft});
+            const prompt = {prompt_js};
+            const typographic = /["'` «»‐-―‘-‟…′″‹›− 　 \t\n-]/;
+            const hex = c => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+            let first = -1;
+            const subs = {{}};
+            let other = 0;
+            const n = Math.min(draft.length, prompt.length);
+            for (let i = 0; i < n; i++) {{
+                if (draft[i] === prompt[i]) continue;
+                if (first < 0) first = i;
+                if (typographic.test(prompt[i]) && typographic.test(draft[i])) {{
+                    const key = hex(prompt[i]) + '>' + hex(draft[i]);
+                    subs[key] = (subs[key] || 0) + 1;
+                }} else {{
+                    other++;
+                }}
+            }}
+            if (first < 0 && draft.length !== prompt.length) first = n;
+            return {{
+                promptLen: prompt.length,
+                draftLen: draft.length,
+                firstDiff: first,
+                substitutions: Object.entries(subs).slice(0, 8).map(([k, v]) => k + 'x' + v).join(','),
+                otherDiffs: other,
+            }};
+        }})()"#
+    ));
+    if value.is_null() {
+        return Ok(None);
+    }
+    let mut encoded = serde_json::to_string(&value)?;
+    encoded.truncate(512);
+    Ok(Some(encoded))
+}
+
 #[cfg(test)]
 mod visible_composer_tests {
     use super::{click_send_or_enter, visible_composer_exists};
@@ -2804,6 +2859,14 @@ pub(crate) async fn human_type_with_provider(
     // A successful event dispatch alone is not evidence that the prompt stuck.
     tokio::time::sleep(Duration::from_millis(120)).await;
     if !composer_retains_prompt(page, selector, text)? {
+        if let Ok(Some(summary)) = composer_mismatch_summary(page, selector, text) {
+            tracing::warn!(
+                provider = expected_provider.unwrap_or("unknown"),
+                stage = "draft_verification",
+                mismatch = summary.as_str(),
+                "composer draft differs from prompt (content-free summary)"
+            );
+        }
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
     }
     Ok(())
@@ -7730,5 +7793,38 @@ mod composer_reader_equivalence_tests {
             metaai, engine,
             "Meta AI composer reader must match engine rendering"
         );
+    }
+}
+
+#[cfg(test)]
+mod composer_mismatch_summary_tests {
+    use super::composer_mismatch_summary;
+
+    #[tokio::test]
+    async fn summary_names_typographic_substitutions_without_prompt_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        // An editor that applied a smart-quote rule and altered one letter.
+        let html = "<html><body><div id=\"ed\" contenteditable=\"true\">say \u{201C}SECRETX-OK\u{201D}</div></body></html>";
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let summary = composer_mismatch_summary(&page, "#ed", "say \"SECRET1-OK\"")
+            .unwrap()
+            .unwrap();
+        assert!(summary.contains("U+0022>U+201Cx1"), "{summary}");
+        assert!(summary.contains("U+0022>U+201Dx1"), "{summary}");
+        assert!(summary.contains("\"otherDiffs\":1"), "{summary}");
+        assert!(summary.contains("\"firstDiff\":4"), "{summary}");
+        for leaked in ["SECRET", "say", "-OK"] {
+            assert!(
+                !summary.contains(leaked),
+                "summary leaked {leaked}: {summary}"
+            );
+        }
     }
 }
