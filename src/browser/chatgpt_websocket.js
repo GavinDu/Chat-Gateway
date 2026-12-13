@@ -106,6 +106,15 @@
             Object.defineProperty(globalThis, '__chatGatewayProviderRefusals', {value: count + 1, configurable: true, writable: true, enumerable: false});
           } catch (_) {}
         }
+        // The gateway decoded the provider's own cumulative Markdown for this
+        // reply (Meta AI). Keep only the latest snapshot per response id; the
+        // response probe prefers it over lossy rendered-DOM extraction.
+        const reply = packet.stream_reply;
+        if (reply && typeof reply.id === 'string' && typeof reply.text === 'string') {
+          try {
+            Object.defineProperty(globalThis, '__chatGatewayStreamReply', {value: Object.freeze({id: reply.id, text: reply.text}), configurable: true, writable: true, enumerable: false});
+          } catch (_) {}
+        }
         const data = packet.type === 'binary'
           ? (this._binaryType === 'arraybuffer' ? decode(packet.data).buffer : new Blob([decode(packet.data)]))
           : packet.data;
