@@ -529,7 +529,17 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
             if (header.length === 1) lang = sanitize(header[0]);
         }
         let body = textWithoutControls(code);
-        if (!body.trim()) return null;
+        if (!body.trim()) {
+            // Live Meta AI (2026-12-13): a laid-out <pre class="chl"> whose
+            // 92-char code body computes as entirely non-rendered in the
+            // embedded engine (innerText 0) although the provider shows it.
+            // A visible, laid-out code box is never meant to be empty, so
+            // use the code's own text. Only when NOTHING walks visible:
+            // partially hidden code keeps the strict walk above.
+            const raw = String(code.textContent || '');
+            if (!raw.trim() || !pre.getClientRects().length) return null;
+            body = raw;
+        }
         body = body.replace(/^\n+/, '').replace(/\s+$/, '');
         let fence = '```';
         while (body.includes(fence)) fence += '`';
@@ -918,6 +928,17 @@ pub fn response_probe(
                                 shownLen: String(el.innerText || "").length,
                                 role: el.getAttribute("role"),
                                 inControl: !!el.closest("button, [role='button']"),
+                                // Counts of descendant computed displays and
+                                // hidden visibility; no tags' text.
+                                descendantDisplays: (() => {{
+                                    const counts = {{}};
+                                    for (const d of Array.from(el.querySelectorAll("*")).slice(0, 400)) {{
+                                        const ds = window.getComputedStyle(d);
+                                        const key = ds.display + (ds.visibility === "visible" ? "" : ":" + ds.visibility);
+                                        counts[key] = (counts[key] || 0) + 1;
+                                    }}
+                                    return counts;
+                                }})(),
                             }};
                         }};
                         codeBlindness = {{
@@ -1177,6 +1198,26 @@ mod transparent_response_probe_tests {
         assert!(
             !text.contains("Open"),
             "control label stays excluded, got {text:?}"
+        );
+        assert_eq!(probe.code_blindness, None);
+    }
+
+    /// Live Meta AI: every token of a laid-out code block computed as
+    /// non-rendered in the embedded engine, so only the "Python" header
+    /// reached the answer. The visible code box's own text is used.
+    #[tokio::test]
+    async fn laid_out_code_box_whose_body_computes_hidden_uses_its_text() {
+        let probe = probe_fixture(
+            "<style>.chl span { display: none; }</style>\
+             <div data-testid=\"bot-message\"><div class=\"ur-code-block\"><div>Python</div>\
+             <div class=\"ur-code-block__content\"><pre class=\"chl\"><code>\
+             <span>def g():</span>\n<span>    return 1</span></code></pre></div></div></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            text.contains("```\ndef g():\n    return 1\n```"),
+            "got {text:?}"
         );
         assert_eq!(probe.code_blindness, None);
     }
