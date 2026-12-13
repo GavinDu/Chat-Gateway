@@ -91,6 +91,17 @@ impl RawCaptureSink {
         }
     }
 
+    /// Record one page DOM snapshot (opt-in raw capture only).
+    fn record_dom_snapshot(&self, reason: &str, snapshot: &Value) {
+        self.write_record(&serde_json::json!({
+            "type": "dom_snapshot",
+            "ts": timestamp(),
+            "provider": self.provider,
+            "reason": reason,
+            "snapshot": snapshot,
+        }));
+    }
+
     /// Record one bridged WebSocket frame. `direction` is "send" or "recv".
     pub(crate) fn record_ws_frame(
         &self,
@@ -241,6 +252,40 @@ fn http_record(
         "body": body,
         "body_base64": body_base64,
     })
+}
+
+/// When raw capture is enabled, write the page's serialized DOM and the
+/// stylesheet rules readable from it, so a provider page that hung in layout
+/// (#1864) can be replayed offline. Same opt-in, owner-only files and size
+/// caps as all raw capture; never enabled by default and never committed.
+pub(crate) fn capture_dom_snapshot(page: &obscura_core::Page, provider: Provider, reason: &str) {
+    if capture_dir().is_none() {
+        return;
+    }
+    let Some(sink) = RawCaptureSink::open(provider.name(), "dom") else {
+        return;
+    };
+    let snapshot = page.evaluate(
+        r#"(() => {
+            const css = [];
+            for (const sheet of Array.from(document.styleSheets || [])) {
+                try {
+                    css.push({ href: sheet.href || null, rules: Array.from(sheet.cssRules || []).map(rule => rule.cssText).join('
+') });
+                } catch (_) {
+                    css.push({ href: sheet.href || null, rules: null });
+                }
+            }
+            const html = document.documentElement ? document.documentElement.outerHTML : '';
+            return {
+                url: location.href,
+                viewport: [window.innerWidth, window.innerHeight],
+                html: html.length > 16777216 ? html.slice(0, 16777216) : html,
+                css,
+            };
+        })()"#,
+    );
+    sink.record_dom_snapshot(reason, &snapshot);
 }
 
 pub(super) fn attach(page: &mut obscura_core::Page, provider: Provider) {
