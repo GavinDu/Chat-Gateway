@@ -110,9 +110,16 @@
         // reply (Meta AI). Keep only the latest snapshot per response id; the
         // response probe prefers it over lossy rendered-DOM extraction.
         const reply = packet.stream_reply;
-        if (reply && typeof reply.id === 'string' && typeof reply.text === 'string') {
+        if (reply && typeof reply.id === 'string') {
           try {
-            Object.defineProperty(globalThis, '__chatGatewayStreamReply', {value: Object.freeze({id: reply.id, text: reply.text}), configurable: true, writable: true, enumerable: false});
+            const previous = globalThis.__chatGatewayStreamReply;
+            const same = previous && previous.id === reply.id;
+            const text = typeof reply.text === 'string' ? reply.text : (same ? previous.text : null);
+            // The end-of-stream marker is sticky for its response id.
+            const done = reply.done === true || (same && previous.done === true);
+            if (typeof text === 'string') {
+              Object.defineProperty(globalThis, '__chatGatewayStreamReply', {value: Object.freeze({id: reply.id, text, done}), configurable: true, writable: true, enumerable: false});
+            }
           } catch (_) {}
         }
         const data = packet.type === 'binary'
