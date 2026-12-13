@@ -206,6 +206,7 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
         Some(GatewayErrorKind::ProviderInputRejected) => "input_rejected",
         Some(GatewayErrorKind::UnsupportedOutput) => "unsupported_output",
         Some(GatewayErrorKind::ProviderRefused) => "provider_refused",
+        Some(GatewayErrorKind::DeliveryUnknown) => DELIVERY_UNKNOWN_REASON,
         Some(GatewayErrorKind::BackendUnavailable) => "backend_unavailable",
         None => "unclassified",
     }
@@ -215,6 +216,8 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
 const REFUSED_REASON: &str = "provider_refused";
 /// Safe reason label of a provider whose composer would not hold this prompt.
 const INPUT_REJECTED_REASON: &str = "input_rejected";
+/// Safe reason label of a send whose delivery could not be confirmed.
+const DELIVERY_UNKNOWN_REASON: &str = "delivery_unknown";
 
 /// Request-scoped provider outcomes that a retry of the SAME request cannot
 /// change: an explicit refusal, or a composer that would not hold this exact
@@ -225,6 +228,8 @@ const INPUT_REJECTED_REASON: &str = "input_rejected";
 struct RequestRejections {
     refused: std::collections::HashSet<String>,
     rejected: std::collections::HashSet<String>,
+    /// A send may have reached a provider: the request must end now.
+    delivery_unknown: bool,
 }
 
 impl RequestRejections {
@@ -234,6 +239,8 @@ impl RequestRejections {
             self.rejected.insert(provider.to_owned());
         } else if reason == INPUT_REJECTED_REASON {
             self.rejected.insert(provider.to_owned());
+        } else if reason == DELIVERY_UNKNOWN_REASON {
+            self.delivery_unknown = true;
         }
     }
 
@@ -764,6 +771,9 @@ pub(super) async fn run(
                             provider_started,
                         });
                         last_err = Some(message);
+                        if rejections.delivery_unknown {
+                            break 'pool false;
+                        }
                         continue;
                     }
                 };
@@ -886,6 +896,9 @@ pub(super) async fn run(
                         true,
                     );
                     last_err = Some(message);
+                    if rejections.delivery_unknown {
+                        break 'pool false;
+                    }
                     continue;
                 }
             }
@@ -941,6 +954,30 @@ pub(super) async fn run(
             chat_service::AvailabilityDecision::Exhausted => break 'pool all_busy,
         }
     };
+    if rejections.delivery_unknown {
+        // The prompt may already be with the provider (live: one OpenCode
+        // prompt reached ChatGPT twice via failover + client retry and its
+        // GitHub connector opened two PRs). End with a non-retryable 424.
+        tracing::warn!(
+            request_id = %request_id,
+            idempotency_key = ?idempotency_key,
+            attempted_providers = ?attempted,
+            "provider delivery unknown; not failing over or inviting a retry"
+        );
+        log_lifecycle(
+            &req.model,
+            req.stream,
+            "delivery_unknown",
+            attempted.len(),
+            pool_attempt_trail(&attempted).as_deref(),
+        );
+        return chat_backend::GatewayError::typed(
+            chat_backend::GatewayErrorKind::DeliveryUnknown,
+            "provider did not confirm the submitted prompt; it may have been delivered",
+            false,
+        )
+        .into_response();
+    }
     if pool_all_busy {
         // The typed backend boundary preserves the historical OpenAI error
         // code, message, and Retry-After without duplicating HTTP rendering.

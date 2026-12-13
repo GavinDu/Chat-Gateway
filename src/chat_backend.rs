@@ -202,6 +202,10 @@ pub enum GatewayErrorKind {
     /// The provider declined this request (e.g. a safety filter). Not a
     /// health signal; another provider may still answer it.
     ProviderRefused,
+    /// Send was clicked but the provider never confirmed the turn: the
+    /// prompt may have been delivered. Never fail over or invite a retry,
+    /// which would deliver it again (#1870).
+    DeliveryUnknown,
     BackendUnavailable,
 }
 
@@ -335,6 +339,13 @@ impl axum::response::IntoResponse for GatewayError {
                 "provider_document_denied",
                 "provider document was denied by HTTP 403; check network and browser access",
             ),
+            GatewayErrorKind::DeliveryUnknown => (
+                StatusCode::FAILED_DEPENDENCY,
+                "provider_error",
+                "provider_delivery_unknown",
+                "the provider did not confirm the prompt, which may still have been delivered; \
+                 check the provider before re-sending",
+            ),
             GatewayErrorKind::ProviderInputRejected => (
                 StatusCode::BAD_GATEWAY,
                 "provider_error",
@@ -458,6 +469,16 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
         return GatewayError::typed(
             GatewayErrorKind::ProviderDocumentDenied,
             "provider first-party document was denied by HTTP 403",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<crate::providers::common::ProviderSubmissionUnacknowledgedError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::DeliveryUnknown,
+            "provider did not confirm the submitted prompt; it may have been delivered",
             false,
         );
     }
@@ -1034,6 +1055,12 @@ mod tests {
             input_rejected.message,
             "provider composer rejected input after framework render"
         );
+
+        let unconfirmed = super::map_backend_error(anyhow::Error::new(
+            crate::providers::common::ProviderSubmissionUnacknowledgedError,
+        ));
+        assert_eq!(unconfirmed.kind, GatewayErrorKind::DeliveryUnknown);
+        assert!(!unconfirmed.is_retryable());
 
         let ordinary = super::map_backend_error(anyhow::anyhow!("provider rejected request"));
         assert_eq!(ordinary.kind, GatewayErrorKind::ProviderFailure);
