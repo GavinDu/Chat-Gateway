@@ -1,0 +1,61 @@
+{
+  "evidence_manifest_version": 1,
+  "run_id": null,
+  "started_at_utc": null,
+  "ended_at_utc": null,
+  "evidence_kind": "live",
+  "gateway": {
+    "repository": "GavinDu/Chat-Gateway",
+    "commit": null,
+    "runtime_digest": null,
+    "deployment_type": null,
+    "origin_label": null,
+    "config_revision_label": null
+  },
+  "client": {
+    "name": null,
+    "version": null,
+    "extension_revision": null,
+    "host_os": null,
+    "host_arch": null
+  },
+  "provider_selection": [
+    {
+      "provider": null,
+      "model_alias": null,
+      "enabled_observed": null,
+      "session_state_observed": null,
+      "successful_chat_observed": null,
+      "account_verdict": "unknown"
+    }
+  ],
+  "scenarios": [],
+  "capture_index": {
+    "health_snapshots": [],
+    "model_catalog": null,
+    "metrics_snapshots": [],
+    "request_event_ledger": null,
+    "client_request_response_pairs": [],
+    "conversation_exports": [],
+    "gateway_log_slices": [],
+    "checksums": null
+  },
+  "measurement_summary": {
+    "sample_count": 0,
+    "success_count": 0,
+    "failure_count": 0,
+    "blocked_count": 0,
+    "p50_ms": null,
+    "p95_ms": null,
+    "ttft_samples_ms": [],
+    "queue_wait_samples_ms": [],
+    "provider_work_samples_ms": [],
+    "total_duration_samples_ms": [],
+    "rss_samples_kib": []
+  },
+  "cleanup": {
+    "status": "not_started",
+    "details": null
+  },
+  "limitations_and_notes": []
+}
