@@ -5241,3 +5241,44 @@ async fn real_router_refusal_with_transient_fallback_failure_stays_retryable() {
         response.status().is_server_error() || response.status() == StatusCode::TOO_MANY_REQUESTS
     );
 }
+
+#[tokio::test]
+async fn real_router_unknown_delivery_never_fails_over_or_invites_a_retry() {
+    // Live #1870: an unconfirmed ChatGPT send still reached ChatGPT; the
+    // router failed over and answered a retryable 502, the client re-sent,
+    // and the same prompt was delivered (and acted on) twice.
+    for stream in [false, true] {
+        let server = config::ServerConfig {
+            availability_wait_seconds: 30,
+            ..config::ServerConfig::default()
+        };
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        let (app, _, backend) = fixture_with_server_config(
+            &["chatgpt", "metaai"],
+            vec![
+                scripted_failure(
+                    crate::chat_backend::GatewayErrorKind::DeliveryUnknown,
+                    "provider did not confirm the submitted prompt",
+                ),
+                refusal(),
+            ],
+            None,
+            memory.clone(),
+            memory,
+            server,
+        );
+        let started = std::time::Instant::now();
+        let response = send(app, stream, "fake-model", "delivery_unknown_001").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FAILED_DEPENDENCY,
+            "stream={stream}"
+        );
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            1,
+            "no other provider may receive a possibly delivered prompt (stream={stream})"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}

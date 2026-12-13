@@ -845,6 +845,7 @@ impl ProviderSessionRegistry {
             }
             GatewayErrorKind::Timeout
             | GatewayErrorKind::ProviderFailure
+            | GatewayErrorKind::DeliveryUnknown
             | GatewayErrorKind::BackendUnavailable => "provider request failed; retry may succeed",
         };
         lifecycle.states.insert(
