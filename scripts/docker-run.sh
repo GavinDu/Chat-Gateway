@@ -332,6 +332,12 @@ start_gateway() {
   if [[ -n "$EXTENSION_ID" ]]; then
     args+=(-e "CHAT_GATEWAY_EXTENSION_ID=$EXTENSION_ID")
   fi
+  # Opt-in raw provider traffic capture (owner debugging only). Files stay
+  # inside the private data volume; copy them out with docker cp.
+  if [[ "${CHAT_GATEWAY_PROVIDER_RAW_CAPTURE:-}" == "1" ]]; then
+    args+=(-e "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_DIR=/app/data/raw-capture")
+    echo "WARNING: provider raw capture enabled; raw provider responses are written to /app/data/raw-capture" >&2
+  fi
   args+=("$IMAGE" --config /run/config/config.yaml)
   docker "${args[@]}" >/dev/null
 

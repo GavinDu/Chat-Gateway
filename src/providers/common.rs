@@ -152,6 +152,35 @@ impl std::fmt::Display for ProviderUnsupportedOutputError {
 
 impl std::error::Error for ProviderUnsupportedOutputError {}
 
+/// The provider explicitly declined this turn (for example Meta AI's
+/// "request was blocked by our security system" stream error). Terminal for
+/// this provider and request; it says nothing about provider health. The
+/// provider's message is never retained or exposed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRefusedError {
+    provider: String,
+}
+
+impl ProviderRefusedError {
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderRefusedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider '{}' declined to answer this request",
+            self.provider
+        )
+    }
+}
+
+impl std::error::Error for ProviderRefusedError {}
+
 #[cfg(test)]
 mod unsupported_output_error_tests {
     use super::ProviderUnsupportedOutputError;
@@ -302,8 +331,37 @@ pub struct ResponseProbe {
     /// direct children. Never text content. Compact JSON, capped at
     /// `CODE_BLINDNESS_MAX_BYTES`.
     pub code_blindness: Option<String>,
+    /// UI control names (aria-label, data-testid, short label) visible in
+    /// the current turn's scope when no reply-level done affordance was
+    /// recognized. Control chrome only, capped; answer text and code are
+    /// excluded. Diagnoses a provider UI change behind the 15 s grace (#136).
+    pub reply_controls: Option<String>,
+    /// Count of provider refusal frames the gateway bridge has delivered to
+    /// this page (Meta AI). Compared against the pre-send baseline.
+    pub provider_refusals: usize,
+    /// `(response_id, markdown)`: the latest provider-streamed Markdown the
+    /// gateway bridge decoded for this page (Meta AI). Lossless where DOM
+    /// extraction is not; adopted only for a response id absent at baseline.
+    pub stream_reply: Option<(String, String)>,
     pub url: String,
     pub challenge: bool,
+}
+
+impl ResponseProbe {
+    /// Use the provider-streamed Markdown as this probe's reply text when it
+    /// belongs to a response that did not exist at the pre-send baseline.
+    /// A previous turn's reply (same id as baseline) is never adopted.
+    pub fn adopt_stream_reply(&mut self, baseline_id: Option<&str>) {
+        if let Some((id, text)) = &self.stream_reply {
+            if Some(id.as_str()) != baseline_id {
+                self.text = Some(text.clone());
+            }
+        }
+    }
+
+    pub fn stream_reply_id(&self) -> Option<&str> {
+        self.stream_reply.as_ref().map(|(id, _)| id.as_str())
+    }
 }
 
 /// Upper bound for the logged code-blindness snapshot.
@@ -366,6 +424,17 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
         code_blindness: decode_code_blindness(value.get("codeBlindness")),
+        reply_controls: decode_code_blindness(value.get("replyControls")),
+        provider_refusals: value
+            .get("providerRefusals")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
+        stream_reply: value.get("streamReply").and_then(|reply| {
+            let id = reply.get("id")?.as_str()?;
+            let text = reply.get("text")?.as_str()?;
+            (!id.is_empty() && !text.is_empty()).then(|| (id.to_owned(), text.to_owned()))
+        }),
         streaming: value
             .get("streaming")
             .and_then(serde_json::Value::as_bool)
@@ -388,47 +457,197 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
 // blocks; never treat controls, hidden clones or user echoes as model text.
 // The same expression is used by synchronous extraction and response polling.
 //
-// The pinned Obscura innerText collapses every whitespace run to one space,
-// even inside <pre>, so multi-line code arrives flattened onto one line.
-// withCodeWhitespace restores the source whitespace of a code container only
-// when ALL of its textContent is already in the rendered text (whitespace-
-// insensitive equality). Hidden descendants make that equality fail, so this
-// can never surface text innerText withheld. On engines that already keep
-// <pre> whitespace the rendered form equals the source and nothing changes.
+// Obscura's pinned innerText now honors computed white-space. Keep response
+// extraction on the engine's rendered-text path: hidden and non-rendered
+// descendants remain excluded, while preformatted code retains its spacing.
+//
+// Interactive controls are never model text. A completed ChatGPT turn adds
+// a "Reload response" button (and code blocks carry "Copy code"); their
+// labels leaked into the final snapshot through innerText. When a read node
+// contains a control, use the same walk as the pinned engine's innerText
+// (computed display/visibility/white-space, <br>, <p> and block breaks) but
+// skip control subtrees. This reads the live DOM without mutating it. If
+// stripping would remove every visible character (e.g. a provider wrapping
+// the whole message in a clickable element), keep the engine's innerText.
 const RESPONSE_RENDERED_TEXT_JS: &str = r#"
-    const squashWhitespace = value => String(value || '').replace(/\s+/g, ' ').trim();
-    const withCodeWhitespace = (root, text) => {
-        let containers = [];
-        try {
-            const pres = Array.from(root.querySelectorAll('pre'));
-            if (root.matches && root.matches('pre')) pres.unshift(root);
-            for (const pre of pres) {
-                const outer = pre.parentElement && pre.parentElement.closest('pre');
-                if (outer && (outer === root || root.contains(outer))) continue;
-                // Prefer the <code> body: a <pre> may also hold a language
-                // label or toolbar laid out as separate blocks.
-                const codes = Array.from(pre.querySelectorAll('code'))
-                    .filter(code => !(code.parentElement && code.parentElement.closest('code')));
-                containers.push(...(codes.length ? codes : [pre]));
+    const RESPONSE_CONTROL = 'button, [role="button"]';
+    const responseBlockDisplays = new Set([
+        'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
+    ]);
+    const collectWithoutControls = (node, items, inheritedVisibility, inheritedWhiteSpace) => {
+        if (node.nodeType === 3) {
+            if (inheritedVisibility === 'visible') {
+                items.push({ text: node.data ?? '', whiteSpace: inheritedWhiteSpace });
             }
-        } catch (_) { return text; }
-        let out = '';
-        let cursor = 0;
-        for (const el of containers) {
-            const raw = String(el.textContent || '').replace(/^\n+|\s+$/g, '');
-            const shown = String(el.innerText || '').trim();
-            if (!raw || !shown || raw === shown) continue;
-            if (squashWhitespace(raw) !== squashWhitespace(shown)) continue;
-            const at = text.indexOf(shown, cursor);
-            if (at < 0) continue;
-            out += text.slice(cursor, at) + raw;
-            cursor = at + shown.length;
+            return;
         }
-        return cursor ? out + text.slice(cursor) : text;
+        if (node.nodeType !== 1) return;
+        if (node.matches(RESPONSE_CONTROL)) {
+            // A control's own label is never model text, but a code block
+            // wrapped in a clickable card (Meta AI's code view) is content.
+            if (inheritedVisibility !== 'visible') return;
+            for (const pre of node.querySelectorAll('pre')) {
+                const outer = pre.parentElement && pre.parentElement.closest('pre');
+                if (outer && node.contains(outer)) continue;
+                let shown = true;
+                for (let cur = pre; cur && cur !== node; cur = cur.parentElement) {
+                    const curStyle = getComputedStyle(cur);
+                    if (curStyle.display === 'none' || curStyle.visibility === 'hidden') { shown = false; break; }
+                }
+                const fenced = shown ? fencedCodeBlock(pre) : null;
+                if (fenced !== null) items.push(2, { text: fenced, whiteSpace: 'pre' }, 2);
+            }
+            return;
+        }
+        const style = getComputedStyle(node);
+        const display = style.display;
+        if (display === 'none') return;
+        const visibility = style.visibility || inheritedVisibility;
+        const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
+        if (visibility === 'visible' && node.tagName === 'BR') {
+            items.push('\n');
+            return;
+        }
+        if (visibility === 'visible' && node.tagName === 'PRE') {
+            const fenced = fencedCodeBlock(node);
+            if (fenced !== null) {
+                items.push(2, { text: fenced, whiteSpace: 'pre' }, 2);
+                return;
+            }
+        }
+        const breaks = visibility === 'visible'
+            ? (node.tagName === 'P' ? 2 : (responseBlockDisplays.has(display) ? 1 : 0))
+            : 0;
+        if (breaks) items.push(breaks);
+        for (const child of node.childNodes) {
+            collectWithoutControls(child, items, visibility, whiteSpace);
+        }
+        if (visibility !== 'visible') return;
+        if (display === 'table-cell') items.push('\t');
+        if (display === 'table-row') items.push('\n');
+        if (breaks) items.push(breaks);
+    };
+    // A code block is Markdown, not laid-out text: emit a fenced block with
+    // the language from a `language-*` class or the block's header label,
+    // and drop that header (ChatGPT rendered "Python" as a bare first line
+    // and lost the fences, so clients showed code as prose). The code body
+    // uses the same visibility/white-space walk, so hidden descendants stay
+    // excluded and indentation is kept. Returns null when there is no code.
+    const fencedCodeBlock = pre => {
+        const code = pre.querySelector('code') || pre;
+        const sanitize = value => {
+            const lang = String(value || '').trim().toLowerCase();
+            return /^[a-z0-9][a-z0-9+#._-]{0,23}$/.test(lang) ? lang : '';
+        };
+        let lang = '';
+        for (const el of [code, pre]) {
+            const match = /(?:^|\s)(?:language|lang)-([^\s]+)/.exec(el.className && el.className.baseVal === undefined ? el.className : '');
+            if (match) { lang = sanitize(match[1]); if (lang) break; }
+        }
+        if (!lang && code !== pre) {
+            // Header label: visible text inside <pre> but outside <code>.
+            const header = [];
+            const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                if (code.contains(text) || text.parentElement?.closest(RESPONSE_CONTROL)) continue;
+                if ((text.data || '').trim()) header.push(text.data.trim());
+            }
+            if (header.length === 1) lang = sanitize(header[0]);
+        }
+        let body = textWithoutControls(code);
+        if (!body.trim()) {
+            // Live Meta AI (2026-12-13): a laid-out <pre class="chl"> whose
+            // 92-char code body computes as entirely non-rendered in the
+            // embedded engine (innerText 0) although the provider shows it.
+            // A visible, laid-out code box is never meant to be empty, so
+            // use the code's own text. Only when NOTHING walks visible:
+            // partially hidden code keeps the strict walk above.
+            const raw = String(code.textContent || '');
+            if (!raw.trim() || !pre.getClientRects().length) return null;
+            body = raw;
+        }
+        body = body.replace(/^\n+/, '').replace(/\s+$/, '');
+        let fence = '```';
+        while (body.includes(fence)) fence += '`';
+        return fence + lang + '\n' + body + '\n' + fence;
+    };
+    const textWithoutControls = element => {
+        const items = [];
+        const rootWhiteSpace = getComputedStyle(element).whiteSpace || 'normal';
+        for (const child of element.childNodes) {
+            collectWithoutControls(child, items, 'visible', rootWhiteSpace);
+        }
+        let result = '';
+        let pendingBreaks = 0;
+        let pendingSpace = false;
+        const flushBreaks = () => {
+            if (pendingBreaks) {
+                if (result) result += '\n'.repeat(pendingBreaks);
+                pendingSpace = false;
+            }
+            pendingBreaks = 0;
+        };
+        const flushSpace = () => {
+            if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
+            pendingSpace = false;
+        };
+        for (const item of items) {
+            if (typeof item === 'number') {
+                pendingBreaks = Math.max(pendingBreaks, item);
+                continue;
+            }
+            if (typeof item === 'string') {
+                if (!item) continue;
+                flushBreaks();
+                if (item === '\n') {
+                    pendingSpace = false;
+                    result += '\n';
+                } else {
+                    flushSpace();
+                    result += item;
+                }
+                continue;
+            }
+            const mode = item.whiteSpace;
+            if (mode === 'pre' || mode === 'pre-wrap' || mode === 'break-spaces') {
+                if (item.text) {
+                    flushBreaks();
+                    flushSpace();
+                    result += item.text;
+                }
+                continue;
+            }
+            const preLine = mode === 'pre-line';
+            const text = String(item.text).replace(/\r\n?/g, '\n');
+            for (let index = 0; index < text.length; index++) {
+                const char = text[index];
+                if (preLine && char === '\n') {
+                    flushBreaks();
+                    pendingSpace = false;
+                    result += '\n';
+                } else if (/[ \t\f\n\r]/.test(char)) {
+                    pendingSpace = true;
+                } else {
+                    flushBreaks();
+                    flushSpace();
+                    result += char;
+                }
+            }
+        }
+        return result;
+    };
+    const visibleText = element => {
+        const engine = element.innerText || '';
+        let hasControl = false;
+        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre'); } catch (_) {}
+        if (!hasControl) return engine;
+        let stripped = '';
+        try { stripped = textWithoutControls(element); } catch (_) { return engine; }
+        return stripped.trim() ? stripped : engine;
     };
     const renderedText = node => {
         const ordinary = () => node.querySelector('*')
-            ? withCodeWhitespace(node, node.innerText || '')
+            ? visibleText(node)
             : (node.textContent || '');
         if (!node.matches('[class*="DilResponseRoot-"]')) return ordinary();
         const blocks = Array.from(node.querySelectorAll('[class*="MarkdownRoot-"]'))
@@ -446,7 +665,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
                 return true;
             });
         return blocks.map(block => block.querySelector('*')
-            ? withCodeWhitespace(block, block.innerText || '')
+            ? visibleText(block)
             : (block.textContent || '')).join('\n\n');
     };
 "#;
@@ -597,6 +816,9 @@ pub fn response_probe(
             // classifier. Query values and chat text must not trip the guard.
             const challenge = ["verify you are human", "confirm you are not a robot", "unusual traffic", "complete the captcha", "security challenge", "checking your browser"].some(marker => body.includes(marker));
             let postAnswerAffordance = false;
+            // Which affordance gate decided the outcome (#136 forensics).
+            let affordanceScope = "none";
+            let affordanceOtherReply = false;
             if (lastResponseNode) {{
                 // Only explicit turn roots may attest completion. A generic
                 // message-list or conversation wrapper can contain an earlier
@@ -608,7 +830,16 @@ pub fn response_probe(
                 // root and falsely complete the current partial answer.
                 let scope = null;
                 try {{ scope = lastResponseNode.closest(scopeSelector); }} catch (_) {{}}
+                // ChatGPT's current page has no recognized turn wrapper; the
+                // reply control ("Reload response") sits INSIDE the matched
+                // response node itself (live #136 forensics: turnScope=null,
+                // nodeIsDil=false, control r=inside, pointer-enabled). Controls
+                // inside the answer's own node belong to that answer, so the
+                // node is its own scope. Nothing outside it is borrowed, and
+                // code-copy controls are still excluded below.
+                if (!scope) scope = lastResponseNode;
                 if (scope) {{
+                    affordanceScope = scope === lastResponseNode ? "response_root" : String(scope.tagName || "").toLowerCase();
                     // An <article> may wrap a whole conversation instead of
                     // one turn. If it contains another independent visible
                     // answer root, none of its buttons are attributable to
@@ -618,13 +849,14 @@ pub fn response_probe(
                         node !== lastResponseNode && scope.contains(node) &&
                         !lastResponseNode.contains(node) &&
                         !node.contains(lastResponseNode));
+                    affordanceOtherReply = hasOtherReply;
                     if (!hasOtherReply) {{
                         let buttons = [];
                         try {{ buttons = Array.from(scope.querySelectorAll("button, [role='button']")); }} catch (_) {{}}
                         // The in-answer "Copy code" control is not proof that
                         // the assistant turn finished. Never classify by an
                         // unanchored substring across unrelated attributes.
-                        const replyActions = /^(copy|copy response|copy answer|copy message|regenerate|regenerate response|retry|retry response|good response|bad response|thumbs up|thumbs down)$/;
+                        const replyActions = /^(copy|copy response|copy answer|copy message|regenerate|regenerate response|reload response|retry|retry response|good response|bad response|thumbs up|thumbs down)$/;
                         const replyTestIds = /^(copy-(response|answer|message)(-button)?|(response|answer|message)-copy(-button)?|regenerate(-response)?-button|retry-response-button|thumbs-(up|down)(-button)?)$/;
                         const normalize = value => String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
                         postAnswerAffordance = buttons.some(button => {{
@@ -698,7 +930,10 @@ pub fn response_probe(
                         return !(outer && (outer === lastResponseNode || lastResponseNode.contains(outer)));
                     }});
                     const missing = outermost.filter(el => {{
-                        const raw = dense(el.textContent);
+                        // A fenced block drops the <pre> header label and
+                        // copy control; only the code body must be present.
+                        const body = el.tagName === "PRE" && el.querySelector("code") || el;
+                        const raw = dense(body.textContent);
                         return raw && !extracted.includes(raw);
                     }});
                     if (missing.length) {{
@@ -717,6 +952,19 @@ pub fn response_probe(
                                 rects: el.getClientRects().length,
                                 textLen: String(el.textContent || "").length,
                                 shownLen: String(el.innerText || "").length,
+                                role: el.getAttribute("role"),
+                                inControl: !!el.closest("button, [role='button']"),
+                                // Counts of descendant computed displays and
+                                // hidden visibility; no tags' text.
+                                descendantDisplays: (() => {{
+                                    const counts = {{}};
+                                    for (const d of Array.from(el.querySelectorAll("*")).slice(0, 400)) {{
+                                        const ds = window.getComputedStyle(d);
+                                        const key = ds.display + (ds.visibility === "visible" ? "" : ":" + ds.visibility);
+                                        counts[key] = (counts[key] || 0) + 1;
+                                    }}
+                                    return counts;
+                                }})(),
                             }};
                         }};
                         codeBlindness = {{
@@ -734,7 +982,57 @@ pub fn response_probe(
                     }}
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness }};
+            // Reply-affordance forensics (#136): which controls exist when
+            // none was recognized as a reply-level done signal. Names only.
+            let replyControls = null;
+            try {{
+                if (lastResponseNode && !postAnswerAffordance) {{
+                    const turnSelector = "article, [data-message-author-role='assistant'], [data-testid='assistant-message'], [data-testid^='assistant-message-'], [data-testid='conversation-turn'], [data-testid^='conversation-turn-'], [data-testid='message']";
+                    let turn = null;
+                    try {{ turn = lastResponseNode.closest(turnSelector); }} catch (_) {{}}
+                    const root = turn || lastResponseNode.parentElement;
+                    if (root) {{
+                        const items = Array.from(root.querySelectorAll("button, [role='button']"))
+                            .filter(button => visible(button) && !button.closest("pre, code, p, li, td, th"))
+                            .slice(0, 16)
+                            .map(button => ({{
+                                a: String(button.getAttribute("aria-label") || "").slice(0, 48),
+                                t: String(button.getAttribute("data-testid") || "").slice(0, 48),
+                                l: String(button.innerText || "").trim().replace(/\s+/g, " ").slice(0, 24),
+                                r: lastResponseNode.contains(button) ? "inside" : "outside",
+                                pe: (() => {{
+                                    try {{
+                                        for (let ancestor = button; ancestor && ancestor.nodeType === 1; ancestor = ancestor.parentElement) {{
+                                            if (window.getComputedStyle(ancestor).pointerEvents === "none") return false;
+                                        }}
+                                        return true;
+                                    }} catch (_) {{ return false; }}
+                                }})(),
+                            }}));
+                        let dil = false;
+                        try {{ dil = lastResponseNode.matches('[class*="DilResponseRoot-"]'); }} catch (_) {{}}
+                        replyControls = {{
+                            turnScope: turn ? String(turn.tagName || "").toLowerCase() : null,
+                            nodeIsDil: dil,
+                            nodeCls: String(lastResponseNode.getAttribute("class") || "").slice(0, 120),
+                            nodeTag: String(lastResponseNode.tagName || "").toLowerCase(),
+                            affordanceScope,
+                            otherReply: affordanceOtherReply,
+                            count: items.length,
+                            items,
+                        }};
+                    }}
+                }}
+            }} catch (_) {{}}
+            const providerRefusals = Number(globalThis.__chatGatewayProviderRefusals) || 0;
+            let streamReply = null;
+            try {{
+                const reply = globalThis.__chatGatewayStreamReply;
+                if (reply && typeof reply.id === "string" && typeof reply.text === "string") {{
+                    streamReply = {{ id: reply.id, text: reply.text }};
+                }}
+            }} catch (_) {{}}
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals, streamReply }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -913,6 +1211,64 @@ mod transparent_response_probe_tests {
         );
     }
 
+    /// Live 2026-12-13 Meta AI turn: the answer was only the "Python"
+    /// header of a code card; the code sat in `ur-code-block__content`.
+    #[tokio::test]
+    async fn code_block_inside_a_clickable_card_is_still_extracted() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><div class=\"markdown-content\">\
+             <div class=\"ur-code-block\"><div>Python</div>\
+             <div class=\"ur-code-block__content\" role=\"button\" tabindex=\"0\">\
+             <div class=\"prose\"><pre class=\"chl\"><code>def g():\n    return 1</code></pre></div>\
+             <span>Open</span></div></div></div></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            text.contains("```\ndef g():\n    return 1\n```"),
+            "code inside a clickable card is content, got {text:?}"
+        );
+        assert!(
+            !text.contains("Open"),
+            "control label stays excluded, got {text:?}"
+        );
+        assert_eq!(probe.code_blindness, None);
+    }
+
+    /// Live Meta AI: every token of a laid-out code block computed as
+    /// non-rendered in the embedded engine, so only the "Python" header
+    /// reached the answer. The visible code box's own text is used.
+    #[tokio::test]
+    async fn laid_out_code_box_whose_body_computes_hidden_uses_its_text() {
+        let probe = probe_fixture(
+            "<style>.chl span { display: none; }</style>\
+             <div data-testid=\"bot-message\"><div class=\"ur-code-block\"><div>Python</div>\
+             <div class=\"ur-code-block__content\"><pre class=\"chl\"><code>\
+             <span>def g():</span>\n<span>    return 1</span></code></pre></div></div></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            text.contains("```\ndef g():\n    return 1\n```"),
+            "got {text:?}"
+        );
+        assert_eq!(probe.code_blindness, None);
+    }
+
+    #[tokio::test]
+    async fn hidden_code_inside_a_control_is_not_extracted() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Answer</p>\
+             <button><pre style=\"display:none\"><code>GHOST-CODE-77</code></pre>Copy</button></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            !text.contains("GHOST-CODE-77") && !text.contains("Copy"),
+            "got {text:?}"
+        );
+    }
+
     async fn probe_fixture(body: &str) -> super::ResponseProbe {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
@@ -948,8 +1304,13 @@ mod transparent_response_probe_tests {
             "got {text:?}"
         );
         assert!(
-            text.contains("Python"),
-            "language label stays, got {text:?}"
+            text.contains("\n\n```python\ndef frobnicate(n):")
+                && text.contains("print(frobnicate(21))\n```\n\n"),
+            "the header label becomes the fence language, got {text:?}"
+        );
+        assert!(
+            !text.contains("Python"),
+            "header label is not code text, got {text:?}"
         );
         assert_eq!(
             probe.code_blindness, None,
@@ -967,7 +1328,36 @@ mod transparent_response_probe_tests {
         .await;
         assert_eq!(
             probe.text.as_deref().map(str::trim),
-            Some("for i in range(3):\n    print(i)")
+            Some("```\nfor i in range(3):\n    print(i)\n```")
+        );
+    }
+
+    /// Live 2026-12-13 OpenCode turn: ChatGPT's code block came back as a
+    /// bare "Python" line plus code, so OpenCode rendered code as prose.
+    #[tokio::test]
+    async fn chatgpt_code_block_becomes_fenced_markdown_without_controls() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Use this:</p>\
+             <pre><div><div>Python</div><button>Copy code</button></div>\
+             <div><code class=\"whitespace-pre language-python\">def f(x):\n    return x + 1\n</code></div></pre>\
+             <p>Done.</p></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Use this:\n\n```python\ndef f(x):\n    return x + 1\n```\n\nDone.")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_containing_a_fence_gets_a_longer_fence() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><pre><code class=\"language-markdown\">```\nx\n```</code></pre></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("````markdown\n```\nx\n```\n````")
         );
     }
 
@@ -1901,6 +2291,72 @@ pub(crate) fn composer_retains_prompt(
         == Some(true))
 }
 
+/// Content-free summary of why a composer draft differs from the prompt.
+/// Reports lengths, the first differing UTF-16 index, a bounded list of
+/// typographic substitutions as code points ONLY when both characters are in
+/// a punctuation/space allowlist (e.g. `U+0022>U+201C`, an editor smart-quote
+/// rule), and a count of all other differing positions. Never prompt or
+/// draft text.
+pub(crate) fn composer_mismatch_summary(
+    page: &Page,
+    selector: &str,
+    prompt: &str,
+) -> anyhow::Result<Option<String>> {
+    let selector_js = serde_json::to_string(selector)?;
+    let el_js = visible_input_query(&selector_js);
+    let prompt_js = serde_json::to_string(prompt)?;
+    let draft = composer_draft_expression("el");
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const el = {el_js};
+            if (!el) return {{ missing: true }};
+            const draft = String({draft});
+            const prompt = {prompt_js};
+            const typographic = /["'` «»‐-―‘-‟…′″‹›− 　 \t\n-]/;
+            const hex = c => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+            let first = -1;
+            const subs = {{}};
+            let other = 0;
+            const n = Math.min(draft.length, prompt.length);
+            for (let i = 0; i < n; i++) {{
+                if (draft[i] === prompt[i]) continue;
+                if (first < 0) first = i;
+                if (typographic.test(prompt[i]) && typographic.test(draft[i])) {{
+                    const key = hex(prompt[i]) + '>' + hex(draft[i]);
+                    subs[key] = (subs[key] || 0) + 1;
+                }} else {{
+                    other++;
+                }}
+            }}
+            if (first < 0 && draft.length !== prompt.length) first = n;
+            const lines = value => value.split('\n').length;
+            const blankLines = value => (value.match(/\n\s*\n/g) || []).length;
+            let blocks = 0;
+            try {{ blocks = el.children.length; }} catch (_) {{}}
+            const prefix = prompt.slice(0, Math.min(24, prompt.length));
+            return {{
+                promptLines: lines(prompt),
+                draftLines: lines(draft),
+                promptBlankLines: blankLines(prompt),
+                draftBlankLines: blankLines(draft),
+                editorBlocks: blocks,
+                prefixRepeatAt: prefix ? draft.indexOf(prefix, 1) : -1,
+                promptLen: prompt.length,
+                draftLen: draft.length,
+                firstDiff: first,
+                substitutions: Object.entries(subs).slice(0, 8).map(([k, v]) => k + 'x' + v).join(','),
+                otherDiffs: other,
+            }};
+        }})()"#
+    ));
+    if value.is_null() {
+        return Ok(None);
+    }
+    let mut encoded = serde_json::to_string(&value)?;
+    encoded.truncate(512);
+    Ok(Some(encoded))
+}
+
 #[cfg(test)]
 mod visible_composer_tests {
     use super::{click_send_or_enter, visible_composer_exists};
@@ -2253,6 +2709,9 @@ mod response_probe_tests {
                 code_text_len: 0,
                 image_count: 0,
                 code_blindness: None,
+                reply_controls: None,
+                provider_refusals: 0,
+                stream_reply: None,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }
@@ -2659,6 +3118,13 @@ pub(crate) async fn human_type_with_provider(
     // Preserve Obscura's native click for ordinary single inputs. When the
     // first matching node is hidden, avoid clicking that stale placeholder;
     // the JS input path below focuses the visible match instead.
+    let preexisting_draft_chars = page
+        .evaluate(&format!(
+            "(() => {{ const el = {el_js}; if (!el) return 0; return String({}).length; }})()",
+            composer_draft_expression("el")
+        ))
+        .as_f64()
+        .unwrap_or(0.0) as u64;
     let first_is_actionable = page.evaluate(&format!(
         "(() => {{ const el = {el_js}; return !!el && el === document.querySelector({selector_js}); }})()"
     ));
@@ -2680,17 +3146,65 @@ pub(crate) async fn human_type_with_provider(
     // Never set a synthetic value or textContent for failed rich-text edits.
     let chatgpt_paste_js = format!(
         r#"if (el.matches('form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]')) {{
+            // A follow-up request can find a stale draft restored into the
+            // editor. ProseMirror keeps its own selection and syncs it from
+            // the DOM only on selectionchange, so the DOM range above alone
+            // left the paste appended after the old draft (live #1829:
+            // draft = 690 stale chars + the 663-char prompt). Ask the editor
+            // itself to select everything (its Mod-a keymap, Mod as
+            // ProseMirror resolves it) so the paste replaces the draft. Only
+            // when the editor is non-empty; exact verification still decides.
             try {{
-                const clipboard = {{
-                    types: ['text/plain'], files: [], items: [],
-                    getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? {text} : ''; }}
-                }};
-                const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
-                Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
-                if (!el.dispatchEvent(paste)) return true;
+                if ((el.textContent || '').length > 0) {{
+                    const mac = /Mac|iP(hone|[oa]d)/.test(navigator.platform || '');
+                    document.dispatchEvent(new Event('selectionchange'));
+                    el.dispatchEvent(new KeyboardEvent('keydown', {{
+                        key: 'a', code: 'KeyA', keyCode: 65, which: 65,
+                        metaKey: mac, ctrlKey: !mac, bubbles: true, cancelable: true,
+                    }}));
+                }}
+            }} catch (_) {{}}
+            // ChatGPT moves one long paste out of the editor (live: a 15 KB
+            // OpenCode prompt was retained for ~120 ms, then the draft was
+            // gone), so long text is pasted as consecutive bounded chunks.
+            // Each later paste lands at the caret the previous one left.
+            // Boundaries never split a surrogate pair or touch a newline,
+            // and exact verification of the whole draft still decides.
+            const pasteChunks = (full, limit) => {{
+                const out = [];
+                let start = 0;
+                while (full.length - start > limit) {{
+                    let end = start + limit;
+                    const unsafe = i => /[\n\r]/.test(full[i - 1]) || /[\n\r]/.test(full[i])
+                        || (full.charCodeAt(i) & 0xFC00) === 0xDC00;
+                    while (end > start + 1 && unsafe(end)) end--;
+                    if (end <= start + 1) {{
+                        end = start + limit;
+                        while (end < full.length && unsafe(end)) end++;
+                    }}
+                    out.push(full.slice(start, end));
+                    start = end;
+                }}
+                out.push(full.slice(start));
+                return out.filter(part => part.length > 0);
+            }};
+            try {{
+                let handled = 0;
+                for (const part of pasteChunks({text}, {chunk})) {{
+                    const clipboard = {{
+                        types: ['text/plain'], files: [], items: [],
+                        getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? part : ''; }}
+                    }};
+                    const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
+                    Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
+                    if (el.dispatchEvent(paste)) break;
+                    handled++;
+                }}
+                if (handled > 0) return 'pasted';
             }} catch (_) {{}}
         }}"#,
         text = text_js,
+        chunk = CHATGPT_PASTE_CHUNK_CHARS,
     );
     // Do not route framework-specific paste events through other adapters.
     // Data-URL fixtures can exercise the helper without a provider origin.
@@ -2701,7 +3215,7 @@ pub(crate) async fn human_type_with_provider(
             String::new()
         };
     let js = format!(
-        "(function() {{ {route_guard} {composer_guard} var el = {el_js}; if (!el) return false; el.focus(); if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{ try {{ var prototype = el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype; var setter = Object.getOwnPropertyDescriptor(prototype, 'value').set; setter.call(el, {text}); }} catch (e) {{ el.value = {text}; }} el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }} var selection = window.getSelection(); if (!selection) return false; try {{ var range = document.createRange(); range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range); }} catch (e) {{ return false; }} {chatgpt_paste} var ok = false; try {{ ok = document.execCommand('insertText', false, {text}); }} catch (e) {{}} if (!ok) return 'editor-unsupported'; el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()",
+        "(function() {{ {route_guard} {composer_guard} var el = {el_js}; if (!el) return false; el.focus(); if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{ try {{ var prototype = el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype; var setter = Object.getOwnPropertyDescriptor(prototype, 'value').set; setter.call(el, {text}); }} catch (e) {{ el.value = {text}; }} el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }} var selection = window.getSelection(); if (!selection) return false; try {{ var range = document.createRange(); range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range); }} catch (e) {{ return false; }} {chatgpt_paste} var ok = false; try {{ ok = document.execCommand('insertText', false, {text}); }} catch (e) {{}} if (!ok) return 'editor-unsupported'; el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'exec'; }})()",
         text = text_js,
         el_js = el_js,
     );
@@ -2715,13 +3229,27 @@ pub(crate) async fn human_type_with_provider(
     if typed.as_str() == Some("editor-unsupported") {
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
     }
-    if typed.as_bool() != Some(true) {
-        anyhow::bail!("typing into the provider input failed");
-    }
+    // Which insertion path ran, for content-free draft forensics only.
+    let insert_path = match typed.as_str() {
+        Some("pasted") => "paste",
+        Some("exec") => "exec_command",
+        _ if typed.as_bool() == Some(true) => "value_setter",
+        _ => anyhow::bail!("typing into the provider input failed"),
+    };
     // Controlled editors may discard synthetic input on their next render.
     // A successful event dispatch alone is not evidence that the prompt stuck.
     tokio::time::sleep(Duration::from_millis(120)).await;
     if !composer_retains_prompt(page, selector, text)? {
+        if let Ok(Some(summary)) = composer_mismatch_summary(page, selector, text) {
+            tracing::warn!(
+                provider = expected_provider.unwrap_or("unknown"),
+                stage = "draft_verification",
+                insert_path,
+                preexisting_draft_chars,
+                mismatch = summary.as_str(),
+                "composer draft differs from prompt (content-free summary)"
+            );
+        }
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
     }
     Ok(())
@@ -5332,6 +5860,44 @@ mod provider_submission_route_tests {
     }
 }
 
+/// Largest single synthetic paste into the ChatGPT composer, in UTF-16
+/// units. One paste of a ~15 KB prompt is moved out of the editor shortly
+/// after it lands; bounded consecutive pastes keep the draft in place.
+pub(crate) const CHATGPT_PASTE_CHUNK_CHARS: usize = 2_000;
+
+/// Content-free composer state when a retained draft later disappears:
+/// editor length and attachment-like tiles in the composer form (counts and
+/// booleans only). Distinguishes "moved into an attachment" from "cleared".
+fn composer_disappearance_forensics(page: &Page, selector: &str) -> Option<String> {
+    let selector_js = serde_json::to_string(selector).ok()?;
+    let el_js = visible_input_query(&selector_js);
+    let draft = composer_draft_expression("el");
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const el = {el_js};
+            const form = (el && el.closest('form')) || document.querySelector('form[data-chatgpt-composer]');
+            const count = q => {{ try {{ return form ? form.querySelectorAll(q).length : -1; }} catch (_) {{ return -1; }} }};
+            const formText = form ? String(form.innerText || form.textContent || '') : '';
+            return {{
+                editorPresent: !!el,
+                editorChars: el ? String({draft}).length : -1,
+                formPresent: !!form,
+                attachmentTestIds: count('[data-testid*="attachment" i],[data-testid*="file" i]'),
+                removeFileButtons: count('button[aria-label*="remove" i]'),
+                images: count('img'),
+                pastedTextLabel: /pasted text/i.test(formText),
+                fileInputsWithFiles: form ? Array.from(form.querySelectorAll('input[type=file]')).filter(i => i.files && i.files.length > 0).length : -1,
+            }};
+        }})()"#
+    ));
+    if value.is_null() {
+        return None;
+    }
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    encoded.truncate(512);
+    Some(encoded)
+}
+
 /// Wait for the input, type the prompt, click send (v1 send steps 1-3;
 /// the response stream is polled by providers::run_send).
 pub async fn send_prompt(
@@ -5421,10 +5987,18 @@ pub async fn send_prompt(
         composer_retains_prompt(page, input_sel, prompt)?
     };
     if !retained {
+        let mismatch = composer_mismatch_summary(page, input_sel, prompt)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let composer = composer_disappearance_forensics(page, input_sel).unwrap_or_default();
         tracing::warn!(
             provider = provider,
             stage = "framework_render",
             outcome = "draft_not_retained",
+            prompt_chars = prompt.chars().count(),
+            mismatch = mismatch.as_str(),
+            composer = composer.as_str(),
             "provider composer diagnostic"
         );
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
@@ -7610,5 +8184,254 @@ mod visible_response_image_tests {
         .await;
         assert_eq!(result.text.as_deref(), Some("latest text response"));
         assert_eq!(result.image_count, 0);
+    }
+}
+
+#[cfg(test)]
+mod composer_reader_equivalence_tests {
+    use obscura_core::Browser;
+
+    #[tokio::test]
+    async fn composer_readers_match_engine_inner_text_for_pre_wrap_drafts() {
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="editor" contenteditable="true" style="white-space: pre-wrap">  alpha<br>    beta<span style="display:none">SYNTHETIC-HIDDEN-CODE</span></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+
+        let engine = page.evaluate("document.querySelector('#editor').innerText");
+        let chatgpt = page.evaluate(&format!(
+            "({})(document.querySelector('#editor'))",
+            include_str!("composer_text.js")
+        ));
+        let metaai = page.evaluate(&format!(
+            "({})(document.querySelector('#editor'))",
+            include_str!("metaai_composer_text.js")
+        ));
+
+        assert_eq!(engine.as_str(), Some("  alpha\n    beta"));
+        assert_eq!(
+            chatgpt, engine,
+            "ChatGPT composer reader must match engine rendering"
+        );
+        assert_eq!(
+            metaai, engine,
+            "Meta AI composer reader must match engine rendering"
+        );
+    }
+}
+
+#[cfg(test)]
+mod composer_mismatch_summary_tests {
+    use super::composer_mismatch_summary;
+
+    #[tokio::test]
+    async fn summary_names_typographic_substitutions_without_prompt_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        // An editor that applied a smart-quote rule and altered one letter.
+        let html = "<html><body><div id=\"ed\" contenteditable=\"true\">say \u{201C}SECRETX-OK\u{201D}</div></body></html>";
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let summary = composer_mismatch_summary(&page, "#ed", "say \"SECRET1-OK\"")
+            .unwrap()
+            .unwrap();
+        assert!(summary.contains("U+0022>U+201Cx1"), "{summary}");
+        assert!(summary.contains("U+0022>U+201Dx1"), "{summary}");
+        assert!(summary.contains("\"otherDiffs\":1"), "{summary}");
+        assert!(summary.contains("\"firstDiff\":4"), "{summary}");
+        for leaked in ["SECRET", "say", "-OK"] {
+            assert!(
+                !summary.contains(leaked),
+                "summary leaked {leaked}: {summary}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_stale_draft_tests {
+    /// Models the live #1829 failure: an editor that keeps its own cursor
+    /// (like ProseMirror), ignores a programmatic DOM range, and inserts a
+    /// paste at that cursor unless its own select-all keymap ran first.
+    const EDITOR: &str = r#"<html><body>
+        <form data-chatgpt-composer>
+          <div class="ProseMirror" contenteditable="true" role="textbox" style="white-space: pre-wrap"><p>STALE-DRAFT</p></div>
+          <button aria-label="Send">Send</button>
+        </form>
+        <script>
+          const editor = document.querySelector('.ProseMirror');
+          let selectAll = false;
+          editor.addEventListener('keydown', event => {
+            const mac = /Mac|iP(hone|[oa]d)/.test(navigator.platform || '');
+            if (event.key === 'a' && (mac ? event.metaKey : event.ctrlKey)) {
+              selectAll = true;
+              event.preventDefault();
+            }
+          });
+          editor.addEventListener('paste', event => {
+            event.preventDefault();
+            const text = event.clipboardData.getData('text/plain');
+            const p = document.createElement('p');
+            p.textContent = text;
+            if (selectAll) editor.replaceChildren(p);
+            else editor.appendChild(p);
+            selectAll = false;
+          });
+        </script>
+      </body></html>"#;
+
+    fn url(html: &str) -> String {
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        format!("data:text/html,{encoded}")
+    }
+
+    #[tokio::test]
+    async fn paste_replaces_a_restored_stale_draft_instead_of_appending() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&url(EDITOR)).await.unwrap();
+        let editor =
+            "form[data-chatgpt-composer] div.ProseMirror[contenteditable='true'][role='textbox']";
+        super::human_type(&page, &[editor], "SYNTHETIC-FOLLOW-UP")
+            .await
+            .expect("stale draft must be replaced, not appended to");
+        let text = page.evaluate("document.querySelector('.ProseMirror').textContent");
+        assert_eq!(text.as_str(), Some("SYNTHETIC-FOLLOW-UP"));
+    }
+
+    #[tokio::test]
+    async fn empty_editor_receives_no_synthetic_select_all() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = EDITOR.replace("<p>STALE-DRAFT</p>", "").replace(
+            "selectAll = true;",
+            "selectAll = true; window.sawSelectAll = true;",
+        );
+        page.goto(&url(&html)).await.unwrap();
+        let editor =
+            "form[data-chatgpt-composer] div.ProseMirror[contenteditable='true'][role='textbox']";
+        super::human_type(&page, &[editor], "SYNTHETIC-FIRST")
+            .await
+            .unwrap();
+        assert_eq!(
+            page.evaluate("window.sawSelectAll === true").as_bool(),
+            Some(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod reply_control_forensics_tests {
+    use super::response_probe;
+
+    #[tokio::test]
+    async fn unrecognized_turn_controls_are_reported_by_name_without_answer_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <article data-message-author-role="assistant">
+              <div class="markdown"><p>SYNTHETIC-ANSWER <button>inline-SECRET</button></p>
+                <pre><button>Copy code</button><code>x</code></pre></div>
+              <div><button aria-label="Rerun answer" data-testid="rerun-turn-action-button">R</button>
+                   <button data-testid="share-turn-action">Share</button></div>
+            </article></body></html>"#;
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let probe = response_probe(
+            &page,
+            &["[data-message-author-role='assistant'] .markdown"],
+            false,
+        );
+        assert!(!probe.post_answer_affordance);
+        let controls = probe.reply_controls.expect("controls reported");
+        assert!(controls.contains("rerun-turn-action-button"), "{controls}");
+        assert!(controls.contains("Rerun answer"), "{controls}");
+        assert!(controls.contains("share-turn-action"), "{controls}");
+        assert!(controls.contains("\"turnScope\":\"article\""), "{controls}");
+        for leaked in ["SYNTHETIC-ANSWER", "inline-SECRET", "Copy code"] {
+            assert!(!controls.contains(leaked), "leaked {leaked}: {controls}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recognized_affordance_reports_no_controls() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <article data-message-author-role="assistant">
+              <div class="markdown"><p>answer</p></div>
+              <button aria-label="Copy response">C</button>
+            </article></body></html>"#;
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let probe = response_probe(
+            &page,
+            &["[data-message-author-role='assistant'] .markdown"],
+            false,
+        );
+        assert!(probe.post_answer_affordance);
+        assert_eq!(probe.reply_controls, None);
+    }
+}
+
+#[cfg(test)]
+mod stream_reply_adoption_tests {
+    use super::ResponseProbe;
+
+    fn probe(dom: &str, stream: Option<(&str, &str)>) -> ResponseProbe {
+        ResponseProbe {
+            text: Some(dom.to_owned()),
+            stream_reply: stream.map(|(id, text)| (id.to_owned(), text.to_owned())),
+            ..ResponseProbe::default()
+        }
+    }
+
+    #[test]
+    fn a_new_responses_streamed_markdown_replaces_lossy_dom_text() {
+        let mut current = probe(
+            "Provider\nTransport",
+            Some(("resp-2", "| Provider | Transport |")),
+        );
+        current.adopt_stream_reply(Some("resp-1"));
+        assert_eq!(current.text.as_deref(), Some("| Provider | Transport |"));
+        let mut first_turn = probe("dom", Some(("resp-1", "**md**")));
+        first_turn.adopt_stream_reply(None);
+        assert_eq!(first_turn.text.as_deref(), Some("**md**"));
+    }
+
+    #[test]
+    fn the_previous_turns_streamed_reply_is_never_adopted() {
+        let mut stale = probe("dom text", Some(("resp-1", "old reply")));
+        stale.adopt_stream_reply(Some("resp-1"));
+        assert_eq!(stale.text.as_deref(), Some("dom text"));
+        let mut none = probe("dom text", None);
+        none.adopt_stream_reply(Some("resp-1"));
+        assert_eq!(none.text.as_deref(), Some("dom text"));
     }
 }

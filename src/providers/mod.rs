@@ -9,6 +9,7 @@ pub mod mistral;
 pub mod perplexity;
 pub mod qwen;
 
+use crate::chat_backend::multimodal::Modality;
 use crate::config::{AppConfig, ProviderConfig};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -284,17 +285,26 @@ pub struct AdapterSpec {
     pub streaming: StreamSignal,
     pub done: DoneSignal,
     pub threads: ThreadSupport,
+    pub input_modalities: &'static [Modality],
+    pub output_modalities: &'static [Modality],
     pub typing: TypingStrategy,
     factory: AdapterFactory,
+}
+
+#[derive(Clone, Copy)]
+struct AdapterContract {
+    strip_citations: bool,
+    done: DoneSignal,
+    threads: ThreadSupport,
+    input_modalities: &'static [Modality],
+    output_modalities: &'static [Modality],
 }
 
 const fn adapter_spec(
     provider: Provider,
     id: &'static str,
     selectors: &'static common::SelectorSet,
-    strip_citations: bool,
-    done: DoneSignal,
-    threads: ThreadSupport,
+    contract: AdapterContract,
     factory: AdapterFactory,
 ) -> AdapterSpec {
     AdapterSpec {
@@ -303,10 +313,12 @@ const fn adapter_spec(
         url: selectors.url,
         selectors,
         model_pairs: selectors.model_pairs,
-        strip_citations,
+        strip_citations: contract.strip_citations,
         streaming: StreamSignal::SharedStopControl,
-        done,
-        threads,
+        done: contract.done,
+        threads: contract.threads,
+        input_modalities: contract.input_modalities,
+        output_modalities: contract.output_modalities,
         typing: TypingStrategy::SharedComposer,
         factory,
     }
@@ -317,82 +329,117 @@ pub const ADAPTERS: &[AdapterSpec] = &[
         Provider::Qwen,
         "qwen",
         &qwen::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(qwen::QwenAdapter { cfg }),
     ),
     adapter_spec(
         Provider::MetaAI,
         "metaai",
         &metaai::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::SidebarClick,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::SidebarClick,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(metaai::MetaAIAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Claude,
         "claude",
         &claude::SELECTORS,
-        false,
-        DoneSignal::StopControlDisappeared,
-        ThreadSupport::UrlAddressable,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StopControlDisappeared,
+            threads: ThreadSupport::UrlAddressable,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(claude::ClaudeAdapter { cfg }),
     ),
     adapter_spec(
         Provider::ChatGPT,
         "chatgpt",
         &chatgpt::SELECTORS,
-        false,
-        DoneSignal::StopControlDisappeared,
-        ThreadSupport::UrlAddressable,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StopControlDisappeared,
+            threads: ThreadSupport::UrlAddressable,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(chatgpt::ChatGPTAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Gemini,
         "gemini",
         &gemini::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(gemini::GeminiAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Grok,
         "grok",
         &grok::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(grok::GrokAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Manus,
         "manus",
         &manus::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        // A Manus task URL is not a verified resumable chat thread.
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(manus::ManusAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Mistral,
         "mistral",
         &mistral::SELECTORS,
-        false,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(mistral::MistralAdapter { cfg }),
     ),
     adapter_spec(
         Provider::Perplexity,
         "perplexity",
         &perplexity::SELECTORS,
-        true,
-        DoneSignal::StableResponseText,
-        ThreadSupport::None,
+        AdapterContract {
+            strip_citations: true,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+        },
         |cfg| Arc::new(perplexity::PerplexityAdapter { cfg }),
     ),
 ];
@@ -631,6 +678,60 @@ mod citation_delta_filter_tests {
 
 fn is_new_response_node(baseline_count: usize, current_count: usize) -> bool {
     current_count > baseline_count
+}
+
+/// The complete visible text of a turn that is the provider's own failure
+/// notice rather than model output (live 2026-12-13: ChatGPT rendered
+/// "This response couldn't load" and the gateway returned it as the answer).
+/// Exact whole-text matches only, so a reply that merely quotes one of these
+/// sentences is never discarded.
+fn is_provider_failure_notice(provider: &str, text: Option<&str>) -> bool {
+    const CHATGPT: &[&str] = &[
+        "this response couldn't load",
+        "this response couldn\u{2019}t load",
+        "something went wrong while generating the response.",
+        "something went wrong. if this issue persists please contact us through our help center at help.openai.com.",
+        "there was an error generating a response",
+    ];
+    let Some(text) = text else {
+        return false;
+    };
+    let normalized = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    match provider {
+        "chatgpt" => CHATGPT
+            .iter()
+            .any(|notice| notice.trim_end_matches(['.', '!']) == normalized),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod provider_failure_notice_tests {
+    use super::is_provider_failure_notice;
+
+    #[test]
+    fn chatgpt_failure_notices_are_recognized_only_as_the_whole_text() {
+        for text in [
+            "This response couldn\u{2019}t load",
+            "This response couldn't load.",
+            "  Something went wrong while generating the response. ",
+            "There was an error generating a response",
+        ] {
+            assert!(is_provider_failure_notice("chatgpt", Some(text)), "{text}");
+        }
+        for text in [
+            "The UI said: This response couldn't load",
+            "This response couldn't load because the file was too big; here is a summary.",
+            "",
+        ] {
+            assert!(!is_provider_failure_notice("chatgpt", Some(text)), "{text}");
+        }
+        assert!(!is_provider_failure_notice("chatgpt", None));
+        assert!(!is_provider_failure_notice(
+            "metaai",
+            Some("This response couldn't load")
+        ));
+    }
 }
 
 /// A blank newly rendered assistant placeholder raises the total count but
@@ -2156,6 +2257,7 @@ pub(crate) async fn run_send_with_terminal_url(
         return;
     }
     observation::baseline(&baseline_probe);
+    let baseline_stream_reply_id = baseline_probe.stream_reply_id().map(str::to_owned);
     let baseline_response_count = baseline_probe.count;
     let baseline_populated_count = baseline_probe.populated_count;
     let baseline = baseline_probe.text.filter(|t| !t.is_empty());
@@ -2293,6 +2395,8 @@ pub(crate) async fn run_send_with_terminal_url(
     // Latest structural snapshot of code text present in the DOM but absent
     // from extraction (epic #1815 #A). Structure and lengths only.
     let mut last_code_blindness: Option<String> = None;
+    // Latest reply-control snapshot from the authoritative final probe.
+    let mut last_reply_controls: Option<String> = None;
 
     loop {
         if chunks.is_closed() {
@@ -2388,7 +2492,7 @@ pub(crate) async fn run_send_with_terminal_url(
         // Body text extraction is expensive on large pages; keep URL checks on every
         // tick, but inspect challenge text every five polls (~1.75 seconds).
         let check_body_challenge = should_check_body_challenge(poll_count);
-        let probe = {
+        let mut probe = {
             let _timer = Timer::start(if after_content {
                 Step::AfterContentProbe
             } else {
@@ -2396,6 +2500,7 @@ pub(crate) async fn run_send_with_terminal_url(
             });
             adapter.response_probe(page, check_body_challenge)
         };
+        probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
         observation::poll(&probe, identical_answer_fallback.as_deref());
         max_code_nodes = max_code_nodes.max(probe.code_nodes);
         max_code_text_len = max_code_text_len.max(probe.code_text_len);
@@ -2443,6 +2548,25 @@ pub(crate) async fn run_send_with_terminal_url(
         // Observe Stop visibility even while a new blank reply placeholder
         // is pending; the placeholder itself must not reset/stream old text.
         fresh_stop.observe(probe.streaming);
+        // The provider declined this turn (bridge-recognized refusal frame
+        // after the pre-send baseline). No reply will follow: end now with a
+        // typed error so the slot is released and the pool can fail over,
+        // instead of holding the provider until the generation timeout.
+        if probe.provider_refusals > baseline_probe.provider_refusals {
+            tracing::warn!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                polls = poll_count,
+                elapsed_ms = start.elapsed().as_millis(),
+                "provider declined the turn; ending without waiting for a reply"
+            );
+            let _ = chunks
+                .send(Err(anyhow::Error::new(common::ProviderRefusedError::new(
+                    adapter.name(),
+                ))))
+                .await;
+            return;
+        }
         if !response_node_detected
             && has_unpopulated_new_response_placeholder(
                 baseline_response_count,
@@ -2590,10 +2714,11 @@ pub(crate) async fn run_send_with_terminal_url(
                         // Sample the full body immediately before completion, even
                         // when this poll is not one of the periodic body checks.
                         let final_probe_started = Instant::now();
-                        let final_probe = {
+                        let mut final_probe = {
                             let _timer = Timer::start(Step::FinalProbe);
                             adapter.response_probe(page, true)
                         };
+                        final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
                         metrics.record_browser_poll(
                             adapter.name(),
                             1,
@@ -2774,10 +2899,11 @@ pub(crate) async fn run_send_with_terminal_url(
                 // A final full-body check closes the gap between periodic
                 // sampling and declaring the provider turn complete.
                 let final_probe_started = Instant::now();
-                let final_probe = {
+                let mut final_probe = {
                     let _timer = Timer::start(Step::FinalProbe);
                     adapter.response_probe(page, true)
                 };
+                final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
                 metrics.record_browser_poll(
                     adapter.name(),
                     1,
@@ -2791,6 +2917,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 // The final probe is authoritative: blindness that cleared
                 // before completion must not be reported as current.
                 last_code_blindness.clone_from(&final_probe.code_blindness);
+                last_reply_controls.clone_from(&final_probe.reply_controls);
                 if probe_has_challenge(&final_probe) {
                     if let Some(error) = untrusted_challenge_probe_origin_error(
                         adapter.name(),
@@ -2832,6 +2959,25 @@ pub(crate) async fn run_send_with_terminal_url(
                 ) {
                     stable_ticks = 0;
                     continue;
+                }
+                // Nothing was streamed yet and the whole "answer" is the
+                // provider's own failure bubble: a failed turn, not a reply.
+                if emitted_bytes == 0
+                    && is_provider_failure_notice(adapter.name(), final_probe.text.as_deref())
+                {
+                    tracing::warn!(
+                        provider = adapter.name(),
+                        request_id = ?loop_request_id,
+                        polls = poll_count,
+                        "provider rendered its own failure notice instead of a reply"
+                    );
+                    let _ = chunks
+                        .send(Err(anyhow::anyhow!(
+                            "provider '{}' failed to produce a reply",
+                            adapter.name()
+                        )))
+                        .await;
+                    return;
                 }
                 metrics.record_completion_reason(
                     adapter.name(),
@@ -2929,6 +3075,17 @@ pub(crate) async fn run_send_with_terminal_url(
         total_ms = start.elapsed().as_millis(),
         "generation complete"
     );
+    if !confirmed_post_answer_affordance {
+        if let Some(controls) = last_reply_controls.as_deref() {
+            tracing::info!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                stable_ticks,
+                reply_controls = controls,
+                "turn completed without a recognized reply affordance (control names only)"
+            );
+        }
+    }
     if let Some(snapshot) = last_code_blindness.as_deref() {
         // A completed turn whose code text never reached extraction is a
         // silent truncation. Warn with the structural snapshot so the cause
@@ -4556,5 +4713,225 @@ mod image_only_send_terminal_tests {
         assert!(!error.to_string().contains("synthetic private alt"));
         assert!(!error.to_string().contains("data:image"));
         assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod modality_catalog_tests {
+    use super::ADAPTERS;
+    use crate::chat_backend::multimodal::Modality;
+
+    #[test]
+    fn every_registered_adapter_declares_conservative_input_and_output_modalities() {
+        let mut ids: Vec<_> = ADAPTERS.iter().map(|adapter| adapter.id).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "chatgpt",
+                "claude",
+                "gemini",
+                "grok",
+                "manus",
+                "metaai",
+                "mistral",
+                "perplexity",
+                "qwen",
+            ],
+            "every registered provider must have exactly one explicit modality declaration"
+        );
+
+        for adapter in ADAPTERS {
+            assert_eq!(
+                adapter.input_modalities,
+                &[Modality::Text],
+                "{} input capability must remain explicit and conservative",
+                adapter.id
+            );
+            assert_eq!(
+                adapter.output_modalities,
+                &[Modality::Text],
+                "{} output capability must remain explicit and conservative",
+                adapter.id
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod support_matrix_tests {
+    use super::ADAPTERS;
+    use crate::chat_backend::multimodal::Modality;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const MATRIX: &str = include_str!("../../docs/MULTIMODAL_SUPPORT_MATRIX.md");
+
+    fn modality_name(modality: &Modality) -> String {
+        serde_json::to_value(modality)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .expect("modality serializes as a string")
+    }
+
+    fn set(cell: &str) -> BTreeSet<String> {
+        cell.split(',')
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// The published support matrix is documentation users rely on to
+    /// decide what to send. It must never claim more (or less) than the
+    /// adapter contracts the router actually enforces.
+    #[test]
+    fn declared_modalities_match_adapter_contracts() {
+        let (_, rest) = MATRIX
+            .split_once("<!-- adapter-modalities:begin -->")
+            .expect("matrix begin marker");
+        let (table, _) = rest
+            .split_once("<!-- adapter-modalities:end -->")
+            .expect("matrix end marker");
+        let mut documented = BTreeMap::new();
+        for row in table.lines().filter(|line| line.starts_with('|')).skip(2) {
+            let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+            assert_eq!(cells.len(), 3, "malformed matrix row: {row}");
+            let previous = documented.insert(cells[0].to_owned(), (set(cells[1]), set(cells[2])));
+            assert!(previous.is_none(), "duplicate matrix row: {}", cells[0]);
+        }
+
+        let declared: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = ADAPTERS
+            .iter()
+            .map(|spec| {
+                (
+                    spec.id.to_owned(),
+                    (
+                        spec.input_modalities.iter().map(modality_name).collect(),
+                        spec.output_modalities.iter().map(modality_name).collect(),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            documented, declared,
+            "docs/MULTIMODAL_SUPPORT_MATRIX.md must list exactly the adapter modality contracts"
+        );
+    }
+}
+
+#[cfg(test)]
+mod provider_refusal_send_terminal_tests {
+    use super::{run_send, AdapterSelectors, ProviderSendPolicy, SiteAdapter};
+    use crate::providers::common::{self, EffectiveSelectorSet, SelectorSet};
+    use anyhow::Result;
+    use obscura_core::Page;
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use tokio::sync::mpsc;
+
+    /// After Send the provider stream refuses the turn (the bridge counts a
+    /// refusal frame) and no reply ever renders, optionally with a blank
+    /// placeholder, as on the live Meta AI page.
+    struct RefusingAdapter {
+        cfg: crate::config::ProviderConfig,
+        placeholder: bool,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SiteAdapter for RefusingAdapter {
+        fn name(&self) -> &str {
+            "metaai"
+        }
+        fn aliases(&self) -> &[String] {
+            &self.cfg.models
+        }
+        async fn discover_models(&self, _page: &mut Page) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn send_prompt(&self, page: &mut Page, _prompt: &str) -> Result<()> {
+            if self.placeholder {
+                page.evaluate(
+                    r#"document.body.insertAdjacentHTML('beforeend', '<article><div class="answer"></div></article>')"#,
+                );
+            }
+            page.evaluate("globalThis.__chatGatewayProviderRefusals = (Number(globalThis.__chatGatewayProviderRefusals) || 0) + 1");
+            Ok(())
+        }
+        fn response_text(&self, _page: &Page) -> Option<String> {
+            None
+        }
+        fn response_probe(&self, page: &Page, challenge: bool) -> common::ResponseProbe {
+            common::response_probe(page, &[".answer"], challenge)
+        }
+        fn selectors(&self) -> AdapterSelectors {
+            self.effective_selectors().adapter_selectors()
+        }
+        fn selector_set(&self) -> &SelectorSet {
+            &crate::providers::metaai::SELECTORS
+        }
+        fn effective_selectors(&self) -> EffectiveSelectorSet {
+            crate::providers::metaai::SELECTORS.effective(&self.cfg.selectors)
+        }
+    }
+
+    async fn run(placeholder: bool, prior_refusals: u32) -> (anyhow::Error, Duration) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html data-chat-gateway-test-fixture><body><article><div class='answer'>old synthetic answer</div></article></body></html>")
+            .await
+            .unwrap();
+        // A refusal from an EARLIER turn on the same page must not end this one
+        // by itself; only an increase after the pre-send baseline counts.
+        page.evaluate(&format!(
+            "globalThis.__chatGatewayProviderRefusals = {prior_refusals}"
+        ));
+        let adapter: Arc<dyn SiteAdapter> = Arc::new(RefusingAdapter {
+            cfg: serde_yaml::from_str("name: metaai").unwrap(),
+            placeholder,
+        });
+        let (sender, mut receiver) = mpsc::channel(8);
+        let started = Instant::now();
+        run_send(
+            adapter,
+            &mut page,
+            "synthetic refused request".to_owned(),
+            Duration::from_secs(20),
+            Duration::from_millis(10),
+            ProviderSendPolicy {
+                completion_idle: Duration::from_millis(30),
+                provider_guard: crate::provider_guard::ProviderGuard::default(),
+                metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
+            },
+            sender,
+        )
+        .await;
+        let error = receiver
+            .recv()
+            .await
+            .expect("refused turn must produce a terminal result")
+            .expect_err("refused turn must not succeed");
+        (error, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn refused_turn_ends_immediately_with_typed_error() {
+        for (placeholder, prior) in [(false, 0), (true, 0), (false, 3)] {
+            let (error, elapsed) = run(placeholder, prior).await;
+            assert!(
+                error
+                    .downcast_ref::<common::ProviderRefusedError>()
+                    .is_some(),
+                "placeholder={placeholder} prior={prior}: {error}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "must not wait for the generation timeout: {elapsed:?}"
+            );
+        }
     }
 }

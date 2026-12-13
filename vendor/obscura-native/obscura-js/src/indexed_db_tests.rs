@@ -340,3 +340,57 @@ async fn indexeddb_empty_upgrade_completes_and_index_metadata_outlives_transacti
     "#).await;
     assert_eq!(out,json!([1,0,"email",true,false]));
 }
+
+async fn inner_text_probe(html: &str, selector: &str) -> Value {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html(html));
+    rt.set_url("https://inner-text.test/");
+    rt.run_page_init();
+    rt.execute_script(
+        "inner-text-regression",
+        &format!(
+            "globalThis.innerTextResult = document.querySelector({selector:?}).innerText;"
+        ),
+    )
+    .unwrap();
+    rt.run_event_loop_bounded(1000).await.unwrap();
+    rt.evaluate("innerTextResult").unwrap()
+}
+
+#[tokio::test]
+async fn inner_text_honors_computed_white_space_modes() {
+    let html = r#"
+        <div id="normal" style="white-space: normal">  alpha
+          beta  </div>
+        <div id="pre" style="white-space: pre">  alpha
+          beta  </div>
+        <div id="pre-wrap" style="white-space: pre-wrap">  alpha
+          beta  </div>
+        <div id="pre-line" style="white-space: pre-line">  alpha
+          beta  </div>
+        <div id="break-spaces" style="white-space: break-spaces">  alpha
+          beta  </div>
+    "#;
+    assert_eq!(inner_text_probe(html, "#normal").await, json!("alpha beta"));
+    assert_eq!(inner_text_probe(html, "#pre").await, json!("  alpha\n          beta  "));
+    assert_eq!(inner_text_probe(html, "#pre-wrap").await, json!("  alpha\n          beta  "));
+    assert_eq!(inner_text_probe(html, "#pre-line").await, json!("alpha\nbeta"));
+    assert_eq!(inner_text_probe(html, "#break-spaces").await, json!("  alpha\n          beta  "));
+}
+
+#[tokio::test]
+async fn inner_text_preserves_nested_code_and_br_while_excluding_hidden_content() {
+    let html = r#"
+        <pre id="code"><code>  first
+    second<br>  third</code></pre>
+        <div id="paragraphs">
+          <p>one</p><p>two</p>
+          <span style="display:none">SYNTHETIC-HIDDEN-CODE</span>
+        </div>
+    "#;
+    assert_eq!(
+        inner_text_probe(html, "#code").await,
+        json!("  first\n    second\n  third")
+    );
+    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
+}

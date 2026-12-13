@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import ssh2 from 'ssh2';
 import { startOwnerTunnel, generateFixtureKeyPair } from './ssh-fixture.mjs';
 
@@ -104,4 +104,48 @@ test('fixture key-generator exception is redacted and cleans up its isolated sta
       throw new Error('private random key data that must never leak');
     }
   }, 'startup_unclassified');
+});
+
+test('SSH fixture stops an authenticated client and removes keys', { timeout: 5000 }, async () => {
+  let directory;
+  let port;
+  let serverClosed;
+  const tunnel = await startOwnerTunnel(8099, {
+    onTemporaryDirectory(path) { directory = path; },
+    listenServer(server, ready) {
+      server.once('connection', peer => {
+        serverClosed = new Promise(resolve => peer.once('close', resolve));
+      });
+      server.listen(0, '127.0.0.1', () => {
+        port = server.address().port;
+        ready();
+      });
+    },
+    spawnHelper() {
+      const child = fakeHelper();
+      child.stdout.write('Owner-only local UI: http://127.0.0.1:12345/login\n');
+      return child;
+    },
+  });
+  const client = new ssh2.Client();
+  const closed = new Promise(resolve => client.once('close', resolve));
+  try {
+    const ready = once(client, 'ready');
+    client.connect({
+      host: '127.0.0.1',
+      port,
+      username: 'fixture',
+      privateKey: await readFile(directory + '/identity'),
+    });
+    await ready;
+    assert.equal(tunnel.authenticated, 1);
+    await tunnel.stop();
+    await closed;
+    await assert.rejects(stat(directory), {code:'ENOENT'});
+  } finally {
+    client.end();
+    await closed;
+    await serverClosed;
+    await tunnel.stop();
+  }
 });
