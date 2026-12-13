@@ -6,6 +6,7 @@
 //! extractor stays in `main.rs` and is exercised by the existing real-router
 //! scripted-backend tests.
 use super::*;
+use crate::api::ConversationMode;
 use crate::chat_render::{
     completion_response_headers, json_completion_body, sse_completion_chunk, CompletionIdentity,
 };
@@ -204,9 +205,84 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
         Some(GatewayErrorKind::ProviderDocumentDenied) => "document_denied",
         Some(GatewayErrorKind::ProviderInputRejected) => "input_rejected",
         Some(GatewayErrorKind::UnsupportedOutput) => "unsupported_output",
+        Some(GatewayErrorKind::ProviderRefused) => "provider_refused",
         Some(GatewayErrorKind::BackendUnavailable) => "backend_unavailable",
         None => "unclassified",
     }
+}
+
+/// Safe reason label of a provider that declined the request.
+const REFUSED_REASON: &str = "provider_refused";
+/// Safe reason label of a provider whose composer would not hold this prompt.
+const INPUT_REJECTED_REASON: &str = "input_rejected";
+
+/// Request-scoped provider outcomes that a retry of the SAME request cannot
+/// change: an explicit refusal, or a composer that would not hold this exact
+/// prompt (live: ChatGPT drops a 15 KB OpenCode build-agent prompt every
+/// time). Provider health is tracked separately; this only stops the pool
+/// from re-sending one request to a provider that already rejected it.
+#[derive(Default)]
+struct RequestRejections {
+    refused: std::collections::HashSet<String>,
+    rejected: std::collections::HashSet<String>,
+}
+
+impl RequestRejections {
+    fn note(&mut self, provider: &str, reason: &str) {
+        if reason == REFUSED_REASON {
+            self.refused.insert(provider.to_owned());
+            self.rejected.insert(provider.to_owned());
+        } else if reason == INPUT_REJECTED_REASON {
+            self.rejected.insert(provider.to_owned());
+        }
+    }
+
+    fn contains(&self, provider: &str) -> bool {
+        self.rejected.contains(provider)
+    }
+
+    /// Every candidate already rejected this request: waiting cannot help.
+    fn covers_all(&self, candidates: &[String]) -> bool {
+        !candidates.is_empty() && candidates.iter().all(|name| self.contains(name))
+    }
+
+    /// A provider declined the request and no other candidate produced a
+    /// real attempt that a retry could repeat: each one either rejected this
+    /// request too or was never admitted (cooling down, needs login). A 5xx
+    /// here made OpenCode re-send the refused prompt every ~30 s for minutes
+    /// (live: 9 retries, each refused by Meta AI while ChatGPT cooled down).
+    fn refusal_is_final(&self, candidates: &[String], attempted: &[PoolAttemptOutcome]) -> bool {
+        !self.refused.is_empty()
+            && candidates.iter().all(|name| {
+                self.contains(name)
+                    || attempted
+                        .iter()
+                        .find(|outcome| &outcome.provider == name)
+                        .is_none_or(|outcome| !outcome.admitted)
+            })
+    }
+}
+
+/// HTTP 400 for a request a provider declined while no other provider could
+/// take it. The trail holds only provider names and fixed reason labels,
+/// never upstream text.
+fn all_providers_refused_response(trail: Option<&str>) -> Response {
+    let mut message = String::from(
+        "a provider declined to answer this request (for example a safety filter) and no other \
+         provider could take it; rephrase or shorten the request, or remove instructions the \
+         provider may reject",
+    );
+    if let Some(trail) = trail {
+        message.push_str(" (");
+        message.push_str(trail);
+        message.push(')');
+    }
+    crate::api::api_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        REFUSED_REASON,
+        message,
+    )
 }
 
 /// Persistence failures can carry SQLite statements, owner filesystem paths
@@ -388,6 +464,7 @@ pub(super) async fn run(
             });
         };
 
+    let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
     let chat_service::PreparedChatContext {
         memory_egress_policy,
         personal_memory_items,
@@ -402,6 +479,7 @@ pub(super) async fn run(
         &owner_key_id,
         conversation_id.as_deref(),
         &req.messages,
+        canonical_only,
     )
     .await
     {
@@ -444,10 +522,18 @@ pub(super) async fn run(
     let mut busy_count: usize;
     let mut last_err: Option<String>;
     let mut attempted: Vec<PoolAttemptOutcome> = Vec::new();
+    // Providers that explicitly declined or could not take THIS request.
+    // Both are deterministic for the same prompt, so without this the
+    // availability loop re-sent it to the same provider every second until
+    // the budget expired (live: 4 refusals in 30 s).
+    let mut rejections = RequestRejections::default();
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
         last_err = None;
         for provider_name in candidates.clone() {
+            if rejections.contains(&provider_name) {
+                continue;
+            }
             // Newer request IDs fence late failures from older same-provider work.
             // No upstream text or credential values are used for diagnostics.
             state.provider_sessions.begin_request_attempt_in_epoch(
@@ -601,6 +687,7 @@ pub(super) async fn run(
                         request_started,
                     );
                     let admission_reason = safe_backend_reason(Some(e.kind));
+                    rejections.note(&provider_name, admission_reason);
                     note_pool_attempt(
                         &mut attempted,
                         &provider_name,
@@ -621,6 +708,13 @@ pub(super) async fn run(
                     last_err = Some(e.to_string());
                     continue;
                 }
+            };
+            // Current OpenCode instructions are replayed from gateway history on
+            // every turn; never certify or reuse an upstream thread for this mode.
+            let thread_observation = if canonical_only {
+                None
+            } else {
+                thread_observation
             };
 
             diagnostics.attach_worker_receipts(worker_receipts);
@@ -651,6 +745,7 @@ pub(super) async fn run(
                             provider_started,
                             request_started,
                         );
+                        rejections.note(&provider_name, first_failure_reason);
                         note_pool_attempt(
                             &mut attempted,
                             &provider_name,
@@ -782,6 +877,7 @@ pub(super) async fn run(
                     return response;
                 }
                 Err((message, kind)) => {
+                    rejections.note(&provider_name, safe_backend_reason(kind));
                     note_pool_attempt(
                         &mut attempted,
                         &provider_name,
@@ -795,6 +891,10 @@ pub(super) async fn run(
             }
         }
 
+        // Every candidate rejected this request: waiting cannot change that.
+        if rejections.covers_all(&candidates) {
+            break 'pool false;
+        }
         // A full pool pass admitted nothing. Wait for the earliest
         // recoverable provider while inside the availability budget;
         // otherwise fall through to the historical error mapping below.
@@ -872,6 +972,28 @@ pub(super) async fn run(
         chat_service::AvailabilityDecision::Admit
         | chat_service::AvailabilityDecision::Exhausted => None,
     };
+
+    if rejections.refusal_is_final(&candidates, &attempted) {
+        // An eligible provider declined this exact request and no other
+        // candidate made an attempt a retry could repeat. Like an
+        // OpenAI content-policy refusal it is a 4xx: retrying the same
+        // request cannot succeed, and clients do not retry 4xx (OpenCode
+        // retried the previous 502 eleven times in seven minutes).
+        tracing::warn!(
+            request_id = %request_id,
+            idempotency_key = ?idempotency_key,
+            attempted_providers = ?attempted,
+            "every eligible provider declined the request"
+        );
+        log_lifecycle(
+            &req.model,
+            req.stream,
+            "refused",
+            attempted.len(),
+            pool_attempt_trail(&attempted).as_deref(),
+        );
+        return all_providers_refused_response(pool_attempt_trail(&attempted).as_deref());
+    }
 
     // The final attempt error may originate from a provider HTML page, a
     // browser driver, or a transient transport failure. Never echo it back

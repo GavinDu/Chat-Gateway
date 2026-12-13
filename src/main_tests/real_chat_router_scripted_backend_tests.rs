@@ -3023,6 +3023,168 @@ async fn real_router_sse_error_closes_backend_before_client_drains_body() {
 }
 
 #[tokio::test]
+async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
+    use futures_util::StreamExt;
+
+    async fn turn(
+        app: Router,
+        messages: serde_json::Value,
+        stream: bool,
+        conversation: Option<&str>,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(conversation) = conversation {
+            request = request.header("X-Conversation-Id", conversation);
+        }
+        app.oneshot(
+            request
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "chatgpt/fake-model",
+                        "conversation_mode": "canonical",
+                        "stream": stream,
+                        "messages": messages
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    let (app, state, backend) = fixture_with_backend(
+        &["chatgpt"],
+        vec![
+            response_events("first-completed-answer"),
+            ScriptedSend::PartialThenHold(
+                ChatEvent {
+                    content: "interrupted-partial-answer".into(),
+                    done: false,
+                },
+                cancelled_tx,
+            ),
+            response_events("recovered-completed-answer"),
+        ],
+        None,
+    );
+    let conversation = "opencode_canonical_fixture_001";
+    let first = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "system", "content": "first system instruction"},
+            {"role": "user", "content": "first durable user request"}
+        ]),
+        false,
+        Some(conversation),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = to_bytes(first.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&first_body).contains("first-completed-answer"));
+    let before = state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap();
+    assert_eq!(before.len(), 2);
+
+    let cancelled = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "user", "content": "interrupted user request"}
+        ]),
+        true,
+        Some(conversation),
+    )
+    .await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    let mut stream = cancelled.into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(chunk) = stream.next().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains("interrupted-partial-answer") {
+                return;
+            }
+        }
+        panic!("held stream closed without partial content");
+    })
+    .await
+    .unwrap();
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancelled_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state
+            .memory
+            .conversation_messages_for_owner("local", conversation)
+            .unwrap(),
+        before
+    );
+
+    let invalid = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "user", "content": "interrupted user request"},
+            {"role": "assistant", "content": "interrupted-partial-answer"},
+            {"role": "user", "content": "retry"}
+        ]),
+        false,
+        Some(conversation),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let missing_id = turn(
+        app.clone(),
+        serde_json::json!([
+            {"role": "user", "content": "no identity"}
+        ]),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(missing_id.status(), StatusCode::BAD_REQUEST);
+
+    let recovered = turn(
+        app,
+        serde_json::json!([
+            {"role": "developer", "content": "changed current developer instruction"},
+            {"role": "user", "content": "recall the first completed task"}
+        ]),
+        false,
+        Some(conversation),
+    )
+    .await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let recovered_body = to_bytes(recovered.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&recovered_body).contains("recovered-completed-answer"));
+
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].prompt.contains("first system instruction"));
+    assert!(requests[0].prompt.contains("first durable user request"));
+    let recovered_prompt = &requests[2].prompt;
+    assert!(recovered_prompt.contains("first durable user request"));
+    assert!(recovered_prompt.contains("first-completed-answer"));
+    assert!(!recovered_prompt.contains("first system instruction"));
+    assert!(recovered_prompt.contains("changed current developer instruction"));
+    assert!(recovered_prompt.contains("recall the first completed task"));
+    assert!(!recovered_prompt.contains("interrupted user request"));
+    assert!(!recovered_prompt.contains("interrupted-partial-answer"));
+    let after = state
+        .memory
+        .conversation_messages_for_owner("local", conversation)
+        .unwrap();
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[2].content, "recall the first completed task");
+    assert_eq!(after[3].content, "recovered-completed-answer");
+}
+
+#[tokio::test]
 async fn real_router_drop_after_content_cancels_before_independent_retry() {
     use futures_util::StreamExt;
 
@@ -4869,4 +5031,213 @@ async fn real_router_metaai_delivers_multiple_deltas_before_terminal_commit() {
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].content, "gated-first-gated-second");
     assert_eq!(state.memory.work_counts_for_test().turn_commits, 1);
+}
+
+fn refusal() -> ScriptedSend {
+    ScriptedSend::Events(vec![Err(GatewayError::typed(
+        crate::chat_backend::GatewayErrorKind::ProviderRefused,
+        "provider declined to answer this request",
+        false,
+    ))])
+}
+
+#[tokio::test]
+async fn real_router_refused_request_is_not_retried_and_returns_400() {
+    // Live OpenCode loop: a refusal left provider health intact, so the
+    // availability loop re-sent the same prompt to the same provider every
+    // second for the whole budget, then answered 502, which the client
+    // retried. Queue extra refusals so any retry is observable.
+    for stream in [false, true] {
+        let server = config::ServerConfig {
+            availability_wait_seconds: 30,
+            ..config::ServerConfig::default()
+        };
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        let (app, _, backend) = fixture_with_server_config(
+            &["metaai"],
+            vec![refusal(), refusal(), refusal()],
+            None,
+            memory.clone(),
+            memory,
+            server,
+        );
+        let started = std::time::Instant::now();
+        let response = send(app, stream, "metaai/fake-model", "refused_no_retry_001").await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "stream={stream}"
+        );
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], "provider_refused", "{payload}");
+        assert_eq!(payload["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            1,
+            "a refused request must not be re-sent to the same provider (stream={stream})"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "must not wait out the availability budget: {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_router_refusal_still_fails_over_to_another_provider() {
+    let server = config::ServerConfig {
+        availability_wait_seconds: 30,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, backend) = fixture_with_server_config(
+        &["metaai", "chatgpt"],
+        vec![refusal(), response_events("served by the second provider")],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let response = send(app, false, "fake-model", "refused_failover_001").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("served by the second provider"));
+    assert_eq!(backend.observed_requests().await.len(), 2);
+}
+
+fn scripted_failure(kind: crate::chat_backend::GatewayErrorKind, message: &str) -> ScriptedSend {
+    ScriptedSend::Events(vec![Err(GatewayError::typed(kind, message, false))])
+}
+
+#[tokio::test]
+async fn real_router_refusal_with_cooling_fallback_returns_400_not_retryable_5xx() {
+    // Live OpenCode build-agent loop: Meta AI refused the prompt while
+    // ChatGPT was cooling down, so the pool waited out the budget and
+    // answered 502; OpenCode re-sent the same refused prompt 9 times.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 2,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, backend) = fixture_with_server_config(
+        &["metaai", "chatgpt"],
+        vec![refusal(), refusal()],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    state.provider_sessions.record_probe_failure("chatgpt");
+    let response = send(app, false, "fake-model", "refused_cooling_001").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "provider_refused", "{payload}");
+    let message = payload["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("metaai[provider_refused@") && message.contains("skipped: chatgpt["),
+        "{payload}"
+    );
+    assert_eq!(backend.observed_requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn real_router_refusal_plus_input_rejection_is_final_without_retries() {
+    for stream in [false, true] {
+        let server = config::ServerConfig {
+            availability_wait_seconds: 30,
+            ..config::ServerConfig::default()
+        };
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        let (app, _, backend) = fixture_with_server_config(
+            &["metaai", "chatgpt"],
+            vec![
+                refusal(),
+                scripted_failure(
+                    crate::chat_backend::GatewayErrorKind::ProviderInputRejected,
+                    "provider composer rejected input",
+                ),
+                refusal(),
+                refusal(),
+            ],
+            None,
+            memory.clone(),
+            memory,
+            server,
+        );
+        let started = std::time::Instant::now();
+        let response = send(app, stream, "fake-model", "refused_rejected_001").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "stream={stream}"
+        );
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            2,
+            "neither provider may see the same request twice (stream={stream})"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[tokio::test]
+async fn real_router_input_rejection_is_not_resent_to_the_same_provider() {
+    let server = config::ServerConfig {
+        availability_wait_seconds: 30,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let rejected = || {
+        scripted_failure(
+            crate::chat_backend::GatewayErrorKind::ProviderInputRejected,
+            "provider composer rejected input",
+        )
+    };
+    let (app, _, backend) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![rejected(), rejected(), rejected()],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let started = std::time::Instant::now();
+    let response = send(app, false, "chatgpt/fake-model", "rejected_no_retry_001").await;
+    // Not a refusal: stays a provider error, but is never re-sent.
+    assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(backend.observed_requests().await.len(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn real_router_refusal_with_transient_fallback_failure_stays_retryable() {
+    // The other provider really ran and failed transiently: a client retry
+    // can succeed there, so this must not become a terminal 400.
+    let server = config::ServerConfig {
+        availability_wait_seconds: 0,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, _) = fixture_with_server_config(
+        &["metaai", "chatgpt"],
+        vec![
+            refusal(),
+            scripted_failure(
+                crate::chat_backend::GatewayErrorKind::Timeout,
+                "provider timed out",
+            ),
+        ],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let response = send(app, false, "fake-model", "refused_transient_001").await;
+    assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response.status().is_server_error() || response.status() == StatusCode::TOO_MANY_REQUESTS
+    );
 }

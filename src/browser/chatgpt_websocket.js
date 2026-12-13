@@ -97,6 +97,24 @@
         if (this._state === 3) break;
         if (packet.type === 'idle') continue;
         if (packet.type === 'close') { this._finish(packet.code,packet.reason,packet.clean); break; }
+        // The gateway recognized a provider refusal frame for this page.
+        // Count it so the send loop can end the turn at once instead of
+        // waiting for a reply that will never come. No content is kept.
+        if (packet.provider_refusal === true) {
+          try {
+            const count = Number(globalThis.__chatGatewayProviderRefusals) || 0;
+            Object.defineProperty(globalThis, '__chatGatewayProviderRefusals', {value: count + 1, configurable: true, writable: true, enumerable: false});
+          } catch (_) {}
+        }
+        // The gateway decoded the provider's own cumulative Markdown for this
+        // reply (Meta AI). Keep only the latest snapshot per response id; the
+        // response probe prefers it over lossy rendered-DOM extraction.
+        const reply = packet.stream_reply;
+        if (reply && typeof reply.id === 'string' && typeof reply.text === 'string') {
+          try {
+            Object.defineProperty(globalThis, '__chatGatewayStreamReply', {value: Object.freeze({id: reply.id, text: reply.text}), configurable: true, writable: true, enumerable: false});
+          } catch (_) {}
+        }
         const data = packet.type === 'binary'
           ? (this._binaryType === 'arraybuffer' ? decode(packet.data).buffer : new Blob([decode(packet.data)]))
           : packet.data;

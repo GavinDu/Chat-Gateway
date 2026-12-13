@@ -306,6 +306,98 @@ mod current_chatgpt_dom_tests {
         );
     }
 
+    /// Fixture editor that appends each paste at the caret (the end) and,
+    /// like live ChatGPT, moves any single paste over 4,000 characters out
+    /// of the editor shortly after it lands.
+    const DIVERTING_EDITOR: &str = r#"<html><body>
+        <form data-chatgpt-composer>
+          <div class="ProseMirror" contenteditable="true" role="textbox"></div>
+          <button id="send" aria-label="Send">Send</button>
+        </form></body></html>"#;
+    const DIVERTING_HANDLER: &str = r#"(() => {
+        window.__chunks = [];
+        const editor = document.querySelector('form .ProseMirror');
+        editor.addEventListener('paste', event => {
+            event.preventDefault();
+            const part = event.clipboardData.getData('text/plain');
+            window.__chunks.push(part);
+            editor.textContent += part;
+            if (part.length > 4000) {
+                setTimeout(() => { editor.textContent = ''; }, 0);
+            }
+        });
+    })()"#;
+    const CHATGPT_EDITOR: &str =
+        "form[data-chatgpt-composer] div.ProseMirror[contenteditable='true'][role='textbox']";
+
+    async fn diverting_page() -> (obscura_core::Browser, obscura_core::Page) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&page_url(DIVERTING_EDITOR)).await.unwrap();
+        page.evaluate(DIVERTING_HANDLER);
+        (browser, page)
+    }
+
+    fn pasted_chunks(page: &obscura_core::Page) -> Vec<String> {
+        page.evaluate("window.__chunks")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn long_chatgpt_prompt_is_pasted_in_bounded_chunks_and_retained() {
+        let (_browser, page) = diverting_page().await;
+        // ~15 KB like the OpenCode build-agent prompt, with astral chars
+        // that a naive UTF-16 split would cut in half.
+        let prompt = (0..1400)
+            .map(|i| format!("word{i} \u{1F600}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(prompt.encode_utf16().count() > 10_000);
+        common::human_type(&page, &[CHATGPT_EDITOR], &prompt)
+            .await
+            .unwrap();
+        assert!(common::composer_retains_prompt(&page, CHATGPT_EDITOR, &prompt).unwrap());
+        let chunks = pasted_chunks(&page);
+        assert!(chunks.len() >= 5, "{}", chunks.len());
+        assert_eq!(chunks.concat(), prompt);
+        for chunk in &chunks {
+            assert!(chunk.encode_utf16().count() <= common::CHATGPT_PASTE_CHUNK_CHARS);
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_paste_chunks_never_split_at_a_newline() {
+        let (_browser, page) = diverting_page().await;
+        let prompt: String = (0..900)
+            .map(|i| format!("line {i} of a synthetic prompt\n"))
+            .collect();
+        // Multi-line retention is covered elsewhere; only the dispatched
+        // chunk boundaries matter here.
+        let _ = common::human_type(&page, &[CHATGPT_EDITOR], &prompt).await;
+        let chunks = pasted_chunks(&page);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), prompt);
+        for pair in chunks.windows(2) {
+            assert!(!pair[0].ends_with('\n') && !pair[1].starts_with('\n'));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_chatgpt_prompt_is_still_one_paste() {
+        let (_browser, page) = diverting_page().await;
+        common::human_type(&page, &[CHATGPT_EDITOR], "Reply exactly OK")
+            .await
+            .unwrap();
+        assert_eq!(pasted_chunks(&page), vec!["Reply exactly OK".to_owned()]);
+    }
+
     /// Characterization for the independent review (2026-12-11): the
     /// retained-draft check reads Obscura `innerText`, which collapses
     /// whitespace even under `white-space: pre-wrap` and turns `<p>` lines
@@ -375,5 +467,169 @@ mod current_chatgpt_dom_tests {
         assert!(require_unambiguous_form_composer(&page).is_err());
         page.evaluate("document.querySelectorAll('form')[1].remove(); document.querySelector('form').setAttribute('role', 'dialog')");
         assert!(require_unambiguous_form_composer(&page).is_err());
+    }
+}
+
+#[cfg(test)]
+mod response_control_label_tests {
+    use super::*;
+
+    fn page_url(html: &str) -> String {
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        format!("data:text/html,{encoded}")
+    }
+
+    async fn extract(html: &str) -> (String, Option<String>) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&page_url(html)).await.unwrap();
+        let text = common::response_text(&page, SELECTORS.response).unwrap_or_default();
+        let probe = common::response_probe(&page, SELECTORS.response, false);
+        (text, probe.text)
+    }
+
+    /// Live 2026-12-13 canary: streaming emitted the answer, then the final
+    /// snapshot after completion appended the 15-byte "Reload response"
+    /// control label. Controls inside an answer block are not model text.
+    #[tokio::test]
+    async fn completed_turn_controls_inside_answer_blocks_are_not_extracted() {
+        let (text, probe) = extract(
+            r#"<html><body><article data-message-author-role="assistant">
+              <div class="DilResponseRoot-current">
+                <div class="MarkdownRoot-a"><p>SYNTHETIC-ANSWER</p>
+                  <div><button><span>Reload response</span></button></div>
+                </div>
+              </div></article></body></html>"#,
+        )
+        .await;
+        assert_eq!(text, "SYNTHETIC-ANSWER");
+        assert_eq!(probe.as_deref(), Some("SYNTHETIC-ANSWER"));
+    }
+
+    #[tokio::test]
+    async fn fallback_assistant_root_drops_control_labels_and_code_copy_buttons() {
+        let (text, probe) = extract(
+            r#"<html><body><div data-message-author-role="assistant">
+              <p>Here is code:</p>
+              <pre><div>python<button>Copy code</button></div><code>def f():
+    return 1</code></pre>
+              <div role="button" tabindex="0">Reload response</div>
+            </div></body></html>"#,
+        )
+        .await;
+        assert!(!text.contains("Reload response"), "{text:?}");
+        assert!(!text.contains("Copy code"), "{text:?}");
+        assert!(text.contains("def f():\n    return 1"), "{text:?}");
+        assert!(text.starts_with("Here is code:"), "{text:?}");
+        assert_eq!(probe.as_deref(), Some(text.as_str()));
+    }
+
+    #[tokio::test]
+    async fn control_stripping_keeps_hidden_code_hidden() {
+        let (text, _) = extract(
+            r#"<html><body><div data-message-author-role="assistant">
+              <p>visible</p><button>Copy</button>
+              <pre style="display:none"><code>SYNTHETIC-HIDDEN-CODE</code></pre>
+              <span style="visibility:hidden">SYNTHETIC-INVISIBLE</span>
+            </div></body></html>"#,
+        )
+        .await;
+        assert_eq!(text, "visible");
+    }
+
+    #[tokio::test]
+    async fn message_wrapped_entirely_in_a_clickable_element_is_not_erased() {
+        let (text, _) = extract(
+            r#"<html><body><div data-message-author-role="assistant">
+              <div role="button" tabindex="0"><p>SYNTHETIC-WRAPPED-ANSWER</p></div>
+            </div></body></html>"#,
+        )
+        .await;
+        assert_eq!(text, "SYNTHETIC-WRAPPED-ANSWER");
+    }
+}
+
+#[cfg(test)]
+mod dil_reply_affordance_tests {
+    use super::*;
+
+    async fn probe(html: &str) -> common::ResponseProbe {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        common::response_probe(&page, SELECTORS.response, false)
+    }
+
+    /// Live shape (#136): a DilResponseRoot with no turn wrapper whose only
+    /// control is an unlabelled "Reload response" button.
+    #[tokio::test]
+    async fn reload_response_inside_dil_root_is_a_reply_affordance() {
+        let probe = probe(
+            r#"<html><body><main><div class="DilResponseRoot-x">
+                <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
+                <button>Reload response</button>
+            </div></main></body></html>"#,
+        )
+        .await;
+        assert_eq!(probe.text.as_deref(), Some("SYNTHETIC"));
+        assert!(probe.post_answer_affordance);
+    }
+
+    /// Live shape (#136 forensics on c9d15869): the matched response node is
+    /// a plain div (not a DilResponseRoot, no turn wrapper) that contains
+    /// the "Reload response" control.
+    #[tokio::test]
+    async fn reload_response_inside_a_plain_response_node_is_a_reply_affordance() {
+        let probe = probe(
+            r#"<html><body><main><div class="markdown prose w-full">
+                <p>SYNTHETIC</p><div><button>Reload response</button></div>
+            </div></main></body></html>"#,
+        )
+        .await;
+        assert_eq!(probe.text.as_deref(), Some("SYNTHETIC"));
+        assert!(probe.post_answer_affordance);
+    }
+
+    #[tokio::test]
+    async fn dil_root_never_borrows_controls_or_counts_code_copy() {
+        // A parent that also holds an earlier response root is not an
+        // attributable scope: the old turn's Reload must not complete this.
+        let shared = probe(
+            r#"<html><body><main>
+              <div class="DilResponseRoot-old"><div class="MarkdownRoot-a"><p>OLD</p></div></div>
+              <button>Reload response</button>
+              <div class="DilResponseRoot-new"><div class="MarkdownRoot-a"><p>NEW</p></div></div>
+            </main></body></html>"#,
+        )
+        .await;
+        assert_eq!(shared.text.as_deref(), Some("NEW"));
+        assert!(!shared.post_answer_affordance);
+        // A control outside the response node is never borrowed.
+        for html in [
+            r#"<html><body><main><div class="turn-wrap"><div class="DilResponseRoot-x">
+                <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
+            </div><button>Reload response</button></div></main></body></html>"#,
+            r#"<html><body><main><div class="markdown"><p>SYNTHETIC</p></div>
+                <button>Reload response</button></main></body></html>"#,
+        ] {
+            assert!(!probe(html).await.post_answer_affordance, "{html}");
+        }
+        // A code block's Copy control is never a reply-level signal.
+        let code_copy = probe(
+            r#"<html><body><main><div class="DilResponseRoot-x">
+                <div class="MarkdownRoot-a"><pre><button>Copy</button><code>x</code></pre></div>
+            </div></main></body></html>"#,
+        )
+        .await;
+        assert!(!code_copy.post_answer_affordance);
     }
 }
