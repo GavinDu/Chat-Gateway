@@ -699,6 +699,7 @@ impl ObscuraJsRuntime {
                 },
                 module_loader: Some(module_loader),
                 startup_snapshot: Some(SNAPSHOT),
+                op_metrics_factory_fn: Some(crate::cdp_watchdog::native_op_tracker()),
                 ..Default::default()
             });
 
@@ -3591,7 +3592,13 @@ impl ObscuraJsRuntime {
         let fired = token.stop();
         if fired {
             self.runtime().v8_isolate().cancel_terminate_execution();
-            tracing::warn!("V8 watchdog fired: terminated a synchronous overrun");
+            let heap = self.runtime().v8_isolate().get_heap_statistics();
+            tracing::warn!(
+                heap_used_mb = heap.used_heap_size() / (1 << 20),
+                heap_total_mb = heap.total_heap_size() / (1 << 20),
+                heap_limit_mb = heap.heap_size_limit() / (1 << 20),
+                "V8 watchdog fired: terminated a synchronous overrun"
+            );
         }
         fired
     }
