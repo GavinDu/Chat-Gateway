@@ -1582,3 +1582,21 @@
          })
      }
  
+--- a/obscura-js/src/runtime.rs
++++ b/obscura-js/src/runtime.rs
+@@ -431,7 +431,14 @@
+ // Observation deadlines are checked between browser tasks. A task which has
+ // already started receives this bounded completion allowance, matching the
+ // fixed-wait path while retaining an absolute backstop for infinite script.
+-const SYNCHRONOUS_TASK_FLOOR_MS: u64 = 5_000;
++//
++// Chromium never terminates a running page task. Terminating one mid-way
++// leaves the page's framework state half-updated: a ChatGPT send whose
++// synchronous proof-of-work/challenge step ran past 5 s was killed, the
++// request still reached the provider, but the SPA never rendered the turn or
++// its reply. 30 s covers that legitimate long tail while still bounding a
++// page stuck in an infinite loop.
++const SYNCHRONOUS_TASK_FLOOR_MS: u64 = 30_000;
+ const WATCHDOG_SCHEDULING_MARGIN_MS: u64 = 500;
+ 
+ /// A [`JsRuntime`] whose isolate is entered for the duration of one operation.
