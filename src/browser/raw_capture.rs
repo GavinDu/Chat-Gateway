@@ -265,27 +265,61 @@ pub(crate) fn capture_dom_snapshot(page: &obscura_core::Page, provider: Provider
     let Some(sink) = RawCaptureSink::open(provider.name(), "dom") else {
         return;
     };
-    let snapshot = page.evaluate(
-        r#"(() => {
-            const css = [];
-            for (const sheet of Array.from(document.styleSheets || [])) {
-                try {
-                    css.push({ href: sheet.href || null, rules: Array.from(sheet.cssRules || []).map(rule => rule.cssText).join('
-') });
-                } catch (_) {
-                    css.push({ href: sheet.href || null, rules: null });
-                }
-            }
-            const html = document.documentElement ? document.documentElement.outerHTML : '';
-            return {
-                url: location.href,
-                viewport: [window.innerWidth, window.innerHeight],
-                html: html.length > 16777216 ? html.slice(0, 16777216) : html,
-                css,
-            };
-        })()"#,
+    // Separate small evaluations: one failing piece (a throwing rule, an
+    // oversized value) must not null the whole snapshot.
+    let meta = page.evaluate(
+        r#"(() => { try {
+            return { url: location.href, viewport: [window.innerWidth, window.innerHeight],
+                     htmlChars: document.documentElement ? document.documentElement.outerHTML.length : 0,
+                     sheets: (document.styleSheets || []).length };
+        } catch (e) { return { error: String(e) }; } })()"#,
     );
-    sink.record_dom_snapshot(reason, &snapshot);
+    sink.record_dom_snapshot(
+        reason,
+        &serde_json::json!({ "part": "meta", "value": meta }),
+    );
+    const SLICE: u64 = 4 * 1024 * 1024;
+    let html_chars = meta
+        .get("htmlChars")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(64 * 1024 * 1024);
+    let mut offset = 0u64;
+    while offset < html_chars {
+        let slice = page.evaluate(&format!(
+            "(() => {{ try {{ return document.documentElement.outerHTML.slice({offset}, {end}); }} catch (e) {{ return 'ERROR: ' + e; }} }})()",
+            end = offset + SLICE
+        ));
+        sink.record_dom_snapshot(
+            reason,
+            &serde_json::json!({ "part": "html", "offset": offset, "value": slice }),
+        );
+        offset += SLICE;
+    }
+    let sheets = meta
+        .get("sheets")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(512);
+    for index in 0..sheets {
+        let sheet = page.evaluate(&format!(
+            r#"(() => {{
+                const sheet = document.styleSheets[{index}];
+                if (!sheet) return null;
+                let rules = [], errors = 0;
+                try {{
+                    for (const rule of Array.from(sheet.cssRules || [])) {{
+                        try {{ rules.push(rule.cssText); }} catch (_) {{ errors++; }}
+                    }}
+                }} catch (e) {{ return {{ href: sheet.href || null, error: String(e) }}; }}
+                return {{ href: sheet.href || null, errors, rules: rules.join('\n') }};
+            }})()"#
+        ));
+        sink.record_dom_snapshot(
+            reason,
+            &serde_json::json!({ "part": "css", "index": index, "value": sheet }),
+        );
+    }
 }
 
 pub(super) fn attach(page: &mut obscura_core::Page, provider: Provider) {
