@@ -542,8 +542,14 @@ fn open_checked_evidence_file(path: &Path, inspected: &fs::Metadata) -> anyhow::
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, inspected);
-        anyhow::bail!("credential evidence unavailable");
+        // No O_NOFOLLOW/O_NONBLOCK here; keep the descriptor identity check.
+        let file =
+            fs::File::open(path).map_err(|_| anyhow::anyhow!("credential evidence unavailable"))?;
+        let opened = file
+            .metadata()
+            .map_err(|_| anyhow::anyhow!("credential evidence unavailable"))?;
+        checked_evidence_file_identity(inspected, &opened)?;
+        Ok(file)
     }
 }
 
