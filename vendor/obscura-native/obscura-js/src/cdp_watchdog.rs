@@ -64,6 +64,16 @@ fn watchdog_loop(s: Arc<Shared>) {
         for gen in expired {
             if let Some(slot) = guard.0.remove(&gen) {
                 slot.fired.store(true, Ordering::SeqCst);
+                // A native op does not service V8 interrupts, so the stack
+                // capture below cannot run until it returns. Record which
+                // synchronous op (if any) is executing right now.
+                if let Some((op, started)) = current_native_op() {
+                    tracing::warn!(
+                        op,
+                        op_elapsed_ms = started.elapsed().as_millis() as u64,
+                        "V8 watchdog overrun inside a native op"
+                    );
+                }
                 // Record which script frames were running before the task is
                 // killed, so an overrun can be attributed. The interrupt runs
                 // on the isolate's own thread at its next interrupt check;
@@ -212,4 +222,39 @@ mod overrun_stack_tests {
         assert_eq!(script_tail(""), "<inline>");
         assert_eq!(script_tail("https://chatgpt.com/"), "chatgpt.com");
     }
+}
+
+/// Stack of synchronous native ops currently executing (an op can call back
+/// into JavaScript that calls another op). Names are static op identifiers.
+static NATIVE_OPS: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
+
+/// Op-metrics factory recording entry and exit of synchronous ops, so a
+/// watchdog overrun inside native code can be attributed. Async ops never
+/// block the isolate and are not tracked.
+pub fn native_op_tracker() -> deno_core::OpMetricsFactoryFn {
+    Box::new(|_id, _count, decl| {
+        if decl.is_async {
+            return None;
+        }
+        let name = decl.name;
+        Some(std::rc::Rc::new(
+            move |_ctx, event, _source| match event {
+                deno_core::OpMetricsEvent::Dispatched => {
+                    if let Ok(mut ops) = NATIVE_OPS.lock() {
+                        ops.push((name, Instant::now()));
+                    }
+                }
+                deno_core::OpMetricsEvent::Completed | deno_core::OpMetricsEvent::Error => {
+                    if let Ok(mut ops) = NATIVE_OPS.lock() {
+                        ops.pop();
+                    }
+                }
+                _ => {}
+            },
+        ))
+    })
+}
+
+fn current_native_op() -> Option<(&'static str, Instant)> {
+    NATIVE_OPS.lock().ok()?.last().copied()
 }
