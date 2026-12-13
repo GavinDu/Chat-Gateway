@@ -391,10 +391,126 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
 // Obscura's pinned innerText now honors computed white-space. Keep response
 // extraction on the engine's rendered-text path: hidden and non-rendered
 // descendants remain excluded, while preformatted code retains its spacing.
+//
+// Interactive controls are never model text. A completed ChatGPT turn adds
+// a "Reload response" button (and code blocks carry "Copy code"); their
+// labels leaked into the final snapshot through innerText. When a read node
+// contains a control, use the same walk as the pinned engine's innerText
+// (computed display/visibility/white-space, <br>, <p> and block breaks) but
+// skip control subtrees. This reads the live DOM without mutating it. If
+// stripping would remove every visible character (e.g. a provider wrapping
+// the whole message in a clickable element), keep the engine's innerText.
 const RESPONSE_RENDERED_TEXT_JS: &str = r#"
+    const RESPONSE_CONTROL = 'button, [role="button"]';
+    const responseBlockDisplays = new Set([
+        'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
+    ]);
+    const collectWithoutControls = (node, items, inheritedVisibility, inheritedWhiteSpace) => {
+        if (node.nodeType === 3) {
+            if (inheritedVisibility === 'visible') {
+                items.push({ text: node.data ?? '', whiteSpace: inheritedWhiteSpace });
+            }
+            return;
+        }
+        if (node.nodeType !== 1 || node.matches(RESPONSE_CONTROL)) return;
+        const style = getComputedStyle(node);
+        const display = style.display;
+        if (display === 'none') return;
+        const visibility = style.visibility || inheritedVisibility;
+        const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
+        if (visibility === 'visible' && node.tagName === 'BR') {
+            items.push('\n');
+            return;
+        }
+        const breaks = visibility === 'visible'
+            ? (node.tagName === 'P' ? 2 : (responseBlockDisplays.has(display) ? 1 : 0))
+            : 0;
+        if (breaks) items.push(breaks);
+        for (const child of node.childNodes) {
+            collectWithoutControls(child, items, visibility, whiteSpace);
+        }
+        if (visibility !== 'visible') return;
+        if (display === 'table-cell') items.push('\t');
+        if (display === 'table-row') items.push('\n');
+        if (breaks) items.push(breaks);
+    };
+    const textWithoutControls = element => {
+        const items = [];
+        const rootWhiteSpace = getComputedStyle(element).whiteSpace || 'normal';
+        for (const child of element.childNodes) {
+            collectWithoutControls(child, items, 'visible', rootWhiteSpace);
+        }
+        let result = '';
+        let pendingBreaks = 0;
+        let pendingSpace = false;
+        const flushBreaks = () => {
+            if (pendingBreaks) {
+                if (result) result += '\n'.repeat(pendingBreaks);
+                pendingSpace = false;
+            }
+            pendingBreaks = 0;
+        };
+        const flushSpace = () => {
+            if (pendingSpace && result && !result.endsWith('\n')) result += ' ';
+            pendingSpace = false;
+        };
+        for (const item of items) {
+            if (typeof item === 'number') {
+                pendingBreaks = Math.max(pendingBreaks, item);
+                continue;
+            }
+            if (typeof item === 'string') {
+                if (!item) continue;
+                flushBreaks();
+                if (item === '\n') {
+                    pendingSpace = false;
+                    result += '\n';
+                } else {
+                    flushSpace();
+                    result += item;
+                }
+                continue;
+            }
+            const mode = item.whiteSpace;
+            if (mode === 'pre' || mode === 'pre-wrap' || mode === 'break-spaces') {
+                if (item.text) {
+                    flushBreaks();
+                    flushSpace();
+                    result += item.text;
+                }
+                continue;
+            }
+            const preLine = mode === 'pre-line';
+            const text = String(item.text).replace(/\r\n?/g, '\n');
+            for (let index = 0; index < text.length; index++) {
+                const char = text[index];
+                if (preLine && char === '\n') {
+                    flushBreaks();
+                    pendingSpace = false;
+                    result += '\n';
+                } else if (/[ \t\f\n\r]/.test(char)) {
+                    pendingSpace = true;
+                } else {
+                    flushBreaks();
+                    flushSpace();
+                    result += char;
+                }
+            }
+        }
+        return result;
+    };
+    const visibleText = element => {
+        const engine = element.innerText || '';
+        let hasControl = false;
+        try { hasControl = !!element.querySelector(RESPONSE_CONTROL); } catch (_) {}
+        if (!hasControl) return engine;
+        let stripped = '';
+        try { stripped = textWithoutControls(element); } catch (_) { return engine; }
+        return stripped.trim() ? stripped : engine;
+    };
     const renderedText = node => {
         const ordinary = () => node.querySelector('*')
-            ? (node.innerText || '')
+            ? visibleText(node)
             : (node.textContent || '');
         if (!node.matches('[class*="DilResponseRoot-"]')) return ordinary();
         const blocks = Array.from(node.querySelectorAll('[class*="MarkdownRoot-"]'))
@@ -412,7 +528,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
                 return true;
             });
         return blocks.map(block => block.querySelector('*')
-            ? (block.innerText || '')
+            ? visibleText(block)
             : (block.textContent || '')).join('\n\n');
     };
 "#;

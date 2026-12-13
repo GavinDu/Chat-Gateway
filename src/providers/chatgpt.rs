@@ -377,3 +377,85 @@ mod current_chatgpt_dom_tests {
         assert!(require_unambiguous_form_composer(&page).is_err());
     }
 }
+
+#[cfg(test)]
+mod response_control_label_tests {
+    use super::*;
+
+    fn page_url(html: &str) -> String {
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        format!("data:text/html,{encoded}")
+    }
+
+    async fn extract(html: &str) -> (String, Option<String>) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&page_url(html)).await.unwrap();
+        let text = common::response_text(&page, SELECTORS.response).unwrap_or_default();
+        let probe = common::response_probe(&page, SELECTORS.response, false);
+        (text, probe.text)
+    }
+
+    /// Live 2026-12-13 canary: streaming emitted the answer, then the final
+    /// snapshot after completion appended the 15-byte "Reload response"
+    /// control label. Controls inside an answer block are not model text.
+    #[tokio::test]
+    async fn completed_turn_controls_inside_answer_blocks_are_not_extracted() {
+        let (text, probe) = extract(
+            r#"<html><body><article data-message-author-role="assistant">
+              <div class="DilResponseRoot-current">
+                <div class="MarkdownRoot-a"><p>SYNTHETIC-ANSWER</p>
+                  <div><button><span>Reload response</span></button></div>
+                </div>
+              </div></article></body></html>"#,
+        )
+        .await;
+        assert_eq!(text, "SYNTHETIC-ANSWER");
+        assert_eq!(probe.as_deref(), Some("SYNTHETIC-ANSWER"));
+    }
+
+    #[tokio::test]
+    async fn fallback_assistant_root_drops_control_labels_and_code_copy_buttons() {
+        let (text, probe) = extract(
+            r#"<html><body><div data-message-author-role="assistant">
+              <p>Here is code:</p>
+              <pre><div>python<button>Copy code</button></div><code>def f():
+    return 1</code></pre>
+              <div role="button" tabindex="0">Reload response</div>
+            </div></body></html>"#,
+        )
+        .await;
+        assert!(!text.contains("Reload response"), "{text:?}");
+        assert!(!text.contains("Copy code"), "{text:?}");
+        assert!(text.contains("def f():\n    return 1"), "{text:?}");
+        assert!(text.starts_with("Here is code:"), "{text:?}");
+        assert_eq!(probe.as_deref(), Some(text.as_str()));
+    }
+
+    #[tokio::test]
+    async fn control_stripping_keeps_hidden_code_hidden() {
+        let (text, _) = extract(
+            r#"<html><body><div data-message-author-role="assistant">
+              <p>visible</p><button>Copy</button>
+              <pre style="display:none"><code>SYNTHETIC-HIDDEN-CODE</code></pre>
+              <span style="visibility:hidden">SYNTHETIC-INVISIBLE</span>
+            </div></body></html>"#,
+        )
+        .await;
+        assert_eq!(text, "visible");
+    }
+
+    #[tokio::test]
+    async fn message_wrapped_entirely_in_a_clickable_element_is_not_erased() {
+        let (text, _) = extract(
+            r#"<html><body><div data-message-author-role="assistant">
+              <div role="button" tabindex="0"><p>SYNTHETIC-WRAPPED-ANSWER</p></div>
+            </div></body></html>"#,
+        )
+        .await;
+        assert_eq!(text, "SYNTHETIC-WRAPPED-ANSWER");
+    }
+}
