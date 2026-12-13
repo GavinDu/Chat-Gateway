@@ -696,6 +696,17 @@ pub fn response_probe(
                 // root and falsely complete the current partial answer.
                 let scope = null;
                 try {{ scope = lastResponseNode.closest(scopeSelector); }} catch (_) {{}}
+                // ChatGPT's current renderer places the answer in a
+                // DilResponseRoot with no recognized turn wrapper (live
+                // #136 forensics: turnScope=null, sole control "Reload
+                // response"). Controls *inside* that response root belong to
+                // this response, so it is its own scope; ancestors are still
+                // never borrowed.
+                if (!scope) {{
+                    try {{
+                        if (lastResponseNode.matches('[class*="DilResponseRoot-"]')) scope = lastResponseNode;
+                    }} catch (_) {{}}
+                }}
                 if (scope) {{
                     // An <article> may wrap a whole conversation instead of
                     // one turn. If it contains another independent visible
@@ -712,7 +723,7 @@ pub fn response_probe(
                         // The in-answer "Copy code" control is not proof that
                         // the assistant turn finished. Never classify by an
                         // unanchored substring across unrelated attributes.
-                        const replyActions = /^(copy|copy response|copy answer|copy message|regenerate|regenerate response|retry|retry response|good response|bad response|thumbs up|thumbs down)$/;
+                        const replyActions = /^(copy|copy response|copy answer|copy message|regenerate|regenerate response|reload response|retry|retry response|good response|bad response|thumbs up|thumbs down)$/;
                         const replyTestIds = /^(copy-(response|answer|message)(-button)?|(response|answer|message)-copy(-button)?|regenerate(-response)?-button|retry-response-button|thumbs-(up|down)(-button)?)$/;
                         const normalize = value => String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
                         postAnswerAffordance = buttons.some(button => {{
@@ -7993,7 +8004,7 @@ mod reply_control_forensics_tests {
             <article data-message-author-role="assistant">
               <div class="markdown"><p>SYNTHETIC-ANSWER <button>inline-SECRET</button></p>
                 <pre><button>Copy code</button><code>x</code></pre></div>
-              <div><button aria-label="Reload response" data-testid="reload-turn-action-button">R</button>
+              <div><button aria-label="Rerun answer" data-testid="rerun-turn-action-button">R</button>
                    <button data-testid="share-turn-action">Share</button></div>
             </article></body></html>"#;
         let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
@@ -8007,8 +8018,8 @@ mod reply_control_forensics_tests {
         );
         assert!(!probe.post_answer_affordance);
         let controls = probe.reply_controls.expect("controls reported");
-        assert!(controls.contains("reload-turn-action-button"), "{controls}");
-        assert!(controls.contains("Reload response"), "{controls}");
+        assert!(controls.contains("rerun-turn-action-button"), "{controls}");
+        assert!(controls.contains("Rerun answer"), "{controls}");
         assert!(controls.contains("share-turn-action"), "{controls}");
         assert!(controls.contains("\"turnScope\":\"article\""), "{controls}");
         for leaked in ["SYNTHETIC-ANSWER", "inline-SECRET", "Copy code"] {
