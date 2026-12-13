@@ -6005,6 +6005,69 @@ fn composer_disappearance_forensics(page: &Page, selector: &str) -> Option<Strin
     Some(encoded)
 }
 
+/// Content-free structure of the composer editor after a failed submission
+/// (#1864): element counts by tag, computed display/white-space/position of
+/// non-paragraph elements, link count and how many characters sit inside
+/// links, non-editable widgets, images, and the page's element count.
+/// Counts, tag names and CSS keywords only; never text.
+fn composer_structure_forensics(page: &Page, selector: &str) -> Option<String> {
+    let selector_js = serde_json::to_string(selector).ok()?;
+    let el_js = visible_input_query(&selector_js);
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const ed = {el_js};
+            if (!ed) return {{ editorPresent: false, docElements: document.getElementsByTagName('*').length }};
+            const tags = {{}}, styles = {{}};
+            let links = 0, linkChars = 0, linkDescendants = 0, nonEditable = 0, images = 0;
+            const all = Array.from(ed.querySelectorAll('*')).slice(0, 5000);
+            for (const n of all) {{
+                const tag = String(n.tagName || '').toLowerCase();
+                tags[tag] = (tags[tag] || 0) + 1;
+                if (n.getAttribute('contenteditable') === 'false') nonEditable++;
+                if (tag === 'img' || tag === 'svg' || tag === 'iframe') images++;
+                if (tag === 'a') {{
+                    links++;
+                    linkChars += String(n.textContent || '').length;
+                    linkDescendants += n.querySelectorAll('*').length;
+                }}
+                if (tag !== 'p' && tag !== 'br') {{
+                    try {{
+                        const cs = window.getComputedStyle(n);
+                        const key = tag + ':' + cs.display + ':' + cs.whiteSpace + ':' + cs.position;
+                        styles[key] = (styles[key] || 0) + 1;
+                    }} catch (_) {{}}
+                }}
+            }}
+            let editorStyle = '';
+            try {{
+                const cs = window.getComputedStyle(ed);
+                editorStyle = cs.display + ':' + cs.whiteSpace + ':' + cs.overflowY + ':' + cs.wordBreak + ':' + cs.overflowWrap;
+            }} catch (_) {{}}
+            return {{
+                editorPresent: true,
+                editorChars: String(ed.textContent || '').length,
+                paragraphs: ed.querySelectorAll('p').length,
+                elements: all.length,
+                tags, styles, editorStyle,
+                links, linkChars, linkDescendants, nonEditable, images,
+                docElements: document.getElementsByTagName('*').length,
+            }};
+        }})()"#
+    ));
+    if value.is_null() {
+        return None;
+    }
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    if encoded.len() > 2048 {
+        let mut cut = 2048;
+        while !encoded.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        encoded.truncate(cut);
+    }
+    Some(encoded)
+}
+
 /// Wait for the input, type the prompt, click send (v1 send steps 1-3;
 /// the response stream is polled by providers::run_send).
 pub async fn send_prompt(
@@ -6218,10 +6281,16 @@ pub async fn send_prompt(
             }
         }
         let error = ProviderSubmissionUnacknowledgedError;
+        let structure = if provider == "chatgpt" {
+            composer_structure_forensics(page, input_sel).unwrap_or_default()
+        } else {
+            String::new()
+        };
         tracing::warn!(
             provider = provider,
             stage = error.phase().as_str(),
             outcome = "not_acknowledged",
+            composer = structure.as_str(),
             "provider composer diagnostic"
         );
         return Err(anyhow::Error::new(error));
@@ -8540,5 +8609,27 @@ mod stream_reply_adoption_tests {
         let mut none = probe("dom text", None);
         none.adopt_stream_reply(Some("resp-1"));
         assert_eq!(none.text.as_deref(), Some("dom text"));
+    }
+}
+
+#[cfg(test)]
+mod composer_structure_forensics_tests {
+    #[tokio::test]
+    async fn structure_summary_counts_links_without_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html><body><form><div id=ed contenteditable=true><p>secret-a <a href='docs/x.md'><code>secret-link</code></a></p><p>secret-b</p></div></form></body></html>")
+            .await
+            .unwrap();
+        let summary = super::composer_structure_forensics(&page, "#ed").unwrap();
+        assert!(!summary.contains("secret"), "{summary}");
+        let value: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(value["links"], 1);
+        assert_eq!(value["linkChars"], 11);
+        assert_eq!(value["paragraphs"], 2);
+        assert_eq!(value["tags"]["code"], 1);
     }
 }
