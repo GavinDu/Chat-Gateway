@@ -2021,7 +2021,18 @@ pub(crate) fn composer_mismatch_summary(
                 }}
             }}
             if (first < 0 && draft.length !== prompt.length) first = n;
+            const lines = value => value.split('\n').length;
+            const blankLines = value => (value.match(/\n\s*\n/g) || []).length;
+            let blocks = 0;
+            try {{ blocks = el.children.length; }} catch (_) {{}}
+            const prefix = prompt.slice(0, Math.min(24, prompt.length));
             return {{
+                promptLines: lines(prompt),
+                draftLines: lines(draft),
+                promptBlankLines: blankLines(prompt),
+                draftBlankLines: blankLines(draft),
+                editorBlocks: blocks,
+                prefixRepeatAt: prefix ? draft.indexOf(prefix, 1) : -1,
                 promptLen: prompt.length,
                 draftLen: draft.length,
                 firstDiff: first,
@@ -2824,7 +2835,7 @@ pub(crate) async fn human_type_with_provider(
                 }};
                 const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
                 Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
-                if (!el.dispatchEvent(paste)) return true;
+                if (!el.dispatchEvent(paste)) return 'pasted';
             }} catch (_) {{}}
         }}"#,
         text = text_js,
@@ -2838,7 +2849,7 @@ pub(crate) async fn human_type_with_provider(
             String::new()
         };
     let js = format!(
-        "(function() {{ {route_guard} {composer_guard} var el = {el_js}; if (!el) return false; el.focus(); if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{ try {{ var prototype = el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype; var setter = Object.getOwnPropertyDescriptor(prototype, 'value').set; setter.call(el, {text}); }} catch (e) {{ el.value = {text}; }} el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }} var selection = window.getSelection(); if (!selection) return false; try {{ var range = document.createRange(); range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range); }} catch (e) {{ return false; }} {chatgpt_paste} var ok = false; try {{ ok = document.execCommand('insertText', false, {text}); }} catch (e) {{}} if (!ok) return 'editor-unsupported'; el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()",
+        "(function() {{ {route_guard} {composer_guard} var el = {el_js}; if (!el) return false; el.focus(); if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{ try {{ var prototype = el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype; var setter = Object.getOwnPropertyDescriptor(prototype, 'value').set; setter.call(el, {text}); }} catch (e) {{ el.value = {text}; }} el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }} var selection = window.getSelection(); if (!selection) return false; try {{ var range = document.createRange(); range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range); }} catch (e) {{ return false; }} {chatgpt_paste} var ok = false; try {{ ok = document.execCommand('insertText', false, {text}); }} catch (e) {{}} if (!ok) return 'editor-unsupported'; el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'exec'; }})()",
         text = text_js,
         el_js = el_js,
     );
@@ -2852,9 +2863,13 @@ pub(crate) async fn human_type_with_provider(
     if typed.as_str() == Some("editor-unsupported") {
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
     }
-    if typed.as_bool() != Some(true) {
-        anyhow::bail!("typing into the provider input failed");
-    }
+    // Which insertion path ran, for content-free draft forensics only.
+    let insert_path = match typed.as_str() {
+        Some("pasted") => "paste",
+        Some("exec") => "exec_command",
+        _ if typed.as_bool() == Some(true) => "value_setter",
+        _ => anyhow::bail!("typing into the provider input failed"),
+    };
     // Controlled editors may discard synthetic input on their next render.
     // A successful event dispatch alone is not evidence that the prompt stuck.
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2863,6 +2878,7 @@ pub(crate) async fn human_type_with_provider(
             tracing::warn!(
                 provider = expected_provider.unwrap_or("unknown"),
                 stage = "draft_verification",
+                insert_path,
                 mismatch = summary.as_str(),
                 "composer draft differs from prompt (content-free summary)"
             );
