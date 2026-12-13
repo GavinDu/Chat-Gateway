@@ -465,6 +465,13 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
             items.push('\n');
             return;
         }
+        if (visibility === 'visible' && node.tagName === 'PRE') {
+            const fenced = fencedCodeBlock(node);
+            if (fenced !== null) {
+                items.push(2, { text: fenced, whiteSpace: 'pre' }, 2);
+                return;
+            }
+        }
         const breaks = visibility === 'visible'
             ? (node.tagName === 'P' ? 2 : (responseBlockDisplays.has(display) ? 1 : 0))
             : 0;
@@ -476,6 +483,40 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
         if (display === 'table-cell') items.push('\t');
         if (display === 'table-row') items.push('\n');
         if (breaks) items.push(breaks);
+    };
+    // A code block is Markdown, not laid-out text: emit a fenced block with
+    // the language from a `language-*` class or the block's header label,
+    // and drop that header (ChatGPT rendered "Python" as a bare first line
+    // and lost the fences, so clients showed code as prose). The code body
+    // uses the same visibility/white-space walk, so hidden descendants stay
+    // excluded and indentation is kept. Returns null when there is no code.
+    const fencedCodeBlock = pre => {
+        const code = pre.querySelector('code') || pre;
+        const sanitize = value => {
+            const lang = String(value || '').trim().toLowerCase();
+            return /^[a-z0-9][a-z0-9+#._-]{0,23}$/.test(lang) ? lang : '';
+        };
+        let lang = '';
+        for (const el of [code, pre]) {
+            const match = /(?:^|\s)(?:language|lang)-([^\s]+)/.exec(el.className && el.className.baseVal === undefined ? el.className : '');
+            if (match) { lang = sanitize(match[1]); if (lang) break; }
+        }
+        if (!lang && code !== pre) {
+            // Header label: visible text inside <pre> but outside <code>.
+            const header = [];
+            const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                if (code.contains(text) || text.parentElement?.closest(RESPONSE_CONTROL)) continue;
+                if ((text.data || '').trim()) header.push(text.data.trim());
+            }
+            if (header.length === 1) lang = sanitize(header[0]);
+        }
+        let body = textWithoutControls(code);
+        if (!body.trim()) return null;
+        body = body.replace(/^\n+/, '').replace(/\s+$/, '');
+        let fence = '```';
+        while (body.includes(fence)) fence += '`';
+        return fence + lang + '\n' + body + '\n' + fence;
     };
     const textWithoutControls = element => {
         const items = [];
@@ -545,7 +586,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     const visibleText = element => {
         const engine = element.innerText || '';
         let hasControl = false;
-        try { hasControl = !!element.querySelector(RESPONSE_CONTROL); } catch (_) {}
+        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre'); } catch (_) {}
         if (!hasControl) return engine;
         let stripped = '';
         try { stripped = textWithoutControls(element); } catch (_) { return engine; }
@@ -836,7 +877,10 @@ pub fn response_probe(
                         return !(outer && (outer === lastResponseNode || lastResponseNode.contains(outer)));
                     }});
                     const missing = outermost.filter(el => {{
-                        const raw = dense(el.textContent);
+                        // A fenced block drops the <pre> header label and
+                        // copy control; only the code body must be present.
+                        const body = el.tagName === "PRE" && el.querySelector("code") || el;
+                        const raw = dense(body.textContent);
                         return raw && !extracted.includes(raw);
                     }});
                     if (missing.length) {{
@@ -1129,8 +1173,13 @@ mod transparent_response_probe_tests {
             "got {text:?}"
         );
         assert!(
-            text.contains("Python"),
-            "language label stays, got {text:?}"
+            text.contains("\n\n```python\ndef frobnicate(n):")
+                && text.contains("print(frobnicate(21))\n```\n\n"),
+            "the header label becomes the fence language, got {text:?}"
+        );
+        assert!(
+            !text.contains("Python"),
+            "header label is not code text, got {text:?}"
         );
         assert_eq!(
             probe.code_blindness, None,
@@ -1148,7 +1197,36 @@ mod transparent_response_probe_tests {
         .await;
         assert_eq!(
             probe.text.as_deref().map(str::trim),
-            Some("for i in range(3):\n    print(i)")
+            Some("```\nfor i in range(3):\n    print(i)\n```")
+        );
+    }
+
+    /// Live 2026-12-13 OpenCode turn: ChatGPT's code block came back as a
+    /// bare "Python" line plus code, so OpenCode rendered code as prose.
+    #[tokio::test]
+    async fn chatgpt_code_block_becomes_fenced_markdown_without_controls() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Use this:</p>\
+             <pre><div><div>Python</div><button>Copy code</button></div>\
+             <div><code class=\"whitespace-pre language-python\">def f(x):\n    return x + 1\n</code></div></pre>\
+             <p>Done.</p></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Use this:\n\n```python\ndef f(x):\n    return x + 1\n```\n\nDone.")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_containing_a_fence_gets_a_longer_fence() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><pre><code class=\"language-markdown\">```\nx\n```</code></pre></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("````markdown\n```\nx\n```\n````")
         );
     }
 

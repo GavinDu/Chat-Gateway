@@ -680,6 +680,60 @@ fn is_new_response_node(baseline_count: usize, current_count: usize) -> bool {
     current_count > baseline_count
 }
 
+/// The complete visible text of a turn that is the provider's own failure
+/// notice rather than model output (live 2026-12-13: ChatGPT rendered
+/// "This response couldn't load" and the gateway returned it as the answer).
+/// Exact whole-text matches only, so a reply that merely quotes one of these
+/// sentences is never discarded.
+fn is_provider_failure_notice(provider: &str, text: Option<&str>) -> bool {
+    const CHATGPT: &[&str] = &[
+        "this response couldn't load",
+        "this response couldn\u{2019}t load",
+        "something went wrong while generating the response.",
+        "something went wrong. if this issue persists please contact us through our help center at help.openai.com.",
+        "there was an error generating a response",
+    ];
+    let Some(text) = text else {
+        return false;
+    };
+    let normalized = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    match provider {
+        "chatgpt" => CHATGPT
+            .iter()
+            .any(|notice| notice.trim_end_matches(['.', '!']) == normalized),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod provider_failure_notice_tests {
+    use super::is_provider_failure_notice;
+
+    #[test]
+    fn chatgpt_failure_notices_are_recognized_only_as_the_whole_text() {
+        for text in [
+            "This response couldn\u{2019}t load",
+            "This response couldn't load.",
+            "  Something went wrong while generating the response. ",
+            "There was an error generating a response",
+        ] {
+            assert!(is_provider_failure_notice("chatgpt", Some(text)), "{text}");
+        }
+        for text in [
+            "The UI said: This response couldn't load",
+            "This response couldn't load because the file was too big; here is a summary.",
+            "",
+        ] {
+            assert!(!is_provider_failure_notice("chatgpt", Some(text)), "{text}");
+        }
+        assert!(!is_provider_failure_notice("chatgpt", None));
+        assert!(!is_provider_failure_notice(
+            "metaai",
+            Some("This response couldn't load")
+        ));
+    }
+}
+
 /// A blank newly rendered assistant placeholder raises the total count but
 /// leaves the last populated reply pointing at the PREVIOUS turn.
 fn has_unpopulated_new_response_placeholder(
@@ -2901,6 +2955,25 @@ pub(crate) async fn run_send_with_terminal_url(
                 ) {
                     stable_ticks = 0;
                     continue;
+                }
+                // Nothing was streamed yet and the whole "answer" is the
+                // provider's own failure bubble: a failed turn, not a reply.
+                if emitted_bytes == 0
+                    && is_provider_failure_notice(adapter.name(), final_probe.text.as_deref())
+                {
+                    tracing::warn!(
+                        provider = adapter.name(),
+                        request_id = ?loop_request_id,
+                        polls = poll_count,
+                        "provider rendered its own failure notice instead of a reply"
+                    );
+                    let _ = chunks
+                        .send(Err(anyhow::anyhow!(
+                            "provider '{}' failed to produce a reply",
+                            adapter.name()
+                        )))
+                        .await;
+                    return;
                 }
                 metrics.record_completion_reason(
                     adapter.name(),
