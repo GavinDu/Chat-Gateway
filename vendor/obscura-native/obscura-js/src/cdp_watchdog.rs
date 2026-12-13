@@ -78,12 +78,17 @@ fn watchdog_loop(s: Arc<Shared>) {
                 // killed, so an overrun can be attributed. The interrupt runs
                 // on the isolate's own thread at its next interrupt check;
                 // give it a brief window before termination pre-empts it.
+                STACK_CAPTURE_PENDING.store(true, Ordering::SeqCst);
                 if slot
                     .handle
                     .request_interrupt(log_overrun_stack, std::ptr::null_mut())
                 {
                     std::thread::sleep(OVERRUN_STACK_WINDOW);
                 }
+                // An interrupt that only runs after termination (the task was
+                // inside a native op) would capture whatever runs next, not
+                // the overrun; close the window so it logs nothing (#1878).
+                STACK_CAPTURE_PENDING.store(false, Ordering::SeqCst);
                 slot.handle.terminate_execution();
             }
         }
@@ -141,6 +146,10 @@ pub fn disarm(armed: Armed) -> bool {
     armed.fired.load(Ordering::SeqCst)
 }
 
+/// Set while a stack-capture interrupt may still describe the overrunning
+/// task; the interrupt only logs if it runs inside that window.
+static STACK_CAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// How long the watchdog waits for the stack-capture interrupt to run.
 const OVERRUN_STACK_WINDOW: Duration = Duration::from_millis(150);
 /// Frames recorded per overrun.
@@ -154,6 +163,9 @@ extern "C" fn log_overrun_stack(
     _data: *mut std::ffi::c_void,
 ) {
     use deno_core::v8;
+    if !STACK_CAPTURE_PENDING.swap(false, Ordering::SeqCst) {
+        return;
+    }
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     v8::scope!(let handle_scope, &mut isolate);
     // SAFETY: `HandleScope<()>` and `HandleScope<Context>` differ only in a
