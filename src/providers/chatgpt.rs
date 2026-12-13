@@ -459,3 +459,56 @@ mod response_control_label_tests {
         assert_eq!(text, "SYNTHETIC-WRAPPED-ANSWER");
     }
 }
+
+#[cfg(test)]
+mod dil_reply_affordance_tests {
+    use super::*;
+
+    async fn probe(html: &str) -> common::ResponseProbe {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        common::response_probe(&page, SELECTORS.response, false)
+    }
+
+    /// Live shape (#136): a DilResponseRoot with no turn wrapper whose only
+    /// control is an unlabelled "Reload response" button.
+    #[tokio::test]
+    async fn reload_response_inside_dil_root_is_a_reply_affordance() {
+        let probe = probe(
+            r#"<html><body><main><div class="DilResponseRoot-x">
+                <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
+                <button>Reload response</button>
+            </div></main></body></html>"#,
+        )
+        .await;
+        assert_eq!(probe.text.as_deref(), Some("SYNTHETIC"));
+        assert!(probe.post_answer_affordance);
+    }
+
+    #[tokio::test]
+    async fn dil_root_never_borrows_controls_or_counts_code_copy() {
+        // A Reload button outside the response root is not attributable.
+        let outside = probe(
+            r#"<html><body><main><div class="DilResponseRoot-x">
+                <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
+            </div><button>Reload response</button></main></body></html>"#,
+        )
+        .await;
+        assert!(!outside.post_answer_affordance);
+        // A code block's Copy control is never a reply-level signal.
+        let code_copy = probe(
+            r#"<html><body><main><div class="DilResponseRoot-x">
+                <div class="MarkdownRoot-a"><pre><button>Copy</button><code>x</code></pre></div>
+            </div></main></body></html>"#,
+        )
+        .await;
+        assert!(!code_copy.post_answer_affordance);
+    }
+}
