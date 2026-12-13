@@ -583,7 +583,20 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     const isStandaloneCodeBlock = node => {
         if (node.closest('pre')) return false;
         if (node.matches('.cm-editor')) return !!node.querySelector('.cm-content');
-        if (node.tagName === 'CODE') return String(node.textContent || '').includes('\n');
+        if (node.tagName === 'CODE') {
+            if (String(node.textContent || '').includes('\n')) return true;
+            // A one-line code block is still a block: providers render it
+            // preformatted or as its own block box, unlike inline code in
+            // prose (live ChatGPT: a single-line block came back as a
+            // "Python" label plus inline backticks).
+            // Inline code inside prose (p, li, headings, cells) stays inline
+            // even if a provider styles it preformatted.
+            if (node.closest('p, li, h1, h2, h3, h4, h5, h6, td, th, blockquote')) return false;
+            try {
+                const cs = getComputedStyle(node);
+                return /^(pre|pre-wrap|break-spaces)$/.test(cs.whiteSpace) || cs.display === 'block';
+            } catch (_) { return false; }
+        }
         return false;
     };
     // GitHub-flavoured Markdown table; cell text is flattened to one line
@@ -1525,6 +1538,20 @@ mod transparent_response_probe_tests {
         assert_eq!(
             probe.text.as_deref().map(str::trim),
             Some("```python\nimport re\n\ndef f(s):\n    return s\n```")
+        );
+    }
+
+    #[tokio::test]
+    async fn one_line_code_block_is_fenced_not_inline() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><div><div><span>Python</span></div>\
+             <div><code style=\"white-space: pre\">def g(): return 'X'</code></div></div>\
+             <p>Inline <code style=\"white-space: pre-wrap\">x</code> stays inline.</p></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("```python\ndef g(): return 'X'\n```\n\nInline `x` stays inline.")
         );
     }
 
