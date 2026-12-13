@@ -2807,6 +2807,13 @@ pub(crate) async fn human_type_with_provider(
     // Preserve Obscura's native click for ordinary single inputs. When the
     // first matching node is hidden, avoid clicking that stale placeholder;
     // the JS input path below focuses the visible match instead.
+    let preexisting_draft_chars = page
+        .evaluate(&format!(
+            "(() => {{ const el = {el_js}; if (!el) return 0; return String({}).length; }})()",
+            composer_draft_expression("el")
+        ))
+        .as_f64()
+        .unwrap_or(0.0) as u64;
     let first_is_actionable = page.evaluate(&format!(
         "(() => {{ const el = {el_js}; return !!el && el === document.querySelector({selector_js}); }})()"
     ));
@@ -2828,6 +2835,24 @@ pub(crate) async fn human_type_with_provider(
     // Never set a synthetic value or textContent for failed rich-text edits.
     let chatgpt_paste_js = format!(
         r#"if (el.matches('form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]')) {{
+            // A follow-up request can find a stale draft restored into the
+            // editor. ProseMirror keeps its own selection and syncs it from
+            // the DOM only on selectionchange, so the DOM range above alone
+            // left the paste appended after the old draft (live #1829:
+            // draft = 690 stale chars + the 663-char prompt). Ask the editor
+            // itself to select everything (its Mod-a keymap, Mod as
+            // ProseMirror resolves it) so the paste replaces the draft. Only
+            // when the editor is non-empty; exact verification still decides.
+            try {{
+                if ((el.textContent || '').length > 0) {{
+                    const mac = /Mac|iP(hone|[oa]d)/.test(navigator.platform || '');
+                    document.dispatchEvent(new Event('selectionchange'));
+                    el.dispatchEvent(new KeyboardEvent('keydown', {{
+                        key: 'a', code: 'KeyA', keyCode: 65, which: 65,
+                        metaKey: mac, ctrlKey: !mac, bubbles: true, cancelable: true,
+                    }}));
+                }}
+            }} catch (_) {{}}
             try {{
                 const clipboard = {{
                     types: ['text/plain'], files: [], items: [],
@@ -2879,6 +2904,7 @@ pub(crate) async fn human_type_with_provider(
                 provider = expected_provider.unwrap_or("unknown"),
                 stage = "draft_verification",
                 insert_path,
+                preexisting_draft_chars,
                 mismatch = summary.as_str(),
                 "composer draft differs from prompt (content-free summary)"
             );
@@ -7842,5 +7868,83 @@ mod composer_mismatch_summary_tests {
                 "summary leaked {leaked}: {summary}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_stale_draft_tests {
+    /// Models the live #1829 failure: an editor that keeps its own cursor
+    /// (like ProseMirror), ignores a programmatic DOM range, and inserts a
+    /// paste at that cursor unless its own select-all keymap ran first.
+    const EDITOR: &str = r#"<html><body>
+        <form data-chatgpt-composer>
+          <div class="ProseMirror" contenteditable="true" role="textbox" style="white-space: pre-wrap"><p>STALE-DRAFT</p></div>
+          <button aria-label="Send">Send</button>
+        </form>
+        <script>
+          const editor = document.querySelector('.ProseMirror');
+          let selectAll = false;
+          editor.addEventListener('keydown', event => {
+            const mac = /Mac|iP(hone|[oa]d)/.test(navigator.platform || '');
+            if (event.key === 'a' && (mac ? event.metaKey : event.ctrlKey)) {
+              selectAll = true;
+              event.preventDefault();
+            }
+          });
+          editor.addEventListener('paste', event => {
+            event.preventDefault();
+            const text = event.clipboardData.getData('text/plain');
+            const p = document.createElement('p');
+            p.textContent = text;
+            if (selectAll) editor.replaceChildren(p);
+            else editor.appendChild(p);
+            selectAll = false;
+          });
+        </script>
+      </body></html>"#;
+
+    fn url(html: &str) -> String {
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        format!("data:text/html,{encoded}")
+    }
+
+    #[tokio::test]
+    async fn paste_replaces_a_restored_stale_draft_instead_of_appending() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&url(EDITOR)).await.unwrap();
+        let editor =
+            "form[data-chatgpt-composer] div.ProseMirror[contenteditable='true'][role='textbox']";
+        super::human_type(&page, &[editor], "SYNTHETIC-FOLLOW-UP")
+            .await
+            .expect("stale draft must be replaced, not appended to");
+        let text = page.evaluate("document.querySelector('.ProseMirror').textContent");
+        assert_eq!(text.as_str(), Some("SYNTHETIC-FOLLOW-UP"));
+    }
+
+    #[tokio::test]
+    async fn empty_editor_receives_no_synthetic_select_all() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = EDITOR.replace("<p>STALE-DRAFT</p>", "").replace(
+            "selectAll = true;",
+            "selectAll = true; window.sawSelectAll = true;",
+        );
+        page.goto(&url(&html)).await.unwrap();
+        let editor =
+            "form[data-chatgpt-composer] div.ProseMirror[contenteditable='true'][role='textbox']";
+        super::human_type(&page, &[editor], "SYNTHETIC-FIRST")
+            .await
+            .unwrap();
+        assert_eq!(
+            page.evaluate("window.sawSelectAll === true").as_bool(),
+            Some(false)
+        );
     }
 }
