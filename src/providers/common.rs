@@ -699,21 +699,14 @@ pub fn response_probe(
                 // root and falsely complete the current partial answer.
                 let scope = null;
                 try {{ scope = lastResponseNode.closest(scopeSelector); }} catch (_) {{}}
-                // ChatGPT's current renderer places the answer in a
-                // DilResponseRoot with no recognized turn wrapper; its reply
-                // control ("Reload response") is a sibling under the same
-                // parent (live #136 forensics, turnScope=null). Use that
-                // immediate parent as the scope. The hasOtherReply guard
-                // below still rejects it if the parent holds any other
-                // response root, so an earlier turn's controls can never
-                // complete this one; no higher ancestor is considered.
-                if (!scope) {{
-                    try {{
-                        if (lastResponseNode.matches('[class*="DilResponseRoot-"]')) {{
-                            scope = lastResponseNode.parentElement || lastResponseNode;
-                        }}
-                    }} catch (_) {{}}
-                }}
+                // ChatGPT's current page has no recognized turn wrapper; the
+                // reply control ("Reload response") sits INSIDE the matched
+                // response node itself (live #136 forensics: turnScope=null,
+                // nodeIsDil=false, control r=inside, pointer-enabled). Controls
+                // inside the answer's own node belong to that answer, so the
+                // node is its own scope. Nothing outside it is borrowed, and
+                // code-copy controls are still excluded below.
+                if (!scope) scope = lastResponseNode;
                 if (scope) {{
                     affordanceScope = scope === lastResponseNode ? "response_root" : String(scope.tagName || "").toLowerCase();
                     // An <article> may wrap a whole conversation instead of
@@ -874,6 +867,7 @@ pub fn response_probe(
                         replyControls = {{
                             turnScope: turn ? String(turn.tagName || "").toLowerCase() : null,
                             nodeIsDil: dil,
+                            nodeCls: String(lastResponseNode.getAttribute("class") || "").slice(0, 120),
                             nodeTag: String(lastResponseNode.tagName || "").toLowerCase(),
                             affordanceScope,
                             otherReply: affordanceOtherReply,

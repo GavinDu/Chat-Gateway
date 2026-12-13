@@ -492,14 +492,15 @@ mod dil_reply_affordance_tests {
         assert!(probe.post_answer_affordance);
     }
 
-    /// Live shape (#136 forensics on a6f5c576): the Reload control is a
-    /// sibling of the DilResponseRoot under the same parent.
+    /// Live shape (#136 forensics on c9d15869): the matched response node is
+    /// a plain div (not a DilResponseRoot, no turn wrapper) that contains
+    /// the "Reload response" control.
     #[tokio::test]
-    async fn reload_response_beside_dil_root_in_same_parent_is_a_reply_affordance() {
+    async fn reload_response_inside_a_plain_response_node_is_a_reply_affordance() {
         let probe = probe(
-            r#"<html><body><main><div class="turn-wrap"><div class="DilResponseRoot-x">
-                <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
-            </div><div><button>Reload response</button></div></div></main></body></html>"#,
+            r#"<html><body><main><div class="markdown prose w-full">
+                <p>SYNTHETIC</p><div><button>Reload response</button></div>
+            </div></main></body></html>"#,
         )
         .await;
         assert_eq!(probe.text.as_deref(), Some("SYNTHETIC"));
@@ -520,14 +521,16 @@ mod dil_reply_affordance_tests {
         .await;
         assert_eq!(shared.text.as_deref(), Some("NEW"));
         assert!(!shared.post_answer_affordance);
-        // A control above the immediate parent is never borrowed.
-        let outside = probe(
+        // A control outside the response node is never borrowed.
+        for html in [
             r#"<html><body><main><div class="turn-wrap"><div class="DilResponseRoot-x">
                 <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
-            </div></div><button>Reload response</button></main></body></html>"#,
-        )
-        .await;
-        assert!(!outside.post_answer_affordance);
+            </div><button>Reload response</button></div></main></body></html>"#,
+            r#"<html><body><main><div class="markdown"><p>SYNTHETIC</p></div>
+                <button>Reload response</button></main></body></html>"#,
+        ] {
+            assert!(!probe(html).await.post_answer_affordance, "{html}");
+        }
         // A code block's Copy control is never a reply-level signal.
         let code_copy = probe(
             r#"<html><body><main><div class="DilResponseRoot-x">
