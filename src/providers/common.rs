@@ -685,6 +685,9 @@ pub fn response_probe(
             // classifier. Query values and chat text must not trip the guard.
             const challenge = ["verify you are human", "confirm you are not a robot", "unusual traffic", "complete the captcha", "security challenge", "checking your browser"].some(marker => body.includes(marker));
             let postAnswerAffordance = false;
+            // Which affordance gate decided the outcome (#136 forensics).
+            let affordanceScope = "none";
+            let affordanceOtherReply = false;
             if (lastResponseNode) {{
                 // Only explicit turn roots may attest completion. A generic
                 // message-list or conversation wrapper can contain an earlier
@@ -712,6 +715,7 @@ pub fn response_probe(
                     }} catch (_) {{}}
                 }}
                 if (scope) {{
+                    affordanceScope = scope === lastResponseNode ? "response_root" : String(scope.tagName || "").toLowerCase();
                     // An <article> may wrap a whole conversation instead of
                     // one turn. If it contains another independent visible
                     // answer root, none of its buttons are attributable to
@@ -721,6 +725,7 @@ pub fn response_probe(
                         node !== lastResponseNode && scope.contains(node) &&
                         !lastResponseNode.contains(node) &&
                         !node.contains(lastResponseNode));
+                    affordanceOtherReply = hasOtherReply;
                     if (!hasOtherReply) {{
                         let buttons = [];
                         try {{ buttons = Array.from(scope.querySelectorAll("button, [role='button']")); }} catch (_) {{}}
@@ -855,8 +860,26 @@ pub fn response_probe(
                                 t: String(button.getAttribute("data-testid") || "").slice(0, 48),
                                 l: String(button.innerText || "").trim().replace(/\s+/g, " ").slice(0, 24),
                                 r: lastResponseNode.contains(button) ? "inside" : "outside",
+                                pe: (() => {{
+                                    try {{
+                                        for (let ancestor = button; ancestor && ancestor.nodeType === 1; ancestor = ancestor.parentElement) {{
+                                            if (window.getComputedStyle(ancestor).pointerEvents === "none") return false;
+                                        }}
+                                        return true;
+                                    }} catch (_) {{ return false; }}
+                                }})(),
                             }}));
-                        replyControls = {{ turnScope: turn ? String(turn.tagName || "").toLowerCase() : null, count: items.length, items }};
+                        let dil = false;
+                        try {{ dil = lastResponseNode.matches('[class*="DilResponseRoot-"]'); }} catch (_) {{}}
+                        replyControls = {{
+                            turnScope: turn ? String(turn.tagName || "").toLowerCase() : null,
+                            nodeIsDil: dil,
+                            nodeTag: String(lastResponseNode.tagName || "").toLowerCase(),
+                            affordanceScope,
+                            otherReply: affordanceOtherReply,
+                            count: items.length,
+                            items,
+                        }};
                     }}
                 }}
             }} catch (_) {{}}
