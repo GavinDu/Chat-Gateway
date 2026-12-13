@@ -80,3 +80,4 @@ harness = false
 [patch."https://github.com/h4ckf0r0day/obscura"]
 obscura-js = { path = "vendor/obscura-native/obscura-js" }
 obscura-net = { path = "vendor/obscura-native/obscura-net" }
+obscura-render = { path = "vendor/obscura-native/obscura-render" }

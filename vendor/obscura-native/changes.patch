@@ -1774,3 +1774,144 @@
 +fn current_native_op() -> Option<(&'static str, Instant)> {
 +    NATIVE_OPS.lock().ok()?.last().copied()
 +}
+--- a/obscura-render/src/inline.rs
++++ b/obscura-render/src/inline.rs
+@@ -828,6 +828,10 @@
+     position: usize,
+     is_start: bool,
+     edge: InlineEdge,
++    /// Whether this event's owner box (the first box of `owner`) is empty
++    /// after final clamping. Precomputed once so per-line checks don't scan
++    /// every owner box (#1864).
++    owner_empty: bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -1620,6 +1624,19 @@
+         for event in &mut boundary_events {
+             event.position = event.position.min(text_len);
+         }
++        {
++            // Same result as looking up the first owner box per event.
++            let mut empty_by_owner: std::collections::HashMap<NodeId, bool> =
++                std::collections::HashMap::with_capacity(owner_boxes.len());
++            for owner in &owner_boxes {
++                empty_by_owner
++                    .entry(owner.owner)
++                    .or_insert(owner.start == owner.end);
++            }
++            for event in &mut boundary_events {
++                event.owner_empty = empty_by_owner.get(&event.owner).copied().unwrap_or(false);
++            }
++        }
+         let owner_text = (!owner_boxes.is_empty()).then(|| {
+             let mut text = String::with_capacity(text_len);
+             for (span, _) in &spans {
+@@ -2117,6 +2134,10 @@
+     /// owners never creates a font-shaping boundary or disables ligatures.
+     pub(crate) fn inline_owner_line_fragments(&self) -> Vec<InlineOwnerLineFragment> {
+         let mut out: Vec<InlineOwnerLineFragment> = Vec::new();
++        // (owner, item, line) -> index in `out`. A linear search over every
++        // earlier fragment made this quadratic in inline owners (#1864).
++        let mut index: std::collections::HashMap<(NodeId, usize, usize), usize> =
++            std::collections::HashMap::new();
+         for (item_index, item) in self.items.iter().enumerate() {
+             let Some(source) = item.owner_text.as_deref() else {
+                 continue;
+@@ -2169,16 +2190,14 @@
+                     let x = item.origin.0 + first_line_offset + alignment_shift + raw_left;
+                     let width = (raw_right - raw_left).max(0.0);
+                     let baseline_y = item.origin.1 + run.line_y;
+-                    if let Some(existing) = out.iter_mut().find(|fragment| {
+-                        fragment.owner == owner.owner
+-                            && fragment.item_index == item_index
+-                            && fragment.line_index == line_index
+-                    }) {
++                    let key = (owner.owner, item_index, line_index);
++                    if let Some(existing) = index.get(&key).map(|&at| &mut out[at]) {
+                         let left = existing.x.min(x);
+                         let right = (existing.x + existing.width).max(x + width);
+                         existing.x = left;
+                         existing.width = (right - left).max(0.0);
+                     } else {
++                        index.insert(key, out.len());
+                         out.push(InlineOwnerLineFragment {
+                             owner: owner.owner,
+                             item_index,
+@@ -2553,6 +2572,7 @@
+             position: self.text_len,
+             is_start: true,
+             edge: start_edge,
++            owner_empty: false,
+         });
+         self.owners.push(ActiveInlineOwner {
+             owner,
+@@ -2572,6 +2592,7 @@
+             position: self.text_len,
+             is_start: false,
+             edge: active.end_edge,
++            owner_empty: false,
+         });
+         self.owner_boxes.push(InlineOwnerBox {
+             owner,
+@@ -2916,12 +2937,15 @@
+     line_start: usize,
+     line_end: usize,
+ ) -> bool {
++    // Every branch below requires the event inside [line_start, line_end].
++    // Reject other events before the owner lookup, which is linear in the
++    // owner boxes: one IFC with ~900 inline owners made line breaking
++    // events x boxes per call and took ~15 s on a live page (#1864).
++    if event.position < line_start || event.position > line_end {
++        return false;
++    }
+     let source_end = item.owner_text.as_ref().map_or(0, String::len);
+-    let empty = item
+-        .owner_boxes
+-        .iter()
+-        .find(|owner| owner.owner == event.owner)
+-        .is_some_and(|owner| owner.start == owner.end);
++    let empty = event.owner_empty;
+     if empty {
+         (event.position >= line_start && event.position < line_end)
+             || (line_end == source_end && event.position == line_end)
+@@ -2932,8 +2956,19 @@
+     }
+ }
+ 
++/// Indices of the boundary events whose position lies in
++/// `[line_start, line_end]`. Events are recorded in non-decreasing text
++/// position (pushed at the growing text length, later only clamped), so the
++/// range is found by binary search instead of scanning every event per line.
++fn line_event_range(item: &InlineItem, line_start: usize, line_end: usize) -> std::ops::Range<usize> {
++    let events = &item.boundary_events;
++    let lo = events.partition_point(|event| event.position < line_start);
++    let hi = events.partition_point(|event| event.position <= line_end).max(lo);
++    lo..hi
++}
++
+ fn line_edge_advance(item: &InlineItem, line_start: usize, line_end: usize) -> f32 {
+-    item.boundary_events
++    item.boundary_events[line_event_range(item, line_start, line_end)]
+         .iter()
+         .filter(|event| boundary_event_on_line(item, event, line_start, line_end))
+         .map(|event| event.edge.advance())
+@@ -2955,7 +2990,8 @@
+     line_start: usize,
+     line_end: usize,
+ ) -> f32 {
+-    item.boundary_events[..event_index]
++    let range = line_event_range(item, line_start, line_end);
++    item.boundary_events[range.start..range.end.min(event_index).max(range.start)]
+         .iter()
+         .filter(|event| boundary_event_on_line(item, event, line_start, line_end))
+         .map(|event| event.edge.advance())
+@@ -2968,7 +3004,7 @@
+     line_start: usize,
+     line_end: usize,
+ ) -> f32 {
+-    item.boundary_events
++    item.boundary_events[line_event_range(item, line_start, line_end)]
+         .iter()
+         .filter(|event| {
+             boundary_event_on_line(item, event, line_start, line_end)
