@@ -2575,6 +2575,13 @@ pub(super) fn browser_thread(
                                     }
                                 } else {
                                     trace.record("no_terminal_observed", page_id);
+                                    if provider == Provider::ChatGPT {
+                                        crate::browser::raw_capture::capture_dom_snapshot(
+                                            &page,
+                                            provider,
+                                            "no_terminal_observed",
+                                        );
+                                    }
                                 }
                                 };
                                 if provider == Provider::MetaAI {
