@@ -1,0 +1,75 @@
+# Using the gateway from OpenCode
+
+Practical rules for running OpenCode against the local Chat Gateway with
+ChatGPT and Meta AI (the two active providers). Each rule comes from a live
+incident; the linked issue has the evidence.
+
+## Use the tool-less `gateway` agent
+
+The gateway is text-only: it cannot run OpenCode's tools. Configure a primary
+agent that denies all tools and make it the default (`default_agent`):
+
+```jsonc
+"agents": {
+  "gateway": {
+    "mode": "primary",
+    "model": "chat-gateway/auto",
+    "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+    "system": "You are a concise software engineering assistant ... You cannot run tools ..."
+  }
+}
+```
+
+OpenCode's default `build` agent sends a ~13 KB agent-harness system prompt
+with a tool catalog:
+
+- **Meta AI** blocks it at once with "Your request was blocked by our
+  security system." The gateway returns a final HTTP 400 `provider_refused`
+  (#1873, #1854/#1855). The gateway does not reshape prompts to get past a
+  provider's security filter.
+- **ChatGPT** answers it, but treats it as a task (see the next section).
+
+Sessions keep the agent they were created with. Resuming an old `build`
+session keeps using `build`; start a new session or switch with shift+tab.
+
+## Turn off provider-side connectors and agent tools
+
+ChatGPT runs its own tools for prompts it receives through the gateway. With
+the GitHub connector enabled, agentic prompts created a branch and opened pull
+requests on a real repository (#1872). The gateway cannot see or stop those
+actions. **Disable connectors and agent tools on any account used by the
+gateway.** A send the gateway cannot confirm is no longer failed over or
+retried (#1870, HTTP 424 `provider_delivery_unknown`), so one prompt is not
+delivered twice. A timeout after a confirmed send is still retryable (#1880).
+
+## Stop retries of failed sessions
+
+OpenCode's background service (`opencode serve --service`) keeps re-sending a
+failed turn, every ~30 s, even after the CLI exits. With one browser slot per
+provider, that starves every other request (`429 all eligible providers are
+busy`) (#1871). To stop it:
+
+```sh
+opencode session list                # find the failing session
+opencode session delete <session-id> # stops its retries
+```
+
+## Don't build in the gateway's VM during live use
+
+The gateway's embedded browser runs on the same Colima VM CPUs as local
+Docker builds. A cargo release build in the VM starved ChatGPT's page tasks
+and failed three turns in a row; the same requests passed on an idle machine
+(#1874). Build and run E2E while the gateway is idle, or give Colima enough
+CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
+
+## Where to look when something fails
+
+- `docker logs chat-gateway`: each request ends with `chat request lifecycle
+  completed … outcome=… trail=tried: provider[reason@stage]`.
+- `V8 watchdog overrun inside a native op op=…` and `V8 watchdog overrun
+  stack frames=…` name the engine operation or page script that hung (#1866,
+  #1867).
+- Opt-in raw capture (`CHAT_GATEWAY_PROVIDER_RAW_CAPTURE=1`) records provider
+  traffic and, for a ChatGPT turn that ended without a reply, a DOM snapshot
+  for offline replay (#1881–#1883). These files contain private content: keep
+  them local and never commit them.
