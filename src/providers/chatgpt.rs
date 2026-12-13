@@ -398,6 +398,76 @@ mod current_chatgpt_dom_tests {
         assert_eq!(pasted_chunks(&page), vec!["Reply exactly OK".to_owned()]);
     }
 
+    /// Like live ChatGPT rendering a link node (#1864), each paste schedules
+    /// framework work that finishes on a later task. A paste arriving while
+    /// that work is pending is a re-entrant render (React #327 live).
+    const REENTRANT_HANDLER: &str = r#"(() => {
+        window.__chunks = [];
+        window.__reentered = false;
+        window.__busy = false;
+        const editor = document.querySelector('form .ProseMirror');
+        editor.addEventListener('paste', event => {
+            event.preventDefault();
+            if (window.__busy) window.__reentered = true;
+            window.__busy = true;
+            const part = event.clipboardData.getData('text/plain');
+            window.__chunks.push(part);
+            editor.textContent += part;
+            setTimeout(() => { window.__busy = false; }, 0);
+        });
+    })()"#;
+
+    async fn reentrant_page() -> (obscura_core::Browser, obscura_core::Page) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&page_url(DIVERTING_EDITOR)).await.unwrap();
+        page.evaluate(REENTRANT_HANDLER);
+        (browser, page)
+    }
+
+    fn long_prompt_with_link() -> String {
+        let body = (0..400)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("Follow [`docs/GUIDE.md`](docs/GUIDE.md) first. {body}")
+    }
+
+    #[tokio::test]
+    async fn long_chatgpt_prompt_pastes_one_chunk_per_event_loop_turn() {
+        let (_browser, mut page) = reentrant_page().await;
+        let prompt = long_prompt_with_link();
+        common::human_type_with_provider(&mut page, &[CHATGPT_EDITOR], &prompt, None)
+            .await
+            .unwrap();
+        assert!(common::composer_retains_prompt(&page, CHATGPT_EDITOR, &prompt).unwrap());
+        let chunks = pasted_chunks(&page);
+        assert!(chunks.len() > 1, "{}", chunks.len());
+        assert_eq!(chunks.concat(), prompt);
+        assert_eq!(page.evaluate("window.__reentered").as_bool(), Some(false));
+        // The private queue does not outlive the attempt.
+        assert_eq!(
+            page.evaluate("typeof globalThis.__chatGatewayPasteQueue")
+                .as_str(),
+            Some("undefined")
+        );
+    }
+
+    /// Control: the old back-to-back dispatch (still used for short text on
+    /// shared login pages) re-enters the editor's pending work.
+    #[tokio::test]
+    async fn back_to_back_chunk_pastes_reenter_pending_editor_work() {
+        let (_browser, page) = reentrant_page().await;
+        let prompt = long_prompt_with_link();
+        common::human_type(&page, &[CHATGPT_EDITOR], &prompt)
+            .await
+            .unwrap();
+        assert_eq!(page.evaluate("window.__reentered").as_bool(), Some(true));
+    }
+
     /// Characterization for the independent review (2026-12-11): the
     /// retained-draft check reads Obscura `innerText`, which collapses
     /// whitespace even under `white-space: pre-wrap` and turns `<p>` lines

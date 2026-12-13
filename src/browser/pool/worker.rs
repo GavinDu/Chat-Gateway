@@ -2787,7 +2787,7 @@ pub(super) fn browser_thread(
                                 // Phase 2 — dummy prompt (Go RunAdapterTest).
                                 const DUMMY: &str = "chat-gateway selector test — please reply with the word OK";
                                 let input_result =
-                                    providers::common::human_type_with_provider(&page, &[input_sel], DUMMY, Some(provider.name())).await;
+                                    providers::common::human_type_shared_with_provider(&page, &[input_sel], DUMMY, Some(provider.name())).await;
                                 if let Err(error) = input_result {
                                     record_test_adapter_error(&mut report, TestAdapterErrorPhase::InputType, &error);
                                     finish(report);
