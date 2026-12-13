@@ -9,41 +9,52 @@
 //! stdout. Bodies are capped per record and the file is capped in total.
 use crate::providers::Provider;
 use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    io::Write,
-    path::PathBuf,
-    sync::{Mutex, OnceLock},
-};
+use std::{collections::HashMap, io::Write, path::PathBuf, sync::Arc};
 
 pub(crate) const RAW_CAPTURE_DIR_ENV: &str = "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_DIR";
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
-struct Sink {
+/// Page-owned capture file. Each provider page (and its WebSocket bridge)
+/// opens its own file, so no process-global state exists and a capture is
+/// naturally scoped to the page that produced it.
+pub(crate) struct RawCaptureSink {
+    provider: &'static str,
+    inner: std::sync::Mutex<SinkFile>,
+}
+
+struct SinkFile {
     file: std::fs::File,
     written: u64,
     exhausted: bool,
 }
 
-fn sink() -> Option<&'static Mutex<Sink>> {
-    static SINK: OnceLock<Option<Mutex<Sink>>> = OnceLock::new();
-    SINK.get_or_init(|| {
-        let dir = std::env::var(RAW_CAPTURE_DIR_ENV).ok()?;
-        let dir = PathBuf::from(dir.trim());
-        if dir.as_os_str().is_empty() {
-            return None;
-        }
-        match open_capture_file(&dir) {
+/// Requested capture directory, read from immutable process configuration.
+fn capture_dir() -> Option<PathBuf> {
+    let dir = std::env::var(RAW_CAPTURE_DIR_ENV).ok()?;
+    let dir = PathBuf::from(dir.trim());
+    (!dir.as_os_str().is_empty()).then_some(dir)
+}
+
+impl RawCaptureSink {
+    /// Open a new owner-only capture file when capture is enabled.
+    pub(crate) fn open(provider: &'static str, scope: &str) -> Option<Arc<Self>> {
+        let dir = capture_dir()?;
+        match open_capture_file(&dir, provider, scope) {
             Ok((file, path)) => {
                 tracing::warn!(
+                    provider,
+                    scope,
                     path = %path.display(),
                     "provider raw capture ENABLED: raw provider responses are being written to disk"
                 );
-                Some(Mutex::new(Sink {
-                    file,
-                    written: 0,
-                    exhausted: false,
+                Some(Arc::new(Self {
+                    provider,
+                    inner: std::sync::Mutex::new(SinkFile {
+                        file,
+                        written: 0,
+                        exhausted: false,
+                    }),
                 }))
             }
             Err(error) => {
@@ -51,11 +62,59 @@ fn sink() -> Option<&'static Mutex<Sink>> {
                 None
             }
         }
-    })
-    .as_ref()
+    }
+
+    fn write_record(&self, record: &Value) {
+        let Ok(mut line) = serde_json::to_vec(record) else {
+            return;
+        };
+        line.push(b'\n');
+        let Ok(mut sink) = self.inner.lock() else {
+            return;
+        };
+        if sink.exhausted {
+            return;
+        }
+        if sink.written.saturating_add(line.len() as u64) > MAX_FILE_BYTES {
+            sink.exhausted = true;
+            let _ = sink
+                .file
+                .write_all(b"{\"type\":\"capture_limit_reached\"}\n");
+            tracing::warn!(
+                provider = self.provider,
+                "provider raw capture file limit reached; capture stopped"
+            );
+            return;
+        }
+        if sink.file.write_all(&line).is_ok() {
+            sink.written = sink.written.saturating_add(line.len() as u64);
+        }
+    }
+
+    /// Record one bridged WebSocket frame. `direction` is "send" or "recv".
+    pub(crate) fn record_ws_frame(
+        &self,
+        direction: &str,
+        text: Option<&str>,
+        binary: Option<&[u8]>,
+    ) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        self.write_record(&json!({
+            "type": "websocket",
+            "ts": timestamp(),
+            "provider": self.provider,
+            "direction": direction,
+            "text": text,
+            "binary_base64": binary.map(|bytes| STANDARD.encode(bytes)),
+        }));
+    }
 }
 
-fn open_capture_file(dir: &std::path::Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+fn open_capture_file(
+    dir: &std::path::Path,
+    provider: &str,
+    scope: &str,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -65,40 +124,16 @@ fn open_capture_file(dir: &std::path::Path) -> std::io::Result<(std::fs::File, P
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = dir.join(format!("provider-raw-{stamp}-{}.jsonl", std::process::id()));
+    let path = dir.join(format!(
+        "provider-raw-{provider}-{scope}-{stamp}-{}.jsonl",
+        uuid::Uuid::new_v4().simple()
+    ));
     let file = std::fs::OpenOptions::new()
         .create_new(true)
         .append(true)
         .mode(0o600)
         .open(&path)?;
     Ok((file, path))
-}
-
-pub(crate) fn enabled() -> bool {
-    sink().is_some()
-}
-
-fn write_record(record: &Value) {
-    let Some(sink) = sink() else { return };
-    let Ok(mut line) = serde_json::to_vec(record) else {
-        return;
-    };
-    line.push(b'\n');
-    let Ok(mut sink) = sink.lock() else { return };
-    if sink.exhausted {
-        return;
-    }
-    if sink.written.saturating_add(line.len() as u64) > MAX_FILE_BYTES {
-        sink.exhausted = true;
-        let _ = sink
-            .file
-            .write_all(b"{\"type\":\"capture_limit_reached\"}\n");
-        tracing::warn!("provider raw capture file limit reached; capture stopped");
-        return;
-    }
-    if sink.file.write_all(&line).is_ok() {
-        sink.written = sink.written.saturating_add(line.len() as u64);
-    }
 }
 
 /// Header names whose values can carry credentials or session identity.
@@ -209,28 +244,11 @@ fn http_record(
 }
 
 pub(super) fn attach(page: &mut obscura_core::Page, provider: Provider) {
-    if !enabled() {
+    let Some(sink) = RawCaptureSink::open(provider.name(), "http") else {
         return;
-    }
-    let provider_name = provider.name();
-    page.on_response(std::sync::Arc::new(move |info, response| {
-        write_record(&http_record(provider_name, info, response));
-    }));
-}
-
-/// Record one ChatGPT WebSocket frame. `direction` is "send" or "recv".
-pub(super) fn record_ws_frame(direction: &str, text: Option<&str>, binary: Option<&[u8]>) {
-    if !enabled() {
-        return;
-    }
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    write_record(&json!({
-        "type": "websocket",
-        "ts": timestamp(),
-        "provider": "chatgpt",
-        "direction": direction,
-        "text": text,
-        "binary_base64": binary.map(|bytes| STANDARD.encode(bytes)),
+    };
+    page.on_response(Arc::new(move |info, response| {
+        sink.write_record(&http_record(sink.provider, info, response));
     }));
 }
 
@@ -290,7 +308,7 @@ mod tests {
     fn capture_file_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("cg-raw-capture-{}", uuid::Uuid::new_v4()));
-        let (_file, path) = open_capture_file(&dir).unwrap();
+        let (_file, path) = open_capture_file(&dir, "chatgpt", "http").unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
