@@ -306,6 +306,98 @@ mod current_chatgpt_dom_tests {
         );
     }
 
+    /// Fixture editor that appends each paste at the caret (the end) and,
+    /// like live ChatGPT, moves any single paste over 4,000 characters out
+    /// of the editor shortly after it lands.
+    const DIVERTING_EDITOR: &str = r#"<html><body>
+        <form data-chatgpt-composer>
+          <div class="ProseMirror" contenteditable="true" role="textbox"></div>
+          <button id="send" aria-label="Send">Send</button>
+        </form></body></html>"#;
+    const DIVERTING_HANDLER: &str = r#"(() => {
+        window.__chunks = [];
+        const editor = document.querySelector('form .ProseMirror');
+        editor.addEventListener('paste', event => {
+            event.preventDefault();
+            const part = event.clipboardData.getData('text/plain');
+            window.__chunks.push(part);
+            editor.textContent += part;
+            if (part.length > 4000) {
+                setTimeout(() => { editor.textContent = ''; }, 0);
+            }
+        });
+    })()"#;
+    const CHATGPT_EDITOR: &str =
+        "form[data-chatgpt-composer] div.ProseMirror[contenteditable='true'][role='textbox']";
+
+    async fn diverting_page() -> (obscura_core::Browser, obscura_core::Page) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto(&page_url(DIVERTING_EDITOR)).await.unwrap();
+        page.evaluate(DIVERTING_HANDLER);
+        (browser, page)
+    }
+
+    fn pasted_chunks(page: &obscura_core::Page) -> Vec<String> {
+        page.evaluate("window.__chunks")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn long_chatgpt_prompt_is_pasted_in_bounded_chunks_and_retained() {
+        let (_browser, page) = diverting_page().await;
+        // ~15 KB like the OpenCode build-agent prompt, with astral chars
+        // that a naive UTF-16 split would cut in half.
+        let prompt = (0..1400)
+            .map(|i| format!("word{i} \u{1F600}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(prompt.encode_utf16().count() > 10_000);
+        common::human_type(&page, &[CHATGPT_EDITOR], &prompt)
+            .await
+            .unwrap();
+        assert!(common::composer_retains_prompt(&page, CHATGPT_EDITOR, &prompt).unwrap());
+        let chunks = pasted_chunks(&page);
+        assert!(chunks.len() >= 5, "{}", chunks.len());
+        assert_eq!(chunks.concat(), prompt);
+        for chunk in &chunks {
+            assert!(chunk.encode_utf16().count() <= common::CHATGPT_PASTE_CHUNK_CHARS);
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_paste_chunks_never_split_at_a_newline() {
+        let (_browser, page) = diverting_page().await;
+        let prompt: String = (0..900)
+            .map(|i| format!("line {i} of a synthetic prompt\n"))
+            .collect();
+        // Multi-line retention is covered elsewhere; only the dispatched
+        // chunk boundaries matter here.
+        let _ = common::human_type(&page, &[CHATGPT_EDITOR], &prompt).await;
+        let chunks = pasted_chunks(&page);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), prompt);
+        for pair in chunks.windows(2) {
+            assert!(!pair[0].ends_with('\n') && !pair[1].starts_with('\n'));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_chatgpt_prompt_is_still_one_paste() {
+        let (_browser, page) = diverting_page().await;
+        common::human_type(&page, &[CHATGPT_EDITOR], "Reply exactly OK")
+            .await
+            .unwrap();
+        assert_eq!(pasted_chunks(&page), vec!["Reply exactly OK".to_owned()]);
+    }
+
     /// Characterization for the independent review (2026-12-11): the
     /// retained-draft check reads Obscura `innerText`, which collapses
     /// whitespace even under `white-space: pre-wrap` and turns `<p>` lines
