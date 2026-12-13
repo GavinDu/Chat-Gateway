@@ -183,6 +183,8 @@ pub(super) fn attach_provider_network_tap(
     page: &mut obscura_core::Page,
     provider: Provider,
 ) -> Option<Arc<AtomicBool>> {
+    // Owner-directed raw capture is independent of the metadata tap.
+    super::raw_capture::attach(page, provider);
     let verbose_enabled = provider_network_tap_enabled(provider);
     // Script HTTP failures on the Mistral provider are security-safe default
     // diagnostics. The existing Fetch/XHR tap remains opt-in for other sites.

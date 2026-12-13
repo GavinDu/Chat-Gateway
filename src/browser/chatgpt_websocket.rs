@@ -90,6 +90,8 @@ struct State {
     generation: std::sync::atomic::AtomicU64,
     closed: std::sync::atomic::AtomicBool,
     delivery_diagnostics: Option<DeliveryDiagnostics>,
+    /// Owner-directed raw frame capture for this page's bridge, if enabled.
+    raw_capture: Option<Arc<super::raw_capture::RawCaptureSink>>,
 }
 
 impl State {
@@ -345,7 +347,7 @@ where
     drop(sockets);
     tokio::spawn(run_until_socket_released(
         shutdown,
-        drive_socket(socket, outgoing_rx, incoming_tx),
+        drive_socket(socket, outgoing_rx, incoming_tx, state.raw_capture.clone()),
     ));
     Some(id)
 }
@@ -367,6 +369,7 @@ async fn drive_socket<S>(
     socket: WebSocketStream<S>,
     mut outgoing_rx: mpsc::Receiver<Message>,
     incoming_tx: mpsc::Sender<Value>,
+    raw_capture: Option<Arc<super::raw_capture::RawCaptureSink>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -376,6 +379,13 @@ async fn drive_socket<S>(
             command = outgoing_rx.recv() => {
                 let Some(command) = command else { break };
                 tracing::debug!(provider="chatgpt", frame_bytes=command.len(), "ChatGPT WebSocket sending frame");
+                if let Some(capture) = &raw_capture {
+                    match &command {
+                        Message::Text(text) => capture.record_ws_frame("send", Some(text), None),
+                        Message::Binary(bytes) => capture.record_ws_frame("send", None, Some(bytes)),
+                        _ => {}
+                    }
+                }
                 if !matches!(tokio::time::timeout(Duration::from_secs(10), write.send(command)).await, Ok(Ok(()))) {
                     let _ = incoming_tx.try_send(json!({"type":"close","code":1006,"reason":"","clean":false}));
                     break;
@@ -386,10 +396,12 @@ async fn drive_socket<S>(
                     Some(Ok(Message::Text(text))) => {
                         let json_error=serde_json::from_str::<Value>(&text).ok().is_some_and(|v|v.get("error").is_some() || v["type"]=="error");
                         tracing::debug!(provider="chatgpt", frame_bytes=text.len(), json_error, "ChatGPT WebSocket received text");
+                        if let Some(capture) = &raw_capture { capture.record_ws_frame("recv", Some(&text), None); }
                         json!({"type":"text","data":text})
                     },
                     Some(Ok(Message::Binary(bytes))) => {
                         tracing::debug!(provider="chatgpt", frame_bytes=bytes.len(), "ChatGPT WebSocket received binary");
+                        if let Some(capture) = &raw_capture { capture.record_ws_frame("recv", None, Some(&bytes)); }
                         json!({"type":"binary","data":STANDARD.encode(bytes)})
                     },
                     Some(Ok(Message::Close(frame))) => {
@@ -674,6 +686,10 @@ fn attach_for_site(browser: &Browser, page: &mut Page, metaai: bool) {
                 crate::providers::Provider::ChatGPT,
             ))
         .then(DeliveryDiagnostics::default),
+        raw_capture: super::raw_capture::RawCaptureSink::open(
+            if metaai { "metaai" } else { "chatgpt" },
+            "websocket",
+        ),
         ..State::default()
     });
     let command_capacity = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_COMMANDS));
