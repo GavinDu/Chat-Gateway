@@ -152,6 +152,35 @@ impl std::fmt::Display for ProviderUnsupportedOutputError {
 
 impl std::error::Error for ProviderUnsupportedOutputError {}
 
+/// The provider explicitly declined this turn (for example Meta AI's
+/// "request was blocked by our security system" stream error). Terminal for
+/// this provider and request; it says nothing about provider health. The
+/// provider's message is never retained or exposed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRefusedError {
+    provider: String,
+}
+
+impl ProviderRefusedError {
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderRefusedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider '{}' declined to answer this request",
+            self.provider
+        )
+    }
+}
+
+impl std::error::Error for ProviderRefusedError {}
+
 #[cfg(test)]
 mod unsupported_output_error_tests {
     use super::ProviderUnsupportedOutputError;
@@ -307,6 +336,9 @@ pub struct ResponseProbe {
     /// recognized. Control chrome only, capped; answer text and code are
     /// excluded. Diagnoses a provider UI change behind the 15 s grace (#136).
     pub reply_controls: Option<String>,
+    /// Count of provider refusal frames the gateway bridge has delivered to
+    /// this page (Meta AI). Compared against the pre-send baseline.
+    pub provider_refusals: usize,
     pub url: String,
     pub challenge: bool,
 }
@@ -372,6 +404,11 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .unwrap_or(0),
         code_blindness: decode_code_blindness(value.get("codeBlindness")),
         reply_controls: decode_code_blindness(value.get("replyControls")),
+        provider_refusals: value
+            .get("providerRefusals")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
         streaming: value
             .get("streaming")
             .and_then(serde_json::Value::as_bool)
@@ -877,7 +914,8 @@ pub fn response_probe(
                     }}
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls }};
+            const providerRefusals = Number(globalThis.__chatGatewayProviderRefusals) || 0;
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -2463,6 +2501,7 @@ mod response_probe_tests {
                 image_count: 0,
                 code_blindness: None,
                 reply_controls: None,
+                provider_refusals: 0,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }

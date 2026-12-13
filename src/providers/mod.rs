@@ -2492,6 +2492,25 @@ pub(crate) async fn run_send_with_terminal_url(
         // Observe Stop visibility even while a new blank reply placeholder
         // is pending; the placeholder itself must not reset/stream old text.
         fresh_stop.observe(probe.streaming);
+        // The provider declined this turn (bridge-recognized refusal frame
+        // after the pre-send baseline). No reply will follow: end now with a
+        // typed error so the slot is released and the pool can fail over,
+        // instead of holding the provider until the generation timeout.
+        if probe.provider_refusals > baseline_probe.provider_refusals {
+            tracing::warn!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                polls = poll_count,
+                elapsed_ms = start.elapsed().as_millis(),
+                "provider declined the turn; ending without waiting for a reply"
+            );
+            let _ = chunks
+                .send(Err(anyhow::Error::new(common::ProviderRefusedError::new(
+                    adapter.name(),
+                ))))
+                .await;
+            return;
+        }
         if !response_node_detected
             && has_unpopulated_new_response_placeholder(
                 baseline_response_count,
@@ -4719,5 +4738,123 @@ mod support_matrix_tests {
             documented, declared,
             "docs/MULTIMODAL_SUPPORT_MATRIX.md must list exactly the adapter modality contracts"
         );
+    }
+}
+
+#[cfg(test)]
+mod provider_refusal_send_terminal_tests {
+    use super::{run_send, AdapterSelectors, ProviderSendPolicy, SiteAdapter};
+    use crate::providers::common::{self, EffectiveSelectorSet, SelectorSet};
+    use anyhow::Result;
+    use obscura_core::Page;
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use tokio::sync::mpsc;
+
+    /// After Send the provider stream refuses the turn (the bridge counts a
+    /// refusal frame) and no reply ever renders, optionally with a blank
+    /// placeholder, as on the live Meta AI page.
+    struct RefusingAdapter {
+        cfg: crate::config::ProviderConfig,
+        placeholder: bool,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SiteAdapter for RefusingAdapter {
+        fn name(&self) -> &str {
+            "metaai"
+        }
+        fn aliases(&self) -> &[String] {
+            &self.cfg.models
+        }
+        async fn discover_models(&self, _page: &mut Page) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn send_prompt(&self, page: &mut Page, _prompt: &str) -> Result<()> {
+            if self.placeholder {
+                page.evaluate(
+                    r#"document.body.insertAdjacentHTML('beforeend', '<article><div class="answer"></div></article>')"#,
+                );
+            }
+            page.evaluate("globalThis.__chatGatewayProviderRefusals = (Number(globalThis.__chatGatewayProviderRefusals) || 0) + 1");
+            Ok(())
+        }
+        fn response_text(&self, _page: &Page) -> Option<String> {
+            None
+        }
+        fn response_probe(&self, page: &Page, challenge: bool) -> common::ResponseProbe {
+            common::response_probe(page, &[".answer"], challenge)
+        }
+        fn selectors(&self) -> AdapterSelectors {
+            self.effective_selectors().adapter_selectors()
+        }
+        fn selector_set(&self) -> &SelectorSet {
+            &crate::providers::metaai::SELECTORS
+        }
+        fn effective_selectors(&self) -> EffectiveSelectorSet {
+            crate::providers::metaai::SELECTORS.effective(&self.cfg.selectors)
+        }
+    }
+
+    async fn run(placeholder: bool, prior_refusals: u32) -> (anyhow::Error, Duration) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html data-chat-gateway-test-fixture><body><article><div class='answer'>old synthetic answer</div></article></body></html>")
+            .await
+            .unwrap();
+        // A refusal from an EARLIER turn on the same page must not end this one
+        // by itself; only an increase after the pre-send baseline counts.
+        page.evaluate(&format!(
+            "globalThis.__chatGatewayProviderRefusals = {prior_refusals}"
+        ));
+        let adapter: Arc<dyn SiteAdapter> = Arc::new(RefusingAdapter {
+            cfg: serde_yaml::from_str("name: metaai").unwrap(),
+            placeholder,
+        });
+        let (sender, mut receiver) = mpsc::channel(8);
+        let started = Instant::now();
+        run_send(
+            adapter,
+            &mut page,
+            "synthetic refused request".to_owned(),
+            Duration::from_secs(20),
+            Duration::from_millis(10),
+            ProviderSendPolicy {
+                completion_idle: Duration::from_millis(30),
+                provider_guard: crate::provider_guard::ProviderGuard::default(),
+                metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
+            },
+            sender,
+        )
+        .await;
+        let error = receiver
+            .recv()
+            .await
+            .expect("refused turn must produce a terminal result")
+            .expect_err("refused turn must not succeed");
+        (error, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn refused_turn_ends_immediately_with_typed_error() {
+        for (placeholder, prior) in [(false, 0), (true, 0), (false, 3)] {
+            let (error, elapsed) = run(placeholder, prior).await;
+            assert!(
+                error
+                    .downcast_ref::<common::ProviderRefusedError>()
+                    .is_some(),
+                "placeholder={placeholder} prior={prior}: {error}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "must not wait for the generation timeout: {elapsed:?}"
+            );
+        }
     }
 }
