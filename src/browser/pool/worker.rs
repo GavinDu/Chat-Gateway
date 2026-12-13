@@ -2499,6 +2499,15 @@ pub(super) fn browser_thread(
                                 if cancelled {
                                     observation::consumer_cancelled();
                                     trace.record("backend_receiver_closed", page_id);
+                                    // A handler timeout closes the receiver: the
+                                    // #1864 hang ends here, not at no_terminal.
+                                    if provider == Provider::ChatGPT {
+                                        crate::browser::raw_capture::capture_dom_snapshot(
+                                            &page,
+                                            provider,
+                                            "backend_receiver_closed",
+                                        );
+                                    }
                                     cancel_adapter.cancel_generation(&page);
                                     trace.record("cancel_hook_returned", page_id);
                                     providers::common::drive_page(&mut page, Duration::from_millis(100)).await;
