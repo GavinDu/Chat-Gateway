@@ -639,9 +639,24 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
         const lang = String(value || '').trim().toLowerCase();
         return /^[a-z0-9][a-z0-9+#._-]{0,23}$/.test(lang) ? lang : '';
     };
-    const codeLabelContainer = code => code.matches('.cm-editor')
-        ? code.parentElement
-        : (code.parentElement && code.parentElement.parentElement || code.parentElement);
+    // The code block's wrapper is the nearest ancestor holding exactly one
+    // other non-empty text node (its header label). Stop at an ancestor with
+    // more text: that is surrounding prose, not the block's header. Live
+    // ChatGPT nests the label several levels above <code>.
+    const codeLabelContainer = code => {
+        for (let cur = code.parentElement, depth = 0; cur && depth < 6; cur = cur.parentElement, depth++) {
+            let others = 0;
+            const walker = document.createTreeWalker(cur, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                if (code.contains(text) || text.parentElement?.closest(RESPONSE_CONTROL)) continue;
+                if ((text.data || '').trim()) others++;
+                if (others > 1) break;
+            }
+            if (others === 1) return cur;
+            if (others > 1) return null;
+        }
+        return null;
+    };
     // Header labels consumed as a fence language; never emitted as prose.
     const consumedCodeLabels = new Set();
     const markCodeLabels = root => {
@@ -1564,6 +1579,21 @@ mod transparent_response_probe_tests {
         assert_eq!(
             probe.text.as_deref().map(str::trim),
             Some("```python\ndef g(): return 'X'\n```\n\nInline `x` stays inline.")
+        );
+    }
+
+    #[tokio::test]
+    async fn deeply_nested_code_header_label_becomes_the_fence_language() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Here:</p><div class=\"block\">\
+             <div class=\"header\"><div><span>Python</span></div><button>Copy</button></div>\
+             <div class=\"body\"><div><div><code style=\"white-space: pre\">def g(): return 'X'</code></div></div></div>\
+             </div></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Here:\n\n```python\ndef g(): return 'X'\n```")
         );
     }
 
