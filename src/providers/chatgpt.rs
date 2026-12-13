@@ -492,13 +492,39 @@ mod dil_reply_affordance_tests {
         assert!(probe.post_answer_affordance);
     }
 
+    /// Live shape (#136 forensics on a6f5c576): the Reload control is a
+    /// sibling of the DilResponseRoot under the same parent.
+    #[tokio::test]
+    async fn reload_response_beside_dil_root_in_same_parent_is_a_reply_affordance() {
+        let probe = probe(
+            r#"<html><body><main><div class="turn-wrap"><div class="DilResponseRoot-x">
+                <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
+            </div><div><button>Reload response</button></div></div></main></body></html>"#,
+        )
+        .await;
+        assert_eq!(probe.text.as_deref(), Some("SYNTHETIC"));
+        assert!(probe.post_answer_affordance);
+    }
+
     #[tokio::test]
     async fn dil_root_never_borrows_controls_or_counts_code_copy() {
-        // A Reload button outside the response root is not attributable.
+        // A parent that also holds an earlier response root is not an
+        // attributable scope: the old turn's Reload must not complete this.
+        let shared = probe(
+            r#"<html><body><main>
+              <div class="DilResponseRoot-old"><div class="MarkdownRoot-a"><p>OLD</p></div></div>
+              <button>Reload response</button>
+              <div class="DilResponseRoot-new"><div class="MarkdownRoot-a"><p>NEW</p></div></div>
+            </main></body></html>"#,
+        )
+        .await;
+        assert_eq!(shared.text.as_deref(), Some("NEW"));
+        assert!(!shared.post_answer_affordance);
+        // A control above the immediate parent is never borrowed.
         let outside = probe(
-            r#"<html><body><main><div class="DilResponseRoot-x">
+            r#"<html><body><main><div class="turn-wrap"><div class="DilResponseRoot-x">
                 <div class="MarkdownRoot-a"><p>SYNTHETIC</p></div>
-            </div><button>Reload response</button></main></body></html>"#,
+            </div></div><button>Reload response</button></main></body></html>"#,
         )
         .await;
         assert!(!outside.post_answer_affordance);

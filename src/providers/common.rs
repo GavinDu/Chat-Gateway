@@ -697,14 +697,18 @@ pub fn response_probe(
                 let scope = null;
                 try {{ scope = lastResponseNode.closest(scopeSelector); }} catch (_) {{}}
                 // ChatGPT's current renderer places the answer in a
-                // DilResponseRoot with no recognized turn wrapper (live
-                // #136 forensics: turnScope=null, sole control "Reload
-                // response"). Controls *inside* that response root belong to
-                // this response, so it is its own scope; ancestors are still
-                // never borrowed.
+                // DilResponseRoot with no recognized turn wrapper; its reply
+                // control ("Reload response") is a sibling under the same
+                // parent (live #136 forensics, turnScope=null). Use that
+                // immediate parent as the scope. The hasOtherReply guard
+                // below still rejects it if the parent holds any other
+                // response root, so an earlier turn's controls can never
+                // complete this one; no higher ancestor is considered.
                 if (!scope) {{
                     try {{
-                        if (lastResponseNode.matches('[class*="DilResponseRoot-"]')) scope = lastResponseNode;
+                        if (lastResponseNode.matches('[class*="DilResponseRoot-"]')) {{
+                            scope = lastResponseNode.parentElement || lastResponseNode;
+                        }}
                     }} catch (_) {{}}
                 }}
                 if (scope) {{
@@ -850,6 +854,7 @@ pub fn response_probe(
                                 a: String(button.getAttribute("aria-label") || "").slice(0, 48),
                                 t: String(button.getAttribute("data-testid") || "").slice(0, 48),
                                 l: String(button.innerText || "").trim().replace(/\s+/g, " ").slice(0, 24),
+                                r: lastResponseNode.contains(button) ? "inside" : "outside",
                             }}));
                         replyControls = {{ turnScope: turn ? String(turn.tagName || "").toLowerCase() : null, count: items.length, items }};
                     }}
