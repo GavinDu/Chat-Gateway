@@ -2340,6 +2340,8 @@ pub(crate) async fn run_send_with_terminal_url(
     // Latest structural snapshot of code text present in the DOM but absent
     // from extraction (epic #1815 #A). Structure and lengths only.
     let mut last_code_blindness: Option<String> = None;
+    // Latest reply-control snapshot from the authoritative final probe.
+    let mut last_reply_controls: Option<String> = None;
 
     loop {
         if chunks.is_closed() {
@@ -2838,6 +2840,7 @@ pub(crate) async fn run_send_with_terminal_url(
                 // The final probe is authoritative: blindness that cleared
                 // before completion must not be reported as current.
                 last_code_blindness.clone_from(&final_probe.code_blindness);
+                last_reply_controls.clone_from(&final_probe.reply_controls);
                 if probe_has_challenge(&final_probe) {
                     if let Some(error) = untrusted_challenge_probe_origin_error(
                         adapter.name(),
@@ -2976,6 +2979,17 @@ pub(crate) async fn run_send_with_terminal_url(
         total_ms = start.elapsed().as_millis(),
         "generation complete"
     );
+    if !confirmed_post_answer_affordance {
+        if let Some(controls) = last_reply_controls.as_deref() {
+            tracing::info!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                stable_ticks,
+                reply_controls = controls,
+                "turn completed without a recognized reply affordance (control names only)"
+            );
+        }
+    }
     if let Some(snapshot) = last_code_blindness.as_deref() {
         // A completed turn whose code text never reached extraction is a
         // silent truncation. Warn with the structural snapshot so the cause

@@ -302,6 +302,11 @@ pub struct ResponseProbe {
     /// direct children. Never text content. Compact JSON, capped at
     /// `CODE_BLINDNESS_MAX_BYTES`.
     pub code_blindness: Option<String>,
+    /// UI control names (aria-label, data-testid, short label) visible in
+    /// the current turn's scope when no reply-level done affordance was
+    /// recognized. Control chrome only, capped; answer text and code are
+    /// excluded. Diagnoses a provider UI change behind the 15 s grace (#136).
+    pub reply_controls: Option<String>,
     pub url: String,
     pub challenge: bool,
 }
@@ -366,6 +371,7 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
         code_blindness: decode_code_blindness(value.get("codeBlindness")),
+        reply_controls: decode_code_blindness(value.get("replyControls")),
         streaming: value
             .get("streaming")
             .and_then(serde_json::Value::as_bool)
@@ -816,7 +822,29 @@ pub fn response_probe(
                     }}
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness }};
+            // Reply-affordance forensics (#136): which controls exist when
+            // none was recognized as a reply-level done signal. Names only.
+            let replyControls = null;
+            try {{
+                if (lastResponseNode && !postAnswerAffordance) {{
+                    const turnSelector = "article, [data-message-author-role='assistant'], [data-testid='assistant-message'], [data-testid^='assistant-message-'], [data-testid='conversation-turn'], [data-testid^='conversation-turn-'], [data-testid='message']";
+                    let turn = null;
+                    try {{ turn = lastResponseNode.closest(turnSelector); }} catch (_) {{}}
+                    const root = turn || lastResponseNode.parentElement;
+                    if (root) {{
+                        const items = Array.from(root.querySelectorAll("button, [role='button']"))
+                            .filter(button => visible(button) && !button.closest("pre, code, p, li, td, th"))
+                            .slice(0, 16)
+                            .map(button => ({{
+                                a: String(button.getAttribute("aria-label") || "").slice(0, 48),
+                                t: String(button.getAttribute("data-testid") || "").slice(0, 48),
+                                l: String(button.innerText || "").trim().replace(/\s+/g, " ").slice(0, 24),
+                            }}));
+                        replyControls = {{ turnScope: turn ? String(turn.tagName || "").toLowerCase() : null, count: items.length, items }};
+                    }}
+                }}
+            }} catch (_) {{}}
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -2401,6 +2429,7 @@ mod response_probe_tests {
                 code_text_len: 0,
                 image_count: 0,
                 code_blindness: None,
+                reply_controls: None,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }
@@ -7946,5 +7975,69 @@ mod chatgpt_stale_draft_tests {
             page.evaluate("window.sawSelectAll === true").as_bool(),
             Some(false)
         );
+    }
+}
+
+#[cfg(test)]
+mod reply_control_forensics_tests {
+    use super::response_probe;
+
+    #[tokio::test]
+    async fn unrecognized_turn_controls_are_reported_by_name_without_answer_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <article data-message-author-role="assistant">
+              <div class="markdown"><p>SYNTHETIC-ANSWER <button>inline-SECRET</button></p>
+                <pre><button>Copy code</button><code>x</code></pre></div>
+              <div><button aria-label="Reload response" data-testid="reload-turn-action-button">R</button>
+                   <button data-testid="share-turn-action">Share</button></div>
+            </article></body></html>"#;
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let probe = response_probe(
+            &page,
+            &["[data-message-author-role='assistant'] .markdown"],
+            false,
+        );
+        assert!(!probe.post_answer_affordance);
+        let controls = probe.reply_controls.expect("controls reported");
+        assert!(controls.contains("reload-turn-action-button"), "{controls}");
+        assert!(controls.contains("Reload response"), "{controls}");
+        assert!(controls.contains("share-turn-action"), "{controls}");
+        assert!(controls.contains("\"turnScope\":\"article\""), "{controls}");
+        for leaked in ["SYNTHETIC-ANSWER", "inline-SECRET", "Copy code"] {
+            assert!(!controls.contains(leaked), "leaked {leaked}: {controls}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recognized_affordance_reports_no_controls() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <article data-message-author-role="assistant">
+              <div class="markdown"><p>answer</p></div>
+              <button aria-label="Copy response">C</button>
+            </article></body></html>"#;
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let probe = response_probe(
+            &page,
+            &["[data-message-author-role='assistant'] .markdown"],
+            false,
+        );
+        assert!(probe.post_answer_affordance);
+        assert_eq!(probe.reply_controls, None);
     }
 }
