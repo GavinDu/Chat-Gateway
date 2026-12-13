@@ -18,7 +18,7 @@ The repository's operational focus helper targets **ChatGPT** and **Meta AI**. T
 | [2026-12-09 partial timeout/no failover](cases/2026-12-09-opencode-partial-timeout-no-failover/) | before/after health and metrics, request log, pinned/auto JSON responses | Synthetic probes show both focused providers can serve; long-prompt failures are workload-dependent. |
 | [2026-12-09 auto serving identity](cases/2026-12-09-pool-auto-serving-identity/) | observations | Confirms auto selection and serving-provider identity in the recorded run. |
 | [2026-12-09 pool escalation](cases/2026-12-09-pool-escalation-live/) | health, metrics, request log, synthetic JSON response | Captures round-robin admission, cooldown escalation, failover, and prompt-shape failures. |
-| [2026-12-09 timeout headroom](cases/2026-12-09-timeout-headroom/) | health, metrics, capture metadata, raw SSE and timing | Long-generation timing evidence; observations still need a written interpretation. |
+| [2026-12-09 timeout headroom](cases/2026-12-09-timeout-headroom/) | health, metrics, raw SSE and timing, new observations | HTTP 200/72.18s ends in a Meta AI timeout event; prompt provenance and request correlation are missing. |
 | [2026-12-09 verification round](cases/2026-12-09-verification-round/) | before/after health and metrics, request log, JSON/headers/timing | Meta AI and auto succeeded; ChatGPT pinned request returned a provider-unavailable 429 in that run. |
 | [2026-12-10 code-block truncation](cases/2026-12-10-code-block-truncation-verdict/) | health, metrics, request log, raw SSE and assembled synthetic output | Distinguishes missing rendered code content from a gateway completion timeout. |
 | [2026-12-10 Meta AI markdown holdback](cases/2026-12-10-metaai-markdown-holdback-live/) | health, metrics, request log, synthetic request/JSON/SSE/text | Long-form Meta AI generation completed in the recorded 116-second run. |
@@ -28,7 +28,7 @@ The repository's operational focus helper targets **ChatGPT** and **Meta AI**. T
 At the reviewed tree:
 
 - 10 case directories.
-- 9 `observations.md` files; the timeout-headroom case is missing its written analysis.
+- 10 `observations.md` files, including a reconstruction-gap analysis for timeout-headroom.
 - 9 metrics snapshots (plus before/after snapshots in selected cases).
 - 33 files under case `responses/` directories, including JSON, headers, timing, raw SSE, and assembled synthetic output.
 - Request-correlated logs are present in selected cases; not every case has a complete request log.
