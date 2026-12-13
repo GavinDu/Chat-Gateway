@@ -455,7 +455,24 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
             }
             return;
         }
-        if (node.nodeType !== 1 || node.matches(RESPONSE_CONTROL)) return;
+        if (node.nodeType !== 1) return;
+        if (node.matches(RESPONSE_CONTROL)) {
+            // A control's own label is never model text, but a code block
+            // wrapped in a clickable card (Meta AI's code view) is content.
+            if (inheritedVisibility !== 'visible') return;
+            for (const pre of node.querySelectorAll('pre')) {
+                const outer = pre.parentElement && pre.parentElement.closest('pre');
+                if (outer && node.contains(outer)) continue;
+                let shown = true;
+                for (let cur = pre; cur && cur !== node; cur = cur.parentElement) {
+                    const curStyle = getComputedStyle(cur);
+                    if (curStyle.display === 'none' || curStyle.visibility === 'hidden') { shown = false; break; }
+                }
+                const fenced = shown ? fencedCodeBlock(pre) : null;
+                if (fenced !== null) items.push(2, { text: fenced, whiteSpace: 'pre' }, 2);
+            }
+            return;
+        }
         const style = getComputedStyle(node);
         const display = style.display;
         if (display === 'none') return;
@@ -899,6 +916,8 @@ pub fn response_probe(
                                 rects: el.getClientRects().length,
                                 textLen: String(el.textContent || "").length,
                                 shownLen: String(el.innerText || "").length,
+                                role: el.getAttribute("role"),
+                                inControl: !!el.closest("button, [role='button']"),
                             }};
                         }};
                         codeBlindness = {{
@@ -1135,6 +1154,44 @@ mod transparent_response_probe_tests {
         assert!(
             !snapshot.contains("FROBNICATE") && !snapshot.contains("print"),
             "snapshot must carry structure and lengths only, got {snapshot}"
+        );
+    }
+
+    /// Live 2026-12-13 Meta AI turn: the answer was only the "Python"
+    /// header of a code card; the code sat in `ur-code-block__content`.
+    #[tokio::test]
+    async fn code_block_inside_a_clickable_card_is_still_extracted() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><div class=\"markdown-content\">\
+             <div class=\"ur-code-block\"><div>Python</div>\
+             <div class=\"ur-code-block__content\" role=\"button\" tabindex=\"0\">\
+             <div class=\"prose\"><pre class=\"chl\"><code>def g():\n    return 1</code></pre></div>\
+             <span>Open</span></div></div></div></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            text.contains("```\ndef g():\n    return 1\n```"),
+            "code inside a clickable card is content, got {text:?}"
+        );
+        assert!(
+            !text.contains("Open"),
+            "control label stays excluded, got {text:?}"
+        );
+        assert_eq!(probe.code_blindness, None);
+    }
+
+    #[tokio::test]
+    async fn hidden_code_inside_a_control_is_not_extracted() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Answer</p>\
+             <button><pre style=\"display:none\"><code>GHOST-CODE-77</code></pre>Copy</button></div>",
+        )
+        .await;
+        let text = probe.text.expect("response text");
+        assert!(
+            !text.contains("GHOST-CODE-77") && !text.contains("Copy"),
+            "got {text:?}"
         );
     }
 
