@@ -5,3 +5,7 @@ config.yaml
 config.yaml.focus-flags.json
 sessions/
 data/
+
+# Private E2E captures can contain prompts, replies, and conversation exports.
+/e2e-evidence/runs/*
+!/e2e-evidence/runs/.gitkeep
