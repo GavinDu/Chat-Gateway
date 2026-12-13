@@ -20,3 +20,21 @@ cookies continue to reach a subdomain, while host-only cookies never do. No
 provider accounts or network requests are used. Expiry and SameSite visibility
 in the gateway wrapper remain separate limitations; this change makes no claim
 of verified provider login.
+
+## obscura-render: linear inline boundary-edge handling
+
+`obscura-render` is carried from the same pinned commit so one line-breaking
+correction can ship before it lands upstream. A live ChatGPT page held one
+inline formatting context with ~900 inline owners. Three per-line helpers
+scanned every boundary event and, for each, linearly searched every owner
+box, and owner line fragments were merged through a linear search over all
+earlier fragments. A full layout took ~15 s, the V8 watchdog terminated the
+page task, and the chat turn failed (gateway issue #1864).
+
+The correction keeps results identical: each boundary event records whether
+its owner box is empty (computed once, after final clamping, from the first
+box of that owner, exactly as the old lookup did); per-line event scans use
+a binary-searched position range (events are recorded in non-decreasing
+position); and fragment merging uses a keyed index. The captured page now
+lays out in ~0.25 s, and 600 inline owners take ~1.3 s in a debug build
+versus ~50 s before (`inline_layout_cost_tests`).

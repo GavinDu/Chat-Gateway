@@ -8826,3 +8826,36 @@ mod composer_structure_forensics_tests {
         assert_eq!(value["tags"]["code"], 1);
     }
 }
+
+#[cfg(test)]
+mod inline_layout_cost_tests {
+    /// Live #1864: one ChatGPT inline formatting context held ~900 inline
+    /// owners, and line breaking scanned every boundary event against every
+    /// owner box per line, so a full layout took ~15 s and the watchdog
+    /// killed the send. 600 owners take ~1.3 s in a debug build with the
+    /// vendored obscura-render fix and ~50 s without it.
+    #[tokio::test]
+    async fn many_inline_owners_in_one_paragraph_lay_out_quickly() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html><body><p id=p style='width:320px'></p></body></html>")
+            .await
+            .unwrap();
+        page.evaluate(
+            "(() => { const p = document.getElementById('p'); \
+             for (let i = 0; i < 600; i++) { const s = document.createElement('span'); \
+             s.textContent = 'word' + i + ' '; p.appendChild(s); } return 1; })()",
+        );
+        let started = std::time::Instant::now();
+        let height = page.evaluate("document.getElementById('p').getBoundingClientRect().height");
+        let elapsed = started.elapsed();
+        assert!(height.as_f64().unwrap_or(0.0) > 100.0, "{height}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "inline layout of 600 owners took {elapsed:?}"
+        );
+    }
+}
