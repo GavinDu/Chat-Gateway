@@ -476,6 +476,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     ]);
     const collectWithoutControls = (node, items, inheritedVisibility, inheritedWhiteSpace) => {
         if (node.nodeType === 3) {
+            if (consumedCodeLabels.has(node)) return;
             if (inheritedVisibility === 'visible') {
                 items.push({ text: node.data ?? '', whiteSpace: inheritedWhiteSpace });
             }
@@ -515,6 +516,49 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
                 return;
             }
         }
+        if (visibility === 'visible' && isStandaloneCodeBlock(node)) {
+            const fenced = fencedCodeBlock(node);
+            if (fenced !== null) {
+                items.push(2, { text: fenced, whiteSpace: 'pre' }, 2);
+                return;
+            }
+        }
+        if (visibility === 'visible' && node.tagName === 'TABLE') {
+            const table = markdownTable(node);
+            if (table !== null) {
+                items.push(2, { text: table, whiteSpace: 'pre' }, 2);
+                return;
+            }
+        }
+        if (visibility === 'visible' && node.tagName === 'CODE' && !node.closest('pre')) {
+            const inline = String(node.textContent || '');
+            if (inline && !inline.includes('\n')) {
+                let tick = '`';
+                while (inline.includes(tick)) tick += '`';
+                const pad = inline.startsWith('`') || inline.endsWith('`') ? ' ' : '';
+                items.push({ text: tick + pad + inline + pad + tick, whiteSpace: 'pre' });
+                return;
+            }
+        }
+        if (visibility === 'visible' && node.tagName === 'LI') {
+            const list = node.parentElement;
+            let depth = 0;
+            for (let cur = list; cur; cur = cur.parentElement) {
+                if (cur.tagName === 'UL' || cur.tagName === 'OL') depth++;
+            }
+            let marker = '- ';
+            if (list && list.tagName === 'OL') {
+                const start = Number.parseInt(list.getAttribute('start') || '1', 10);
+                const index = Array.from(list.children).filter(c => c.tagName === 'LI').indexOf(node);
+                marker = String((Number.isFinite(start) ? start : 1) + Math.max(index, 0)) + '. ';
+            }
+            items.push(1, { text: '  '.repeat(Math.max(depth - 1, 0)) + marker, whiteSpace: 'pre' });
+            for (const child of node.childNodes) {
+                collectWithoutControls(child, items, visibility, whiteSpace);
+            }
+            items.push(1);
+            return;
+        }
         const breaks = visibility === 'visible'
             ? (node.tagName === 'P' ? 2 : (responseBlockDisplays.has(display) ? 1 : 0))
             : 0;
@@ -533,7 +577,88 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     // and lost the fences, so clients showed code as prose). The code body
     // uses the same visibility/white-space walk, so hidden descendants stay
     // excluded and indentation is kept. Returns null when there is no code.
+    // A code block rendered without <pre> (a multi-line <code>, an element
+    // carrying a language-* class, or a CodeMirror view) is still Markdown
+    // code, not prose.
+    const isStandaloneCodeBlock = node => {
+        if (node.closest('pre')) return false;
+        if (node.matches('.cm-editor')) return !!node.querySelector('.cm-content');
+        if (node.tagName === 'CODE') return String(node.textContent || '').includes('\n');
+        return false;
+    };
+    // GitHub-flavoured Markdown table; cell text is flattened to one line
+    // and pipes are escaped. Returns null for a table without rows.
+    const markdownTable = table => {
+        const rows = Array.from(table.querySelectorAll('tr'))
+            .filter(row => row.closest('table') === table)
+            .map(row => Array.from(row.children)
+                .filter(cell => cell.tagName === 'TD' || cell.tagName === 'TH')
+                .map(cell => textWithoutControls(cell).replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|')))
+            .filter(cells => cells.length > 0);
+        if (!rows.length) return null;
+        const width = Math.max(...rows.map(cells => cells.length));
+        const line = cells => '| ' + Array.from({ length: width }, (_, i) => cells[i] ?? '').join(' | ') + ' |';
+        return [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n');
+    };
+    // Language label shown in a code block's header, outside the code body.
+    const codeHeaderLabel = (container, code) => {
+        const header = [];
+        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+        for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            if (code.contains(text) || text.parentElement?.closest(RESPONSE_CONTROL)) continue;
+            if ((text.data || '').trim()) header.push(text);
+        }
+        return header.length === 1 ? header[0] : null;
+    };
+    const codeLanguage = value => {
+        const lang = String(value || '').trim().toLowerCase();
+        return /^[a-z0-9][a-z0-9+#._-]{0,23}$/.test(lang) ? lang : '';
+    };
+    const codeLabelContainer = code => code.matches('.cm-editor')
+        ? code.parentElement
+        : (code.parentElement && code.parentElement.parentElement || code.parentElement);
+    // Header labels consumed as a fence language; never emitted as prose.
+    const consumedCodeLabels = new Set();
+    const markCodeLabels = root => {
+        for (const code of root.querySelectorAll('code, .cm-editor')) {
+            if (!isStandaloneCodeBlock(code)) continue;
+            const container = codeLabelContainer(code);
+            const label = container ? codeHeaderLabel(container, code) : null;
+            if (label && codeLanguage(label.data)) consumedCodeLabels.add(label);
+        }
+    };
+    const codeHeaderLanguage = (container, code) => {
+        const label = codeHeaderLabel(container, code);
+        return label ? label.data.trim() : '';
+    };
     const fencedCodeBlock = pre => {
+        if (pre.matches && pre.matches('.cm-editor')) {
+            const lines = Array.from(pre.querySelectorAll('.cm-line')).map(line => line.textContent || '');
+            let lang = '';
+            const match = /(?:^|\s)(?:language|lang)-([^\s]+)/.exec(String(pre.className || ''));
+            if (match) lang = match[1];
+            const label = codeLabelContainer(pre) ? codeHeaderLanguage(codeLabelContainer(pre), pre) : '';
+            lang = (/^[a-z0-9][a-z0-9+#._-]{0,23}$/.test(String(lang || label).trim().toLowerCase()) ? String(lang || label).trim().toLowerCase() : '');
+            const body = lines.join('\n').replace(/\s+$/, '');
+            if (!body.trim()) return null;
+            let fence = '```';
+            while (body.includes(fence)) fence += '`';
+            return fence + lang + '\n' + body + '\n' + fence;
+        }
+        if (pre.tagName === 'CODE' && !pre.closest('pre')) {
+            // Header label lives in the code block's wrapper, not in <code>.
+            const wrapper = codeLabelContainer(pre);
+            const label = wrapper ? codeHeaderLanguage(wrapper, pre) : '';
+            const classMatch = /(?:^|\s)(?:language|lang)-([^\s]+)/.exec(String(pre.className || ''));
+            const raw = String((classMatch && classMatch[1]) || label).trim().toLowerCase();
+            const lang = /^[a-z0-9][a-z0-9+#._-]{0,23}$/.test(raw) ? raw : '';
+            let body = textWithoutControls(pre) || String(pre.textContent || '');
+            body = body.replace(/^\n+/, '').replace(/\s+$/, '');
+            if (!body.trim()) return null;
+            let fence = '```';
+            while (body.includes(fence)) fence += '`';
+            return fence + lang + '\n' + body + '\n' + fence;
+        }
         const code = pre.querySelector('code') || pre;
         const sanitize = value => {
             const lang = String(value || '').trim().toLowerCase();
@@ -573,6 +698,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     };
     const textWithoutControls = element => {
         const items = [];
+        try { markCodeLabels(element); } catch (_) {}
         const rootWhiteSpace = getComputedStyle(element).whiteSpace || 'normal';
         for (const child of element.childNodes) {
             collectWithoutControls(child, items, 'visible', rootWhiteSpace);
@@ -639,7 +765,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     const visibleText = element => {
         const engine = element.innerText || '';
         let hasControl = false;
-        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre'); } catch (_) {}
+        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre, li, table, code, .cm-editor'); } catch (_) {}
         if (!hasControl) return engine;
         let stripped = '';
         try { stripped = textWithoutControls(element); } catch (_) { return engine; }
@@ -1346,6 +1472,73 @@ mod transparent_response_probe_tests {
         assert_eq!(
             probe.text.as_deref().map(str::trim),
             Some("Use this:\n\n```python\ndef f(x):\n    return x + 1\n```\n\nDone.")
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_keep_markdown_markers_and_nesting() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Steps:</p>\
+             <ul><li>Repeated <strong>validation</strong></li>\
+             <li>Repeated response<ul><li>nested detail</li></ul></li></ul>\
+             <ol start=\"3\"><li>third</li><li>fourth</li></ol></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Steps:\n\n- Repeated validation\n- Repeated response\n  - nested detail\n3. third\n4. fourth")
+        );
+    }
+
+    #[tokio::test]
+    async fn tables_become_markdown_tables() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><table><thead><tr><th>Provider</th><th>Transport</th></tr></thead>\
+             <tbody><tr><td>ChatGPT</td><td>WebSocket</td></tr><tr><td>Meta AI</td><td>a | b</td></tr></tbody></table></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("| Provider | Transport |\n| --- | --- |\n| ChatGPT | WebSocket |\n| Meta AI | a \\| b |")
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_code_keeps_backticks() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Run <code>cargo test</code> now.</p></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Run `cargo test` now.")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_block_without_pre_uses_its_header_language() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><div><div><span>Python</span></div>\
+             <div><code style=\"white-space: pre\">import re\n\ndef f(s):\n    return s\n</code></div></div></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("```python\nimport re\n\ndef f(s):\n    return s\n```")
+        );
+    }
+
+    #[tokio::test]
+    async fn codemirror_block_becomes_fenced_code() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><div><div>python</div>\
+             <div class=\"cm-editor\"><div class=\"cm-content\"><div class=\"cm-line\">def f():</div>\
+             <div class=\"cm-line\">    return 1</div></div></div></div></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("```python\ndef f():\n    return 1\n```")
         );
     }
 
