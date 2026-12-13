@@ -1600,3 +1600,109 @@
  const WATCHDOG_SCHEDULING_MARGIN_MS: u64 = 500;
  
  /// A [`JsRuntime`] whose isolate is entered for the duration of one operation.
+--- a/obscura-js/src/cdp_watchdog.rs
++++ b/obscura-js/src/cdp_watchdog.rs
+@@ -64,6 +64,16 @@
+         for gen in expired {
+             if let Some(slot) = guard.0.remove(&gen) {
+                 slot.fired.store(true, Ordering::SeqCst);
++                // Record which script frames were running before the task is
++                // killed, so an overrun can be attributed. The interrupt runs
++                // on the isolate's own thread at its next interrupt check;
++                // give it a brief window before termination pre-empts it.
++                if slot
++                    .handle
++                    .request_interrupt(log_overrun_stack, std::ptr::null_mut())
++                {
++                    std::thread::sleep(OVERRUN_STACK_WINDOW);
++                }
+                 slot.handle.terminate_execution();
+             }
+         }
+@@ -120,3 +130,86 @@
+     s.cv.notify_one();
+     armed.fired.load(Ordering::SeqCst)
+ }
++
++/// How long the watchdog waits for the stack-capture interrupt to run.
++const OVERRUN_STACK_WINDOW: Duration = Duration::from_millis(150);
++/// Frames recorded per overrun.
++const OVERRUN_STACK_FRAMES: usize = 12;
++
++/// Log the currently executing JavaScript frames of an overrunning task:
++/// function name, script file name (path tail, no query or fragment) and
++/// line:column. Never script source, arguments or page content.
++extern "C" fn log_overrun_stack(
++    isolate: deno_core::v8::UnsafeRawIsolatePtr,
++    _data: *mut std::ffi::c_void,
++) {
++    use deno_core::v8;
++    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
++    v8::scope!(let handle_scope, &mut isolate);
++    // SAFETY: `HandleScope<()>` and `HandleScope<Context>` differ only in a
++    // phantom context parameter (the binding asserts identical layout). The
++    // calls below use only the isolate pointer (stack trace, frames, string
++    // conversion) and never read the scope's context.
++    let scope: &v8::PinScope<'_, '_> = unsafe { std::mem::transmute(&*handle_scope) };
++    let Some(stack) = v8::StackTrace::current_stack_trace(scope, OVERRUN_STACK_FRAMES) else {
++        tracing::warn!("V8 watchdog overrun: no JavaScript stack available");
++        return;
++    };
++    let mut frames = Vec::new();
++    for index in 0..stack.get_frame_count() {
++        let Some(frame) = stack.get_frame(scope, index) else {
++            continue;
++        };
++        let function = frame
++            .get_function_name(scope)
++            .map(|name| name.to_rust_string_lossy(scope))
++            .filter(|name| !name.is_empty())
++            .unwrap_or_else(|| "<anonymous>".to_owned());
++        let script = frame
++            .get_script_name_or_source_url(scope)
++            .map(|name| script_tail(&name.to_rust_string_lossy(scope)))
++            .unwrap_or_else(|| "<unknown>".to_owned());
++        frames.push(format!(
++            "{}@{}:{}:{}",
++            truncate(&function, 48),
++            script,
++            frame.get_line_number(),
++            frame.get_column()
++        ));
++    }
++    tracing::warn!(frames = %frames.join(" < "), "V8 watchdog overrun stack");
++}
++
++/// Last path segment of a script URL, without query or fragment. Inline
++/// and eval scripts keep a bounded marker.
++fn script_tail(url: &str) -> String {
++    let without_suffix = url.split(['?', '#']).next().unwrap_or_default();
++    if without_suffix.starts_with("data:") {
++        return "<data-url>".to_owned();
++    }
++    let tail = without_suffix
++        .rsplit('/')
++        .find(|segment| !segment.is_empty())
++        .unwrap_or("<inline>");
++    truncate(tail, 64)
++}
++
++fn truncate(text: &str, max_chars: usize) -> String {
++    text.chars().take(max_chars).collect()
++}
++
++#[cfg(test)]
++mod overrun_stack_tests {
++    use super::script_tail;
++
++    #[test]
++    fn script_names_keep_only_a_bounded_path_tail() {
++        assert_eq!(
++            script_tail("https://cdn.example/assets/app.123.js?token=secret#x"),
++            "app.123.js"
++        );
++        assert_eq!(script_tail("data:text/javascript,alert(1)"), "<data-url>");
++        assert_eq!(script_tail(""), "<inline>");
++        assert_eq!(script_tail("https://chatgpt.com/"), "chatgpt.com");
++    }
++}
