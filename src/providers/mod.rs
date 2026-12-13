@@ -1007,6 +1007,9 @@ const COMPLETION_IDLE_TICKS: u32 = 43; // 15-second grace at the default 350ms p
 #[cfg(test)]
 const EXPLICIT_DONE_IDLE_TICKS: u32 = 3; // One-second grace at the default poll tick.
 
+/// Settle time after a provider stream explicitly marked the reply complete.
+const STREAM_DONE_IDLE: Duration = Duration::from_secs(1);
+
 fn confirm_consecutive_signal(previous: bool, current: bool, saw_absent_since_send: bool) -> bool {
     // A copy/feedback button left over from the previous answer must not
     // count as the terminal affordance for the new generation.
@@ -2258,6 +2261,10 @@ pub(crate) async fn run_send_with_terminal_url(
     }
     observation::baseline(&baseline_probe);
     let baseline_stream_reply_id = baseline_probe.stream_reply_id().map(str::to_owned);
+    // The provider's own stream marked this turn's reply complete (Meta AI).
+    // That is an explicit done signal: the 15 s idle grace is then only a
+    // one-second settle (#136). The two-snapshot final check still applies.
+    let mut turn_stream_done = false;
     let baseline_response_count = baseline_probe.count;
     let baseline_populated_count = baseline_probe.populated_count;
     let baseline = baseline_probe.text.filter(|t| !t.is_empty());
@@ -2501,6 +2508,12 @@ pub(crate) async fn run_send_with_terminal_url(
             adapter.response_probe(page, check_body_challenge)
         };
         probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
+        turn_stream_done |= probe.stream_done;
+        let completion_idle = if turn_stream_done {
+            completion_idle.min(STREAM_DONE_IDLE)
+        } else {
+            completion_idle
+        };
         observation::poll(&probe, identical_answer_fallback.as_deref());
         max_code_nodes = max_code_nodes.max(probe.code_nodes);
         max_code_text_len = max_code_text_len.max(probe.code_text_len);

@@ -392,16 +392,61 @@ fn is_metaai_refusal_frame(frame: &[u8]) -> bool {
 /// response id. The rendered page loses structure (code tokens, list
 /// markers, table cells), so this Markdown is the authoritative reply text.
 /// Returns `(response_id, markdown)`; nothing is logged.
+#[cfg(test)]
 fn metaai_answer_markdown(frame: &[u8]) -> Option<(String, String)> {
-    let markdown = metaai_turn(frame)
-        .and_then(|turn| pb_field(turn, 4))
-        .and_then(|content| pb_field(content, 2))
-        .and_then(|text| std::str::from_utf8(text).ok())
-        .filter(|text| !text.is_empty())?;
+    let update = metaai_answer_update(frame)?;
+    Some((update.id, update.markdown?))
+}
+
+/// One Meta AI answer frame: the response id, the cumulative Markdown when
+/// the frame carries it, and whether the frame marks the end of the reply
+/// stream (top-level field 8 or 3 set to 1; live: field 8 arrives right
+/// after the last content delta, field 3 with the final full response).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MetaAiAnswerUpdate {
+    id: String,
+    markdown: Option<String>,
+    done: bool,
+}
+
+fn metaai_answer_update(frame: &[u8]) -> Option<MetaAiAnswerUpdate> {
+    let turn = metaai_turn(frame)?;
+    let content = pb_field(turn, 4)?;
     let id = pb_field(&frame[8..], 4)
         .and_then(|id| std::str::from_utf8(id).ok())
-        .filter(|id| !id.is_empty())?;
-    Some((id.to_owned(), markdown.to_owned()))
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let markdown = pb_field(content, 2)
+        .and_then(|text| std::str::from_utf8(text).ok())
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let done =
+        pb_varint_field(&frame[8..], 8) == Some(1) || pb_varint_field(&frame[8..], 3) == Some(1);
+    (markdown.is_some() || done).then_some(MetaAiAnswerUpdate { id, markdown, done })
+}
+
+/// Varint field `number` inside `message`, if present.
+fn pb_varint_field(message: &[u8], number: u64) -> Option<u64> {
+    let mut at = 0;
+    while at < message.len() {
+        let key = pb_varint(message, &mut at)?;
+        match key & 7 {
+            0 => {
+                let value = pb_varint(message, &mut at)?;
+                if key >> 3 == number {
+                    return Some(value);
+                }
+            }
+            1 => at = at.checked_add(8)?,
+            5 => at = at.checked_add(4)?,
+            2 => {
+                let len = usize::try_from(pb_varint(message, &mut at)?).ok()?;
+                at = at.checked_add(len)?;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The turn message (field 1) after Meta AI's 8-byte frame header (type `0x0d`).
@@ -492,8 +537,8 @@ async fn drive_socket<S>(
                         if metaai && is_metaai_refusal_frame(&bytes) {
                             tracing::warn!(provider="metaai", frame_bytes=bytes.len(), "Meta AI declined the turn (stream refusal frame)");
                             json!({"type":"binary","data":STANDARD.encode(bytes),"provider_refusal":true})
-                        } else if let Some((id, text)) = metaai.then(|| metaai_answer_markdown(&bytes)).flatten() {
-                            json!({"type":"binary","data":STANDARD.encode(bytes),"stream_reply":{"id":id,"text":text}})
+                        } else if let Some(update) = metaai.then(|| metaai_answer_update(&bytes)).flatten() {
+                            json!({"type":"binary","data":STANDARD.encode(bytes),"stream_reply":{"id":update.id,"text":update.markdown,"done":update.done}})
                         } else {
                             json!({"type":"binary","data":STANDARD.encode(bytes)})
                         }
@@ -1719,7 +1764,7 @@ mod metaai_target_policy_tests {
 
 #[cfg(test)]
 mod metaai_refusal_frame_tests {
-    use super::{is_metaai_refusal_frame, metaai_answer_markdown};
+    use super::{is_metaai_refusal_frame, metaai_answer_markdown, metaai_answer_update};
 
     fn frame(payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0x0d, 0, 0, payload.len() as u8, 0, 0, 1, 0];
@@ -1809,5 +1854,33 @@ mod metaai_refusal_frame_tests {
             metaai_answer_markdown(&answer_frame(b"resp-1", b"\xff\xfe")),
             None
         );
+    }
+
+    fn varint_field(number: u8, value: u8) -> Vec<u8> {
+        vec![number << 3, value]
+    }
+
+    #[test]
+    fn end_of_stream_frames_mark_the_reply_done() {
+        let content = len_field(4, &[len_field(2, b"final")].concat());
+        let base = [len_field(1, &content), len_field(4, b"resp-1")].concat();
+        let streaming = metaai_answer_update(&frame(&base)).unwrap();
+        assert!(!streaming.done);
+        let field8 =
+            metaai_answer_update(&frame(&[base.clone(), varint_field(8, 1)].concat())).unwrap();
+        assert!(field8.done);
+        assert_eq!(field8.markdown.as_deref(), Some("final"));
+        let field3 = metaai_answer_update(&frame(&[base, varint_field(3, 1)].concat())).unwrap();
+        assert!(field3.done);
+        // A done marker without text still reports completion.
+        let empty_content = len_field(4, &len_field(1, b"delta"));
+        let bare = [
+            len_field(1, &empty_content),
+            len_field(4, b"resp-1"),
+            varint_field(8, 1),
+        ]
+        .concat();
+        let bare = metaai_answer_update(&frame(&bare)).unwrap();
+        assert!(bare.done && bare.markdown.is_none());
     }
 }

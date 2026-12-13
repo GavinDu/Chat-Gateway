@@ -343,6 +343,11 @@ pub struct ResponseProbe {
     /// gateway bridge decoded for this page (Meta AI). Lossless where DOM
     /// extraction is not; adopted only for a response id absent at baseline.
     pub stream_reply: Option<(String, String)>,
+    /// The provider marked `stream_reply` as the complete reply (Meta AI's
+    /// end-of-stream frame). Only meaningful once the reply is adopted.
+    pub stream_reply_done: bool,
+    /// Set by `adopt_stream_reply` when the adopted reply is complete.
+    pub stream_done: bool,
     pub url: String,
     pub challenge: bool,
 }
@@ -355,6 +360,7 @@ impl ResponseProbe {
         if let Some((id, text)) = &self.stream_reply {
             if Some(id.as_str()) != baseline_id {
                 self.text = Some(text.clone());
+                self.stream_done = self.stream_reply_done;
             }
         }
     }
@@ -435,6 +441,12 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             let text = reply.get("text")?.as_str()?;
             (!id.is_empty() && !text.is_empty()).then(|| (id.to_owned(), text.to_owned()))
         }),
+        stream_reply_done: value
+            .get("streamReply")
+            .and_then(|reply| reply.get("done"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        stream_done: false,
         streaming: value
             .get("streaming")
             .and_then(serde_json::Value::as_bool)
@@ -1168,7 +1180,7 @@ pub fn response_probe(
             try {{
                 const reply = globalThis.__chatGatewayStreamReply;
                 if (reply && typeof reply.id === "string" && typeof reply.text === "string") {{
-                    streamReply = {{ id: reply.id, text: reply.text }};
+                    streamReply = {{ id: reply.id, text: reply.text, done: reply.done === true }};
                 }}
             }} catch (_) {{}}
             return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals, streamReply }};
@@ -2932,6 +2944,8 @@ mod response_probe_tests {
                 reply_controls: None,
                 provider_refusals: 0,
                 stream_reply: None,
+                stream_reply_done: false,
+                stream_done: false,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }
@@ -8819,6 +8833,18 @@ mod stream_reply_adoption_tests {
         let mut first_turn = probe("dom", Some(("resp-1", "**md**")));
         first_turn.adopt_stream_reply(None);
         assert_eq!(first_turn.text.as_deref(), Some("**md**"));
+    }
+
+    #[test]
+    fn a_completed_stream_reply_signals_done_only_for_a_new_turn() {
+        let mut current = probe("dom", Some(("resp-2", "**md**")));
+        current.stream_reply_done = true;
+        current.adopt_stream_reply(Some("resp-1"));
+        assert!(current.stream_done);
+        let mut stale = probe("dom", Some(("resp-1", "old")));
+        stale.stream_reply_done = true;
+        stale.adopt_stream_reply(Some("resp-1"));
+        assert!(!stale.stream_done);
     }
 
     #[test]
