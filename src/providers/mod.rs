@@ -2257,6 +2257,7 @@ pub(crate) async fn run_send_with_terminal_url(
         return;
     }
     observation::baseline(&baseline_probe);
+    let baseline_stream_reply_id = baseline_probe.stream_reply_id().map(str::to_owned);
     let baseline_response_count = baseline_probe.count;
     let baseline_populated_count = baseline_probe.populated_count;
     let baseline = baseline_probe.text.filter(|t| !t.is_empty());
@@ -2491,7 +2492,7 @@ pub(crate) async fn run_send_with_terminal_url(
         // Body text extraction is expensive on large pages; keep URL checks on every
         // tick, but inspect challenge text every five polls (~1.75 seconds).
         let check_body_challenge = should_check_body_challenge(poll_count);
-        let probe = {
+        let mut probe = {
             let _timer = Timer::start(if after_content {
                 Step::AfterContentProbe
             } else {
@@ -2499,6 +2500,7 @@ pub(crate) async fn run_send_with_terminal_url(
             });
             adapter.response_probe(page, check_body_challenge)
         };
+        probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
         observation::poll(&probe, identical_answer_fallback.as_deref());
         max_code_nodes = max_code_nodes.max(probe.code_nodes);
         max_code_text_len = max_code_text_len.max(probe.code_text_len);
@@ -2712,10 +2714,11 @@ pub(crate) async fn run_send_with_terminal_url(
                         // Sample the full body immediately before completion, even
                         // when this poll is not one of the periodic body checks.
                         let final_probe_started = Instant::now();
-                        let final_probe = {
+                        let mut final_probe = {
                             let _timer = Timer::start(Step::FinalProbe);
                             adapter.response_probe(page, true)
                         };
+                        final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
                         metrics.record_browser_poll(
                             adapter.name(),
                             1,
@@ -2896,10 +2899,11 @@ pub(crate) async fn run_send_with_terminal_url(
                 // A final full-body check closes the gap between periodic
                 // sampling and declaring the provider turn complete.
                 let final_probe_started = Instant::now();
-                let final_probe = {
+                let mut final_probe = {
                     let _timer = Timer::start(Step::FinalProbe);
                     adapter.response_probe(page, true)
                 };
+                final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
                 metrics.record_browser_poll(
                     adapter.name(),
                     1,

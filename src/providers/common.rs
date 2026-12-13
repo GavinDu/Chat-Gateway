@@ -339,8 +339,29 @@ pub struct ResponseProbe {
     /// Count of provider refusal frames the gateway bridge has delivered to
     /// this page (Meta AI). Compared against the pre-send baseline.
     pub provider_refusals: usize,
+    /// `(response_id, markdown)`: the latest provider-streamed Markdown the
+    /// gateway bridge decoded for this page (Meta AI). Lossless where DOM
+    /// extraction is not; adopted only for a response id absent at baseline.
+    pub stream_reply: Option<(String, String)>,
     pub url: String,
     pub challenge: bool,
+}
+
+impl ResponseProbe {
+    /// Use the provider-streamed Markdown as this probe's reply text when it
+    /// belongs to a response that did not exist at the pre-send baseline.
+    /// A previous turn's reply (same id as baseline) is never adopted.
+    pub fn adopt_stream_reply(&mut self, baseline_id: Option<&str>) {
+        if let Some((id, text)) = &self.stream_reply {
+            if Some(id.as_str()) != baseline_id {
+                self.text = Some(text.clone());
+            }
+        }
+    }
+
+    pub fn stream_reply_id(&self) -> Option<&str> {
+        self.stream_reply.as_ref().map(|(id, _)| id.as_str())
+    }
 }
 
 /// Upper bound for the logged code-blindness snapshot.
@@ -409,6 +430,11 @@ fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
+        stream_reply: value.get("streamReply").and_then(|reply| {
+            let id = reply.get("id")?.as_str()?;
+            let text = reply.get("text")?.as_str()?;
+            (!id.is_empty() && !text.is_empty()).then(|| (id.to_owned(), text.to_owned()))
+        }),
         streaming: value
             .get("streaming")
             .and_then(serde_json::Value::as_bool)
@@ -999,7 +1025,14 @@ pub fn response_probe(
                 }}
             }} catch (_) {{}}
             const providerRefusals = Number(globalThis.__chatGatewayProviderRefusals) || 0;
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals }};
+            let streamReply = null;
+            try {{
+                const reply = globalThis.__chatGatewayStreamReply;
+                if (reply && typeof reply.id === "string" && typeof reply.text === "string") {{
+                    streamReply = {{ id: reply.id, text: reply.text }};
+                }}
+            }} catch (_) {{}}
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals, streamReply }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -2678,6 +2711,7 @@ mod response_probe_tests {
                 code_blindness: None,
                 reply_controls: None,
                 provider_refusals: 0,
+                stream_reply: None,
                 url: "https://provider.example/challenge".to_owned(),
                 challenge: true,
             }
@@ -8363,5 +8397,41 @@ mod reply_control_forensics_tests {
         );
         assert!(probe.post_answer_affordance);
         assert_eq!(probe.reply_controls, None);
+    }
+}
+
+#[cfg(test)]
+mod stream_reply_adoption_tests {
+    use super::ResponseProbe;
+
+    fn probe(dom: &str, stream: Option<(&str, &str)>) -> ResponseProbe {
+        ResponseProbe {
+            text: Some(dom.to_owned()),
+            stream_reply: stream.map(|(id, text)| (id.to_owned(), text.to_owned())),
+            ..ResponseProbe::default()
+        }
+    }
+
+    #[test]
+    fn a_new_responses_streamed_markdown_replaces_lossy_dom_text() {
+        let mut current = probe(
+            "Provider\nTransport",
+            Some(("resp-2", "| Provider | Transport |")),
+        );
+        current.adopt_stream_reply(Some("resp-1"));
+        assert_eq!(current.text.as_deref(), Some("| Provider | Transport |"));
+        let mut first_turn = probe("dom", Some(("resp-1", "**md**")));
+        first_turn.adopt_stream_reply(None);
+        assert_eq!(first_turn.text.as_deref(), Some("**md**"));
+    }
+
+    #[test]
+    fn the_previous_turns_streamed_reply_is_never_adopted() {
+        let mut stale = probe("dom text", Some(("resp-1", "old reply")));
+        stale.adopt_stream_reply(Some("resp-1"));
+        assert_eq!(stale.text.as_deref(), Some("dom text"));
+        let mut none = probe("dom text", None);
+        none.adopt_stream_reply(Some("resp-1"));
+        assert_eq!(none.text.as_deref(), Some("dom text"));
     }
 }

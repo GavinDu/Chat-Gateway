@@ -380,50 +380,75 @@ async fn run_until_socket_released(
 /// never contain. Structure only: the text itself is never inspected or
 /// logged, so a localized message is detected the same way.
 fn is_metaai_refusal_frame(frame: &[u8]) -> bool {
-    fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-        let mut value = 0u64;
-        for shift in (0..64).step_by(7) {
-            let byte = *bytes.get(*at)?;
-            *at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-    /// Length-delimited field `number` inside `message`, if present.
-    fn field(message: &[u8], number: u64) -> Option<&[u8]> {
-        let mut at = 0;
-        while at < message.len() {
-            let key = varint(message, &mut at)?;
-            match key & 7 {
-                0 => {
-                    varint(message, &mut at)?;
-                }
-                1 => at = at.checked_add(8)?,
-                5 => at = at.checked_add(4)?,
-                2 => {
-                    let len = usize::try_from(varint(message, &mut at)?).ok()?;
-                    let end = at.checked_add(len)?;
-                    let value = message.get(at..end)?;
-                    if key >> 3 == number {
-                        return Some(value);
-                    }
-                    at = end;
-                }
-                _ => return None,
-            }
-        }
-        None
-    }
-    if frame.len() < 9 || frame[0] != 0x0d {
-        return false;
-    }
-    field(&frame[8..], 1)
-        .and_then(|turn| field(turn, 10))
-        .and_then(|error| field(error, 1))
+    metaai_turn(frame)
+        .and_then(|turn| pb_field(turn, 10))
+        .and_then(|error| pb_field(error, 1))
         .is_some_and(|text| !text.is_empty())
+}
+
+/// Meta AI answer frames carry, under turn field 4, the provider's own
+/// cumulative Markdown for the reply so far (field 2), next to a per-frame
+/// delta and a rendering view model. The frame's top-level field 4 is the
+/// response id. The rendered page loses structure (code tokens, list
+/// markers, table cells), so this Markdown is the authoritative reply text.
+/// Returns `(response_id, markdown)`; nothing is logged.
+fn metaai_answer_markdown(frame: &[u8]) -> Option<(String, String)> {
+    let markdown = metaai_turn(frame)
+        .and_then(|turn| pb_field(turn, 4))
+        .and_then(|content| pb_field(content, 2))
+        .and_then(|text| std::str::from_utf8(text).ok())
+        .filter(|text| !text.is_empty())?;
+    let id = pb_field(&frame[8..], 4)
+        .and_then(|id| std::str::from_utf8(id).ok())
+        .filter(|id| !id.is_empty())?;
+    Some((id.to_owned(), markdown.to_owned()))
+}
+
+/// The turn message (field 1) after Meta AI's 8-byte frame header (type `0x0d`).
+fn metaai_turn(frame: &[u8]) -> Option<&[u8]> {
+    if frame.len() < 9 || frame[0] != 0x0d {
+        return None;
+    }
+    pb_field(&frame[8..], 1)
+}
+
+fn pb_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Length-delimited protobuf field `number` inside `message`, if present.
+fn pb_field(message: &[u8], number: u64) -> Option<&[u8]> {
+    let mut at = 0;
+    while at < message.len() {
+        let key = pb_varint(message, &mut at)?;
+        match key & 7 {
+            0 => {
+                pb_varint(message, &mut at)?;
+            }
+            1 => at = at.checked_add(8)?,
+            5 => at = at.checked_add(4)?,
+            2 => {
+                let len = usize::try_from(pb_varint(message, &mut at)?).ok()?;
+                let end = at.checked_add(len)?;
+                let value = message.get(at..end)?;
+                if key >> 3 == number {
+                    return Some(value);
+                }
+                at = end;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 async fn drive_socket<S>(
@@ -467,6 +492,8 @@ async fn drive_socket<S>(
                         if metaai && is_metaai_refusal_frame(&bytes) {
                             tracing::warn!(provider="metaai", frame_bytes=bytes.len(), "Meta AI declined the turn (stream refusal frame)");
                             json!({"type":"binary","data":STANDARD.encode(bytes),"provider_refusal":true})
+                        } else if let Some((id, text)) = metaai.then(|| metaai_answer_markdown(&bytes)).flatten() {
+                            json!({"type":"binary","data":STANDARD.encode(bytes),"stream_reply":{"id":id,"text":text}})
                         } else {
                             json!({"type":"binary","data":STANDARD.encode(bytes)})
                         }
@@ -1692,7 +1719,7 @@ mod metaai_target_policy_tests {
 
 #[cfg(test)]
 mod metaai_refusal_frame_tests {
-    use super::is_metaai_refusal_frame;
+    use super::{is_metaai_refusal_frame, metaai_answer_markdown};
 
     fn frame(payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0x0d, 0, 0, payload.len() as u8, 0, 0, 1, 0];
@@ -1735,5 +1762,52 @@ mod metaai_refusal_frame_tests {
         // Empty error text is not a refusal.
         let empty = len_field(10, &len_field(1, b""));
         assert!(!is_metaai_refusal_frame(&frame(&len_field(1, &empty))));
+    }
+
+    /// Live answer layout: field 1 (turn) > field 4 (content) > field 1
+    /// (delta) / field 2 (cumulative Markdown) / field 10 (view model),
+    /// with the response id in top-level field 4. Synthetic text only.
+    fn answer_frame(id: &[u8], cumulative: &[u8]) -> Vec<u8> {
+        let content = [
+            len_field(1, b"delta"),
+            len_field(2, cumulative),
+            len_field(10, b"{\"seq\":1}"),
+        ]
+        .concat();
+        let turn = len_field(4, &content);
+        frame(
+            &[
+                len_field(1, &turn),
+                len_field(4, id),
+                len_field(5, b"msg-id"),
+            ]
+            .concat(),
+        )
+    }
+
+    #[test]
+    fn answer_frame_yields_response_id_and_cumulative_markdown() {
+        let markdown = b"```python\ndef f():\n    return 1\n```\n- **a**\n| A | B |";
+        assert_eq!(
+            metaai_answer_markdown(&answer_frame(b"resp-1", markdown)),
+            Some((
+                "resp-1".to_owned(),
+                String::from_utf8(markdown.to_vec()).unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn refusal_control_and_incomplete_frames_carry_no_answer_markdown() {
+        let error = len_field(10, &len_field(1, b"SYNTHETIC-REFUSAL"));
+        assert_eq!(metaai_answer_markdown(&frame(&len_field(1, &error))), None);
+        assert_eq!(metaai_answer_markdown(&answer_frame(b"", b"text")), None);
+        assert_eq!(metaai_answer_markdown(&answer_frame(b"resp-1", b"")), None);
+        assert_eq!(metaai_answer_markdown(&[0x0c, 0, 0, 2, 0, 0, 0, 0]), None);
+        assert_eq!(metaai_answer_markdown(&frame(&[0x0a, 0x7f, 0x52])), None);
+        assert_eq!(
+            metaai_answer_markdown(&answer_frame(b"resp-1", b"\xff\xfe")),
+            None
+        );
     }
 }
