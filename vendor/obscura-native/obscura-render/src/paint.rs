@@ -3048,6 +3048,8 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
     let retained = RetainedStyleMaps {
         styles: std::mem::take(&mut previous.layout.styles),
         custom_properties: std::mem::take(&mut previous.layout.custom_properties),
+        // #1918: lets the next query-enabled cascade start from this geometry.
+        container_snapshot: previous.layout.stable_container_snapshot.take(),
     };
     drop(previous);
     prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
@@ -13329,6 +13331,16 @@ mod tests {
         assert_eq!(pixels.data(), reference.data(), "{context}");
     }
 
+    /// Container-query reuse state after a flush: the query-disabled seed of
+    /// a two-pass convergence, or (#1918) the stable geometry of the one-pass
+    /// path, which drops the then-stale seed.
+    fn assert_query_reuse_state(prepared: &PreparedRender) {
+        assert!(
+            prepared.query_seed.is_some() || prepared.layout.stable_container_snapshot.is_some(),
+            "container-query preparation kept no reuse state"
+        );
+    }
+
     // Compare retained preparations with fresh layout using independent resource
     // caches and animation histories, including geometry and painted pixels.
     struct QuerySeedCase {
@@ -13381,6 +13393,62 @@ mod tests {
         }
     }
 
+    /// #1918: after a GeometryStable preparation, a mutation that keeps every
+    /// container's geometry is prepared in one query-enabled pass from the
+    /// previous final styles; one that changes it falls back to convergence.
+    /// Every flush must still equal a fresh full preparation, pixels included.
+    #[test]
+    fn stable_container_geometry_fast_path_matches_full_preparation() {
+        let tree = parse_html(r#"<style>
+            #outer {container-type:inline-size;width:220px}
+            #inner {container-type:inline-size;width:80px}
+            .item {width:20px;height:10px;background:red}
+            .text {color:black}
+            @container (min-width:100px) {.item {width:100px;background:green}}
+            @container (min-width:150px) {.text {color:blue}}
+            </style><div id=outer><div class=item id=a></div><p class=text id=t>synthetic</p>
+            <div id=inner><div class=item id=b></div></div></div><div id=free>free</div>"#);
+        let text = tree.get_element_by_id("t").unwrap();
+        let free = tree.get_element_by_id("free").unwrap();
+        let outer = tree.get_element_by_id("outer").unwrap();
+        let item = tree.get_element_by_id("a").unwrap();
+        let inner_item = tree.get_element_by_id("b").unwrap();
+        let mut case = QuerySeedCase::new(Default::default(), Default::default());
+        case.flush(&tree, &[], 0.0);
+        assert!(case.previous.as_ref().unwrap().layout.stable_container_snapshot.is_some());
+
+        // Geometry-neutral mutations take the one-pass path: the stale
+        // query-disabled seed is dropped and the snapshot carried forward.
+        case.set_attribute(&tree, free, "title", "synthetic", 1.0);
+        case.set_attribute(&tree, text, "data-x", "1", 2.0);
+        let current = case.previous.as_ref().unwrap();
+        assert!(current.query_seed.is_none(), "fast path must drop the stale seed");
+        assert!(current.layout.stable_container_snapshot.is_some());
+        assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(100.0));
+        assert_eq!(current.layout.styles[&inner_item].width, crate::Dimension::Px(20.0));
+
+        // Resizing a container misses the fast path and re-converges; the
+        // query results flip and still match the fresh oracle.
+        case.set_attribute(&tree, outer, "style", "width:120px", 3.0);
+        let current = case.previous.as_ref().unwrap();
+        assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(100.0));
+        case.set_attribute(&tree, outer, "style", "width:90px", 4.0);
+        assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(20.0));
+
+        // Streaming-style text growth after fallback keeps matching as well.
+        let leaf = tree.children(text)[0];
+        tree.with_node_mut(leaf, |node| {
+            if let obscura_dom::tree::NodeData::Text { contents } = &mut node.data {
+                *contents = "synthetic streamed text that wraps across several lines".into();
+            }
+        });
+        case.flush(&tree, &[crate::dom::TreeStyleMutation::Text {
+            node: leaf, parent: Some(text),
+        }.into()], 5.0);
+        case.set_attribute(&tree, outer, "style", "width:220px", 6.0);
+        assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(100.0));
+    }
+
     #[test]
     fn query_seed_bounds_large_documents_without_changing_layout() {
         for count in [32, 8200] {
@@ -13396,7 +13464,12 @@ mod tests {
             assert_eq!(case.previous.as_ref().unwrap().query_seed.is_some(), count < 8192);
             let marker = tree.get_element_by_id("marker").unwrap();
             case.set_attribute(&tree, marker, "style", "height:20px;background:blue", 1.0);
-            assert_eq!(case.previous.as_ref().unwrap().query_seed.is_some(), count < 8192);
+            // The inline-size container keeps its geometry, so the one-pass
+            // path runs: it keeps only the small geometry snapshot and never a
+            // style seed, for either document size (#1918).
+            let current = case.previous.as_ref().unwrap();
+            assert!(current.query_seed.is_none());
+            assert!(current.layout.stable_container_snapshot.is_some());
         }
     }
 
@@ -13425,16 +13498,24 @@ mod tests {
         assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(40.0));
         tree.remove_child(item);
         case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right}.into()], 2.0);
-        let seed = case.previous.as_ref().unwrap().query_seed.as_ref().unwrap();
-        assert!(!seed.styles.contains_key(&item));
-        assert!(!seed.styles.contains_key(&leaf));
+        let current = case.previous.as_ref().unwrap();
+        assert_query_reuse_state(current);
+        if let Some(seed) = current.query_seed.as_ref() {
+            assert!(!seed.styles.contains_key(&item));
+            assert!(!seed.styles.contains_key(&leaf));
+        }
+        assert!(!current.layout.styles.contains_key(&item));
+        assert!(!current.layout.styles.contains_key(&leaf));
         tree.append_child(left, item);
         case.flush(&tree, &[crate::dom::TreeStyleMutation::Insert {
             node:item, old_parent:None, new_parent:left,
         }.into()], 3.0);
         let current = case.previous.as_ref().unwrap();
         assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(100.0));
-        assert_eq!(current.query_seed.as_ref().unwrap().styles[&item].width, crate::Dimension::Px(20.0));
+        assert_query_reuse_state(current);
+        if let Some(seed) = current.query_seed.as_ref() {
+            assert_eq!(seed.styles[&item].width, crate::Dimension::Px(20.0));
+        }
 
         // With the last matching subject removed, upstream skips the query
         // passes entirely. No retained seed is needed on that path.
@@ -13451,7 +13532,10 @@ mod tests {
         }.into()], 5.0);
         let current = case.previous.as_ref().unwrap();
         assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(40.0));
-        assert_eq!(current.query_seed.as_ref().unwrap().styles[&item].width, crate::Dimension::Px(40.0));
+        assert_query_reuse_state(current);
+        if let Some(seed) = current.query_seed.as_ref() {
+            assert_eq!(seed.styles[&item].width, crate::Dimension::Px(40.0));
+        }
     }
 
     #[test]
@@ -13497,7 +13581,7 @@ mod tests {
             assert!(case.resources.content_image_layout_retries > retries);
             assert!(current.query_seed.is_none());
             case.set_attribute(&tree, marker, "style", &format!("height:{}px", sample + 10.0), sample + 1.0);
-            assert!(case.previous.as_ref().unwrap().query_seed.is_some());
+            assert_query_reuse_state(case.previous.as_ref().unwrap());
         }
     }
 
@@ -13594,7 +13678,10 @@ mod tests {
             crate::AnimationSample::document(0.0), &mut timeline,
         ).unwrap();
         assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(100.0));
-        assert_eq!(current.query_seed.as_ref().unwrap().styles[&item].width, crate::Dimension::Px(20.0));
+        assert_query_reuse_state(&current);
+        if let Some(seed) = current.query_seed.as_ref() {
+            assert_eq!(seed.styles[&item].width, crate::Dimension::Px(20.0));
+        }
         for (index, (node, name, value, viewport)) in [
             (item, "class", "item changed", (360.0, 260.0)),
             (container, "class", "narrow", (360.0, 260.0)),
@@ -13616,7 +13703,7 @@ mod tests {
                 &tree, viewport, None, &mut oracle_resources, &[], &mut oracle_cache,
                 crate::AnimationSample::document(index as f32 + 1.0), &mut oracle_timeline,
             ).unwrap();
-            assert!(current.query_seed.is_some());
+            assert_query_reuse_state(&current);
             assert_query_seed_render_matches(&tree, &mut current, &mut oracle,
                 &mut resources, &mut oracle_resources, &format!("mutation {index}"));
         }

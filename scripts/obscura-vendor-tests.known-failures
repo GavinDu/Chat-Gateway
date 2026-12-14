@@ -1,32 +1,5 @@
 # Tests that also fail at the pristine pinned Obscura revision, so a failure
 # here is not caused by changes.patch. One <test target>::<test name> per line.
 # Remove a line when the test starts passing (the runner reports it).
-layout_test::functional_percentage_max_replaced_items_shrink_in_a_flex_row
-layout_test::grid_replaced_classification_keeps_controls_stretched_and_media_natural
-layout_test::grid_replaced_normal_and_explicit_stretch_match_browser_geometry
-layout_test::legacy_center_keeps_block_flow_and_centers_descendants
-layout_test::negative_letter_spacing_changes_intrinsic_line_breaks
-layout_test::percentage_max_replaced_items_keep_natural_max_content_size
-layout_test::percentage_max_replaced_items_shrink_in_a_flex_row
-layout_test::ratio_only_inline_svg_sizes_inside_an_auto_grid_row
-layout_test::replaced_max_height_clamps_intrinsic_aspect_transfer
-layout_test::right_float_navigation_shares_inline_band
-layout_test::table_width_uses_local_space_and_keeps_width_hints_shrinkable
-obscura_render::dom::tests::auto_width_column_flex_text_uses_fit_content_width
-obscura_render::dom::tests::auto_width_float_uses_its_own_bfc_for_nested_float_max_content
-obscura_render::dom::tests::canonical_inline_fragments_shape_with_the_loaded_webfont
-obscura_render::dom::tests::column_flex_fit_content_preserves_unbreakable_min_content
-obscura_render::dom::tests::direct_flex_text_is_one_wrapping_anonymous_item
-obscura_render::dom::tests::fixed_columns_win_over_first_row_spanning_cell_widths
-obscura_render::dom::tests::fixed_content_box_table_keeps_border_spacing_inside_declared_width
-obscura_render::dom::tests::fixed_percentage_table_resolves_tracks_against_final_used_width
-obscura_render::dom::tests::fixed_table_layout_accounts_for_separate_border_spacing
-obscura_render::dom::tests::fixed_table_layout_uses_only_first_row_for_column_geometry
-obscura_render::dom::tests::inline_edges_participate_in_wrapping_and_slice_only_outer_continuation_sides
-obscura_render::dom::tests::inline_horizontal_edges_advance_adjacent_content_but_margins_stay_outside_rect
-obscura_render::dom::tests::inline_provenance_maps_repeated_multibyte_text_across_hard_breaks
-obscura_render::dom::tests::positioned_pseudo_does_not_wrap_shrink_to_fit_host_text
-obscura_render::dom::tests::relative_inline_offsets_move_canonical_fragments_in_pixels_and_percentages
-obscura_render::dom::tests::textarea_intrinsic_box_comes_from_rows_and_cols
-obscura_render::dom::tests::white_space_inherits_into_a_block_descendant_inline_context
-obscura_render::dom::tests::wrapped_decorated_inline_exposes_three_ordered_font_box_fragments
+# Empty: with the features the gateway builds (render paint, net stealth),
+# every vendored test passes.
