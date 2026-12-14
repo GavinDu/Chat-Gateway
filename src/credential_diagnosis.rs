@@ -372,18 +372,10 @@ fn classify(e: &Evidence, now: u64) -> Diagnosis {
     let obscura = e.obscura.as_ref().map(|x| x.verdict);
     let snapshot = e.snapshot.as_ref().map(|x| x.state);
 
-    // Meta AI has no source-established first-party account-verifier contract.
-    // A claimed positive (or explicit rejection) from manually supplied evidence
-    // cannot turn a failed request into an Obscura blame or re-login verdict.
-    // Remove this fence only when #1329 ships a source-bound verifier.
-    if provider == "metaai"
-        && [chrome, obscura]
-            .into_iter()
-            .flatten()
-            .any(|auth| matches!(auth, Auth::Verified | Auth::Unauthenticated))
-    {
-        return inconclusive(provider, "metaai_account_verifier_not_established");
-    }
+    // Both active providers have source-bound first-party verifiers in Chrome
+    // and in Obscura (ChatGPT's session check; Meta AI's server-rendered viewer
+    // flags, #1329), so the same ordering, generation and contradiction rules
+    // below apply to both.
 
     // A first-party account observation collected before the supplied applied
     // snapshot checkpoint does not prove account state *on that checkpoint*.
@@ -1302,15 +1294,13 @@ mod tests {
             checked(evidence.clone()).reason,
             "account_proof_predates_applied_snapshot_observation"
         );
-        // Meta AI has no authoritative account verifier at all; that
-        // unsupported verdict must remain the stronger diagnosis regardless
-        // of how owner-supplied observation times are ordered.
+        // Meta AI follows the same checkpoint ordering (#1329).
         let mut meta = base();
         meta["provider"] = json!("metaai");
         meta["obscura"]["observed_at_ms"] = json!(NOW - 1_000);
         assert_eq!(
             checked(meta).reason,
-            "metaai_account_verifier_not_established"
+            "account_proof_predates_applied_snapshot_observation"
         );
 
         // Equal-time checkpoints remain eligible for existing typed logic.
@@ -1426,30 +1416,48 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_metaai_account_claims_cannot_assign_login_or_runtime_blame() {
-        let mut v = base();
-        v["provider"] = json!("metaai");
-
-        // A manual JSON claim is not a supported account verifier. No
-        // Meta AI endpoint/response schema has been established by #1329.
+    fn metaai_account_evidence_follows_the_same_contract_as_chatgpt() {
+        // #1329: Meta AI has source-bound verifiers in Chrome and Obscura, so
+        // identical evidence must diagnose identically for both providers.
         for context in ["chrome", "obscura"] {
             for claim in ["verified", "unauthenticated"] {
-                v["chrome"]["verdict"] = json!("unknown");
-                v["obscura"]["verdict"] = json!("unknown");
-                v[context]["verdict"] = json!(claim);
                 for stage in ["composer", "send", "response", "stream"] {
-                    v["attempt"]["stage"] = json!(stage);
-                    let result = checked(v.clone());
-                    assert_eq!(result.category, "inconclusive", "{context}/{claim}/{stage}");
-                    assert_eq!(result.reason, "metaai_account_verifier_not_established");
-                    assert_eq!(result.next_action, "collect_current_correlated_evidence");
-                    assert!(!result.live_proof);
-                    let body = serde_json::to_string(&result).unwrap();
+                    let mut meta = base();
+                    meta["provider"] = json!("metaai");
+                    meta["chrome"]["verdict"] = json!("unknown");
+                    meta["obscura"]["verdict"] = json!("unknown");
+                    meta[context]["verdict"] = json!(claim);
+                    meta["attempt"]["stage"] = json!(stage);
+                    let mut chatgpt = meta.clone();
+                    chatgpt["provider"] = json!("chatgpt");
+                    let (m, c) = (checked(meta), checked(chatgpt));
+                    assert_eq!(
+                        (m.category, m.reason, m.next_action),
+                        (c.category, c.reason, c.next_action),
+                        "{context}/{claim}/{stage}"
+                    );
+                    assert_eq!(m.provider, "metaai");
+                    assert!(!m.live_proof);
+                    let body = serde_json::to_string(&m).unwrap();
                     assert!(!body.contains(ID));
                     assert!(!body.contains("cookie"));
                 }
             }
         }
+        let mut v = base();
+        v["provider"] = json!("metaai");
+        assert_eq!(checked(v.clone()).category, "transport_or_extraction");
+        v["attempt"]["stage"] = json!("send");
+        assert_eq!(checked(v.clone()).category, "adapter_input");
+        v["chrome"]["verdict"] = json!("unauthenticated");
+        v["obscura"]["verdict"] = json!("unknown");
+        assert_eq!(checked(v.clone()).category, "browser_login_attention");
+        v["chrome"]["verdict"] = json!("unauthenticated");
+        v["obscura"]["verdict"] = json!("verified");
+        assert_eq!(
+            checked(v.clone()).reason,
+            "contradictory_account_observations"
+        );
 
         // With unknown/unsupported account evidence, independent capture
         // failures can still be reported without inventing login status.

@@ -417,8 +417,9 @@ impl ProviderSessionRegistry {
             lifecycle.rotate_execution_epoch(provider);
         }
         let epoch = lifecycle.execution_epochs.for_provider(provider).copied()?;
-        let verification =
-            (provider == "chatgpt").then(|| Self::begin_verification(&mut lifecycle, provider));
+        // #1329: Meta AI's viewer flags are a first-party verifier too.
+        let verification = matches!(provider, "chatgpt" | "metaai")
+            .then(|| Self::begin_verification(&mut lifecycle, provider));
         Some((epoch, verification))
     }
 
@@ -445,6 +446,14 @@ impl ProviderSessionRegistry {
             };
             if !Self::verify_proof(&mut lifecycle, provider, token) {
                 return false;
+            }
+        }
+        // Meta AI's flags may be absent on a valid page, so its proof is
+        // optional: publish it only for this refresh's own verification
+        // epoch, and never let a missing proof block the import.
+        if provider == "metaai" {
+            if let Some(token) = verification {
+                let _ = Self::verify_proof(&mut lifecycle, provider, token);
             }
         }
         if imported {
@@ -1732,6 +1741,41 @@ mod credential_evidence_lifecycle_tests {
         assert_eq!(reg.status("chatgpt").state, ProviderSessionState::Unknown);
         reg.record_unlinked("chatgpt");
         assert!(!reg.record_health_if_current("chatgpt", current, Ok(())));
+    }
+
+    #[test]
+    fn metaai_refresh_publishes_an_optional_viewer_flag_proof() {
+        // #1329: a verified refresh publishes Meta AI's proof...
+        let reg = ProviderSessionRegistry::default();
+        let epoch = reg.execution_epoch("metaai").unwrap();
+        let (epoch, token) = reg
+            .begin_refresh_if_current("metaai", epoch, false)
+            .unwrap();
+        assert!(token.is_some());
+        assert!(reg.record_refresh_if_current("metaai", epoch, token, true, true));
+        assert!(reg.credentials_verified("metaai"));
+
+        // ...while absent flags (no proof) still complete the import.
+        let reg = ProviderSessionRegistry::default();
+        let epoch = reg.execution_epoch("metaai").unwrap();
+        let (epoch, _) = reg
+            .begin_refresh_if_current("metaai", epoch, false)
+            .unwrap();
+        assert!(reg.record_refresh_if_current("metaai", epoch, None, true, true));
+        assert!(!reg.credentials_verified("metaai"));
+        assert_eq!(reg.status("metaai").state, ProviderSessionState::Ready);
+
+        // A superseded verification epoch never publishes a proof.
+        let reg = ProviderSessionRegistry::default();
+        let epoch = reg.execution_epoch("metaai").unwrap();
+        let (_, old) = reg
+            .begin_refresh_if_current("metaai", epoch, false)
+            .unwrap();
+        let (epoch, _) = reg
+            .begin_refresh_if_current("metaai", epoch, false)
+            .unwrap();
+        assert!(reg.record_refresh_if_current("metaai", epoch, old, true, true));
+        assert!(!reg.credentials_verified("metaai"));
     }
 
     #[test]

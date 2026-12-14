@@ -269,6 +269,31 @@ fn first_party_account_result(result: Result<()>) -> FirstPartyAccountVerdict {
     }
 }
 
+/// Read-only first-party account check of an imported page before it is
+/// promoted or its proof published (#1329). `Ok(true)` is a proof,
+/// `Ok(false)` none (Meta AI's viewer flags were absent or inconclusive,
+/// which must not block an otherwise valid import), and an explicit
+/// signed-out page is a typed session-expired rejection.
+async fn verify_imported_account(
+    provider: Provider,
+    page: &mut obscura_core::Page,
+) -> Result<bool> {
+    match provider {
+        Provider::ChatGPT => {
+            providers::chatgpt::verify_credentials(page).await?;
+            Ok(true)
+        }
+        Provider::MetaAI => match providers::metaai::metaai_account_state(page) {
+            providers::metaai::MetaAiAccountState::SignedIn => Ok(true),
+            providers::metaai::MetaAiAccountState::SignedOut => {
+                Err(anyhow::Error::new(super::ProviderSessionExpiredError))
+            }
+            providers::metaai::MetaAiAccountState::Undetermined => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
 async fn verify_existing_first_party_page(
     provider: Provider,
     page: &mut obscura_core::Page,
@@ -294,6 +319,19 @@ async fn verify_existing_first_party_page(
 #[cfg(test)]
 mod first_party_account_probe_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn imported_metaai_page_without_viewer_flags_gives_no_proof_and_no_rejection() {
+        // Off-origin (or flag-less) pages are undetermined: no proof is
+        // published, and the otherwise valid import is not rejected (#1329).
+        let mut page = page_with_auth_fixture("{}").await;
+        assert!(!verify_imported_account(Provider::MetaAI, &mut page)
+            .await
+            .unwrap());
+        assert!(!verify_imported_account(Provider::Grok, &mut page)
+            .await
+            .unwrap());
+    }
 
     async fn page_with_auth_fixture(source: &str) -> obscura_core::Page {
         let browser = obscura_core::Browser::builder()
@@ -1187,7 +1225,7 @@ impl RefreshExecution<'_> {
                 .await
             })
             .await?;
-        if !activated && self.provider == Provider::ChatGPT {
+        if !activated && matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
             verified.set(verify_existing().await?);
         }
         let imported = activated || verified.get();
@@ -2391,6 +2429,19 @@ pub(super) fn browser_thread(
                                     }
                                     trace.record("account_check_returned", page_id);
                                 }
+                                // #1329: a signed-out Meta AI page is a typed session
+                                // expiry, not a composer/selector failure. Absent
+                                // flags are not evidence either way and continue.
+                                if provider == Provider::MetaAI
+                                    && providers::metaai::metaai_account_state(&mut page)
+                                        == providers::metaai::MetaAiAccountState::SignedOut
+                                {
+                                    trace.record("account_check_failed", page_id);
+                                    let _ = chunks
+                                        .send(Err(anyhow::Error::new(super::ProviderSessionExpiredError)))
+                                        .await;
+                                    return;
+                                }
                                 observation::stage(Stage::ComposerReady);
                                 let composer_timer = Timer::start(Step::ComposerReady);
                                 let Some(composer) = send_unless_disconnected(&chunks,
@@ -2980,13 +3031,11 @@ pub(super) fn browser_thread(
                                     }
                                     session::clear_provider_cookies(&browser, provider.name())?;
                                     PageSession::open(&browser, &mut page, provider, Some(&file)).await?;
-                                    if provider == Provider::ChatGPT {
-                                        // Validate the same imported snapshot on the new
-                                        // first-party page before replacing the warm page.
-                                        providers::chatgpt::verify_credentials(&mut page).await?;
-                                    }
+                                    // Validate the same imported snapshot on the new
+                                    // first-party page before replacing the warm page.
+                                    let proof = verify_imported_account(provider, &mut page).await?;
 
-                                            Ok(((Rc::new(page), network_bootstrap_403), provider == Provider::ChatGPT))
+                                            Ok(((Rc::new(page), network_bootstrap_403), proof))
                                         },
                                         |(replacement, network_bootstrap_403)| {
                                             pages.borrow_mut().insert_with_bootstrap_status(
@@ -2996,13 +3045,12 @@ pub(super) fn browser_thread(
                                         },
                                         || async {
                                             let mut page = PageLease::take(&pages, provider)?;
-                                            providers::chatgpt::verify_credentials(&mut page).await?;
-                                            Ok(true)
+                                            verify_imported_account(provider, &mut page).await
                                         },
                                     ).await?;
                                     if verified_credentials {
                                         tracing::info!(
-                                            provider = "chatgpt",
+                                            provider = provider.name(),
                                             stage = "imported_session_first_party_account_check",
                                             outcome = "verified",
                                             "imported provider page passed read-only session verification"

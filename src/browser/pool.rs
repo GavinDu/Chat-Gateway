@@ -802,6 +802,25 @@ impl ObscuraPool {
             .all(|shard| shard.worker_ready.load(Ordering::Acquire))
     }
 
+    /// Liveness of the browser thread that owns `provider` (#1917).
+    pub fn provider_worker_alive(&self, provider: &str) -> bool {
+        Provider::from_name(provider).is_some_and(|provider| {
+            self.shard_for(provider)
+                .worker_ready
+                .load(Ordering::Acquire)
+        })
+    }
+
+    /// Restart generation of the browser thread that owns `provider`; a
+    /// restart of any other shard leaves it unchanged.
+    pub fn provider_worker_generation(&self, provider: &str) -> u64 {
+        Provider::from_name(provider).map_or(0, |provider| {
+            self.shard_for(provider)
+                .worker_generation
+                .load(Ordering::Acquire)
+        })
+    }
+
     /// Monotonic count of successful worker generations after the initial worker.
     /// The value changes only after a replacement worker has completed warm-up.
     pub fn worker_generation(&self) -> u64 {

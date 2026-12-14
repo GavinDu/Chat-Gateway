@@ -1491,10 +1491,18 @@ const ACCOUNT_PROBE_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCOUNT_PROBE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn account_probe_result(
+    provider: &str,
     verdict: crate::browser::pool::FirstPartyAccountVerdict,
 ) -> (&'static str, &'static str) {
     use crate::browser::pool::FirstPartyAccountVerdict;
+    // Each reason names the contract that produced it: ChatGPT's session
+    // check, or Meta AI's server-rendered viewer flags (#1329).
+    let metaai = provider == "metaai";
     match verdict {
+        FirstPartyAccountVerdict::Verified if metaai => ("verified", "first_party_viewer_flags"),
+        FirstPartyAccountVerdict::ExplicitUnauthenticated if metaai => {
+            ("unauthenticated", "provider_reports_signed_out")
+        }
         FirstPartyAccountVerdict::Verified => ("verified", "first_party_session_confirmed"),
         FirstPartyAccountVerdict::ExplicitUnauthenticated => {
             ("unauthenticated", "provider_rejected_session")
@@ -1618,24 +1626,29 @@ pub async fn verify_first_party_account(
         }
     };
 
-    if !app.pool.worker_alive() {
+    // Only the shard that owns this provider matters (#1917): another
+    // provider's browser thread restarting cannot void this observation.
+    if !app.pool.provider_worker_alive(provider_name) {
         return account_probe_response(provider_name, "unknown", "worker_unavailable", None);
     }
-    let start = app.pool.worker_generation();
+    let start = app.pool.provider_worker_generation(provider_name);
     let check = tokio::time::timeout(
         ACCOUNT_PROBE_WAIT_TIMEOUT,
         app.pool.verify_first_party_account(provider_name),
     )
     .await;
-    let end = app.pool.worker_generation();
-    if !account_probe_worker_consistent(start, end, app.pool.worker_alive()) {
+    let end = app.pool.provider_worker_generation(provider_name);
+    if !account_probe_worker_consistent(start, end, app.pool.provider_worker_alive(provider_name)) {
         return account_probe_response(provider_name, "unknown", "worker_generation_changed", None);
     }
     let (verdict, reason) = match check {
         Ok(Ok(result)) => {
             // Point-in-time response fence, not a freshness promise through
             // network delivery. Never serialize the internal epoch.
-            account_probe_result(result.current_verdict(&app.provider_sessions, provider_name))
+            account_probe_result(
+                provider_name,
+                result.current_verdict(&app.provider_sessions, provider_name),
+            )
         }
         Ok(Err(_)) => ("unknown", "worker_unavailable"),
         Err(_) => ("unknown", "first_party_check_timeout"),
@@ -1651,20 +1664,37 @@ mod first_party_account_relay_tests {
     fn read_only_account_result_categories_never_infer_export_or_application() {
         use crate::browser::pool::FirstPartyAccountVerdict as V;
         assert_eq!(
-            account_probe_result(V::Verified),
+            account_probe_result("chatgpt", V::Verified),
             ("verified", "first_party_session_confirmed")
         );
         assert_eq!(
-            account_probe_result(V::ExplicitUnauthenticated),
+            account_probe_result("chatgpt", V::ExplicitUnauthenticated),
             ("unauthenticated", "provider_rejected_session")
         );
         assert_eq!(
-            account_probe_result(V::Unknown),
+            account_probe_result("chatgpt", V::Unknown),
             ("unknown", "first_party_check_inconclusive")
         );
         assert_eq!(
-            account_probe_result(V::Unsupported),
+            account_probe_result("chatgpt", V::Unsupported),
             ("unsupported", "account_verifier_not_established")
+        );
+    }
+
+    #[test]
+    fn metaai_probe_reasons_name_the_viewer_flag_contract() {
+        use crate::browser::pool::FirstPartyAccountVerdict as V;
+        assert_eq!(
+            account_probe_result("metaai", V::Verified),
+            ("verified", "first_party_viewer_flags")
+        );
+        assert_eq!(
+            account_probe_result("metaai", V::ExplicitUnauthenticated),
+            ("unauthenticated", "provider_reports_signed_out")
+        );
+        assert_eq!(
+            account_probe_result("metaai", V::Unknown),
+            ("unknown", "first_party_check_inconclusive")
         );
     }
 
@@ -1701,8 +1731,10 @@ mod first_party_account_relay_tests {
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
-        let (verdict, reason) =
-            account_probe_result(crate::browser::pool::FirstPartyAccountVerdict::Verified);
+        let (verdict, reason) = account_probe_result(
+            "chatgpt",
+            crate::browser::pool::FirstPartyAccountVerdict::Verified,
+        );
         let fixed = account_probe_record("chatgpt", verdict, reason, Some(2));
         assert_eq!(fixed["schema_version"], 1);
         assert_eq!(fixed["provider"], "chatgpt");
@@ -1756,17 +1788,16 @@ mod first_party_account_relay_tests {
 }
 
 /// Browser DOM/login-view observations are not source-backed account proof for
-/// the two active recovery targets. Only ChatGPT's actual Obscura first-party
-/// verifier may assert an authenticated account; Meta AI has no reviewed
-/// positive account-readiness contract yet and must stay unknown.
+/// the two active recovery targets. Only their actual Obscura first-party
+/// verifiers may assert an authenticated account: ChatGPT's session check and
+/// Meta AI's server-rendered viewer flags (#1329).
 fn source_grounded_account_observation(
     provider: &str,
     legacy_observed: Option<bool>,
     first_party_verified: bool,
 ) -> Option<bool> {
     match provider {
-        "chatgpt" => first_party_verified.then_some(true),
-        "metaai" => None,
+        "chatgpt" | "metaai" => first_party_verified.then_some(true),
         _ => legacy_observed,
     }
 }
@@ -1886,8 +1917,14 @@ mod relay_provider_issue_tests {
                 relay_provider_issue("metaai", true, true, "unknown", state, false, None),
                 None
             );
+            // #1329: a current viewer-flag proof is a positive observation,
+            // and its absence (flags can be missing) is still not an issue.
             assert_eq!(
                 super::source_grounded_account_observation("metaai", Some(true), true),
+                Some(true)
+            );
+            assert_eq!(
+                super::source_grounded_account_observation("metaai", Some(true), false),
                 None
             );
         }
@@ -2788,9 +2825,10 @@ mod tests {
                 "verified"
             );
 
-            // Meta AI has no authoritative positive account contract.
+            // Meta AI (#1329) uses only its own current first-party proof,
+            // never composer heuristics.
             assert_eq!(
-                source_grounded_account_observation("metaai", legacy, true),
+                source_grounded_account_observation("metaai", legacy, false),
                 None
             );
             assert_eq!(
@@ -2799,7 +2837,7 @@ mod tests {
                     Ready,
                     false,
                 ),
-                "unknown"
+                "verified"
             );
             // Deferred providers keep their earlier routing semantics.
             assert_eq!(
