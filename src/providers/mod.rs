@@ -2993,6 +2993,20 @@ pub(crate) async fn run_send_with_terminal_url(
                         .await;
                     return;
                 }
+                if final_probe
+                    .text
+                    .as_deref()
+                    .is_some_and(common::has_unlabelled_code_fence)
+                {
+                    if let Some(structure) = common::code_block_structure_forensics(page) {
+                        tracing::info!(
+                            provider = adapter.name(),
+                            request_id = ?loop_request_id,
+                            structure = structure.as_str(),
+                            "code block without a language (content-free structure)"
+                        );
+                    }
+                }
                 metrics.record_completion_reason(
                     adapter.name(),
                     done_signal == DoneSignal::StopControlDisappeared

@@ -373,6 +373,57 @@ impl ResponseProbe {
     }
 }
 
+/// A reply line that opens a fenced block without a language (``` alone).
+pub(crate) fn has_unlabelled_code_fence(text: &str) -> bool {
+    let mut open = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !open && rest.trim().is_empty() {
+                return true;
+            }
+            open = !open;
+        }
+    }
+    false
+}
+
+/// Content-free structure around each code block in the last reply: for the
+/// code element and up to six ancestors, the tag, the first classes, and the
+/// number and maximum length of text nodes outside the code. Never text.
+pub(crate) fn code_block_structure_forensics(page: &Page) -> Option<String> {
+    let value = page.evaluate(
+        r#"(() => {
+            const codes = Array.from(document.querySelectorAll('pre, code, .cm-editor, [class*="code"]'))
+                .filter(el => /\n/.test(el.textContent || '') && !el.parentElement?.closest('pre, code, .cm-editor'))
+                .slice(-2);
+            return codes.map(code => {
+                const chain = [];
+                for (let cur = code, d = 0; cur && d <= 6; cur = cur.parentElement, d++) {
+                    let texts = 0, maxLen = 0, controls = 0;
+                    const walker = document.createTreeWalker(cur, NodeFilter.SHOW_TEXT);
+                    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+                        if (code.contains(t)) continue;
+                        const v = (t.data || '').trim();
+                        if (!v) continue;
+                        texts++; maxLen = Math.max(maxLen, v.length);
+                        if (t.parentElement && t.parentElement.closest('button, [role="button"]')) controls++;
+                    }
+                    const cls = String(cur.className && cur.className.baseVal === undefined ? cur.className : '').split(/\s+/).filter(Boolean).slice(0, 4).join('.');
+                    chain.push(cur.tagName.toLowerCase() + (cls ? '.' + cls : '') + ' texts=' + texts + ' max=' + maxLen + ' inControls=' + controls);
+                }
+                return chain.join(' < ');
+            });
+        })()"#,
+    );
+    if value.is_null() {
+        return None;
+    }
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    encoded.truncate(3000);
+    Some(encoded)
+}
+
 /// Upper bound for the logged code-blindness snapshot.
 pub const CODE_BLINDNESS_MAX_BYTES: usize = 4096;
 
@@ -8974,5 +9025,19 @@ mod inline_layout_cost_tests {
             elapsed < std::time::Duration::from_secs(10),
             "inline layout of 600 owners took {elapsed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod unlabelled_fence_tests {
+    use super::has_unlabelled_code_fence;
+
+    #[test]
+    fn detects_only_opening_fences_without_a_language() {
+        assert!(has_unlabelled_code_fence(
+            "Python\n\n```\ndef g(): pass\n```"
+        ));
+        assert!(!has_unlabelled_code_fence("```python\ndef g(): pass\n```"));
+        assert!(!has_unlabelled_code_fence("no code here"));
     }
 }
