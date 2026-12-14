@@ -6061,6 +6061,63 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn worker_messages_carry_transferred_ports() {
+        // #1877: a page worker connects through `{ports: [port]}` of the
+        // first message; without MessageEvent.ports it threw on every load.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-transferred-ports",
+            r#"
+            globalThis.__portReplies = [];
+            const source = `
+                function connect(event) {
+                    let { ports: [port] } = event;
+                    port.addEventListener('message', ({ data }) => {
+                        if (data === 'ping') port.postMessage('pong');
+                    });
+                    port.start();
+                    port.postMessage('connected');
+                }
+                self.onmessage = event => {
+                    if (event.ports.length === 0) {
+                        const back = new MessageChannel();
+                        back.port1.onmessage = ({ data }) => postMessage(['back', data]);
+                        postMessage(['empty-ports', Array.isArray(event.ports)], [back.port2]);
+                        return;
+                    }
+                    connect(event);
+                };
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            const channel = new MessageChannel();
+            channel.port1.onmessage = ({ data }) => {
+                __portReplies.push(data);
+                if (data === 'connected') channel.port1.postMessage('ping');
+            };
+            worker.onmessage = event => {
+                __portReplies.push(event.data);
+                if (event.ports.length === 1) event.ports[0].postMessage('via-transferred-port');
+            };
+            worker.postMessage('connect', [channel.port2]);
+            worker.postMessage('plain');
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        let replies = rt.evaluate("__portReplies").unwrap();
+        let replies = replies.as_array().unwrap();
+        for expected in [
+            serde_json::json!("connected"),
+            serde_json::json!("pong"),
+            serde_json::json!(["empty-ports", true]),
+            serde_json::json!(["back", "via-transferred-port"]),
+        ] {
+            assert!(replies.contains(&expected), "missing {expected} in {replies:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn worker_initializes_once_and_retains_message_state() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.execute_script("worker-persistent-state", r#"

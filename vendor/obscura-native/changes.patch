@@ -1,6 +1,8 @@
+diff --git a/obscura-js/Cargo.toml b/obscura-js/Cargo.toml
+index 936d1f7..a3593ab 100644
 --- a/obscura-js/Cargo.toml
 +++ b/obscura-js/Cargo.toml
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,8 @@ repository.workspace = true
  
  [features]
  default = []
@@ -9,9 +11,11 @@
  # Builds obscura-net with its stealth (wreq) HTTP client and lets scripted
  # fetch()/XHR be routed through it so JS-level requests carry the same Chrome
  # TLS fingerprint and client hints as stealth navigation.
+diff --git a/obscura-js/js/bootstrap.js b/obscura-js/js/bootstrap.js
+index c77d520..63917d6 100644
 --- a/obscura-js/js/bootstrap.js
 +++ b/obscura-js/js/bootstrap.js
-@@ -3983,9 +3983,11 @@
+@@ -3983,9 +3983,11 @@ const _innerTextBlockDisplays = new Set([
    'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
  ]);
  
@@ -25,7 +29,7 @@
      return;
    }
    if (node.nodeType !== 1) return;
-@@ -3994,6 +3996,7 @@
+@@ -3994,6 +3996,7 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
    const display = style.display;
    if (display === 'none') return;
    const visibility = style.visibility || inheritedVisibility;
@@ -33,7 +37,7 @@
    if (visibility === 'visible' && node.tagName === 'BR') {
      items.push('\n');
      return;
-@@ -4003,7 +4006,7 @@
+@@ -4003,7 +4006,7 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
      : 0;
    if (breaks) items.push(breaks);
    for (const child of node.childNodes) {
@@ -42,7 +46,7 @@
    }
    if (visibility !== 'visible') return;
    if (display === 'table-cell') items.push('\t');
-@@ -4013,26 +4016,69 @@
+@@ -4013,26 +4016,69 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
  
  function _renderedInnerText(element) {
    const items = [];
@@ -122,7 +126,7 @@
  }
  
  const _elementStyles = new WeakMap();
-@@ -8462,6 +8506,142 @@
+@@ -8462,6 +8508,142 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
  
@@ -265,7 +269,7 @@
  const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
    init = init || {};
    const request = input instanceof Request ? input : null;
-@@ -8549,13 +8729,33 @@
+@@ -8549,13 +8731,33 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch")
    });
    _attachResponseAbort(response, signal);
    if (typeof parsed.bodyRid === 'number') {
@@ -306,7 +310,7 @@
    } else cleanup();
    if (parsed.requestId) {
      Object.defineProperty(response, "__obscuraRequestId", {
-@@ -9037,13 +9237,20 @@
+@@ -9037,14 +9239,21 @@ if (typeof Response === 'undefined') {
        this._bodyStream = null;
        this._bodyUsed = false;
        this._fetchBody = null;
@@ -320,14 +324,15 @@
        this._bodyUsed = true;
 +      if (this._chunkBody) this._chunkMethodConsumed = true;
        if (this._bodyAborted) throw this._bodyAbortReason;
-+    }
+     }
 +    async _bodyBytesForConsumption() {
 +      if (this._chunkBody) return this._chunkBody.readAll();
 +      return this._fetchBody ? await this._fetchBody.promise : this._bodyBytes;
-     }
++    }
      get body() {
        if (this._bodyNull) return null;
-@@ -9052,6 +9259,7 @@
+       if (this._bodyUsed) throw new TypeError("Body is already consumed");
+@@ -9052,6 +9261,7 @@ if (typeof Response === 'undefined') {
          this._bodyStream = new ReadableStream({
            start: (controller) => {
              if (this._bodyAborted) { controller.error(this._bodyAbortReason); return; }
@@ -335,7 +340,7 @@
              const deliver = (bytes) => {
                if (bytes.length) controller.enqueue(bytes);
                controller.close();
-@@ -9061,6 +9269,7 @@
+@@ -9061,6 +9271,7 @@ if (typeof Response === 'undefined') {
            },
            cancel: () => {
              this._bodyUsed = true;
@@ -343,7 +348,7 @@
              if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
                __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
              }
-@@ -9072,9 +9281,38 @@
+@@ -9072,9 +9283,38 @@ if (typeof Response === 'undefined') {
          const response = this;
          const stream = this._bodyStream;
          const getReader = stream.getReader.bind(stream);
@@ -383,7 +388,7 @@
          };
          stream.releaseLock = function () {
            response._bodyUsed = true;
-@@ -9084,12 +9322,16 @@
+@@ -9084,12 +9324,16 @@ if (typeof Response === 'undefined') {
        return this._bodyStream;
      }
      get bodyUsed() { return this._bodyUsed; }
@@ -404,9 +409,234 @@
        if (this._fetchBody) {
          const promise = this._fetchBody.promise.then(bytes => bytes.slice());
          promise.catch(() => {});
+@@ -16402,6 +16646,17 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
+ 
+ globalThis.opener = null;
+ 
++// MessagePorts named in a postMessage transfer list (array or
++// {transfer}). Browsers expose them as MessageEvent.ports, which is always an
++// array; ChatGPT's app-data-worker destructures `{ports: [port]}` (#1877).
++function _workerTransferPorts(transfer) {
++  const list = Array.isArray(transfer)
++    ? transfer
++    : (transfer && Array.isArray(transfer.transfer) ? transfer.transfer : []);
++  const Port = globalThis.MessagePort;
++  return Object.freeze(list.filter((item) => typeof Port === 'function' && item instanceof Port));
++}
++
+ globalThis.Worker = class Worker {
+   constructor(url) {
+     this.onmessage = null;
+@@ -16440,9 +16695,9 @@ globalThis.Worker = class Worker {
+       onmessage: null,
+       WorkerGlobalScope: function WorkerGlobalScope() {},
+       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
+-      postMessage: (msg) => {
++      postMessage: (msg, transfer) => {
+         if (worker._terminated) return;
+-        const evt = { data: msg };
++        const evt = { data: msg, ports: _workerTransferPorts(transfer) };
+         if (worker.onmessage) worker.onmessage(evt);
+         const ls = worker._listeners['message'] || [];
+         for (const h of ls) h(evt);
+@@ -16487,22 +16742,23 @@ globalThis.Worker = class Worker {
+     } finally {
+       if (!this._terminated) {
+         this._scope = scope;
+-        for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
++        for (const [data, transfer] of this._pendingMessages.splice(0)) this.postMessage(data, transfer);
+       }
+     }
+   }
+-  postMessage(data) {
++  postMessage(data, transfer) {
+     if (this._terminated) return;
+     if (!this._scope) {
+-      this._pendingMessages.push(data);
++      this._pendingMessages.push([data, transfer]);
+       return;
+     }
+     const worker = this;
++    const ports = _workerTransferPorts(transfer);
+     setTimeout(() => {
+       if (worker._terminated || !worker._scope) return;
+       const scope = worker._scope;
+       try {
+-        const event = { data };
++        const event = { data, ports };
+         if (typeof scope.onmessage === 'function') scope.onmessage.call(scope, event);
+         const evs = (scope._ev && scope._ev['message']) || [];
+         for (const handler of evs.slice()) handler.call(scope, event);
+diff --git a/obscura-js/src/cdp_watchdog.rs b/obscura-js/src/cdp_watchdog.rs
+index acc6e6e..6c45289 100644
+--- a/obscura-js/src/cdp_watchdog.rs
++++ b/obscura-js/src/cdp_watchdog.rs
+@@ -64,6 +64,31 @@ fn watchdog_loop(s: Arc<Shared>) {
+         for gen in expired {
+             if let Some(slot) = guard.0.remove(&gen) {
+                 slot.fired.store(true, Ordering::SeqCst);
++                // A native op does not service V8 interrupts, so the stack
++                // capture below cannot run until it returns. Record which
++                // synchronous op (if any) is executing right now.
++                if let Some((op, started)) = current_native_op() {
++                    tracing::warn!(
++                        op,
++                        op_elapsed_ms = started.elapsed().as_millis() as u64,
++                        "V8 watchdog overrun inside a native op"
++                    );
++                }
++                // Record which script frames were running before the task is
++                // killed, so an overrun can be attributed. The interrupt runs
++                // on the isolate's own thread at its next interrupt check;
++                // give it a brief window before termination pre-empts it.
++                STACK_CAPTURE_PENDING.store(true, Ordering::SeqCst);
++                if slot
++                    .handle
++                    .request_interrupt(log_overrun_stack, std::ptr::null_mut())
++                {
++                    std::thread::sleep(OVERRUN_STACK_WINDOW);
++                }
++                // An interrupt that only runs after termination (the task was
++                // inside a native op) would capture whatever runs next, not
++                // the overrun; close the window so it logs nothing (#1878).
++                STACK_CAPTURE_PENDING.store(false, Ordering::SeqCst);
+                 slot.handle.terminate_execution();
+             }
+         }
+@@ -120,3 +145,128 @@ pub fn disarm(armed: Armed) -> bool {
+     s.cv.notify_one();
+     armed.fired.load(Ordering::SeqCst)
+ }
++
++/// Set while a stack-capture interrupt may still describe the overrunning
++/// task; the interrupt only logs if it runs inside that window.
++static STACK_CAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
++
++/// How long the watchdog waits for the stack-capture interrupt to run.
++const OVERRUN_STACK_WINDOW: Duration = Duration::from_millis(150);
++/// Frames recorded per overrun.
++const OVERRUN_STACK_FRAMES: usize = 12;
++
++/// Log the currently executing JavaScript frames of an overrunning task:
++/// function name, script file name (path tail, no query or fragment) and
++/// line:column. Never script source, arguments or page content.
++extern "C" fn log_overrun_stack(
++    isolate: deno_core::v8::UnsafeRawIsolatePtr,
++    _data: *mut std::ffi::c_void,
++) {
++    use deno_core::v8;
++    if !STACK_CAPTURE_PENDING.swap(false, Ordering::SeqCst) {
++        return;
++    }
++    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
++    v8::scope!(let handle_scope, &mut isolate);
++    // SAFETY: `HandleScope<()>` and `HandleScope<Context>` differ only in a
++    // phantom context parameter (the binding asserts identical layout). The
++    // calls below use only the isolate pointer (stack trace, frames, string
++    // conversion) and never read the scope's context.
++    let scope: &v8::PinScope<'_, '_> = unsafe { std::mem::transmute(&*handle_scope) };
++    let Some(stack) = v8::StackTrace::current_stack_trace(scope, OVERRUN_STACK_FRAMES) else {
++        tracing::warn!("V8 watchdog overrun: no JavaScript stack available");
++        return;
++    };
++    let mut frames = Vec::new();
++    for index in 0..stack.get_frame_count() {
++        let Some(frame) = stack.get_frame(scope, index) else {
++            continue;
++        };
++        let function = frame
++            .get_function_name(scope)
++            .map(|name| name.to_rust_string_lossy(scope))
++            .filter(|name| !name.is_empty())
++            .unwrap_or_else(|| "<anonymous>".to_owned());
++        let script = frame
++            .get_script_name_or_source_url(scope)
++            .map(|name| script_tail(&name.to_rust_string_lossy(scope)))
++            .unwrap_or_else(|| "<unknown>".to_owned());
++        frames.push(format!(
++            "{}@{}:{}:{}",
++            truncate(&function, 48),
++            script,
++            frame.get_line_number(),
++            frame.get_column()
++        ));
++    }
++    tracing::warn!(frames = %frames.join(" < "), "V8 watchdog overrun stack");
++}
++
++/// Last path segment of a script URL, without query or fragment. Inline
++/// and eval scripts keep a bounded marker.
++fn script_tail(url: &str) -> String {
++    let without_suffix = url.split(['?', '#']).next().unwrap_or_default();
++    if without_suffix.starts_with("data:") {
++        return "<data-url>".to_owned();
++    }
++    let tail = without_suffix
++        .rsplit('/')
++        .find(|segment| !segment.is_empty())
++        .unwrap_or("<inline>");
++    truncate(tail, 64)
++}
++
++fn truncate(text: &str, max_chars: usize) -> String {
++    text.chars().take(max_chars).collect()
++}
++
++#[cfg(test)]
++mod overrun_stack_tests {
++    use super::script_tail;
++
++    #[test]
++    fn script_names_keep_only_a_bounded_path_tail() {
++        assert_eq!(
++            script_tail("https://cdn.example/assets/app.123.js?token=secret#x"),
++            "app.123.js"
++        );
++        assert_eq!(script_tail("data:text/javascript,alert(1)"), "<data-url>");
++        assert_eq!(script_tail(""), "<inline>");
++        assert_eq!(script_tail("https://chatgpt.com/"), "chatgpt.com");
++    }
++}
++
++/// Stack of synchronous native ops currently executing (an op can call back
++/// into JavaScript that calls another op). Names are static op identifiers.
++static NATIVE_OPS: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
++
++/// Op-metrics factory recording entry and exit of synchronous ops, so a
++/// watchdog overrun inside native code can be attributed. Async ops never
++/// block the isolate and are not tracked.
++pub fn native_op_tracker() -> deno_core::OpMetricsFactoryFn {
++    Box::new(|_id, _count, decl| {
++        if decl.is_async {
++            return None;
++        }
++        let name = decl.name;
++        Some(std::rc::Rc::new(
++            move |_ctx, event, _source| match event {
++                deno_core::OpMetricsEvent::Dispatched => {
++                    if let Ok(mut ops) = NATIVE_OPS.lock() {
++                        ops.push((name, Instant::now()));
++                    }
++                }
++                deno_core::OpMetricsEvent::Completed | deno_core::OpMetricsEvent::Error => {
++                    if let Ok(mut ops) = NATIVE_OPS.lock() {
++                        ops.pop();
++                    }
++                }
++                _ => {}
++            },
++        ))
++    })
++}
++
++fn current_native_op() -> Option<(&'static str, Instant)> {
++    NATIVE_OPS.lock().ok()?.last().copied()
++}
+diff --git a/obscura-js/src/indexed_db_tests.rs b/obscura-js/src/indexed_db_tests.rs
+index 32f7acf..9d06d24 100644
 --- a/obscura-js/src/indexed_db_tests.rs
 +++ b/obscura-js/src/indexed_db_tests.rs
-@@ -340,3 +340,57 @@
+@@ -340,3 +340,57 @@ async fn indexeddb_empty_upgrade_completes_and_index_metadata_outlives_transacti
      "#).await;
      assert_eq!(out,json!([1,0,"email",true,false]));
  }
@@ -464,9 +694,11 @@
 +    );
 +    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
+diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
+index 866027d..38e8fce 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
-@@ -1065,6 +1065,501 @@
+@@ -1065,6 +1065,501 @@ async fn op_fetch_body(
      result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
  }
  
@@ -968,7 +1200,7 @@
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -3927,6 +4422,10 @@
+@@ -3927,6 +4422,10 @@ async fn fetch_url_inner(
          url
      );
  
@@ -979,7 +1211,7 @@
      let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
          let state_borrow = state.borrow();
          let gs = state_borrow.borrow::<SharedState>().clone();
-@@ -4188,7 +4687,20 @@
+@@ -4188,7 +4687,20 @@ async fn fetch_url_inner(
                      headers: custom_headers.clone(),
                      resource_type,
                  };
@@ -1001,7 +1233,7 @@
              }
          }
      }
-@@ -4306,6 +4818,7 @@
+@@ -4306,6 +4818,7 @@ async fn fetch_url_inner(
                  cancel,
                  network_guard,
                  resource_type,
@@ -1009,7 +1241,7 @@
              )
              .await;
          }
-@@ -4542,7 +5055,7 @@
+@@ -4542,7 +5055,7 @@ async fn fetch_url_inner(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1018,7 +1250,7 @@
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +5063,83 @@
+@@ -4550,39 +5063,83 @@ async fn fetch_url_inner(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1033,6 +1265,21 @@
 +    } else { None };
      // A resource must not form an ownership cycle with its OpState table.
      let body_state = Rc::downgrade(&state);
+-    let body = Box::pin(async move {
+-        let _page_in_flight = _page_in_flight;
+-        let mut network_guard = network_guard;
+-        let resp_bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
+-        if let Some(ref cbs) = callbacks {
+-            if cbs.has_response_callbacks().await {
+-                let resp = fetch_response(
+-                    current_url.as_str(), status, resp_headers.clone(),
+-                    resp_bytes.to_vec(), redirected_from,
+-                );
+-                let info = RequestInfo {
+-                    url: resp.url.clone(), method: current_method.as_str().to_string(),
+-                    headers: resp_headers.clone(), resource_type,
+-                };
+-                cbs.fire_response(&info, &resp).await;
 +    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
 +        Box::pin(async move {
 +            let _page_in_flight = _page_in_flight;
@@ -1093,26 +1340,8 @@
 +                    Err(deno_error::JsErrorBox::generic(error.to_string()))
 +                });
 +                return fetch_body_result(&state, metadata, body, internal_load, cancel).await;
-+            }
-+        }
-+    }
-     let body = Box::pin(async move {
--        let _page_in_flight = _page_in_flight;
--        let mut network_guard = network_guard;
--        let resp_bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
--        if let Some(ref cbs) = callbacks {
--            if cbs.has_response_callbacks().await {
--                let resp = fetch_response(
--                    current_url.as_str(), status, resp_headers.clone(),
--                    resp_bytes.to_vec(), redirected_from,
--                );
--                let info = RequestInfo {
--                    url: resp.url.clone(), method: current_method.as_str().to_string(),
--                    headers: resp_headers.clone(), resource_type,
--                };
--                cbs.fire_response(&info, &resp).await;
--            }
--        }
+             }
+         }
 -        if let Some(state) = body_state.upgrade() {
 -            record_js_network_completion(&state, JsNetworkEvent {
 -                request_id, intercepted: was_intercepted,
@@ -1127,12 +1356,14 @@
 -        network_guard.event = None;
 -        tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
 -        Ok(resp_bytes)
++    }
++    let body = Box::pin(async move {
 +        let bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
 +        finish(bytes).await
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5186,7 @@
+@@ -4629,6 +5186,7 @@ async fn stealth_fetch_all(
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -1140,7 +1371,7 @@
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4676,7 +5234,7 @@
+@@ -4676,7 +5234,7 @@ async fn stealth_fetch_all(
              }
          });
          let r = stealth
@@ -1149,7 +1380,7 @@
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5354,7 @@
+@@ -4796,7 +5354,7 @@ async fn stealth_fetch_all(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1158,7 +1389,7 @@
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5362,70 @@
+@@ -4804,37 +5362,70 @@ async fn stealth_fetch_all(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1170,6 +1401,22 @@
 +            redirects_followed != 0, "wreq", status)
 +    } else { None };
      let body_state = Rc::downgrade(&state);
+-    let body = Box::pin(async move {
+-        let _page_in_flight = page_in_flight;
+-        let mut network_guard = network_guard;
+-        let resp_bytes = response.body.await
+-            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+-        if let Some(ref cbs) = callbacks {
+-            if cbs.has_response_callbacks().await {
+-                let resp = fetch_response(
+-                    current_url.as_str(), status, resp_headers.clone(),
+-                    resp_bytes.clone(), redirected_from,
+-                );
+-                let info = RequestInfo {
+-                    url: resp.url.clone(), method: current_method.clone(),
+-                    headers: resp_headers.clone(), resource_type,
+-                };
+-                cbs.fire_response(&info, &resp).await;
 +    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
 +        Box::pin(async move {
 +            let _page_in_flight = page_in_flight;
@@ -1186,7 +1433,7 @@
 +                    };
 +                    cbs.fire_response(&info, &resp).await;
 +                }
-+            }
+             }
 +            if let Some(state) = body_state.upgrade() {
 +                let mut event = network_guard.event.take().unwrap();
 +                event.url = current_url;
@@ -1218,24 +1465,13 @@
 +        metadata["chunkedBody"] = serde_json::json!(true);
 +        return Ok(metadata.to_string());
 +    }
-     let body = Box::pin(async move {
--        let _page_in_flight = page_in_flight;
--        let mut network_guard = network_guard;
--        let resp_bytes = response.body.await
--            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
--        if let Some(ref cbs) = callbacks {
--            if cbs.has_response_callbacks().await {
--                let resp = fetch_response(
--                    current_url.as_str(), status, resp_headers.clone(),
--                    resp_bytes.clone(), redirected_from,
--                );
--                let info = RequestInfo {
--                    url: resp.url.clone(), method: current_method.clone(),
--                    headers: resp_headers.clone(), resource_type,
--                };
--                cbs.fire_response(&info, &resp).await;
--            }
--        }
++    let body = Box::pin(async move {
++        let mut reader = response.body;
++        let mut bytes = Vec::new();
++        while let Some(chunk) = reader.read_chunk().await
++            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))? {
++            bytes.extend_from_slice(&chunk);
+         }
 -        if let Some(state) = body_state.upgrade() {
 -            let mut event = network_guard.event.take().unwrap();
 -            event.url = current_url;
@@ -1248,17 +1484,11 @@
 -            record_js_network_completion(&state, event, &String::from_utf8_lossy(&resp_bytes), false);
 -        } else { network_guard.event = None; }
 -        Ok(resp_bytes)
-+        let mut reader = response.body;
-+        let mut bytes = Vec::new();
-+        while let Some(chunk) = reader.read_chunk().await
-+            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))? {
-+            bytes.extend_from_slice(&chunk);
-+        }
 +        finish(bytes).await
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -7781,6 +8372,9 @@
+@@ -7781,6 +8372,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
@@ -1268,6 +1498,115 @@
          op_get_cookies(),
          op_set_cookie(),
          op_storage_access(),
+diff --git a/obscura-js/src/runtime.rs b/obscura-js/src/runtime.rs
+index e9398b1..1ec9e33 100644
+--- a/obscura-js/src/runtime.rs
++++ b/obscura-js/src/runtime.rs
+@@ -431,7 +431,14 @@ impl Drop for WatchdogToken {
+ // Observation deadlines are checked between browser tasks. A task which has
+ // already started receives this bounded completion allowance, matching the
+ // fixed-wait path while retaining an absolute backstop for infinite script.
+-const SYNCHRONOUS_TASK_FLOOR_MS: u64 = 5_000;
++//
++// Chromium never terminates a running page task. Terminating one mid-way
++// leaves the page's framework state half-updated: a ChatGPT send whose
++// synchronous proof-of-work/challenge step ran past 5 s was killed, the
++// request still reached the provider, but the SPA never rendered the turn or
++// its reply. 30 s covers that legitimate long tail while still bounding a
++// page stuck in an infinite loop.
++const SYNCHRONOUS_TASK_FLOOR_MS: u64 = 30_000;
+ const WATCHDOG_SCHEDULING_MARGIN_MS: u64 = 500;
+ 
+ /// A [`JsRuntime`] whose isolate is entered for the duration of one operation.
+@@ -692,6 +699,7 @@ impl ObscuraJsRuntime {
+                 },
+                 module_loader: Some(module_loader),
+                 startup_snapshot: Some(SNAPSHOT),
++                op_metrics_factory_fn: Some(crate::cdp_watchdog::native_op_tracker()),
+                 ..Default::default()
+             });
+ 
+@@ -3584,7 +3592,13 @@ impl ObscuraJsRuntime {
+         let fired = token.stop();
+         if fired {
+             self.runtime().v8_isolate().cancel_terminate_execution();
+-            tracing::warn!("V8 watchdog fired: terminated a synchronous overrun");
++            let heap = self.runtime().v8_isolate().get_heap_statistics();
++            tracing::warn!(
++                heap_used_mb = heap.used_heap_size() / (1 << 20),
++                heap_total_mb = heap.total_heap_size() / (1 << 20),
++                heap_limit_mb = heap.heap_size_limit() / (1 << 20),
++                "V8 watchdog fired: terminated a synchronous overrun"
++            );
+         }
+         fired
+     }
+@@ -6046,6 +6060,63 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test(flavor = "current_thread")]
++    async fn worker_messages_carry_transferred_ports() {
++        // #1877: a page worker connects through `{ports: [port]}` of the
++        // first message; without MessageEvent.ports it threw on every load.
++        let mut rt = setup_runtime("<html><body></body></html>");
++        rt.execute_script(
++            "worker-transferred-ports",
++            r#"
++            globalThis.__portReplies = [];
++            const source = `
++                function connect(event) {
++                    let { ports: [port] } = event;
++                    port.addEventListener('message', ({ data }) => {
++                        if (data === 'ping') port.postMessage('pong');
++                    });
++                    port.start();
++                    port.postMessage('connected');
++                }
++                self.onmessage = event => {
++                    if (event.ports.length === 0) {
++                        const back = new MessageChannel();
++                        back.port1.onmessage = ({ data }) => postMessage(['back', data]);
++                        postMessage(['empty-ports', Array.isArray(event.ports)], [back.port2]);
++                        return;
++                    }
++                    connect(event);
++                };
++            `;
++            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
++            const worker = new Worker(url);
++            const channel = new MessageChannel();
++            channel.port1.onmessage = ({ data }) => {
++                __portReplies.push(data);
++                if (data === 'connected') channel.port1.postMessage('ping');
++            };
++            worker.onmessage = event => {
++                __portReplies.push(event.data);
++                if (event.ports.length === 1) event.ports[0].postMessage('via-transferred-port');
++            };
++            worker.postMessage('connect', [channel.port2]);
++            worker.postMessage('plain');
++        "#,
++        )
++        .unwrap();
++        rt.run_event_loop_bounded(100).await.unwrap();
++        let replies = rt.evaluate("__portReplies").unwrap();
++        let replies = replies.as_array().unwrap();
++        for expected in [
++            serde_json::json!("connected"),
++            serde_json::json!("pong"),
++            serde_json::json!(["empty-ports", true]),
++            serde_json::json!(["back", "via-transferred-port"]),
++        ] {
++            assert!(replies.contains(&expected), "missing {expected} in {replies:?}");
++        }
++    }
++
+     #[tokio::test(flavor = "current_thread")]
+     async fn worker_initializes_once_and_retains_message_state() {
+         let mut rt = setup_runtime("<html><body></body></html>");
+diff --git a/obscura-net/Cargo.toml b/obscura-net/Cargo.toml
+index 3bc5119..e7dae7c 100644
 --- a/obscura-net/Cargo.toml
 +++ b/obscura-net/Cargo.toml
 @@ -1,23 +1,24 @@
@@ -1307,14 +1646,14 @@
  async-trait = "0.1"
  encoding_rs = "0.8"
  tempfile = "3"
+diff --git a/obscura-net/src/client.rs b/obscura-net/src/client.rs
+index f887c63..8fe74ef 100644
 --- a/obscura-net/src/client.rs
 +++ b/obscura-net/src/client.rs
-@@ -840,6 +840,66 @@
-         body.extend_from_slice(&chunk);
-     }
+@@ -842,6 +842,66 @@ async fn read_reqwest_body_limited(
      Ok(body)
-+}
-+
+ }
+ 
 +/// Owns an already policy-checked reqwest response for read-driven delivery.
 +/// Redirect, cookie and CORS decisions remain with the request caller.
 +pub struct ReqwestBodyReader {
@@ -1373,12 +1712,16 @@
 +            self.failed = true;
 +        }
 +    }
- }
- 
++}
++
  pub struct ObscuraHttpClient {
+     client: tokio::sync::OnceCell<Client>,
+     proxy_url: Option<String>,
+diff --git a/obscura-net/src/cookies.rs b/obscura-net/src/cookies.rs
+index f5e35f5..2630a67 100644
 --- a/obscura-net/src/cookies.rs
 +++ b/obscura-net/src/cookies.rs
-@@ -269,7 +269,13 @@
+@@ -269,7 +269,13 @@ impl CookieJar {
                  result.push(CookieInfo {
                      name: entry.name.clone(),
                      value: entry.value.clone(),
@@ -1393,7 +1736,7 @@
                      path: entry.path.clone(),
                      secure: entry.secure,
                      http_only: entry.http_only,
-@@ -1318,7 +1324,7 @@
+@@ -1318,7 +1324,7 @@ mod tests {
      }
  
      #[test]
@@ -1402,7 +1745,7 @@
          // The dotted spelling comes LAST. That is why an implementation which only
          // canonicalizes the map key and leaves `entry.domain` raw also fails here.
          let jar = CookieJar::new();
-@@ -1327,7 +1333,9 @@
+@@ -1327,7 +1333,9 @@ mod tests {
  
          let all = marker(&jar);
          assert_eq!(all.len(), 1, "both spellings collapse, got: {all:?}");
@@ -1413,14 +1756,14 @@
          assert_eq!(all[0].value, "two", "newer value must win");
      }
  
+diff --git a/obscura-net/src/wreq_client.rs b/obscura-net/src/wreq_client.rs
+index 2f67d18..9cb262d 100644
 --- a/obscura-net/src/wreq_client.rs
 +++ b/obscura-net/src/wreq_client.rs
-@@ -201,6 +201,95 @@
-     pub status: u16,
-     pub headers: HashMap<String, String>,
+@@ -203,6 +203,95 @@ pub struct StealthResponseHeaders {
      pub body: futures_util::future::BoxFuture<'static, Result<Vec<u8>, ObscuraNetError>>,
-+}
-+
+ }
+ 
 +/// Pull-driven body ownership for scripted fetch. No producer task or
 +/// unbounded queue: transport is polled only by the consumer's read.
 +#[cfg(feature = "stealth")]
@@ -1508,10 +1851,12 @@
 +    pub status: u16,
 +    pub headers: HashMap<String, String>,
 +    pub body: StealthBodyReader,
- }
- 
++}
++
  #[cfg(feature = "stealth")]
-@@ -516,7 +605,7 @@
+ impl StealthHttpClient {
+     pub fn new(cookie_jar: Arc<CookieJar>) -> Self {
+@@ -516,7 +605,7 @@ impl StealthHttpClient {
          })
      }
  
@@ -1520,7 +1865,7 @@
      pub async fn send_single_headers_with_context(
          &self,
          method: &str,
-@@ -527,12 +616,42 @@
+@@ -527,12 +616,42 @@ impl StealthHttpClient {
          store_cookies: bool,
          max_body_bytes: usize,
      ) -> Result<StealthResponseHeaders, ObscuraNetError> {
@@ -1565,7 +1910,7 @@
              });
          }
  
-@@ -575,14 +694,10 @@
+@@ -575,14 +694,10 @@ impl StealthHttpClient {
              .iter()
              .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
              .collect();
@@ -1582,213 +1927,11 @@
          })
      }
  
---- a/obscura-js/src/runtime.rs
-+++ b/obscura-js/src/runtime.rs
-@@ -431,7 +431,14 @@
- // Observation deadlines are checked between browser tasks. A task which has
- // already started receives this bounded completion allowance, matching the
- // fixed-wait path while retaining an absolute backstop for infinite script.
--const SYNCHRONOUS_TASK_FLOOR_MS: u64 = 5_000;
-+//
-+// Chromium never terminates a running page task. Terminating one mid-way
-+// leaves the page's framework state half-updated: a ChatGPT send whose
-+// synchronous proof-of-work/challenge step ran past 5 s was killed, the
-+// request still reached the provider, but the SPA never rendered the turn or
-+// its reply. 30 s covers that legitimate long tail while still bounding a
-+// page stuck in an infinite loop.
-+const SYNCHRONOUS_TASK_FLOOR_MS: u64 = 30_000;
- const WATCHDOG_SCHEDULING_MARGIN_MS: u64 = 500;
- 
- /// A [`JsRuntime`] whose isolate is entered for the duration of one operation.
-@@ -692,6 +699,7 @@
-                 },
-                 module_loader: Some(module_loader),
-                 startup_snapshot: Some(SNAPSHOT),
-+                op_metrics_factory_fn: Some(crate::cdp_watchdog::native_op_tracker()),
-                 ..Default::default()
-             });
- 
-@@ -3584,7 +3592,13 @@
-         let fired = token.stop();
-         if fired {
-             self.runtime().v8_isolate().cancel_terminate_execution();
--            tracing::warn!("V8 watchdog fired: terminated a synchronous overrun");
-+            let heap = self.runtime().v8_isolate().get_heap_statistics();
-+            tracing::warn!(
-+                heap_used_mb = heap.used_heap_size() / (1 << 20),
-+                heap_total_mb = heap.total_heap_size() / (1 << 20),
-+                heap_limit_mb = heap.heap_size_limit() / (1 << 20),
-+                "V8 watchdog fired: terminated a synchronous overrun"
-+            );
-         }
-         fired
-     }
---- a/obscura-js/src/cdp_watchdog.rs
-+++ b/obscura-js/src/cdp_watchdog.rs
-@@ -64,6 +64,31 @@
-         for gen in expired {
-             if let Some(slot) = guard.0.remove(&gen) {
-                 slot.fired.store(true, Ordering::SeqCst);
-+                // A native op does not service V8 interrupts, so the stack
-+                // capture below cannot run until it returns. Record which
-+                // synchronous op (if any) is executing right now.
-+                if let Some((op, started)) = current_native_op() {
-+                    tracing::warn!(
-+                        op,
-+                        op_elapsed_ms = started.elapsed().as_millis() as u64,
-+                        "V8 watchdog overrun inside a native op"
-+                    );
-+                }
-+                // Record which script frames were running before the task is
-+                // killed, so an overrun can be attributed. The interrupt runs
-+                // on the isolate's own thread at its next interrupt check;
-+                // give it a brief window before termination pre-empts it.
-+                STACK_CAPTURE_PENDING.store(true, Ordering::SeqCst);
-+                if slot
-+                    .handle
-+                    .request_interrupt(log_overrun_stack, std::ptr::null_mut())
-+                {
-+                    std::thread::sleep(OVERRUN_STACK_WINDOW);
-+                }
-+                // An interrupt that only runs after termination (the task was
-+                // inside a native op) would capture whatever runs next, not
-+                // the overrun; close the window so it logs nothing (#1878).
-+                STACK_CAPTURE_PENDING.store(false, Ordering::SeqCst);
-                 slot.handle.terminate_execution();
-             }
-         }
-@@ -120,3 +145,128 @@
-     s.cv.notify_one();
-     armed.fired.load(Ordering::SeqCst)
- }
-+
-+/// Set while a stack-capture interrupt may still describe the overrunning
-+/// task; the interrupt only logs if it runs inside that window.
-+static STACK_CAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
-+
-+/// How long the watchdog waits for the stack-capture interrupt to run.
-+const OVERRUN_STACK_WINDOW: Duration = Duration::from_millis(150);
-+/// Frames recorded per overrun.
-+const OVERRUN_STACK_FRAMES: usize = 12;
-+
-+/// Log the currently executing JavaScript frames of an overrunning task:
-+/// function name, script file name (path tail, no query or fragment) and
-+/// line:column. Never script source, arguments or page content.
-+extern "C" fn log_overrun_stack(
-+    isolate: deno_core::v8::UnsafeRawIsolatePtr,
-+    _data: *mut std::ffi::c_void,
-+) {
-+    use deno_core::v8;
-+    if !STACK_CAPTURE_PENDING.swap(false, Ordering::SeqCst) {
-+        return;
-+    }
-+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
-+    v8::scope!(let handle_scope, &mut isolate);
-+    // SAFETY: `HandleScope<()>` and `HandleScope<Context>` differ only in a
-+    // phantom context parameter (the binding asserts identical layout). The
-+    // calls below use only the isolate pointer (stack trace, frames, string
-+    // conversion) and never read the scope's context.
-+    let scope: &v8::PinScope<'_, '_> = unsafe { std::mem::transmute(&*handle_scope) };
-+    let Some(stack) = v8::StackTrace::current_stack_trace(scope, OVERRUN_STACK_FRAMES) else {
-+        tracing::warn!("V8 watchdog overrun: no JavaScript stack available");
-+        return;
-+    };
-+    let mut frames = Vec::new();
-+    for index in 0..stack.get_frame_count() {
-+        let Some(frame) = stack.get_frame(scope, index) else {
-+            continue;
-+        };
-+        let function = frame
-+            .get_function_name(scope)
-+            .map(|name| name.to_rust_string_lossy(scope))
-+            .filter(|name| !name.is_empty())
-+            .unwrap_or_else(|| "<anonymous>".to_owned());
-+        let script = frame
-+            .get_script_name_or_source_url(scope)
-+            .map(|name| script_tail(&name.to_rust_string_lossy(scope)))
-+            .unwrap_or_else(|| "<unknown>".to_owned());
-+        frames.push(format!(
-+            "{}@{}:{}:{}",
-+            truncate(&function, 48),
-+            script,
-+            frame.get_line_number(),
-+            frame.get_column()
-+        ));
-+    }
-+    tracing::warn!(frames = %frames.join(" < "), "V8 watchdog overrun stack");
-+}
-+
-+/// Last path segment of a script URL, without query or fragment. Inline
-+/// and eval scripts keep a bounded marker.
-+fn script_tail(url: &str) -> String {
-+    let without_suffix = url.split(['?', '#']).next().unwrap_or_default();
-+    if without_suffix.starts_with("data:") {
-+        return "<data-url>".to_owned();
-+    }
-+    let tail = without_suffix
-+        .rsplit('/')
-+        .find(|segment| !segment.is_empty())
-+        .unwrap_or("<inline>");
-+    truncate(tail, 64)
-+}
-+
-+fn truncate(text: &str, max_chars: usize) -> String {
-+    text.chars().take(max_chars).collect()
-+}
-+
-+#[cfg(test)]
-+mod overrun_stack_tests {
-+    use super::script_tail;
-+
-+    #[test]
-+    fn script_names_keep_only_a_bounded_path_tail() {
-+        assert_eq!(
-+            script_tail("https://cdn.example/assets/app.123.js?token=secret#x"),
-+            "app.123.js"
-+        );
-+        assert_eq!(script_tail("data:text/javascript,alert(1)"), "<data-url>");
-+        assert_eq!(script_tail(""), "<inline>");
-+        assert_eq!(script_tail("https://chatgpt.com/"), "chatgpt.com");
-+    }
-+}
-+
-+/// Stack of synchronous native ops currently executing (an op can call back
-+/// into JavaScript that calls another op). Names are static op identifiers.
-+static NATIVE_OPS: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
-+
-+/// Op-metrics factory recording entry and exit of synchronous ops, so a
-+/// watchdog overrun inside native code can be attributed. Async ops never
-+/// block the isolate and are not tracked.
-+pub fn native_op_tracker() -> deno_core::OpMetricsFactoryFn {
-+    Box::new(|_id, _count, decl| {
-+        if decl.is_async {
-+            return None;
-+        }
-+        let name = decl.name;
-+        Some(std::rc::Rc::new(
-+            move |_ctx, event, _source| match event {
-+                deno_core::OpMetricsEvent::Dispatched => {
-+                    if let Ok(mut ops) = NATIVE_OPS.lock() {
-+                        ops.push((name, Instant::now()));
-+                    }
-+                }
-+                deno_core::OpMetricsEvent::Completed | deno_core::OpMetricsEvent::Error => {
-+                    if let Ok(mut ops) = NATIVE_OPS.lock() {
-+                        ops.pop();
-+                    }
-+                }
-+                _ => {}
-+            },
-+        ))
-+    })
-+}
-+
-+fn current_native_op() -> Option<(&'static str, Instant)> {
-+    NATIVE_OPS.lock().ok()?.last().copied()
-+}
+diff --git a/obscura-render/src/inline.rs b/obscura-render/src/inline.rs
+index 125c1d6..9c01c7c 100644
 --- a/obscura-render/src/inline.rs
 +++ b/obscura-render/src/inline.rs
-@@ -828,6 +828,10 @@
+@@ -828,6 +828,10 @@ struct InlineBoundaryEvent {
      position: usize,
      is_start: bool,
      edge: InlineEdge,
@@ -1799,7 +1942,7 @@
  }
  
  #[derive(Clone, Copy, Debug)]
-@@ -1620,6 +1624,19 @@
+@@ -1620,6 +1624,19 @@ impl TextEngine {
          for event in &mut boundary_events {
              event.position = event.position.min(text_len);
          }
@@ -1819,7 +1962,7 @@
          let owner_text = (!owner_boxes.is_empty()).then(|| {
              let mut text = String::with_capacity(text_len);
              for (span, _) in &spans {
-@@ -2117,6 +2134,10 @@
+@@ -2117,6 +2134,10 @@ impl TextEngine {
      /// owners never creates a font-shaping boundary or disables ligatures.
      pub(crate) fn inline_owner_line_fragments(&self) -> Vec<InlineOwnerLineFragment> {
          let mut out: Vec<InlineOwnerLineFragment> = Vec::new();
@@ -1830,7 +1973,7 @@
          for (item_index, item) in self.items.iter().enumerate() {
              let Some(source) = item.owner_text.as_deref() else {
                  continue;
-@@ -2169,16 +2190,14 @@
+@@ -2169,16 +2190,14 @@ impl TextEngine {
                      let x = item.origin.0 + first_line_offset + alignment_shift + raw_left;
                      let width = (raw_right - raw_left).max(0.0);
                      let baseline_y = item.origin.1 + run.line_y;
@@ -1850,7 +1993,7 @@
                          out.push(InlineOwnerLineFragment {
                              owner: owner.owner,
                              item_index,
-@@ -2553,6 +2572,7 @@
+@@ -2553,6 +2572,7 @@ impl Collector {
              position: self.text_len,
              is_start: true,
              edge: start_edge,
@@ -1858,7 +2001,7 @@
          });
          self.owners.push(ActiveInlineOwner {
              owner,
-@@ -2572,6 +2592,7 @@
+@@ -2572,6 +2592,7 @@ impl Collector {
              position: self.text_len,
              is_start: false,
              edge: active.end_edge,
@@ -1866,7 +2009,7 @@
          });
          self.owner_boxes.push(InlineOwnerBox {
              owner,
-@@ -2916,12 +2937,15 @@
+@@ -2916,12 +2937,15 @@ fn boundary_event_on_line(
      line_start: usize,
      line_end: usize,
  ) -> bool {
@@ -1887,7 +2030,7 @@
      if empty {
          (event.position >= line_start && event.position < line_end)
              || (line_end == source_end && event.position == line_end)
-@@ -2932,8 +2956,19 @@
+@@ -2932,8 +2956,19 @@ fn boundary_event_on_line(
      }
  }
  
@@ -1908,7 +2051,7 @@
          .iter()
          .filter(|event| boundary_event_on_line(item, event, line_start, line_end))
          .map(|event| event.edge.advance())
-@@ -2955,7 +2990,8 @@
+@@ -2955,7 +2990,8 @@ fn line_advance_before_event(
      line_start: usize,
      line_end: usize,
  ) -> f32 {
@@ -1918,7 +2061,7 @@
          .iter()
          .filter(|event| boundary_event_on_line(item, event, line_start, line_end))
          .map(|event| event.edge.advance())
-@@ -2968,7 +3004,7 @@
+@@ -2968,7 +3004,7 @@ fn line_advance_before_text(
      line_start: usize,
      line_end: usize,
  ) -> f32 {

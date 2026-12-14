@@ -16646,6 +16646,17 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
 
 globalThis.opener = null;
 
+// MessagePorts named in a postMessage transfer list (array or
+// {transfer}). Browsers expose them as MessageEvent.ports, which is always an
+// array; ChatGPT's app-data-worker destructures `{ports: [port]}` (#1877).
+function _workerTransferPorts(transfer) {
+  const list = Array.isArray(transfer)
+    ? transfer
+    : (transfer && Array.isArray(transfer.transfer) ? transfer.transfer : []);
+  const Port = globalThis.MessagePort;
+  return Object.freeze(list.filter((item) => typeof Port === 'function' && item instanceof Port));
+}
+
 globalThis.Worker = class Worker {
   constructor(url) {
     this.onmessage = null;
@@ -16684,9 +16695,9 @@ globalThis.Worker = class Worker {
       onmessage: null,
       WorkerGlobalScope: function WorkerGlobalScope() {},
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
-      postMessage: (msg) => {
+      postMessage: (msg, transfer) => {
         if (worker._terminated) return;
-        const evt = { data: msg };
+        const evt = { data: msg, ports: _workerTransferPorts(transfer) };
         if (worker.onmessage) worker.onmessage(evt);
         const ls = worker._listeners['message'] || [];
         for (const h of ls) h(evt);
@@ -16731,22 +16742,23 @@ globalThis.Worker = class Worker {
     } finally {
       if (!this._terminated) {
         this._scope = scope;
-        for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
+        for (const [data, transfer] of this._pendingMessages.splice(0)) this.postMessage(data, transfer);
       }
     }
   }
-  postMessage(data) {
+  postMessage(data, transfer) {
     if (this._terminated) return;
     if (!this._scope) {
-      this._pendingMessages.push(data);
+      this._pendingMessages.push([data, transfer]);
       return;
     }
     const worker = this;
+    const ports = _workerTransferPorts(transfer);
     setTimeout(() => {
       if (worker._terminated || !worker._scope) return;
       const scope = worker._scope;
       try {
-        const event = { data };
+        const event = { data, ports };
         if (typeof scope.onmessage === 'function') scope.onmessage.call(scope, event);
         const evs = (scope._ev && scope._ev['message']) || [];
         for (const handler of evs.slice()) handler.call(scope, event);
