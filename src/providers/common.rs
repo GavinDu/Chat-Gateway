@@ -626,45 +626,54 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
         return [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n');
     };
     // Language label shown in a code block's header, outside the code body.
-    const codeHeaderLabel = (container, code) => {
-        const header = [];
-        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-        for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-            if (code.contains(text) || text.parentElement?.closest(RESPONSE_CONTROL)) continue;
-            if ((text.data || '').trim()) header.push(text);
+    // A code block's header is the nearest ancestor (up to six levels) whose
+    // other text is only short header chrome: at most six nodes of at most
+    // 40 chars (language label plus control words such as "Copy code").
+    // Longer text means surrounding prose and stops the search. Returns the
+    // container, its chrome text nodes and the language label, if any.
+    const CODE_HEADER_WORDS = new Set(['copy', 'copy code', 'copied', 'copied!', 'edit', 'run', 'download', 'wrap', 'code', 'show more', 'show less', 'preview', 'expand', 'collapse']);
+    const codeBlockHeader = code => {
+        for (let cur = code.parentElement, depth = 0; cur && depth < 6; cur = cur.parentElement, depth++) {
+            const chrome = [];
+            let prose = false;
+            const walker = document.createTreeWalker(cur, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                if (code.contains(text)) continue;
+                const value = (text.data || '').trim();
+                if (!value) continue;
+                if (value.length > 40 || chrome.length >= 6) { prose = true; break; }
+                chrome.push(text);
+            }
+            if (prose) return null;
+            if (!chrome.length) continue;
+            const label = chrome.find(text => {
+                const value = text.data.trim().toLowerCase();
+                return !CODE_HEADER_WORDS.has(value) && codeLanguage(value) !== '';
+            }) || null;
+            return { container: cur, chrome, label };
         }
-        return header.length === 1 ? header[0] : null;
+        return null;
+    };
+    const codeHeaderLabel = (container, code) => {
+        const header = codeBlockHeader(code);
+        return header && header.container === container ? header.label : null;
     };
     const codeLanguage = value => {
         const lang = String(value || '').trim().toLowerCase();
         return /^[a-z0-9][a-z0-9+#._-]{0,23}$/.test(lang) ? lang : '';
     };
-    // The code block's wrapper is the nearest ancestor holding exactly one
-    // other non-empty text node (its header label). Stop at an ancestor with
-    // more text: that is surrounding prose, not the block's header. Live
-    // ChatGPT nests the label several levels above <code>.
     const codeLabelContainer = code => {
-        for (let cur = code.parentElement, depth = 0; cur && depth < 6; cur = cur.parentElement, depth++) {
-            let others = 0;
-            const walker = document.createTreeWalker(cur, NodeFilter.SHOW_TEXT);
-            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-                if (code.contains(text) || text.parentElement?.closest(RESPONSE_CONTROL)) continue;
-                if ((text.data || '').trim()) others++;
-                if (others > 1) break;
-            }
-            if (others === 1) return cur;
-            if (others > 1) return null;
-        }
-        return null;
+        const header = codeBlockHeader(code);
+        return header ? header.container : null;
     };
     // Header labels consumed as a fence language; never emitted as prose.
     const consumedCodeLabels = new Set();
     const markCodeLabels = root => {
         for (const code of root.querySelectorAll('code, .cm-editor')) {
             if (!isStandaloneCodeBlock(code)) continue;
-            const container = codeLabelContainer(code);
-            const label = container ? codeHeaderLabel(container, code) : null;
-            if (label && codeLanguage(label.data)) consumedCodeLabels.add(label);
+            const header = codeBlockHeader(code);
+            // All header chrome is part of the code block, never prose.
+            if (header) for (const text of header.chrome) consumedCodeLabels.add(text);
         }
     };
     const codeHeaderLanguage = (container, code) => {
@@ -1594,6 +1603,21 @@ mod transparent_response_probe_tests {
         assert_eq!(
             probe.text.as_deref().map(str::trim),
             Some("Here:\n\n```python\ndef g(): return 'X'\n```")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_header_chrome_is_not_prose_and_supplies_the_language() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Here is the function you asked for.</p><div class=\"block\">\
+             <div class=\"header\"><span>Python</span><div class=\"copy\"><span>Copy code</span></div></div>\
+             <div class=\"body\"><div><code style=\"white-space: pre\">def g():\n    return 'X'</code></div></div>\
+             </div></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Here is the function you asked for.\n\n```python\ndef g():\n    return 'X'\n```")
         );
     }
 
