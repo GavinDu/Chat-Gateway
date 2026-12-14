@@ -1961,7 +1961,9 @@ async fn real_router_json_failure_retains_typed_request_diagnostic() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    // An admitted attempt that timed out may have delivered the prompt:
+    // final, never a retryable 429 (#1880).
+    assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
     let diagnostic = state
         .provider_sessions
         .last_failed_request("chatgpt")
@@ -5225,10 +5227,11 @@ async fn real_router_refusal_with_transient_fallback_failure_stays_retryable() {
         &["metaai", "chatgpt"],
         vec![
             refusal(),
-            scripted_failure(
-                crate::chat_backend::GatewayErrorKind::Timeout,
-                "provider timed out",
-            ),
+            // Pre-delivery and transient: a post-admission timeout is no
+            // longer retryable (#1880), so it cannot stand in here.
+            ScriptedSend::Events(vec![Err(GatewayError::backend_unavailable(
+                "browser worker is temporarily unavailable",
+            ))]),
         ],
         None,
         memory.clone(),
@@ -5240,6 +5243,49 @@ async fn real_router_refusal_with_transient_fallback_failure_stays_retryable() {
     assert!(
         response.status().is_server_error() || response.status() == StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+#[tokio::test]
+async fn real_router_timeout_after_admission_is_final_not_resent() {
+    // #1880: an admitted ChatGPT turn produced no content until the
+    // deadline; the pool answered a retryable 429, so the client re-sent a
+    // prompt the provider already had. A post-admission timeout must end
+    // the request with a 424 and reach no other provider.
+    for stream in [false, true] {
+        let server = config::ServerConfig {
+            availability_wait_seconds: 30,
+            ..config::ServerConfig::default()
+        };
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        let (app, _, backend) = fixture_with_server_config(
+            &["chatgpt", "metaai"],
+            vec![
+                ScriptedSend::Events(vec![Err(GatewayError::timeout("provider timed out"))]),
+                ScriptedSend::Events(vec![Ok(crate::chat_backend::ChatEvent {
+                    content: "must not be reached".into(),
+                    done: true,
+                })]),
+            ],
+            None,
+            memory.clone(),
+            memory,
+            server,
+        );
+        let started = std::time::Instant::now();
+        let response = send(app, stream, "fake-model", "admitted_timeout_001").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FAILED_DEPENDENCY,
+            "stream={stream}"
+        );
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            1,
+            "a possibly delivered prompt must not be re-sent (stream={stream})"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 }
 
 #[tokio::test]

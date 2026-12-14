@@ -198,7 +198,7 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
         Some(GatewayErrorKind::ProviderBusy) => "provider_busy",
         Some(GatewayErrorKind::SessionExpired) => "session_expired",
         Some(GatewayErrorKind::Challenge) => "challenge",
-        Some(GatewayErrorKind::Timeout) => "timeout",
+        Some(GatewayErrorKind::Timeout) => TIMEOUT_REASON,
         Some(GatewayErrorKind::Memory) => "memory",
         Some(GatewayErrorKind::ProviderFailure) => "provider_failure",
         Some(GatewayErrorKind::ProviderAssetBlocked) => "asset_blocked",
@@ -216,6 +216,8 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
 const REFUSED_REASON: &str = "provider_refused";
 /// Safe reason label of a provider whose composer would not hold this prompt.
 const INPUT_REJECTED_REASON: &str = "input_rejected";
+/// Safe reason label of a provider attempt that ran out of time.
+const TIMEOUT_REASON: &str = "timeout";
 /// Safe reason label of a send whose delivery could not be confirmed.
 const DELIVERY_UNKNOWN_REASON: &str = "delivery_unknown";
 
@@ -241,6 +243,21 @@ impl RequestRejections {
             self.rejected.insert(provider.to_owned());
         } else if reason == DELIVERY_UNKNOWN_REASON {
             self.delivery_unknown = true;
+        }
+    }
+
+    /// Record a failure of an attempt the backend already admitted. By then
+    /// the prompt may be with the provider: a timeout there (no first
+    /// content, or an unfinished answer) is a possibly delivered send, so it
+    /// ends the request like an unconfirmed send (#1880). Re-sending it would
+    /// put the prompt into the provider conversation twice and repeat any
+    /// connector side effects. Admission-stage timeouts never reach a
+    /// provider page and keep using [`Self::note`].
+    fn note_after_admission(&mut self, provider: &str, reason: &str) {
+        if reason == TIMEOUT_REASON {
+            self.delivery_unknown = true;
+        } else {
+            self.note(provider, reason);
         }
     }
 
@@ -343,7 +360,10 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
 
 #[cfg(test)]
 mod safe_attempt_phase_tests {
-    use super::{persistence_failure_log_category, safe_backend_reason};
+    use super::{
+        persistence_failure_log_category, safe_backend_reason, RequestRejections,
+        INPUT_REJECTED_REASON, TIMEOUT_REASON,
+    };
     use crate::chat_backend::{GatewayError, GatewayErrorKind};
 
     #[test]
@@ -362,6 +382,27 @@ mod safe_attempt_phase_tests {
             assert!(!persistence_failure_log_category(&error).contains("private"));
             assert!(!persistence_failure_log_category(&error).contains("SQL"));
         }
+    }
+
+    #[test]
+    fn only_post_admission_timeouts_end_the_request_as_delivery_unknown() {
+        let mut admission = RequestRejections::default();
+        admission.note("chatgpt", TIMEOUT_REASON);
+        assert!(
+            !admission.delivery_unknown,
+            "admission never reached a page"
+        );
+        assert!(!admission.contains("chatgpt"));
+
+        let mut admitted = RequestRejections::default();
+        admitted.note_after_admission("chatgpt", TIMEOUT_REASON);
+        assert!(admitted.delivery_unknown);
+
+        let mut other = RequestRejections::default();
+        other.note_after_admission("chatgpt", "backend_unavailable");
+        assert!(!other.delivery_unknown);
+        other.note_after_admission("chatgpt", INPUT_REJECTED_REASON);
+        assert!(other.contains("chatgpt"));
     }
 
     #[test]
@@ -733,7 +774,7 @@ pub(super) async fn run(
                     provider_timeout.saturating_sub(provider_started.elapsed());
                 let first_event = first_event(&mut rx, first_chunk_timeout).await;
                 let first_failure_reason = match &first_event {
-                    chat_service::FirstEvent::Timeout => "timeout",
+                    chat_service::FirstEvent::Timeout => TIMEOUT_REASON,
                     chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
                     chat_service::FirstEvent::EmptyCompletion => "empty_completion",
                     chat_service::FirstEvent::Closed => "stream_closed_before_content",
@@ -752,7 +793,7 @@ pub(super) async fn run(
                             provider_started,
                             request_started,
                         );
-                        rejections.note(&provider_name, first_failure_reason);
+                        rejections.note_after_admission(&provider_name, first_failure_reason);
                         note_pool_attempt(
                             &mut attempted,
                             &provider_name,
@@ -887,7 +928,7 @@ pub(super) async fn run(
                     return response;
                 }
                 Err((message, kind)) => {
-                    rejections.note(&provider_name, safe_backend_reason(kind));
+                    rejections.note_after_admission(&provider_name, safe_backend_reason(kind));
                     note_pool_attempt(
                         &mut attempted,
                         &provider_name,
@@ -973,7 +1014,7 @@ pub(super) async fn run(
         );
         return chat_backend::GatewayError::typed(
             chat_backend::GatewayErrorKind::DeliveryUnknown,
-            "provider did not confirm the submitted prompt; it may have been delivered",
+            "provider did not confirm or finish the submitted prompt; it may have been delivered",
             false,
         )
         .into_response();
