@@ -2350,6 +2350,719 @@ index 2f67d18..9cb262d 100644
          })
      }
  
+diff --git a/obscura-render/src/css.rs b/obscura-render/src/css.rs
+index 81d5235..d8cf8c7 100644
+--- a/obscura-render/src/css.rs
++++ b/obscura-render/src/css.rs
+@@ -125,7 +125,8 @@ enum RelationalSelectorKey {
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub(crate) struct RelationalInvalidation {
+     pub rule_order: usize,
+-    anchor_key: Option<RelationalSelectorKey>,
++    /// Any-of positive keys the anchor must match; `None` matches any element.
++    anchor_keys: Option<Vec<RelationalSelectorKey>>,
+     relative_keys: Vec<RelationalSelectorKey>,
+     pub anchor_reaches: InvalidationReaches,
+     pub unkeyed_subject: bool,
+@@ -133,6 +134,30 @@ pub(crate) struct RelationalInvalidation {
+     pub structural_side_effect: bool,
+     pub text_side_effect: bool,
+     pub unrepresentable_outer_path: bool,
++    /// Positive keys of every compound in the relative selector that carries
++    /// `:empty` or a tree-structural pseudo-class. Those are the only elements
++    /// whose state a child-list or text mutation can flip; `None` when any such
++    /// compound is unkeyed or nests a complex selector (#1918).
++    structural_keys: Option<Vec<RelationalSelectorKey>>,
++    /// When every alternative is a pure child chain (`> a > b`), the number of
++    /// `>` steps: an anchor is then at most this many levels above the element
++    /// whose state changed (#1918). `None` for descendant or sibling paths.
++    pub child_chain_depth: Option<usize>,
++    /// Every alternative's subject requires positive top-level focus state
++    /// (`:focus`, `:focus-visible`, `:focus-within`). A freshly inserted
++    /// subtree holds no focus, so it cannot newly match such a subject (#1918).
++    pub subject_requires_focus: bool,
++    /// Every alternative starts with `+`/`~`: the path only reaches the
++    /// anchor's following siblings and their subtrees, so a mutation inside
++    /// the anchor's own subtree (its descendants) cannot change it (#1918).
++    pub sibling_led: bool,
++    /// Every alternative with an unkeyed subject is one sibling step
++    /// (`~X` / `+X`): an insertion can then newly match only the inserted
++    /// node itself, so its previous siblings are the only anchors (#1918).
++    pub unkeyed_subject_is_single_sibling_step: bool,
++    /// Per-step any-of keys (`None` = unkeyed) of each alternative when all
++    /// alternatives are pure child chains (#1918).
++    child_chain_steps: Option<Vec<Vec<Option<Vec<RelationalSelectorKey>>>>>,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -186,8 +211,44 @@ fn relational_key_may_match(
+ }
+ 
+ impl RelationalInvalidation {
++    /// Whether a structural/`:empty` state change of `node` (an element whose
++    /// child list or text changed, or one of its children) can affect this
++    /// `:has()`. Unknown shapes answer true.
++    pub(crate) fn structural_change_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
++        match &self.structural_keys {
++            None => true,
++            Some(keys) => keys
++                .iter()
++                .any(|key| relational_key_may_match(Some(key), tree, node)),
++        }
++    }
++
++    /// For pure child chains: whether some alternative can run from the
++    /// anchor through the existing `intermediates` (the anchor's child down
++    /// to the inserted node's parent) to an element of the inserted subtree.
++    /// Each existing step must satisfy that step's positive key, if any.
++    pub(crate) fn child_chain_admits(&self, tree: &DomTree, intermediates: &[NodeId]) -> bool {
++        let Some(alternatives) = &self.child_chain_steps else {
++            return true;
++        };
++        alternatives.iter().any(|steps| {
++            steps.len() > intermediates.len()
++                && intermediates.iter().zip(steps).all(|(node, keys)| match keys {
++                    None => true,
++                    Some(keys) => keys
++                        .iter()
++                        .any(|key| relational_key_may_match(Some(key), tree, *node)),
++                })
++        })
++    }
++
+     pub(crate) fn anchor_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
+-        relational_key_may_match(self.anchor_key.as_ref(), tree, node)
++        match &self.anchor_keys {
++            None => relational_key_may_match(None, tree, node),
++            Some(keys) => keys
++                .iter()
++                .any(|key| relational_key_may_match(Some(key), tree, node)),
++        }
+     }
+ 
+     pub(crate) fn relative_path_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
+@@ -824,6 +885,42 @@ fn relative_selector_subject_has_key(selector: &str) -> bool {
+ /// Pick one positive key which every match of this exact anchor compound must
+ /// have. Functional pseudos are skipped as opaque boolean expressions; using
+ /// a key from one `:is()` arm as a mandatory filter would be unsound.
++/// Positive any-of keys for an anchor compound. Besides the compound's own
++/// key, a leading `:is()`/`:where()` whose every alternative's subject is
++/// keyed yields the union of those keys (#1918): the anchor must match one
++/// alternative, hence that alternative's subject key.
++fn relational_anchor_keys(compound: &str) -> Option<Vec<RelationalSelectorKey>> {
++    if let Some(key) = relational_anchor_key(compound) {
++        return Some(vec![key]);
++    }
++    let chars = compound.trim().chars().collect::<Vec<_>>();
++    if chars.first() != Some(&':') {
++        return None;
++    }
++    let (name, open) = consume_css_identifier(&chars, 1);
++    if !matches!(
++        name.to_ascii_lowercase().as_str(),
++        "is" | "where" | "matches" | "-webkit-any" | "any"
++    ) || chars.get(open) != Some(&'(')
++    {
++        return None;
++    }
++    let close = matching_delimiter(&chars, open, '(', ')')?;
++    let arguments: String = chars[open + 1..close].iter().collect();
++    let mut keys = Vec::new();
++    for alternative in split_selector_list(&arguments) {
++        let (compounds, malformed) = invalidation_compounds(alternative.trim());
++        if malformed {
++            return None;
++        }
++        let (subject, _) = compounds.last()?;
++        for key in relational_anchor_keys(subject)? {
++            push_relational_selector_key(&mut keys, key);
++        }
++    }
++    (!keys.is_empty()).then_some(keys)
++}
++
+ fn relational_anchor_key(compound: &str) -> Option<RelationalSelectorKey> {
+     if let Some(local_name) = compound_local_name(compound) {
+         return Some(RelationalSelectorKey::LocalName(local_name));
+@@ -1004,6 +1101,228 @@ fn collect_relational_compound_keys(
+     }
+ }
+ 
++const STRUCTURAL_PSEUDOS: &[&str] = &[
++    "empty",
++    "first-child",
++    "last-child",
++    "only-child",
++    "first-of-type",
++    "last-of-type",
++    "only-of-type",
++    "nth-child",
++    "nth-last-child",
++    "nth-of-type",
++    "nth-last-of-type",
++];
++
++/// Keys of the compounds carrying a structural pseudo-class across all
++/// relative-selector alternatives; `None` if any such compound has no
++/// positive key or nests a complex selector (whose pseudo-class would then
++/// describe a different element).
++fn relational_structural_keys(alternatives: &[String]) -> Option<Vec<RelationalSelectorKey>> {
++    let mut keys = Vec::new();
++    for alternative in alternatives {
++        let selector = alternative.trim();
++        let selector = selector
++            .strip_prefix(['>', '+', '~'])
++            .map(str::trim_start)
++            .unwrap_or(selector);
++        let (compounds, malformed) = invalidation_compounds(selector);
++        if malformed {
++            return None;
++        }
++        for (compound, _) in compounds {
++            if !selector_contains_pseudo(&compound, STRUCTURAL_PSEUDOS) {
++                continue;
++            }
++            if compound_nests_complex_selector(&compound) {
++                return None;
++            }
++            push_relational_selector_key(&mut keys, relational_anchor_key(&compound)?);
++        }
++    }
++    Some(keys)
++}
++
++/// True when a functional pseudo-class argument of `compound` (recursively)
++/// contains a combinator, i.e. describes elements other than this one.
++fn compound_nests_complex_selector(compound: &str) -> bool {
++    let chars = compound.chars().collect::<Vec<_>>();
++    let mut index = 0usize;
++    while index < chars.len() {
++        match chars[index] {
++            '\\' => index += 2,
++            '[' => match matching_delimiter(&chars, index, '[', ']') {
++                Some(close) => index = close + 1,
++                None => return true,
++            },
++            ':' => {
++                let start = index + usize::from(chars.get(index + 1) == Some(&':')) + 1;
++                let (name, next) = consume_css_identifier(&chars, start);
++                if chars.get(next) != Some(&'(') {
++                    index = next.max(index + 1);
++                    continue;
++                }
++                let Some(close) = matching_delimiter(&chars, next, '(', ')') else {
++                    return true;
++                };
++                let argument: String = chars[next + 1..close].iter().collect();
++                let name = name.to_ascii_lowercase();
++                let selector_list = if name.starts_with("nth-") {
++                    argument.split_once(" of ").map(|(_, list)| list.to_string())
++                } else if matches!(
++                    name.as_str(),
++                    "is" | "where" | "not" | "matches" | "-webkit-any" | "any" | "has"
++                ) {
++                    Some(argument)
++                } else {
++                    None
++                };
++                if let Some(list) = selector_list {
++                    for alternative in split_selector_list(&list) {
++                        let alternative = alternative.trim();
++                        if alternative.starts_with(['>', '+', '~']) {
++                            return true;
++                        }
++                        let (inner, malformed) = invalidation_compounds(alternative);
++                        if malformed
++                            || inner.len() != 1
++                            || inner.iter().any(|(c, _)| compound_nests_complex_selector(c))
++                        {
++                            return true;
++                        }
++                    }
++                }
++                index = close + 1;
++            }
++            _ => index += 1,
++        }
++    }
++    false
++}
++
++/// Whether the relative selector's subject compound carries `:focus`,
++/// `:focus-visible` or `:focus-within` outside any functional argument.
++fn relative_subject_requires_focus(selector: &str) -> bool {
++    let selector = selector
++        .strip_prefix(['>', '+', '~'])
++        .map(str::trim_start)
++        .unwrap_or(selector);
++    let (compounds, malformed) = invalidation_compounds(selector);
++    if malformed {
++        return false;
++    }
++    let Some((subject, _)) = compounds.last() else {
++        return false;
++    };
++    let chars = subject.chars().collect::<Vec<_>>();
++    let mut index = 0usize;
++    while index < chars.len() {
++        match chars[index] {
++            '\\' => index += 2,
++            '[' => match matching_delimiter(&chars, index, '[', ']') {
++                Some(close) => index = close + 1,
++                None => return false,
++            },
++            ':' => {
++                if chars.get(index + 1) == Some(&':') {
++                    // Pseudo-elements never carry focus state.
++                    return false;
++                }
++                let (name, next) = consume_css_identifier(&chars, index + 1);
++                if chars.get(next) == Some(&'(') {
++                    let Some(close) = matching_delimiter(&chars, next, '(', ')') else {
++                        return false;
++                    };
++                    index = close + 1;
++                    continue;
++                }
++                if matches!(
++                    name.to_ascii_lowercase().as_str(),
++                    "focus" | "focus-visible" | "focus-within"
++                ) {
++                    return true;
++                }
++                index = next.max(index + 1);
++            }
++            _ => index += 1,
++        }
++    }
++    false
++}
++
++/// Positive any-of keys of each step of a pure child chain `> a > b > c`.
++fn child_chain_step_keys(selector: &str) -> Option<Vec<Option<Vec<RelationalSelectorKey>>>> {
++    child_chain_depth(selector)?;
++    let (compounds, malformed) = invalidation_compounds(selector.trim().strip_prefix('>')?.trim_start());
++    if malformed {
++        return None;
++    }
++    Some(
++        compounds
++            .iter()
++            .map(|(compound, _)| relational_anchor_keys(compound))
++            .collect(),
++    )
++}
++
++/// Number of `>` steps when a relative selector is a pure child chain such
++/// as `> a > b:empty`; `None` for any descendant or sibling combinator.
++fn child_chain_depth(selector: &str) -> Option<usize> {
++    let chars = selector.trim().chars().collect::<Vec<_>>();
++    if chars.first() != Some(&'>') {
++        return None;
++    }
++    let mut depth = 0usize;
++    let mut paren = 0usize;
++    let mut bracket = 0usize;
++    let mut quote = None;
++    let mut index = 0usize;
++    let mut previous_significant: Option<char> = None;
++    while index < chars.len() {
++        let ch = chars[index];
++        if ch == '\\' {
++            index += 2;
++            previous_significant = Some('x');
++            continue;
++        }
++        if let Some(active) = quote {
++            if ch == active {
++                quote = None;
++            }
++            index += 1;
++            continue;
++        }
++        match ch {
++            '\'' | '"' => quote = Some(ch),
++            '(' => paren += 1,
++            ')' => paren = paren.checked_sub(1)?,
++            '[' => bracket += 1,
++            ']' => bracket = bracket.checked_sub(1)?,
++            _ => {}
++        }
++        if paren == 0 && bracket == 0 && quote.is_none() {
++            if ch == '>' {
++                depth += 1;
++            } else if ch == '+' || ch == '~' || ch == ',' {
++                return None;
++            } else if ch.is_whitespace() {
++                let next = chars[index..].iter().find(|c| !c.is_whitespace()).copied();
++                if previous_significant.is_some_and(|p| p != '>') && next.is_some_and(|n| n != '>') {
++                    return None;
++                }
++                index += 1;
++                continue;
++            }
++        }
++        if !ch.is_whitespace() {
++            previous_significant = Some(ch);
++        }
++        index += 1;
++    }
++    (paren == 0 && bracket == 0 && quote.is_none() && depth > 0).then_some(depth)
++}
++
+ fn selector_contains_pseudo(selector: &str, names: &[&str]) -> bool {
+     let chars = selector.chars().collect::<Vec<_>>();
+     let mut index = 0usize;
+@@ -1294,9 +1613,14 @@ fn note_compound_dependencies(
+                         let text_side_effect = alternatives.iter().any(|alternative| {
+                             selector_contains_pseudo(alternative.trim(), &["empty"])
+                         });
++                        let structural_keys = relational_structural_keys(&alternatives);
++                        let child_chain_depth = alternatives
++                            .iter()
++                            .map(|alternative| child_chain_depth(alternative.trim()))
++                            .try_fold(0usize, |max, depth| depth.map(|depth| max.max(depth)));
+                         map.push_relational_invalidation(RelationalInvalidation {
+                             rule_order,
+-                            anchor_key: relational_anchor_key(compound),
++                            anchor_keys: relational_anchor_keys(compound),
+                             relative_keys,
+                             anchor_reaches: reaches,
+                             unkeyed_subject: unkeyed,
+@@ -1305,6 +1629,29 @@ fn note_compound_dependencies(
+                             text_side_effect,
+                             unrepresentable_outer_path: reaches
+                                 .contains(InvalidationReaches::CONSERVATIVE),
++                            structural_keys,
++                            child_chain_depth,
++                            unkeyed_subject_is_single_sibling_step: alternatives.iter().all(|alternative| {
++                                let alternative = alternative.trim();
++                                relative_selector_subject_has_key(alternative)
++                                    || (alternative.starts_with(['+', '~'])
++                                        && invalidation_compounds(alternative[1..].trim_start())
++                                            .0
++                                            .len()
++                                            == 1)
++                            }),
++                            child_chain_steps: child_chain_depth.and_then(|_| {
++                                alternatives
++                                    .iter()
++                                    .map(|alternative| child_chain_step_keys(alternative.trim()))
++                                    .collect::<Option<Vec<_>>>()
++                            }),
++                            sibling_led: alternatives
++                                .iter()
++                                .all(|alternative| alternative.trim().starts_with(['+', '~'])),
++                            subject_requires_focus: alternatives
++                                .iter()
++                                .all(|alternative| relative_subject_requires_focus(alternative.trim())),
+                         });
+                         for alternative in alternatives {
+                             note_selector_dependencies(
+diff --git a/obscura-render/src/dom.rs b/obscura-render/src/dom.rs
+index 16279c1..77760ad 100644
+--- a/obscura-render/src/dom.rs
++++ b/obscura-render/src/dom.rs
+@@ -3520,6 +3520,38 @@ fn add_removed_relational_anchor_candidates(
+     }
+ }
+ 
++/// Whether `anchor` is an ancestor of the mutation point within `depth + 1`
++/// levels (the changed element can be the point's parent). Non-ancestors
++/// cannot be reached by a child-only relative selector.
++fn anchor_within_child_chain(
++    tree: &DomTree,
++    mutation: &TreeStyleMutation,
++    anchor: NodeId,
++    depth: usize,
++) -> bool {
++    let mut current = match *mutation {
++        TreeStyleMutation::Insert { node, old_parent, .. } => {
++            if old_parent.is_some() {
++                // A move changes two places; keep the conservative scope.
++                return true;
++            }
++            tree.borrow_node(node).and_then(|node| node.parent)
++        }
++        TreeStyleMutation::Remove { old_parent, .. } => Some(old_parent),
++        TreeStyleMutation::Text { parent, .. } => parent,
++    };
++    for _ in 0..=depth {
++        let Some(id) = current else {
++            return false;
++        };
++        if id == anchor {
++            return true;
++        }
++        current = tree.borrow_node(id).and_then(|node| node.parent);
++    }
++    false
++}
++
+ fn add_relational_anchor_scope(
+     tree: &DomTree,
+     anchor: NodeId,
+@@ -3569,16 +3601,99 @@ fn add_relational_tree_invalidation(
+         }
+     }
+ 
++    // The parent whose child list or text changed: its `:empty` state and its
++    // children's positions are the only structural states a mutation flips.
++    let changed_parent = match *mutation {
++        TreeStyleMutation::Insert { new_parent, .. } => Some(new_parent),
++        TreeStyleMutation::Remove { old_parent, .. } => Some(old_parent),
++        TreeStyleMutation::Text { parent, .. } => parent,
++    };
++    let structural_scope_may_match = |invalidation: &crate::css::RelationalInvalidation| {
++        let Some(parent) = changed_parent else {
++            return true;
++        };
++        invalidation.structural_change_may_match(tree, parent)
++            || tree
++                .children(parent)
++                .into_iter()
++                .any(|child| invalidation.structural_change_may_match(tree, child))
++    };
++    // Previous siblings of a freshly inserted (not moved) node: the only
++    // elements whose following-sibling relation an insertion changes.
++    let inserted_previous_siblings = match *mutation {
++        TreeStyleMutation::Insert { node, old_parent: None, .. } => {
++            let mut siblings = HashSet::new();
++            let mut sibling = tree.borrow_node(node).and_then(|node| node.prev_sibling);
++            while let Some(previous) = sibling {
++                siblings.insert(previous);
++                sibling = tree.borrow_node(previous).and_then(|node| node.prev_sibling);
++            }
++            Some(siblings)
++        }
++        _ => None,
++    };
++    // Ancestors of the mutation point (inclusive of the changed parent).
++    let mutation_ancestors = {
++        let mut ancestors = HashSet::new();
++        let mut current = match *mutation {
++            TreeStyleMutation::Insert { node, .. } => tree.borrow_node(node).and_then(|n| n.parent),
++            TreeStyleMutation::Remove { old_parent, .. } => Some(old_parent),
++            TreeStyleMutation::Text { parent, .. } => parent,
++        };
++        while let Some(id) = current {
++            ancestors.insert(id);
++            current = tree.borrow_node(id).and_then(|n| n.parent);
++        }
++        ancestors
++    };
+     for invalidation in map.relational_invalidations() {
++        // When an insertion triggers this `:has()` only through a sibling
++        // combinator, only the inserted node's previous siblings can change
++        // their match (#1918).
++        let mut sibling_only_anchors = None;
++        let mut structural_trigger = false;
+         let triggered = match mutation {
+                 TreeStyleMutation::Remove { .. } => true,
+-                TreeStyleMutation::Insert { node, .. } => {
+-                    subtree_may_match_relational_path(tree, invalidation, *node)
+-                        || invalidation.unkeyed_subject
++                TreeStyleMutation::Insert { node, old_parent, .. } => {
++                    // A fresh subtree holds no focus: it cannot newly match a
++                    // focus-only subject. A move keeps the conservative path.
++                    let fresh_focus_subject =
++                        old_parent.is_none() && invalidation.subject_requires_focus;
++                    let path_match = subtree_may_match_relational_path(tree, invalidation, *node);
++                    let unkeyed = invalidation.unkeyed_subject && !fresh_focus_subject;
++                    let path_or_subject = path_match || unkeyed;
++                    let structural = invalidation.structural_side_effect
++                        && (structural_scope_may_match(invalidation)
++                            || old_parent.is_some_and(|old| {
++                                invalidation.structural_change_may_match(tree, old)
++                                    || tree.children(old).into_iter().any(|child| {
++                                        invalidation.structural_change_may_match(tree, child)
++                                    })
++                            }));
++                    structural_trigger = structural;
++                    if !structural
++                        && ((!path_or_subject && invalidation.sibling_side_effect)
++                            || (!path_match
++                                && unkeyed
++                                && invalidation.unkeyed_subject_is_single_sibling_step))
++                    {
++                        sibling_only_anchors = inserted_previous_siblings.as_ref();
++                    }
++                    path_or_subject
+                         || invalidation.sibling_side_effect
+-                        || invalidation.structural_side_effect
++                        || (invalidation.structural_side_effect
++                            && (structural_scope_may_match(invalidation)
++                                || old_parent.is_some_and(|old| {
++                                    invalidation.structural_change_may_match(tree, old)
++                                        || tree.children(old).into_iter().any(|child| {
++                                            invalidation.structural_change_may_match(tree, child)
++                                        })
++                                })))
++                }
++                // Text data changes only the parent's `:empty` state.
++                TreeStyleMutation::Text { .. } => {
++                    invalidation.text_side_effect && structural_scope_may_match(invalidation)
+                 }
+-                TreeStyleMutation::Text { .. } => invalidation.text_side_effect,
+             };
+         if !triggered {
+             continue;
+@@ -3587,6 +3702,46 @@ fn add_relational_tree_invalidation(
+             if !invalidation.anchor_may_match(tree, anchor) {
+                 continue;
+             }
++            if sibling_only_anchors.is_some_and(|anchors| !anchors.contains(&anchor)) {
++                continue;
++            }
++            // A sibling-led path never looks into the anchor's own subtree.
++            // A move also changes an old position, so keep it conservative.
++            let moved = matches!(mutation, TreeStyleMutation::Insert { old_parent: Some(_), .. });
++            if invalidation.sibling_led && !moved && mutation_ancestors.contains(&anchor) {
++                continue;
++            }
++            // A fresh insertion reaches a child-chain anchor only through the
++            // existing elements between them; each must fit its step's key.
++            if let (TreeStyleMutation::Insert { node, old_parent: None, .. }, false) =
++                (mutation, structural_trigger)
++            {
++                let mut intermediates = Vec::new();
++                let mut current = tree.borrow_node(*node).and_then(|n| n.parent);
++                let mut reached = false;
++                while let Some(id) = current {
++                    if id == anchor {
++                        reached = true;
++                        break;
++                    }
++                    intermediates.push(id);
++                    current = tree.borrow_node(id).and_then(|n| n.parent);
++                }
++                if reached {
++                    intermediates.reverse();
++                    if !invalidation.child_chain_admits(tree, &intermediates) {
++                        continue;
++                    }
++                }
++            }
++            // A pure child chain (`> a > b`) reaches its anchor at most
++            // `depth` levels above the changed element, which is the mutated
++            // node, its parent, or a sibling (#1918).
++            if let Some(depth) = invalidation.child_chain_depth {
++                if !anchor_within_child_chain(tree, mutation, anchor, depth) {
++                    continue;
++                }
++            }
+             if invalidation.unrepresentable_outer_path {
+                 if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
+                     eprintln!(
+@@ -19102,6 +19257,108 @@ mod tests {
+         );
+     }
+ 
++    /// #1918: the narrowed `:has()` invalidation (structural keys, child
++    /// chains, `:is()`/`:where()` anchor keys, focus-only subjects, sibling-led
++    /// paths) must still equal a forced full cascade, both when the anchor's
++    /// match flips and when an unrelated mutation must leave it alone.
++    #[test]
++    fn narrowed_has_invalidation_matches_forced_full_cascade() {
++        use RetainedDifferentialExpectation::Incremental;
++
++        // (name, css, html, parent id, inserted id): the inserted node is
++        // removed before the initial layout and appended to `parent` again.
++        let cases = [
++            ("structural key: emptiness of keyed element flips",
++             ".host:has([data-k]:empty) .dependent{width:111px}",
++             r#"<section id=host class=host><div id=k data-k><b id=ins></b></div><span class=dependent></span></section>"#,
++             "k", "ins"),
++            ("structural key: unrelated element gains a child",
++             ".host:has([data-k]:not(:empty)) .dependent{width:112px}",
++             r#"<section id=host class=host><div data-k></div><p id=p><b id=ins></b></p><span class=dependent></span></section>"#,
++             "p", "ins"),
++            ("child chain reaches the anchor",
++             ".host:has(>.a>.b>:not(.z)) .dependent{width:113px}",
++             r#"<section id=host class=host><div class=a><div id=b class=b><i id=ins></i></div></div><span class=dependent></span></section>"#,
++             "b", "ins"),
++            ("child chain blocked by an unkeyed intermediate",
++             ".host:has(>.a>.b>:not(.z)) .dependent{width:114px}",
++             r#"<section id=host class=host><div class=a><div id=c class=c><i id=ins></i></div></div><span class=dependent></span></section>"#,
++             "c", "ins"),
++            ("where anchor key",
++             ":where(.host):has(.signal) .dependent{width:115px}",
++             r#"<main><section id=host class=host><div id=t><i id=ins class=signal></i></div><span class=dependent></span></section></main>"#,
++             "t", "ins"),
++            ("focus-only subject ignores fresh insertion",
++             ":has(:focus-visible) .dependent{width:116px}",
++             r#"<main id=m><section><div id=t><i id=ins></i></div><span class=dependent></span></section></main>"#,
++             "t", "ins"),
++            ("sibling step: inserted node becomes the anchor's sibling",
++             ".host:has(~:not(.x)) .dependent{width:117px}",
++             r#"<main id=m><section class=host><span class=dependent></span></section><div class=x></div><p id=ins></p></main>"#,
++             "m", "ins"),
++            ("sibling step: insertion inside a sibling's subtree",
++             ".host:has(~:not(.x)) .dependent{width:118px}",
++             r#"<main><section class=host><span class=dependent></span></section><div id=x class=x><p id=ins></p></div></main>"#,
++             "x", "ins"),
++            ("adjacent keyed sibling path",
++             ".host:has(+.next .leaf) .dependent{width:119px}",
++             r#"<main><section class=host><span class=dependent></span></section><div id=n class=next><i id=ins class=leaf></i></div></main>"#,
++             "n", "ins"),
++        ];
++        for (name, css, html, parent, inserted) in cases {
++            let tree = parse_html(&format!("<style>{css}.clean{{height:9px}}</style>{html}<aside class=clean></aside>"));
++            let parent = tree.get_element_by_id(parent).unwrap();
++            let node = tree.get_element_by_id(inserted).unwrap();
++            tree.remove_child(node);
++            let mut cache = crate::css::StylesheetCache::default();
++            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
++                &tree,
++                (360.0, 260.0),
++                &HashMap::new(),
++                &[],
++                &mut cache,
++            );
++            tree.append_child(parent, node);
++            finish_retained_tree_case(
++                name,
++                &tree,
++                &mut cache,
++                initial,
++                TreeStyleMutation::Insert { node, old_parent: None, new_parent: parent },
++                Incremental,
++            );
++        }
++
++        // Text inserted into a keyed `:empty` element flips the anchor, while
++        // text inserted elsewhere must not need it.
++        for (name, target) in [("text into keyed empty element", "k"), ("text into unrelated element", "p")] {
++            let tree = parse_html(
++                r#"<style>.host:has([data-k]:empty) .dependent{width:120px}.clean{height:9px}</style>
++                   <section class=host><div id=k data-k>t</div><p id=p>t</p><span class=dependent></span></section><aside class=clean></aside>"#,
++            );
++            let parent = tree.get_element_by_id(target).unwrap();
++            let text = tree.children(parent)[0];
++            tree.remove_child(text);
++            let mut cache = crate::css::StylesheetCache::default();
++            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
++                &tree,
++                (360.0, 260.0),
++                &HashMap::new(),
++                &[],
++                &mut cache,
++            );
++            tree.append_child(parent, text);
++            finish_retained_tree_case(
++                name,
++                &tree,
++                &mut cache,
++                initial,
++                TreeStyleMutation::Insert { node: text, old_parent: None, new_parent: parent },
++                Incremental,
++            );
++        }
++    }
++
+     #[test]
+     fn retained_relational_styles_match_forced_full_direction_matrix() {
+         use RetainedDifferentialExpectation::Incremental;
 diff --git a/obscura-render/src/inline.rs b/obscura-render/src/inline.rs
 index 125c1d6..9c01c7c 100644
 --- a/obscura-render/src/inline.rs

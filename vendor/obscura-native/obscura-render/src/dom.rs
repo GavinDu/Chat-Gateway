@@ -3520,6 +3520,38 @@ fn add_removed_relational_anchor_candidates(
     }
 }
 
+/// Whether `anchor` is an ancestor of the mutation point within `depth + 1`
+/// levels (the changed element can be the point's parent). Non-ancestors
+/// cannot be reached by a child-only relative selector.
+fn anchor_within_child_chain(
+    tree: &DomTree,
+    mutation: &TreeStyleMutation,
+    anchor: NodeId,
+    depth: usize,
+) -> bool {
+    let mut current = match *mutation {
+        TreeStyleMutation::Insert { node, old_parent, .. } => {
+            if old_parent.is_some() {
+                // A move changes two places; keep the conservative scope.
+                return true;
+            }
+            tree.borrow_node(node).and_then(|node| node.parent)
+        }
+        TreeStyleMutation::Remove { old_parent, .. } => Some(old_parent),
+        TreeStyleMutation::Text { parent, .. } => parent,
+    };
+    for _ in 0..=depth {
+        let Some(id) = current else {
+            return false;
+        };
+        if id == anchor {
+            return true;
+        }
+        current = tree.borrow_node(id).and_then(|node| node.parent);
+    }
+    false
+}
+
 fn add_relational_anchor_scope(
     tree: &DomTree,
     anchor: NodeId,
@@ -3569,16 +3601,99 @@ fn add_relational_tree_invalidation(
         }
     }
 
+    // The parent whose child list or text changed: its `:empty` state and its
+    // children's positions are the only structural states a mutation flips.
+    let changed_parent = match *mutation {
+        TreeStyleMutation::Insert { new_parent, .. } => Some(new_parent),
+        TreeStyleMutation::Remove { old_parent, .. } => Some(old_parent),
+        TreeStyleMutation::Text { parent, .. } => parent,
+    };
+    let structural_scope_may_match = |invalidation: &crate::css::RelationalInvalidation| {
+        let Some(parent) = changed_parent else {
+            return true;
+        };
+        invalidation.structural_change_may_match(tree, parent)
+            || tree
+                .children(parent)
+                .into_iter()
+                .any(|child| invalidation.structural_change_may_match(tree, child))
+    };
+    // Previous siblings of a freshly inserted (not moved) node: the only
+    // elements whose following-sibling relation an insertion changes.
+    let inserted_previous_siblings = match *mutation {
+        TreeStyleMutation::Insert { node, old_parent: None, .. } => {
+            let mut siblings = HashSet::new();
+            let mut sibling = tree.borrow_node(node).and_then(|node| node.prev_sibling);
+            while let Some(previous) = sibling {
+                siblings.insert(previous);
+                sibling = tree.borrow_node(previous).and_then(|node| node.prev_sibling);
+            }
+            Some(siblings)
+        }
+        _ => None,
+    };
+    // Ancestors of the mutation point (inclusive of the changed parent).
+    let mutation_ancestors = {
+        let mut ancestors = HashSet::new();
+        let mut current = match *mutation {
+            TreeStyleMutation::Insert { node, .. } => tree.borrow_node(node).and_then(|n| n.parent),
+            TreeStyleMutation::Remove { old_parent, .. } => Some(old_parent),
+            TreeStyleMutation::Text { parent, .. } => parent,
+        };
+        while let Some(id) = current {
+            ancestors.insert(id);
+            current = tree.borrow_node(id).and_then(|n| n.parent);
+        }
+        ancestors
+    };
     for invalidation in map.relational_invalidations() {
+        // When an insertion triggers this `:has()` only through a sibling
+        // combinator, only the inserted node's previous siblings can change
+        // their match (#1918).
+        let mut sibling_only_anchors = None;
+        let mut structural_trigger = false;
         let triggered = match mutation {
                 TreeStyleMutation::Remove { .. } => true,
-                TreeStyleMutation::Insert { node, .. } => {
-                    subtree_may_match_relational_path(tree, invalidation, *node)
-                        || invalidation.unkeyed_subject
+                TreeStyleMutation::Insert { node, old_parent, .. } => {
+                    // A fresh subtree holds no focus: it cannot newly match a
+                    // focus-only subject. A move keeps the conservative path.
+                    let fresh_focus_subject =
+                        old_parent.is_none() && invalidation.subject_requires_focus;
+                    let path_match = subtree_may_match_relational_path(tree, invalidation, *node);
+                    let unkeyed = invalidation.unkeyed_subject && !fresh_focus_subject;
+                    let path_or_subject = path_match || unkeyed;
+                    let structural = invalidation.structural_side_effect
+                        && (structural_scope_may_match(invalidation)
+                            || old_parent.is_some_and(|old| {
+                                invalidation.structural_change_may_match(tree, old)
+                                    || tree.children(old).into_iter().any(|child| {
+                                        invalidation.structural_change_may_match(tree, child)
+                                    })
+                            }));
+                    structural_trigger = structural;
+                    if !structural
+                        && ((!path_or_subject && invalidation.sibling_side_effect)
+                            || (!path_match
+                                && unkeyed
+                                && invalidation.unkeyed_subject_is_single_sibling_step))
+                    {
+                        sibling_only_anchors = inserted_previous_siblings.as_ref();
+                    }
+                    path_or_subject
                         || invalidation.sibling_side_effect
-                        || invalidation.structural_side_effect
+                        || (invalidation.structural_side_effect
+                            && (structural_scope_may_match(invalidation)
+                                || old_parent.is_some_and(|old| {
+                                    invalidation.structural_change_may_match(tree, old)
+                                        || tree.children(old).into_iter().any(|child| {
+                                            invalidation.structural_change_may_match(tree, child)
+                                        })
+                                })))
                 }
-                TreeStyleMutation::Text { .. } => invalidation.text_side_effect,
+                // Text data changes only the parent's `:empty` state.
+                TreeStyleMutation::Text { .. } => {
+                    invalidation.text_side_effect && structural_scope_may_match(invalidation)
+                }
             };
         if !triggered {
             continue;
@@ -3586,6 +3701,46 @@ fn add_relational_tree_invalidation(
         for anchor in candidates.iter().copied() {
             if !invalidation.anchor_may_match(tree, anchor) {
                 continue;
+            }
+            if sibling_only_anchors.is_some_and(|anchors| !anchors.contains(&anchor)) {
+                continue;
+            }
+            // A sibling-led path never looks into the anchor's own subtree.
+            // A move also changes an old position, so keep it conservative.
+            let moved = matches!(mutation, TreeStyleMutation::Insert { old_parent: Some(_), .. });
+            if invalidation.sibling_led && !moved && mutation_ancestors.contains(&anchor) {
+                continue;
+            }
+            // A fresh insertion reaches a child-chain anchor only through the
+            // existing elements between them; each must fit its step's key.
+            if let (TreeStyleMutation::Insert { node, old_parent: None, .. }, false) =
+                (mutation, structural_trigger)
+            {
+                let mut intermediates = Vec::new();
+                let mut current = tree.borrow_node(*node).and_then(|n| n.parent);
+                let mut reached = false;
+                while let Some(id) = current {
+                    if id == anchor {
+                        reached = true;
+                        break;
+                    }
+                    intermediates.push(id);
+                    current = tree.borrow_node(id).and_then(|n| n.parent);
+                }
+                if reached {
+                    intermediates.reverse();
+                    if !invalidation.child_chain_admits(tree, &intermediates) {
+                        continue;
+                    }
+                }
+            }
+            // A pure child chain (`> a > b`) reaches its anchor at most
+            // `depth` levels above the changed element, which is the mutated
+            // node, its parent, or a sibling (#1918).
+            if let Some(depth) = invalidation.child_chain_depth {
+                if !anchor_within_child_chain(tree, mutation, anchor, depth) {
+                    continue;
+                }
             }
             if invalidation.unrepresentable_outer_path {
                 if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
@@ -19100,6 +19255,108 @@ mod tests {
             },
             ConservativeFallback,
         );
+    }
+
+    /// #1918: the narrowed `:has()` invalidation (structural keys, child
+    /// chains, `:is()`/`:where()` anchor keys, focus-only subjects, sibling-led
+    /// paths) must still equal a forced full cascade, both when the anchor's
+    /// match flips and when an unrelated mutation must leave it alone.
+    #[test]
+    fn narrowed_has_invalidation_matches_forced_full_cascade() {
+        use RetainedDifferentialExpectation::Incremental;
+
+        // (name, css, html, parent id, inserted id): the inserted node is
+        // removed before the initial layout and appended to `parent` again.
+        let cases = [
+            ("structural key: emptiness of keyed element flips",
+             ".host:has([data-k]:empty) .dependent{width:111px}",
+             r#"<section id=host class=host><div id=k data-k><b id=ins></b></div><span class=dependent></span></section>"#,
+             "k", "ins"),
+            ("structural key: unrelated element gains a child",
+             ".host:has([data-k]:not(:empty)) .dependent{width:112px}",
+             r#"<section id=host class=host><div data-k></div><p id=p><b id=ins></b></p><span class=dependent></span></section>"#,
+             "p", "ins"),
+            ("child chain reaches the anchor",
+             ".host:has(>.a>.b>:not(.z)) .dependent{width:113px}",
+             r#"<section id=host class=host><div class=a><div id=b class=b><i id=ins></i></div></div><span class=dependent></span></section>"#,
+             "b", "ins"),
+            ("child chain blocked by an unkeyed intermediate",
+             ".host:has(>.a>.b>:not(.z)) .dependent{width:114px}",
+             r#"<section id=host class=host><div class=a><div id=c class=c><i id=ins></i></div></div><span class=dependent></span></section>"#,
+             "c", "ins"),
+            ("where anchor key",
+             ":where(.host):has(.signal) .dependent{width:115px}",
+             r#"<main><section id=host class=host><div id=t><i id=ins class=signal></i></div><span class=dependent></span></section></main>"#,
+             "t", "ins"),
+            ("focus-only subject ignores fresh insertion",
+             ":has(:focus-visible) .dependent{width:116px}",
+             r#"<main id=m><section><div id=t><i id=ins></i></div><span class=dependent></span></section></main>"#,
+             "t", "ins"),
+            ("sibling step: inserted node becomes the anchor's sibling",
+             ".host:has(~:not(.x)) .dependent{width:117px}",
+             r#"<main id=m><section class=host><span class=dependent></span></section><div class=x></div><p id=ins></p></main>"#,
+             "m", "ins"),
+            ("sibling step: insertion inside a sibling's subtree",
+             ".host:has(~:not(.x)) .dependent{width:118px}",
+             r#"<main><section class=host><span class=dependent></span></section><div id=x class=x><p id=ins></p></div></main>"#,
+             "x", "ins"),
+            ("adjacent keyed sibling path",
+             ".host:has(+.next .leaf) .dependent{width:119px}",
+             r#"<main><section class=host><span class=dependent></span></section><div id=n class=next><i id=ins class=leaf></i></div></main>"#,
+             "n", "ins"),
+        ];
+        for (name, css, html, parent, inserted) in cases {
+            let tree = parse_html(&format!("<style>{css}.clean{{height:9px}}</style>{html}<aside class=clean></aside>"));
+            let parent = tree.get_element_by_id(parent).unwrap();
+            let node = tree.get_element_by_id(inserted).unwrap();
+            tree.remove_child(node);
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree,
+                (360.0, 260.0),
+                &HashMap::new(),
+                &[],
+                &mut cache,
+            );
+            tree.append_child(parent, node);
+            finish_retained_tree_case(
+                name,
+                &tree,
+                &mut cache,
+                initial,
+                TreeStyleMutation::Insert { node, old_parent: None, new_parent: parent },
+                Incremental,
+            );
+        }
+
+        // Text inserted into a keyed `:empty` element flips the anchor, while
+        // text inserted elsewhere must not need it.
+        for (name, target) in [("text into keyed empty element", "k"), ("text into unrelated element", "p")] {
+            let tree = parse_html(
+                r#"<style>.host:has([data-k]:empty) .dependent{width:120px}.clean{height:9px}</style>
+                   <section class=host><div id=k data-k>t</div><p id=p>t</p><span class=dependent></span></section><aside class=clean></aside>"#,
+            );
+            let parent = tree.get_element_by_id(target).unwrap();
+            let text = tree.children(parent)[0];
+            tree.remove_child(text);
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree,
+                (360.0, 260.0),
+                &HashMap::new(),
+                &[],
+                &mut cache,
+            );
+            tree.append_child(parent, text);
+            finish_retained_tree_case(
+                name,
+                &tree,
+                &mut cache,
+                initial,
+                TreeStyleMutation::Insert { node: text, old_parent: None, new_parent: parent },
+                Incremental,
+            );
+        }
     }
 
     #[test]

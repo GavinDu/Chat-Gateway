@@ -125,7 +125,8 @@ enum RelationalSelectorKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelationalInvalidation {
     pub rule_order: usize,
-    anchor_key: Option<RelationalSelectorKey>,
+    /// Any-of positive keys the anchor must match; `None` matches any element.
+    anchor_keys: Option<Vec<RelationalSelectorKey>>,
     relative_keys: Vec<RelationalSelectorKey>,
     pub anchor_reaches: InvalidationReaches,
     pub unkeyed_subject: bool,
@@ -133,6 +134,30 @@ pub(crate) struct RelationalInvalidation {
     pub structural_side_effect: bool,
     pub text_side_effect: bool,
     pub unrepresentable_outer_path: bool,
+    /// Positive keys of every compound in the relative selector that carries
+    /// `:empty` or a tree-structural pseudo-class. Those are the only elements
+    /// whose state a child-list or text mutation can flip; `None` when any such
+    /// compound is unkeyed or nests a complex selector (#1918).
+    structural_keys: Option<Vec<RelationalSelectorKey>>,
+    /// When every alternative is a pure child chain (`> a > b`), the number of
+    /// `>` steps: an anchor is then at most this many levels above the element
+    /// whose state changed (#1918). `None` for descendant or sibling paths.
+    pub child_chain_depth: Option<usize>,
+    /// Every alternative's subject requires positive top-level focus state
+    /// (`:focus`, `:focus-visible`, `:focus-within`). A freshly inserted
+    /// subtree holds no focus, so it cannot newly match such a subject (#1918).
+    pub subject_requires_focus: bool,
+    /// Every alternative starts with `+`/`~`: the path only reaches the
+    /// anchor's following siblings and their subtrees, so a mutation inside
+    /// the anchor's own subtree (its descendants) cannot change it (#1918).
+    pub sibling_led: bool,
+    /// Every alternative with an unkeyed subject is one sibling step
+    /// (`~X` / `+X`): an insertion can then newly match only the inserted
+    /// node itself, so its previous siblings are the only anchors (#1918).
+    pub unkeyed_subject_is_single_sibling_step: bool,
+    /// Per-step any-of keys (`None` = unkeyed) of each alternative when all
+    /// alternatives are pure child chains (#1918).
+    child_chain_steps: Option<Vec<Vec<Option<Vec<RelationalSelectorKey>>>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,8 +211,44 @@ fn relational_key_may_match(
 }
 
 impl RelationalInvalidation {
+    /// Whether a structural/`:empty` state change of `node` (an element whose
+    /// child list or text changed, or one of its children) can affect this
+    /// `:has()`. Unknown shapes answer true.
+    pub(crate) fn structural_change_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
+        match &self.structural_keys {
+            None => true,
+            Some(keys) => keys
+                .iter()
+                .any(|key| relational_key_may_match(Some(key), tree, node)),
+        }
+    }
+
+    /// For pure child chains: whether some alternative can run from the
+    /// anchor through the existing `intermediates` (the anchor's child down
+    /// to the inserted node's parent) to an element of the inserted subtree.
+    /// Each existing step must satisfy that step's positive key, if any.
+    pub(crate) fn child_chain_admits(&self, tree: &DomTree, intermediates: &[NodeId]) -> bool {
+        let Some(alternatives) = &self.child_chain_steps else {
+            return true;
+        };
+        alternatives.iter().any(|steps| {
+            steps.len() > intermediates.len()
+                && intermediates.iter().zip(steps).all(|(node, keys)| match keys {
+                    None => true,
+                    Some(keys) => keys
+                        .iter()
+                        .any(|key| relational_key_may_match(Some(key), tree, *node)),
+                })
+        })
+    }
+
     pub(crate) fn anchor_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
-        relational_key_may_match(self.anchor_key.as_ref(), tree, node)
+        match &self.anchor_keys {
+            None => relational_key_may_match(None, tree, node),
+            Some(keys) => keys
+                .iter()
+                .any(|key| relational_key_may_match(Some(key), tree, node)),
+        }
     }
 
     pub(crate) fn relative_path_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
@@ -824,6 +885,42 @@ fn relative_selector_subject_has_key(selector: &str) -> bool {
 /// Pick one positive key which every match of this exact anchor compound must
 /// have. Functional pseudos are skipped as opaque boolean expressions; using
 /// a key from one `:is()` arm as a mandatory filter would be unsound.
+/// Positive any-of keys for an anchor compound. Besides the compound's own
+/// key, a leading `:is()`/`:where()` whose every alternative's subject is
+/// keyed yields the union of those keys (#1918): the anchor must match one
+/// alternative, hence that alternative's subject key.
+fn relational_anchor_keys(compound: &str) -> Option<Vec<RelationalSelectorKey>> {
+    if let Some(key) = relational_anchor_key(compound) {
+        return Some(vec![key]);
+    }
+    let chars = compound.trim().chars().collect::<Vec<_>>();
+    if chars.first() != Some(&':') {
+        return None;
+    }
+    let (name, open) = consume_css_identifier(&chars, 1);
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "is" | "where" | "matches" | "-webkit-any" | "any"
+    ) || chars.get(open) != Some(&'(')
+    {
+        return None;
+    }
+    let close = matching_delimiter(&chars, open, '(', ')')?;
+    let arguments: String = chars[open + 1..close].iter().collect();
+    let mut keys = Vec::new();
+    for alternative in split_selector_list(&arguments) {
+        let (compounds, malformed) = invalidation_compounds(alternative.trim());
+        if malformed {
+            return None;
+        }
+        let (subject, _) = compounds.last()?;
+        for key in relational_anchor_keys(subject)? {
+            push_relational_selector_key(&mut keys, key);
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
 fn relational_anchor_key(compound: &str) -> Option<RelationalSelectorKey> {
     if let Some(local_name) = compound_local_name(compound) {
         return Some(RelationalSelectorKey::LocalName(local_name));
@@ -1002,6 +1099,228 @@ fn collect_relational_compound_keys(
             _ => index += 1,
         }
     }
+}
+
+const STRUCTURAL_PSEUDOS: &[&str] = &[
+    "empty",
+    "first-child",
+    "last-child",
+    "only-child",
+    "first-of-type",
+    "last-of-type",
+    "only-of-type",
+    "nth-child",
+    "nth-last-child",
+    "nth-of-type",
+    "nth-last-of-type",
+];
+
+/// Keys of the compounds carrying a structural pseudo-class across all
+/// relative-selector alternatives; `None` if any such compound has no
+/// positive key or nests a complex selector (whose pseudo-class would then
+/// describe a different element).
+fn relational_structural_keys(alternatives: &[String]) -> Option<Vec<RelationalSelectorKey>> {
+    let mut keys = Vec::new();
+    for alternative in alternatives {
+        let selector = alternative.trim();
+        let selector = selector
+            .strip_prefix(['>', '+', '~'])
+            .map(str::trim_start)
+            .unwrap_or(selector);
+        let (compounds, malformed) = invalidation_compounds(selector);
+        if malformed {
+            return None;
+        }
+        for (compound, _) in compounds {
+            if !selector_contains_pseudo(&compound, STRUCTURAL_PSEUDOS) {
+                continue;
+            }
+            if compound_nests_complex_selector(&compound) {
+                return None;
+            }
+            push_relational_selector_key(&mut keys, relational_anchor_key(&compound)?);
+        }
+    }
+    Some(keys)
+}
+
+/// True when a functional pseudo-class argument of `compound` (recursively)
+/// contains a combinator, i.e. describes elements other than this one.
+fn compound_nests_complex_selector(compound: &str) -> bool {
+    let chars = compound.chars().collect::<Vec<_>>();
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 2,
+            '[' => match matching_delimiter(&chars, index, '[', ']') {
+                Some(close) => index = close + 1,
+                None => return true,
+            },
+            ':' => {
+                let start = index + usize::from(chars.get(index + 1) == Some(&':')) + 1;
+                let (name, next) = consume_css_identifier(&chars, start);
+                if chars.get(next) != Some(&'(') {
+                    index = next.max(index + 1);
+                    continue;
+                }
+                let Some(close) = matching_delimiter(&chars, next, '(', ')') else {
+                    return true;
+                };
+                let argument: String = chars[next + 1..close].iter().collect();
+                let name = name.to_ascii_lowercase();
+                let selector_list = if name.starts_with("nth-") {
+                    argument.split_once(" of ").map(|(_, list)| list.to_string())
+                } else if matches!(
+                    name.as_str(),
+                    "is" | "where" | "not" | "matches" | "-webkit-any" | "any" | "has"
+                ) {
+                    Some(argument)
+                } else {
+                    None
+                };
+                if let Some(list) = selector_list {
+                    for alternative in split_selector_list(&list) {
+                        let alternative = alternative.trim();
+                        if alternative.starts_with(['>', '+', '~']) {
+                            return true;
+                        }
+                        let (inner, malformed) = invalidation_compounds(alternative);
+                        if malformed
+                            || inner.len() != 1
+                            || inner.iter().any(|(c, _)| compound_nests_complex_selector(c))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                index = close + 1;
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// Whether the relative selector's subject compound carries `:focus`,
+/// `:focus-visible` or `:focus-within` outside any functional argument.
+fn relative_subject_requires_focus(selector: &str) -> bool {
+    let selector = selector
+        .strip_prefix(['>', '+', '~'])
+        .map(str::trim_start)
+        .unwrap_or(selector);
+    let (compounds, malformed) = invalidation_compounds(selector);
+    if malformed {
+        return false;
+    }
+    let Some((subject, _)) = compounds.last() else {
+        return false;
+    };
+    let chars = subject.chars().collect::<Vec<_>>();
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 2,
+            '[' => match matching_delimiter(&chars, index, '[', ']') {
+                Some(close) => index = close + 1,
+                None => return false,
+            },
+            ':' => {
+                if chars.get(index + 1) == Some(&':') {
+                    // Pseudo-elements never carry focus state.
+                    return false;
+                }
+                let (name, next) = consume_css_identifier(&chars, index + 1);
+                if chars.get(next) == Some(&'(') {
+                    let Some(close) = matching_delimiter(&chars, next, '(', ')') else {
+                        return false;
+                    };
+                    index = close + 1;
+                    continue;
+                }
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "focus" | "focus-visible" | "focus-within"
+                ) {
+                    return true;
+                }
+                index = next.max(index + 1);
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// Positive any-of keys of each step of a pure child chain `> a > b > c`.
+fn child_chain_step_keys(selector: &str) -> Option<Vec<Option<Vec<RelationalSelectorKey>>>> {
+    child_chain_depth(selector)?;
+    let (compounds, malformed) = invalidation_compounds(selector.trim().strip_prefix('>')?.trim_start());
+    if malformed {
+        return None;
+    }
+    Some(
+        compounds
+            .iter()
+            .map(|(compound, _)| relational_anchor_keys(compound))
+            .collect(),
+    )
+}
+
+/// Number of `>` steps when a relative selector is a pure child chain such
+/// as `> a > b:empty`; `None` for any descendant or sibling combinator.
+fn child_chain_depth(selector: &str) -> Option<usize> {
+    let chars = selector.trim().chars().collect::<Vec<_>>();
+    if chars.first() != Some(&'>') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut quote = None;
+    let mut index = 0usize;
+    let mut previous_significant: Option<char> = None;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            previous_significant = Some('x');
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => paren += 1,
+            ')' => paren = paren.checked_sub(1)?,
+            '[' => bracket += 1,
+            ']' => bracket = bracket.checked_sub(1)?,
+            _ => {}
+        }
+        if paren == 0 && bracket == 0 && quote.is_none() {
+            if ch == '>' {
+                depth += 1;
+            } else if ch == '+' || ch == '~' || ch == ',' {
+                return None;
+            } else if ch.is_whitespace() {
+                let next = chars[index..].iter().find(|c| !c.is_whitespace()).copied();
+                if previous_significant.is_some_and(|p| p != '>') && next.is_some_and(|n| n != '>') {
+                    return None;
+                }
+                index += 1;
+                continue;
+            }
+        }
+        if !ch.is_whitespace() {
+            previous_significant = Some(ch);
+        }
+        index += 1;
+    }
+    (paren == 0 && bracket == 0 && quote.is_none() && depth > 0).then_some(depth)
 }
 
 fn selector_contains_pseudo(selector: &str, names: &[&str]) -> bool {
@@ -1294,9 +1613,14 @@ fn note_compound_dependencies(
                         let text_side_effect = alternatives.iter().any(|alternative| {
                             selector_contains_pseudo(alternative.trim(), &["empty"])
                         });
+                        let structural_keys = relational_structural_keys(&alternatives);
+                        let child_chain_depth = alternatives
+                            .iter()
+                            .map(|alternative| child_chain_depth(alternative.trim()))
+                            .try_fold(0usize, |max, depth| depth.map(|depth| max.max(depth)));
                         map.push_relational_invalidation(RelationalInvalidation {
                             rule_order,
-                            anchor_key: relational_anchor_key(compound),
+                            anchor_keys: relational_anchor_keys(compound),
                             relative_keys,
                             anchor_reaches: reaches,
                             unkeyed_subject: unkeyed,
@@ -1305,6 +1629,29 @@ fn note_compound_dependencies(
                             text_side_effect,
                             unrepresentable_outer_path: reaches
                                 .contains(InvalidationReaches::CONSERVATIVE),
+                            structural_keys,
+                            child_chain_depth,
+                            unkeyed_subject_is_single_sibling_step: alternatives.iter().all(|alternative| {
+                                let alternative = alternative.trim();
+                                relative_selector_subject_has_key(alternative)
+                                    || (alternative.starts_with(['+', '~'])
+                                        && invalidation_compounds(alternative[1..].trim_start())
+                                            .0
+                                            .len()
+                                            == 1)
+                            }),
+                            child_chain_steps: child_chain_depth.and_then(|_| {
+                                alternatives
+                                    .iter()
+                                    .map(|alternative| child_chain_step_keys(alternative.trim()))
+                                    .collect::<Option<Vec<_>>>()
+                            }),
+                            sibling_led: alternatives
+                                .iter()
+                                .all(|alternative| alternative.trim().starts_with(['+', '~'])),
+                            subject_requires_focus: alternatives
+                                .iter()
+                                .all(|alternative| relative_subject_requires_focus(alternative.trim())),
                         });
                         for alternative in alternatives {
                             note_selector_dependencies(
