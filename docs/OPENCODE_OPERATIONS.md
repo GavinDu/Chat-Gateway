@@ -50,12 +50,26 @@ you still need the answer.
 OpenCode's background service (`opencode serve --service`) keeps re-sending a
 failed turn, every ~30 s, even after the CLI exits. With one browser slot per
 provider, that starves every other request (`429 all eligible providers are
-busy`) (#1871). To stop it:
+busy`) (#1871). Failures after a provider accepted a turn now end with a
+non-retryable 424 (#1870, #1880), which OpenCode does not retry, so this loop
+should no longer start from them. A session still stuck retrying can be
+stopped with:
 
 ```sh
 opencode session list                # find the failing session
 opencode session delete <session-id> # stops its retries
 ```
+
+## Client timeouts
+
+For `stream: true`, the gateway sends response headers only once the first
+content is ready, so a failure before any output still returns a real HTTP
+status and can fail over (#1831). Until then the client receives no bytes.
+That window is about as long as the provider takes to produce its first
+complete block, which is often the whole short answer (live: 25–40 s on
+ChatGPT). A client's request or first-byte timeout must therefore be at least
+the provider `timeout_seconds` (default 120 s) plus queueing.
+OpenCode's default (300 s) meets this; don't lower it below that.
 
 ## Don't build in the gateway's VM during live use
 
