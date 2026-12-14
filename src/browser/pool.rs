@@ -331,17 +331,85 @@ mod browser_worker_error_tests {
 /// Provider switch is therefore a channel send + map lookup, not a
 /// process/tab spawn.
 pub struct ObscuraPool {
-    cmd_tx: Arc<tokio::sync::RwLock<mpsc::Sender<Command>>>,
-    ready: tokio::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    /// Browser worker shards (#1912): index 0 serves every provider without
+    /// a dedicated thread; each other shard serves exactly one provider.
+    shards: Vec<WorkerShard>,
     semaphores: DashMap<String, Arc<Semaphore>>,
     cfg: Arc<AppConfig>,
     shutting_down: Arc<AtomicBool>,
-    worker_ready: Arc<AtomicBool>,
-    worker_generation: Arc<AtomicU64>,
     provider_guard: ProviderGuard,
     provider_sessions: ProviderSessionRegistry,
     metrics: MetricsRegistry,
-    session_writes: SessionWriteTracker,
+}
+
+/// One browser thread (current-thread runtime + LocalSet) with its own
+/// command channel, readiness and restart supervisor. Synchronous page work
+/// on one shard never blocks another shard's providers.
+struct WorkerShard {
+    /// Bounded metric/log label: the dedicated provider's name or "shared".
+    label: String,
+    /// Enabled providers this shard owns.
+    providers: Vec<String>,
+    cmd_tx: Arc<tokio::sync::RwLock<mpsc::Sender<Command>>>,
+    ready: tokio::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    worker_ready: Arc<AtomicBool>,
+    worker_generation: Arc<AtomicU64>,
+}
+
+pub(super) const SHARED_SHARD: &str = "shared";
+
+/// Split enabled providers into worker shards: a dedicated shard per
+/// enabled provider listed in `obscura.dedicated_provider_threads`, plus the
+/// shared shard (always present, first) for the rest. Each shard's config
+/// enables only its own providers.
+fn shard_plan(cfg: &AppConfig) -> Vec<(String, Arc<AppConfig>, Vec<String>)> {
+    let enabled: Vec<String> = cfg
+        .providers
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.name.clone())
+        .collect();
+    let mut dedicated: Vec<String> = Vec::new();
+    for name in &cfg.obscura.dedicated_provider_threads {
+        if enabled.contains(name) && !dedicated.contains(name) {
+            dedicated.push(name.clone());
+        }
+    }
+    let restricted = |owned: &[String]| {
+        let mut shard_cfg = cfg.clone();
+        for provider in &mut shard_cfg.providers {
+            provider.enabled = provider.enabled && owned.contains(&provider.name);
+        }
+        Arc::new(shard_cfg)
+    };
+    let shared: Vec<String> = enabled
+        .iter()
+        .filter(|name| !dedicated.contains(name))
+        .cloned()
+        .collect();
+    let mut plan = vec![(SHARED_SHARD.to_owned(), restricted(&shared), shared)];
+    for name in dedicated {
+        let owned = vec![name.clone()];
+        plan.push((name, restricted(&owned), owned));
+    }
+    plan
+}
+
+/// The label a worker reports for its own shard (from its restricted config).
+pub(super) fn shard_label(cfg: &AppConfig) -> String {
+    let mut enabled = cfg.providers.iter().filter(|p| p.enabled);
+    match (enabled.next(), enabled.next()) {
+        (Some(only), None)
+            if cfg
+                .obscura
+                .dedicated_provider_threads
+                .iter()
+                .any(|name| name == &only.name) =>
+        {
+            only.name.clone()
+        }
+        _ => SHARED_SHARD.to_owned(),
+    }
 }
 
 /// A read-only source-backed account check on the *current* warmed page.
@@ -597,17 +665,20 @@ impl ObscuraPool {
             semaphores.insert(provider.name.clone(), Arc::new(Semaphore::new(1)));
         }
         Arc::new(Self {
-            cmd_tx: Arc::new(tokio::sync::RwLock::new(cmd_tx)),
-            ready: tokio::sync::Mutex::new(None),
+            shards: vec![WorkerShard {
+                label: SHARED_SHARD.to_owned(),
+                providers: Vec::new(),
+                cmd_tx: Arc::new(tokio::sync::RwLock::new(cmd_tx)),
+                ready: tokio::sync::Mutex::new(None),
+                worker_ready: Arc::new(AtomicBool::new(false)),
+                worker_generation: Arc::new(AtomicU64::new(0)),
+            }],
             semaphores,
             cfg,
             shutting_down: Arc::new(AtomicBool::new(false)),
-            worker_ready: Arc::new(AtomicBool::new(false)),
-            worker_generation: Arc::new(AtomicU64::new(0)),
             provider_guard: ProviderGuard::default(),
             provider_sessions: ProviderSessionRegistry::default(),
             metrics: MetricsRegistry::default(),
-            session_writes: SessionWriteTracker::default(),
         })
     }
 
@@ -622,8 +693,6 @@ impl ObscuraPool {
         metrics: MetricsRegistry,
         worker_spawner: BrowserWorkerSpawner,
     ) -> Result<Arc<Self>> {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let semaphores = DashMap::new();
         for p in &cfg.providers {
             if p.enabled {
@@ -642,121 +711,70 @@ impl ObscuraPool {
                 );
             }
         }
-        let cmd_tx = Arc::new(tokio::sync::RwLock::new(cmd_tx));
         let shutting_down = Arc::new(AtomicBool::new(false));
-        let worker_ready = Arc::new(AtomicBool::new(false));
-        let worker_generation = Arc::new(AtomicU64::new(0));
-        let pool = Arc::new(Self {
-            cmd_tx: cmd_tx.clone(),
-            ready: tokio::sync::Mutex::new(Some(ready_rx)),
+        let provider_sessions = ProviderSessionRegistry::default();
+        let session_writes = SessionWriteTracker::default();
+        let mut shards = Vec::new();
+        for (label, shard_cfg, providers) in shard_plan(&cfg) {
+            let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
+            let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+            let cmd_tx = Arc::new(tokio::sync::RwLock::new(cmd_tx));
+            let worker_ready = Arc::new(AtomicBool::new(false));
+            let worker_generation = Arc::new(AtomicU64::new(0));
+            let worker_handle = worker_spawner(
+                shard_cfg.clone(),
+                cmd_rx,
+                ready_tx,
+                worker_ready.clone(),
+                provider_sessions.clone(),
+                metrics.clone(),
+                session_writes.clone(),
+            );
+            spawn_shard_supervisor(
+                label.clone(),
+                shard_cfg,
+                worker_spawner.clone(),
+                worker_handle,
+                cmd_tx.clone(),
+                worker_ready.clone(),
+                worker_generation.clone(),
+                shutting_down.clone(),
+                provider_sessions.clone(),
+                metrics.clone(),
+                session_writes.clone(),
+            );
+            shards.push(WorkerShard {
+                label,
+                providers,
+                cmd_tx,
+                ready: tokio::sync::Mutex::new(Some(ready_rx)),
+                worker_ready,
+                worker_generation,
+            });
+        }
+        Ok(Arc::new(Self {
+            shards,
             semaphores,
-            cfg: cfg.clone(),
-            shutting_down: shutting_down.clone(),
-            worker_ready: worker_ready.clone(),
-            worker_generation: worker_generation.clone(),
+            cfg,
+            shutting_down,
             provider_guard: ProviderGuard::default(),
-            provider_sessions: ProviderSessionRegistry::default(),
+            provider_sessions,
             metrics,
-            session_writes: SessionWriteTracker::default(),
-        });
-        let provider_sessions = pool.provider_sessions.clone();
-        let metrics = pool.metrics.clone();
-        let session_writes = pool.session_writes.clone();
-        let mut worker_handle = Some(worker_spawner(
-            cfg.clone(),
-            cmd_rx,
-            ready_tx,
-            worker_ready.clone(),
-            provider_sessions.clone(),
-            metrics.clone(),
-            session_writes.clone(),
-        ));
+        }))
+    }
 
-        // Recreate the thread-affine engine after a crash; never move Page values
-        // between threads. The worker performs the same browser build and warm-up
-        // sequence before it is advertised as ready again.
-        tokio::spawn(async move {
-            let mut backoff = Duration::from_secs(1);
-            loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if shutting_down.load(Ordering::Acquire) {
-                    join_worker_on_shutdown(worker_handle.take()).await;
-                    return;
-                }
-                if !cmd_tx.read().await.is_closed() {
-                    continue;
-                }
-                worker_ready.store(false, Ordering::Release);
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = wait_for_worker_shutdown(&shutting_down) => {
-                        join_worker_on_shutdown(worker_handle.take()).await;
-                        return;
-                    }
-                }
-                if shutting_down.load(Ordering::Acquire) {
-                    join_worker_on_shutdown(worker_handle.take()).await;
-                    return;
-                }
-                if !cmd_tx.read().await.is_closed() {
-                    continue;
-                }
-                // The receiver closes as the worker exits. Retain and join the
-                // thread handle before creating a replacement so a slow or
-                // stuck worker cannot be silently orphaned on every retry.
-                if !join_finished_worker(&mut worker_handle) {
-                    continue;
-                }
-                let (next_tx, next_rx) = mpsc::channel::<Command>(64);
-                *cmd_tx.write().await = next_tx;
-                let (next_ready_tx, next_ready_rx) = oneshot::channel::<Result<()>>();
-                worker_handle = Some(worker_spawner(
-                    cfg.clone(),
-                    next_rx,
-                    next_ready_tx,
-                    worker_ready.clone(),
-                    provider_sessions.clone(),
-                    metrics.clone(),
-                    session_writes.clone(),
-                ));
-                match tokio::time::timeout(Duration::from_secs(90), next_ready_rx).await {
-                    Ok(Ok(Ok(()))) => {
-                        worker_ready.store(true, Ordering::Release);
-                        worker_generation.fetch_add(1, Ordering::AcqRel);
-                        metrics.record_browser_worker_restart();
-                        tracing::info!("browser worker restarted and warmed successfully");
-                        backoff = Duration::from_secs(1);
-                    }
-                    Ok(Ok(Err(error))) => {
-                        tracing::warn!(
-                            failure_category = browser_worker_restart_failure_category(&error),
-                            "browser worker restart failed during warm-up"
-                        );
-                        // Force the next supervisor pass to retry. The failed
-                        // worker may still own its receiver, so merely dropping
-                        // this sender would not make the channel appear closed.
-                        *cmd_tx.write().await = closed_command_channel();
-                        worker_ready.store(false, Ordering::Release);
-                        backoff = next_browser_worker_restart_backoff(backoff);
-                    }
-                    Ok(Err(_)) => {
-                        tracing::warn!("browser worker exited before restart warm-up completed");
-                        *cmd_tx.write().await = closed_command_channel();
-                        worker_ready.store(false, Ordering::Release);
-                        backoff = next_browser_worker_restart_backoff(backoff);
-                    }
-                    Err(_) => {
-                        tracing::warn!("browser worker restart warm-up timed out");
-                        // Close the timed-out worker's channel so the next
-                        // supervisor pass can retry instead of remaining stuck.
-                        *cmd_tx.write().await = closed_command_channel();
-                        worker_ready.store(false, Ordering::Release);
-                        backoff = next_browser_worker_restart_backoff(backoff);
-                    }
-                }
-            }
-        });
-        Ok(pool)
+    /// The shard that owns `provider`; the shared shard for any provider
+    /// without a dedicated thread (including disabled or unknown ones).
+    fn shard_for(&self, provider: Provider) -> &WorkerShard {
+        let name = provider.name();
+        self.shards
+            .iter()
+            .find(|shard| shard.providers.iter().any(|owned| owned == name))
+            .unwrap_or(&self.shards[0])
+    }
+
+    async fn command_tx(&self, provider: Provider) -> mpsc::Sender<Command> {
+        self.shard_for(provider).cmd_tx.read().await.clone()
     }
 
     /// Clone the per-gateway provider pacing and challenge guard.
@@ -779,24 +797,32 @@ impl ObscuraPool {
     /// must fail closed in that state instead of advertising the configured
     /// providers as usable.
     pub fn worker_alive(&self) -> bool {
-        self.worker_ready.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .all(|shard| shard.worker_ready.load(Ordering::Acquire))
     }
 
     /// Monotonic count of successful worker generations after the initial worker.
     /// The value changes only after a replacement worker has completed warm-up.
     pub fn worker_generation(&self) -> u64 {
-        self.worker_generation.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .map(|shard| shard.worker_generation.load(Ordering::Acquire))
+            .sum()
     }
 
     /// Await browser build + per-provider warm-up (v2 ordering: session
     /// cookies restored into the browser store BEFORE the first goto,
     /// localStorage after goto, then a reload-equivalent second goto).
     pub async fn warm_all(&self) -> Result<()> {
-        let mut slot = self.ready.lock().await;
-        if let Some(rx) = slot.take() {
-            rx.await
-                .map_err(|_| anyhow::anyhow!("browser thread died during warm-up"))??;
-            self.worker_ready.store(true, Ordering::Release);
+        for shard in &self.shards {
+            let mut slot = shard.ready.lock().await;
+            if let Some(rx) = slot.take() {
+                rx.await.map_err(|_| {
+                    anyhow::anyhow!("browser thread {} died during warm-up", shard.label)
+                })??;
+                shard.worker_ready.store(true, Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -831,8 +857,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::Discover {
                 provider,
@@ -893,8 +918,7 @@ impl ObscuraPool {
         let (tx, rx) = mpsc::channel(32);
         let (observation_tx, observation_rx) = oneshot::channel();
         let (receipt_tx, receipt_rx) = mpsc::channel(2);
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::Send {
                 queued_at: Instant::now(),
@@ -922,8 +946,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::CurrentUrl {
                 provider,
@@ -942,8 +965,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::VerifySession {
                 provider,
@@ -967,8 +989,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::VerifyFirstPartyAccount {
                 provider,
@@ -986,8 +1007,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::TestAdapter {
                 provider,
@@ -1012,8 +1032,7 @@ impl ObscuraPool {
     async fn refresh_session_inner(&self, name: &str, publish_ready: bool) -> Result<()> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::RefreshSession {
                 provider,
@@ -1031,8 +1050,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::UnlinkSession {
                 provider,
@@ -1059,8 +1077,7 @@ impl ObscuraPool {
     pub async fn login_start(&self, name: &str) -> Result<String> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginStart {
                 provider,
@@ -1076,8 +1093,7 @@ impl ObscuraPool {
     pub async fn login_cancel(&self, name: &str) -> Result<()> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginCancel {
                 provider,
@@ -1096,8 +1112,7 @@ impl ObscuraPool {
     pub async fn login_complete(&self, name: &str) -> Result<LoginCompleted> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginComplete {
                 provider,
@@ -1111,23 +1126,29 @@ impl ObscuraPool {
 
     /// Login UI: live info for all providers with an active login page.
     pub async fn login_status_all(&self) -> Result<Vec<LoginActiveInfo>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
-            .await
-            .send(Command::LoginStatusAll { reply: tx })
-            .await
-            .map_err(|_| browser_worker_unavailable())?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("browser thread dropped login status"))
+        let mut all = Vec::new();
+        for shard in &self.shards {
+            let (tx, rx) = oneshot::channel();
+            shard
+                .cmd_tx
+                .read()
+                .await
+                .send(Command::LoginStatusAll { reply: tx })
+                .await
+                .map_err(|_| browser_worker_unavailable())?;
+            all.extend(
+                rx.await
+                    .map_err(|_| anyhow::anyhow!("browser thread dropped login status"))?,
+            );
+        }
+        Ok(all)
     }
 
     /// Login UI: full live view of one provider's login page.
     pub async fn login_view(&self, name: &str) -> Result<LoginView> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginView {
                 provider,
@@ -1148,8 +1169,7 @@ impl ObscuraPool {
             login::validate_navigation_url_for_provider(name, url)?;
         }
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginAct {
                 provider,
@@ -1165,18 +1185,134 @@ impl ObscuraPool {
     /// Stop the browser worker after HTTP requests have drained.
     pub async fn shutdown(&self) -> Result<()> {
         self.shutting_down.store(true, Ordering::Release);
-        self.worker_ready.store(false, Ordering::Release);
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
-            .await
-            .send(Command::Shutdown { reply: tx })
-            .await
-            .map_err(|_| anyhow::anyhow!("browser thread gone during shutdown"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("browser thread dropped shutdown reply"))?;
-        Ok(())
+        for shard in &self.shards {
+            shard.worker_ready.store(false, Ordering::Release);
+        }
+        // Ask every shard before failing, so one gone thread cannot leave
+        // the others running.
+        let mut first_error = None;
+        for shard in &self.shards {
+            let (tx, rx) = oneshot::channel();
+            let sent = shard
+                .cmd_tx
+                .read()
+                .await
+                .send(Command::Shutdown { reply: tx })
+                .await;
+            let result = match sent {
+                Err(_) => Err(anyhow::anyhow!("browser thread gone during shutdown")),
+                Ok(()) => rx
+                    .await
+                    .map_err(|_| anyhow::anyhow!("browser thread dropped shutdown reply")),
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
+}
+
+/// Recreate a shard's thread-affine engine after a crash; never move Page
+/// values between threads. The worker performs the same browser build and
+/// warm-up sequence before it is advertised as ready again.
+#[allow(clippy::too_many_arguments)]
+fn spawn_shard_supervisor(
+    shard: String,
+    cfg: Arc<AppConfig>,
+    worker_spawner: BrowserWorkerSpawner,
+    worker_handle: std::thread::JoinHandle<()>,
+    cmd_tx: Arc<tokio::sync::RwLock<mpsc::Sender<Command>>>,
+    worker_ready: Arc<AtomicBool>,
+    worker_generation: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
+    provider_sessions: ProviderSessionRegistry,
+    metrics: MetricsRegistry,
+    session_writes: SessionWriteTracker,
+) {
+    let mut worker_handle = Some(worker_handle);
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if shutting_down.load(Ordering::Acquire) {
+                join_worker_on_shutdown(worker_handle.take()).await;
+                return;
+            }
+            if !cmd_tx.read().await.is_closed() {
+                continue;
+            }
+            worker_ready.store(false, Ordering::Release);
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = wait_for_worker_shutdown(&shutting_down) => {
+                    join_worker_on_shutdown(worker_handle.take()).await;
+                    return;
+                }
+            }
+            if shutting_down.load(Ordering::Acquire) {
+                join_worker_on_shutdown(worker_handle.take()).await;
+                return;
+            }
+            if !cmd_tx.read().await.is_closed() {
+                continue;
+            }
+            // The receiver closes as the worker exits. Retain and join the
+            // thread handle before creating a replacement so a slow or
+            // stuck worker cannot be silently orphaned on every retry.
+            if !join_finished_worker(&mut worker_handle) {
+                continue;
+            }
+            let (next_tx, next_rx) = mpsc::channel::<Command>(64);
+            *cmd_tx.write().await = next_tx;
+            let (next_ready_tx, next_ready_rx) = oneshot::channel::<Result<()>>();
+            worker_handle = Some(worker_spawner(
+                cfg.clone(),
+                next_rx,
+                next_ready_tx,
+                worker_ready.clone(),
+                provider_sessions.clone(),
+                metrics.clone(),
+                session_writes.clone(),
+            ));
+            match tokio::time::timeout(Duration::from_secs(90), next_ready_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    worker_ready.store(true, Ordering::Release);
+                    worker_generation.fetch_add(1, Ordering::AcqRel);
+                    metrics.record_browser_worker_restart();
+                    tracing::info!(shard = %shard, "browser worker restarted and warmed successfully");
+                    backoff = Duration::from_secs(1);
+                }
+                Ok(Ok(Err(error))) => {
+                    tracing::warn!(
+                        shard = %shard,
+                        failure_category = browser_worker_restart_failure_category(&error),
+                        "browser worker restart failed during warm-up"
+                    );
+                    // Force the next supervisor pass to retry. The failed
+                    // worker may still own its receiver, so merely dropping
+                    // this sender would not make the channel appear closed.
+                    *cmd_tx.write().await = closed_command_channel();
+                    worker_ready.store(false, Ordering::Release);
+                    backoff = next_browser_worker_restart_backoff(backoff);
+                }
+                Ok(Err(_)) => {
+                    tracing::warn!(shard = %shard, "browser worker exited before restart warm-up completed");
+                    *cmd_tx.write().await = closed_command_channel();
+                    worker_ready.store(false, Ordering::Release);
+                    backoff = next_browser_worker_restart_backoff(backoff);
+                }
+                Err(_) => {
+                    tracing::warn!(shard = %shard, "browser worker restart warm-up timed out");
+                    // Close the timed-out worker's channel so the next
+                    // supervisor pass can retry instead of remaining stuck.
+                    *cmd_tx.write().await = closed_command_channel();
+                    worker_ready.store(false, Ordering::Release);
+                    backoff = next_browser_worker_restart_backoff(backoff);
+                }
+            }
+        }
+    });
 }
 
 struct WorkerReadyGuard(Arc<AtomicBool>);
@@ -1184,5 +1320,110 @@ struct WorkerReadyGuard(Arc<AtomicBool>);
 impl Drop for WorkerReadyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod worker_shard_tests {
+    use super::*;
+
+    fn config(yaml: &str) -> AppConfig {
+        serde_yaml::from_str(yaml).expect("test config should parse")
+    }
+
+    fn enabled(cfg: &AppConfig) -> Vec<String> {
+        cfg.providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn chatgpt_gets_its_own_thread_by_default_and_others_share_one() {
+        let cfg = config(
+            "providers:\n  - name: chatgpt\n  - name: metaai\n  - name: grok\n    enabled: false\n",
+        );
+        let plan = shard_plan(&cfg);
+        assert_eq!(plan.len(), 2);
+        let (label, shared_cfg, owned) = &plan[0];
+        assert_eq!(label, SHARED_SHARD);
+        assert_eq!(owned, &vec!["metaai".to_owned()]);
+        assert_eq!(enabled(shared_cfg), vec!["metaai".to_owned()]);
+        assert_eq!(shard_label(shared_cfg), SHARED_SHARD);
+        let (label, chatgpt_cfg, owned) = &plan[1];
+        assert_eq!(label, "chatgpt");
+        assert_eq!(owned, &vec!["chatgpt".to_owned()]);
+        assert_eq!(enabled(chatgpt_cfg), vec!["chatgpt".to_owned()]);
+        assert_eq!(shard_label(chatgpt_cfg), "chatgpt");
+    }
+
+    #[test]
+    fn disabled_unknown_or_empty_dedicated_entries_keep_a_single_shared_thread() {
+        for yaml in [
+            "obscura:\n  dedicated_provider_threads: []\nproviders:\n  - name: chatgpt\n  - name: metaai\n",
+            "obscura:\n  dedicated_provider_threads: [nope]\nproviders:\n  - name: chatgpt\n",
+            "providers:\n  - name: chatgpt\n    enabled: false\n  - name: metaai\n",
+        ] {
+            let plan = shard_plan(&config(yaml));
+            assert_eq!(plan.len(), 1, "{yaml}");
+            assert_eq!(plan[0].0, SHARED_SHARD);
+        }
+    }
+
+    /// Each injected worker answers Discover with the providers its own
+    /// restricted config enables, so the reply shows which thread served it.
+    fn echo_shard_spawner() -> BrowserWorkerSpawner {
+        Arc::new(
+            move |cfg: Arc<AppConfig>,
+                  mut commands,
+                  ready,
+                  worker_ready,
+                  _provider_sessions,
+                  _metrics,
+                  _session_writes| {
+                std::thread::spawn(move || {
+                    let _ready_guard = WorkerReadyGuard(worker_ready);
+                    let _ = ready.send(Ok(()));
+                    let owned = enabled(&cfg);
+                    while let Some(command) = commands.blocking_recv() {
+                        match command {
+                            Command::Discover { reply, .. } => {
+                                let _ = reply.send(Ok(owned.clone()));
+                            }
+                            Command::LoginStatusAll { reply } => {
+                                let _ = reply.send(Vec::new());
+                            }
+                            Command::Shutdown { reply } => {
+                                let _ = reply.send(());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn commands_reach_the_thread_that_owns_the_provider() {
+        let cfg = config("providers:\n  - name: chatgpt\n  - name: metaai\n");
+        let pool = ObscuraPool::new_with_worker_spawner(
+            Arc::new(cfg),
+            Default::default(),
+            echo_shard_spawner(),
+        )
+        .await
+        .unwrap();
+        pool.warm_all().await.unwrap();
+        assert!(pool.worker_alive());
+        assert_eq!(pool.discover("chatgpt").await.unwrap(), vec!["chatgpt"]);
+        assert_eq!(pool.discover("metaai").await.unwrap(), vec!["metaai"]);
+        // Providers without a dedicated thread (here disabled) go to shared.
+        assert_eq!(pool.discover("grok").await.unwrap(), vec!["metaai"]);
+        assert!(pool.login_status_all().await.unwrap().is_empty());
+        pool.shutdown().await.unwrap();
+        assert!(!pool.worker_alive());
     }
 }

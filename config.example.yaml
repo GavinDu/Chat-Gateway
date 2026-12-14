@@ -33,6 +33,9 @@ obscura:
   # storage_dir: ""  # persistent cookie/storage dir for the embedded browser
                      # (defaults to server.chrome_profile_dir when set)
 
+  # Providers with their own browser thread (#1912): their page work (layout,
+  # scripts) then cannot stall other providers. Others share one thread.
+  dedicated_provider_threads: [chatgpt]
 # Conservative provider pacing defaults; adjust only within each provider's rules.
 providers:
   - name: qwen

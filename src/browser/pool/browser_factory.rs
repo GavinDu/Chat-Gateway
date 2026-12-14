@@ -46,10 +46,95 @@ fn build_browser_with_storage(cfg: &AppConfig, persistent: bool) -> Result<obscu
                 }
             });
         if let Some(dir) = storage {
-            builder = builder.storage_dir(dir);
+            builder = builder.storage_dir(shard_storage_dir(cfg, std::path::Path::new(&dir)));
         }
     }
     Ok(builder.build()?)
+}
+
+/// Each browser worker shard (#1912) saves its whole cookie jar and
+/// localStorage on its own; two shards on one directory would overwrite each
+/// other's `cookies.json`. A dedicated shard therefore owns
+/// `<dir>/shards/<provider>`, seeded once from `<dir>` so it starts from the
+/// same persisted state. The shared shard keeps `<dir>` itself.
+fn shard_storage_dir(cfg: &AppConfig, dir: &std::path::Path) -> std::path::PathBuf {
+    let label = super::shard_label(cfg);
+    if label == super::SHARED_SHARD {
+        return dir.to_path_buf();
+    }
+    let shard_dir = dir.join("shards").join(&label);
+    if !shard_dir.exists() {
+        if let Err(error) = seed_shard_storage(dir, &shard_dir) {
+            tracing::warn!(shard = %label, %error, "browser shard storage seed failed; starting empty");
+        }
+    }
+    shard_dir
+}
+
+fn seed_shard_storage(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    let cookies = from.join("cookies.json");
+    if cookies.is_file() {
+        std::fs::copy(&cookies, to.join("cookies.json"))?;
+    }
+    let local = from.join("localStorage");
+    if local.is_dir() {
+        let target = to.join("localStorage");
+        std::fs::create_dir_all(&target)?;
+        for entry in std::fs::read_dir(&local)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod shard_storage_tests {
+    use super::*;
+
+    #[test]
+    fn dedicated_shard_gets_a_seeded_private_directory_and_shared_keeps_the_root() {
+        let root_dir = std::env::temp_dir().join(format!(
+            "chat-gateway-shard-storage-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&root_dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Cleanup(root_dir);
+        std::fs::write(root.0.as_path().join("cookies.json"), "[]").unwrap();
+        std::fs::create_dir_all(root.0.as_path().join("localStorage")).unwrap();
+        std::fs::write(root.0.as_path().join("localStorage/origin.json"), "{}").unwrap();
+        let dedicated: AppConfig = serde_yaml::from_str("providers:\n  - name: chatgpt\n").unwrap();
+        let shared: AppConfig = serde_yaml::from_str("providers:\n  - name: metaai\n").unwrap();
+
+        assert_eq!(
+            shard_storage_dir(&shared, root.0.as_path()),
+            root.0.as_path()
+        );
+        let shard = shard_storage_dir(&dedicated, root.0.as_path());
+        assert_eq!(shard, root.0.as_path().join("shards/chatgpt"));
+        assert_eq!(
+            std::fs::read_to_string(shard.join("cookies.json")).unwrap(),
+            "[]"
+        );
+        assert!(shard.join("localStorage/origin.json").is_file());
+
+        // Seeded once: later shared-root changes never overwrite the shard.
+        std::fs::write(root.0.as_path().join("cookies.json"), "[1]").unwrap();
+        let again = shard_storage_dir(&dedicated, root.0.as_path());
+        assert_eq!(
+            std::fs::read_to_string(again.join("cookies.json")).unwrap(),
+            "[]"
+        );
+    }
 }
 
 /// Own a disposable candidate's page and cookie/context owner together.

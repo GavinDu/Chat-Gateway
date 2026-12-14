@@ -1915,8 +1915,16 @@ pub(super) fn browser_thread(
         rt.block_on(async move {
             let local = tokio::task::LocalSet::new();
             local.run_until(async move {
-                // A restarted worker must never reuse a previous page/account proof.
-                provider_sessions.invalidate_all_credentials();
+                // A restarted worker must never reuse a previous page/account
+                // proof. Scoped to this shard: other shards' pages stay live.
+                let shard = super::shard_label(&cfg);
+                let owned: Vec<&str> = cfg
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| p.name.as_str())
+                    .collect();
+                provider_sessions.invalidate_credentials_for(&owned);
                 let worker_id = uuid::Uuid::new_v4();
                 let worker_started = Instant::now();
                 // Measures synchronous stalls shared by every provider page (#1833).
@@ -1925,6 +1933,7 @@ pub(super) fn browser_thread(
                     super::loop_lag::spawn_stall_sampler(super::loop_lag::LOOP_STALL_WARN);
                 tokio::task::spawn_local(super::loop_lag::monitor_loop_lag(
                     metrics.clone(),
+                    shard.clone(),
                     super::loop_lag::LOOP_LAG_TICK,
                     super::loop_lag::LOOP_STALL_WARN,
                     Some(stall_probe),

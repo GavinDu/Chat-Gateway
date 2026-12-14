@@ -102,6 +102,7 @@ fn stall_in_progress(
 /// Runs until the owning `LocalSet` is dropped.
 pub(super) async fn monitor_loop_lag(
     metrics: MetricsRegistry,
+    shard: String,
     tick: Duration,
     stall: Duration,
     probe: Option<Arc<StallProbe>>,
@@ -117,12 +118,16 @@ pub(super) async fn monitor_loop_lag(
         }
         let lag = Instant::now().saturating_duration_since(scheduled);
         let stalled = lag >= stall;
-        metrics
-            .record_browser_loop_lag(u64::try_from(lag.as_micros()).unwrap_or(u64::MAX), stalled);
+        metrics.record_browser_loop_lag(
+            &shard,
+            u64::try_from(lag.as_micros()).unwrap_or(u64::MAX),
+            stalled,
+        );
         if stalled {
             tracing::warn!(
+                shard = %shard,
                 lag_ms = u64::try_from(lag.as_millis()).unwrap_or(u64::MAX),
-                "browser thread event loop stalled; all provider pages were blocked"
+                "browser thread event loop stalled; this shard's provider pages were blocked"
             );
         }
     }
@@ -143,11 +148,13 @@ mod tests {
                 .to_owned()
         };
         (
-            value("gateway_browser_loop_lag_seconds_count ")
+            value("gateway_browser_loop_lag_seconds_count{shard=\"shared\"} ")
                 .parse()
                 .unwrap(),
-            value("gateway_browser_loop_stalls_total ").parse().unwrap(),
-            value("gateway_browser_loop_lag_max_seconds ")
+            value("gateway_browser_loop_stalls_total{shard=\"shared\"} ")
+                .parse()
+                .unwrap(),
+            value("gateway_browser_loop_lag_max_seconds{shard=\"shared\"} ")
                 .parse()
                 .unwrap(),
         )
@@ -318,6 +325,7 @@ mod tests {
 
                 let monitor = tokio::task::spawn_local(monitor_loop_lag(
                     metrics.clone(),
+                    "shared".to_owned(),
                     Duration::from_millis(20),
                     Duration::from_millis(250),
                     None,

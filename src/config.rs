@@ -109,10 +109,19 @@ pub struct ObscuraConfig {
     /// (falls back to server.chrome_profile_dir when unset).
     #[serde(default)]
     pub storage_dir: Option<String>,
+    /// Providers that get their own browser thread (#1912). A provider's
+    /// synchronous page work (layout, scripts) then blocks only itself; all
+    /// other enabled providers share one thread.
+    #[serde(default = "default_dedicated_provider_threads")]
+    pub dedicated_provider_threads: Vec<String>,
 }
 
 fn default_cached_provider_pages() -> usize {
     2
+}
+
+fn default_dedicated_provider_threads() -> Vec<String> {
+    vec!["chatgpt".to_owned()]
 }
 
 impl Default for ObscuraConfig {
@@ -123,6 +132,7 @@ impl Default for ObscuraConfig {
             stealth: true,
             user_agent: None,
             storage_dir: None,
+            dedicated_provider_threads: default_dedicated_provider_threads(),
         }
     }
 }

@@ -55,11 +55,13 @@ the shared deadline expired. None is evidence of a successful answer.
 
 ## Browser-thread loop lag
 
-All provider pages share one browser thread (a single Tokio `LocalSet`, because
-Obscura pages are not `Send`). Synchronous work on that thread, such as a long
-`page.evaluate`, a heavy page script or V8 garbage collection, delays every
-provider at once. A monitor ticks on that thread every 100 ms and records how
-late each tick ran (#1833):
+Provider pages run on browser threads (each a single Tokio `LocalSet`, because
+Obscura pages are not `Send`). By default ChatGPT has its own thread and all
+other providers share one (`obscura.dedicated_provider_threads`, #1912).
+Synchronous work on a thread, such as a long `page.evaluate`, a page script
+forcing layout or V8 garbage collection, delays every provider on that thread.
+A monitor ticks on each thread every 100 ms and records how late each tick ran
+(#1833), labelled `shard` (`chatgpt` or `shared`):
 
 - `gateway_browser_loop_lag_seconds`: histogram of tick lag. An idle or healthy
   thread stays in the lowest bucket. It is absent until the browser worker has
@@ -81,12 +83,12 @@ doing, without stopping it (#1912):
 
 No arguments, source text or page content are logged.
 
-These series have no labels: lag belongs to the shared thread, not to a
-provider. To find which provider's work caused a stall, read them together
+The only label is the bounded `shard` name: lag belongs to a thread, not to one
+request. To find which provider's work caused a stall, read them together
 with the per-provider `gateway_poll_tick_ms`, the Meta AI step durations and
 the `V8 watchdog overrun` log lines. Material lag (stalls during normal use)
-justifies splitting the browser thread per provider; that is a separate design
-decision.
+on the shared shard means a provider there needs its own thread; add it to
+`obscura.dedicated_provider_threads`.
 
 ## Performance measurement contract
 
