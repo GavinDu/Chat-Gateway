@@ -273,10 +273,22 @@ async fn verify_existing_first_party_page(
     provider: Provider,
     page: &mut obscura_core::Page,
 ) -> FirstPartyAccountVerdict {
-    if provider != Provider::ChatGPT {
-        return FirstPartyAccountVerdict::Unsupported;
+    match provider {
+        Provider::ChatGPT => {
+            first_party_account_result(providers::chatgpt::verify_credentials(page).await)
+        }
+        // #1329: Meta AI's own server-rendered viewer flags, read in page.
+        Provider::MetaAI => match providers::metaai::metaai_account_state(page) {
+            providers::metaai::MetaAiAccountState::SignedIn => FirstPartyAccountVerdict::Verified,
+            providers::metaai::MetaAiAccountState::SignedOut => {
+                FirstPartyAccountVerdict::ExplicitUnauthenticated
+            }
+            providers::metaai::MetaAiAccountState::Undetermined => {
+                FirstPartyAccountVerdict::Unknown
+            }
+        },
+        _ => FirstPartyAccountVerdict::Unsupported,
     }
-    first_party_account_result(providers::chatgpt::verify_credentials(page).await)
 }
 
 #[cfg(test)]
@@ -350,7 +362,7 @@ mod first_party_account_probe_tests {
     }
 
     #[tokio::test]
-    async fn unsupported_metaai_does_not_issue_account_fetch_or_claim_auth() {
+    async fn metaai_account_probe_issues_no_fetch_and_never_claims_off_origin() {
         let mut page = page_with_auth_fixture(
             r#"(() => {
                 globalThis.calls = 0;
@@ -365,9 +377,12 @@ mod first_party_account_probe_tests {
         // pinned Obscura. Verify the sentinel exists *before* the probe;
         // otherwise a missing counter would not prove the no-fetch contract.
         assert_eq!(page.evaluate("globalThis.calls").as_f64(), Some(0.0));
+        // #1329: Meta AI is read from its own document, never fetched; a
+        // page that is not https://www.meta.ai can never produce a verdict.
+        page.evaluate(r#"self.__next_f = [[1, '"isAuthenticated":true,"isLoggedIn":true']]"#);
         assert_eq!(
             verify_existing_first_party_page(Provider::MetaAI, &mut page).await,
-            FirstPartyAccountVerdict::Unsupported
+            FirstPartyAccountVerdict::Unknown
         );
         assert_eq!(page.evaluate("globalThis.calls").as_f64(), Some(0.0));
         assert_eq!(FirstPartyAccountVerdict::Unknown.as_str(), "unknown");
@@ -2656,7 +2671,7 @@ pub(super) fn browser_thread(
                             let provider_sessions = provider_sessions.clone();
                             tokio::task::spawn_local(async move {
                                 if reply.is_closed() { return; }
-                                let result = if provider != Provider::ChatGPT {
+                                let result = if !matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
                                     FirstPartyAccountObservation {
                                         verdict: FirstPartyAccountVerdict::Unsupported,
                                         epoch: None,

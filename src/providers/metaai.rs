@@ -18,6 +18,72 @@ impl std::fmt::Display for MetaAiDocumentDeniedError {
 
 impl std::error::Error for MetaAiDocumentDeniedError {}
 
+/// Account state from Meta AI's own server-rendered document (#1329).
+///
+/// The first-party `GET https://www.meta.ai/` document embeds its viewer
+/// state in the Next.js flight payload (`self.__next_f`): `isAuthenticated`,
+/// `isLoggedIn` and `isLoggedOut` booleans. Signed in requires all three to
+/// agree. An anonymous reply, a WebSocket upgrade or cookies are never
+/// evidence. The read is in-page and read-only: no request, navigation or
+/// chat, and only fixed boolean categories leave the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetaAiAccountState {
+    SignedIn,
+    SignedOut,
+    /// Flags absent, conflicting or off-origin: never a verdict.
+    Undetermined,
+}
+
+/// Returns `{"origin": bool, "<flag>": "true"|"false"|"absent"|"conflict"}`.
+pub(crate) const METAAI_ACCOUNT_STATE_JS: &str = r#"(() => {
+  const origin = location.protocol === 'https:' && location.hostname === 'www.meta.ai';
+  const result = { origin };
+  if (!origin) return result;
+  const chunks = [];
+  const flight = self.__next_f;
+  if (Array.isArray(flight)) {
+    for (const entry of flight) {
+      if (Array.isArray(entry) && typeof entry[1] === 'string') chunks.push(entry[1]);
+    }
+  }
+  if (!chunks.length) {
+    for (const script of document.querySelectorAll('script:not([src])')) chunks.push(script.textContent || '');
+  }
+  for (const key of ['isAuthenticated', 'isLoggedIn', 'isLoggedOut']) {
+    const pattern = new RegExp('\\\\?"' + key + '\\\\?":(true|false)\\b', 'g');
+    const seen = new Set();
+    for (const chunk of chunks) for (const match of chunk.matchAll(pattern)) seen.add(match[1]);
+    result[key] = seen.size === 0 ? 'absent' : (seen.size === 1 ? [...seen][0] : 'conflict');
+  }
+  return result;
+})()"#;
+
+/// Classify the fixed-shape result of [`METAAI_ACCOUNT_STATE_JS`].
+pub(crate) fn classify_metaai_account_state(observed: &serde_json::Value) -> MetaAiAccountState {
+    if observed["origin"] != serde_json::Value::Bool(true) {
+        return MetaAiAccountState::Undetermined;
+    }
+    let flag = |key: &str| observed[key].as_str().unwrap_or("absent");
+    match (
+        flag("isAuthenticated"),
+        flag("isLoggedIn"),
+        flag("isLoggedOut"),
+    ) {
+        ("true", "true", "false" | "absent") => MetaAiAccountState::SignedIn,
+        ("false" | "absent", "false", "true" | "absent")
+        | ("false" | "absent", "absent", "true") => MetaAiAccountState::SignedOut,
+        _ => MetaAiAccountState::Undetermined,
+    }
+}
+
+/// Read the account state of an existing Meta AI page.
+pub(crate) fn metaai_account_state(page: &mut Page) -> MetaAiAccountState {
+    if common::require_page_provider_origin("metaai", page).is_err() {
+        return MetaAiAccountState::Undetermined;
+    }
+    classify_metaai_account_state(&page.evaluate(METAAI_ACCOUNT_STATE_JS))
+}
+
 /// Meta AI - www.meta.ai. Model switcher shows Llama 4 variants.
 pub struct MetaAIAdapter {
     pub cfg: ProviderConfig,
@@ -90,6 +156,93 @@ impl SiteAdapter for MetaAIAdapter {
     }
     fn effective_selectors(&self) -> common::EffectiveSelectorSet {
         SELECTORS.effective(&self.cfg.selectors)
+    }
+}
+
+#[cfg(test)]
+mod account_state_tests {
+    use super::{classify_metaai_account_state, MetaAiAccountState};
+    use serde_json::json;
+
+    #[test]
+    fn signed_in_needs_every_first_party_flag_to_agree() {
+        let observed = |a: &str, l: &str, o: &str| json!({"origin": true, "isAuthenticated": a, "isLoggedIn": l, "isLoggedOut": o});
+        assert_eq!(
+            classify_metaai_account_state(&observed("true", "true", "false")),
+            MetaAiAccountState::SignedIn
+        );
+        assert_eq!(
+            classify_metaai_account_state(&observed("false", "false", "true")),
+            MetaAiAccountState::SignedOut
+        );
+        assert_eq!(
+            classify_metaai_account_state(&observed("absent", "absent", "true")),
+            MetaAiAccountState::SignedOut
+        );
+        for (a, l, o) in [
+            ("true", "true", "true"),       // contradictory
+            ("conflict", "true", "false"),  // mixed values on one page
+            ("absent", "absent", "absent"), // schema changed or not loaded
+            ("false", "true", "false"),     // half signed in
+            ("true", "false", "false"),
+        ] {
+            assert_eq!(
+                classify_metaai_account_state(&observed(a, l, o)),
+                MetaAiAccountState::Undetermined,
+                "{a} {l} {o}"
+            );
+        }
+        let mut foreign = observed("true", "true", "false");
+        foreign["origin"] = json!(false);
+        assert_eq!(
+            classify_metaai_account_state(&foreign),
+            MetaAiAccountState::Undetermined
+        );
+        assert_eq!(
+            classify_metaai_account_state(&json!(null)),
+            MetaAiAccountState::Undetermined
+        );
+    }
+
+    #[tokio::test]
+    async fn in_page_reader_extracts_only_flag_categories_from_flight_and_scripts() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html><body>fixture</body></html>")
+            .await
+            .unwrap();
+        // The reader refuses any page that is not https://www.meta.ai.
+        assert_eq!(
+            page.evaluate(super::METAAI_ACCOUNT_STATE_JS),
+            json!({"origin": false})
+        );
+        // Same scan, with the origin gate rewritten for the local fixture.
+        let reader = super::METAAI_ACCOUNT_STATE_JS.replace(
+            "location.protocol === 'https:' && location.hostname === 'www.meta.ai'",
+            "true",
+        );
+        page.evaluate(
+            r#"self.__next_f = [[0], [1, '{"viewer":{"isAuthenticated":true,"isLoggedIn":true}}'],
+                [1, '{"shell":{"isLoggedOut":false,"token":"synthetic-not-real"}}']]"#,
+        );
+        assert_eq!(
+            page.evaluate(&reader),
+            json!({"origin": true, "isAuthenticated": "true", "isLoggedIn": "true", "isLoggedOut": "false"})
+        );
+        page.evaluate(
+            r#"(() => { self.__next_f = undefined;
+                const s = document.createElement('script');
+                s.type = 'application/json';
+                s.textContent = '{\"isLoggedIn\":false,\"isLoggedIn\":true}';
+                document.body.appendChild(s); return true; })()"#,
+        );
+        assert_eq!(
+            page.evaluate(&reader),
+            json!({"origin": true, "isAuthenticated": "absent", "isLoggedIn": "conflict", "isLoggedOut": "absent"})
+        );
     }
 }
 

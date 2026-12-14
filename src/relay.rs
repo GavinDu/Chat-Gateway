@@ -1510,13 +1510,11 @@ fn account_probe_result(
 /// Disabled providers cannot be probed, regardless of whether their account
 /// verification contract is implemented. This classification performs no IO.
 fn account_probe_preflight_result(
-    provider: &str,
+    _provider: &str,
     enabled: bool,
 ) -> Option<(&'static str, &'static str)> {
     if !enabled {
         Some(("unknown", "provider_disabled"))
-    } else if provider == "metaai" {
-        Some(("unsupported", "metaai_account_verifier_not_established"))
     } else {
         None
     }
@@ -1600,9 +1598,8 @@ pub async fn verify_first_party_account(
             )
         }
     };
-    // A disabled provider is not an account-verifier attempt. For enabled
-    // Meta AI, no authoritative first-party signed-in contract exists (#1329);
-    // do not touch its page or invent a private endpoint.
+    // A disabled provider is not an account-verifier attempt. Enabled ChatGPT
+    // and Meta AI (#1329: its server-rendered viewer flags) are read in page.
     let enabled = app.cfg.provider(provider_name).is_some_and(|c| c.enabled);
     if let Some((verdict, reason)) = account_probe_preflight_result(provider_name, enabled) {
         return account_probe_response(provider_name, verdict, reason, None);
@@ -1672,7 +1669,7 @@ mod first_party_account_relay_tests {
     }
 
     #[test]
-    fn disabled_account_probe_precedes_metaai_unsupported_verifier() {
+    fn disabled_account_probe_precedes_any_verifier() {
         assert_eq!(
             account_probe_preflight_result("metaai", false),
             Some(("unknown", "provider_disabled"))
@@ -1681,14 +1678,11 @@ mod first_party_account_relay_tests {
             account_probe_preflight_result("chatgpt", false),
             Some(("unknown", "provider_disabled"))
         );
-        assert_eq!(
-            account_probe_preflight_result("metaai", true),
-            Some(("unsupported", "metaai_account_verifier_not_established"))
-        );
-        // Enabled ChatGPT alone reaches the existing bounded, gated
-        // read-only verifier. None of these early states claim an account.
+        // Enabled ChatGPT and Meta AI (#1329) reach the bounded, gated
+        // read-only verifier. None of the early states claim an account.
         assert_eq!(account_probe_preflight_result("chatgpt", true), None);
-        for (provider, enabled) in [("metaai", false), ("chatgpt", false), ("metaai", true)] {
+        assert_eq!(account_probe_preflight_result("metaai", true), None);
+        for (provider, enabled) in [("metaai", false), ("chatgpt", false)] {
             let (verdict, _) = account_probe_preflight_result(provider, enabled).unwrap();
             assert_ne!(verdict, "verified");
         }
