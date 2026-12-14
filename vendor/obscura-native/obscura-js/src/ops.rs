@@ -4042,6 +4042,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
     cross_origin || !matches!(method, "GET" | "HEAD")
 }
 
+/// Fetch Metadata for a scripted `fetch()`/XHR hop, as browsers send them:
+/// `sec-fetch-dest: empty`, the request mode, and the site relation of the
+/// least-trusted URL seen so far in the redirect chain (`rank`: 0
+/// same-origin, 1 same-site, 2 cross-site). Engine-internal and resource
+/// loads keep their own headers (#1903).
+fn scripted_fetch_metadata(
+    resource_type: ResourceType,
+    internal_load: bool,
+    initiator: Option<&url::Url>,
+    target: &str,
+    mode: &str,
+    rank: &mut u8,
+) -> Option<[(&'static str, &'static str); 3]> {
+    if internal_load || !matches!(resource_type, ResourceType::Fetch | ResourceType::Xhr) {
+        return None;
+    }
+    let target = url::Url::parse(target).ok();
+    let hop = match (initiator, target.as_ref()) {
+        (Some(source), Some(target)) if source.origin() == target.origin() => 0,
+        (Some(source), Some(target)) if same_site(source, target) => 1,
+        _ => 2,
+    };
+    *rank = (*rank).max(hop);
+    let site = match *rank {
+        0 => "same-origin",
+        1 => "same-site",
+        _ => "cross-site",
+    };
+    let mode = match mode {
+        "no-cors" => "no-cors",
+        "same-origin" => "same-origin",
+        _ => "cors",
+    };
+    Some([("sec-fetch-site", site), ("sec-fetch-mode", mode), ("sec-fetch-dest", "empty")])
+}
+
 /// Strip headers that must not survive a redirect. On a redirect that changes
 /// origin, credential headers (`Authorization`, `Proxy-Authorization`, an
 /// explicit `Cookie`) are removed so they are not forwarded to a different
@@ -4873,6 +4909,7 @@ async fn fetch_url_inner(
     let mut redirected_from = Vec::new();
     let mut crossed_origin = is_cross_origin;
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut fetch_site_rank = 0u8;
     let response = loop {
         let mut req = client
             .request(current_method.clone(), &current_url)
@@ -4884,6 +4921,18 @@ async fn fetch_url_inner(
         crossed_origin |= current_is_cross_origin;
         if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
             req = req.header("Origin", &page_origin);
+        }
+        if let Some(metadata) = scripted_fetch_metadata(
+            resource_type,
+            internal_load,
+            cookie_initiator.as_ref(),
+            &current_url,
+            &mode,
+            &mut fetch_site_rank,
+        ) {
+            for (name, value) in metadata {
+                req = req.header(name, value);
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5237,6 +5286,7 @@ async fn stealth_fetch_all(
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut fetch_site_rank = 0u8;
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -5254,6 +5304,18 @@ async fn stealth_fetch_all(
         crossed_origin |= current_is_cross_origin;
         if sends_origin_header(&current_method, current_is_cross_origin) {
             req_headers.insert("origin".to_string(), page_origin.clone());
+        }
+        if let Some(metadata) = scripted_fetch_metadata(
+            resource_type,
+            internal_load,
+            cookie_initiator.as_ref(),
+            &current_url,
+            &mode,
+            &mut fetch_site_rank,
+        ) {
+            for (name, value) in metadata {
+                req_headers.insert(name.to_string(), value.to_string());
+            }
         }
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
