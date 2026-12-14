@@ -162,10 +162,19 @@ extern "C" fn log_overrun_stack(
     isolate: deno_core::v8::UnsafeRawIsolatePtr,
     _data: *mut std::ffi::c_void,
 ) {
-    use deno_core::v8;
     if !STACK_CAPTURE_PENDING.swap(false, Ordering::SeqCst) {
         return;
     }
+    match current_frames(isolate) {
+        Some(frames) => tracing::warn!(frames = %frames, "V8 watchdog overrun stack"),
+        None => tracing::warn!("V8 watchdog overrun: no JavaScript stack available"),
+    }
+}
+
+/// Bounded, content-free description of the isolate's executing frames.
+/// Must run on the isolate's own thread (inside an interrupt callback).
+fn current_frames(isolate: deno_core::v8::UnsafeRawIsolatePtr) -> Option<String> {
+    use deno_core::v8;
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     v8::scope!(let handle_scope, &mut isolate);
     // SAFETY: `HandleScope<()>` and `HandleScope<Context>` differ only in a
@@ -173,10 +182,7 @@ extern "C" fn log_overrun_stack(
     // calls below use only the isolate pointer (stack trace, frames, string
     // conversion) and never read the scope's context.
     let scope: &v8::PinScope<'_, '_> = unsafe { std::mem::transmute(&*handle_scope) };
-    let Some(stack) = v8::StackTrace::current_stack_trace(scope, OVERRUN_STACK_FRAMES) else {
-        tracing::warn!("V8 watchdog overrun: no JavaScript stack available");
-        return;
-    };
+    let stack = v8::StackTrace::current_stack_trace(scope, OVERRUN_STACK_FRAMES)?;
     let mut frames = Vec::new();
     for index in 0..stack.get_frame_count() {
         let Some(frame) = stack.get_frame(scope, index) else {
@@ -199,7 +205,67 @@ extern "C" fn log_overrun_stack(
             frame.get_column()
         ));
     }
-    tracing::warn!(frames = %frames.join(" < "), "V8 watchdog overrun stack");
+    if frames.is_empty() {
+        return None;
+    }
+    Some(frames.join(" < "))
+}
+
+/// Isolates a host-side stall sampler may ask for their stack (#1912).
+/// Handles of disposed isolates are dropped when an interrupt request fails.
+/// Each handle is kept with the thread that created (and runs) its isolate.
+static STALL_ISOLATES: Mutex<Vec<(std::thread::ThreadId, IsolateHandle)>> = Mutex::new(Vec::new());
+/// Open only while a stall snapshot waits for the executing isolate.
+static STALL_CAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Register a runtime's isolate, owned by the calling thread, for
+/// [`log_stall_snapshot`].
+pub fn register_stall_isolate(handle: IsolateHandle) {
+    if let Ok(mut isolates) = STALL_ISOLATES.lock() {
+        isolates.push((std::thread::current().id(), handle));
+    }
+}
+
+/// Describe what a stalled isolate thread is doing, without stopping it.
+/// Call from another thread while `thread` is blocked. Logs the
+/// synchronous native op in progress (if any) and asks every isolate owned by
+/// `thread` for its current frames: only an isolate that is executing
+/// JavaScript services the interrupt inside the window, so the logged stack
+/// is the blocking one. Names only: function, script path tail, line:column.
+pub fn log_stall_snapshot(thread: std::thread::ThreadId, stalled_for: Duration) {
+    let stalled_ms = stalled_for.as_millis() as u64;
+    if let Some((op, started)) = current_native_op() {
+        tracing::warn!(
+            op,
+            op_elapsed_ms = started.elapsed().as_millis() as u64,
+            stalled_ms,
+            "browser stall inside a native op"
+        );
+    }
+    STALL_CAPTURE_PENDING.store(true, Ordering::SeqCst);
+    if let Ok(mut isolates) = STALL_ISOLATES.lock() {
+        // Interrupting a disposed isolate fails; that prunes its handle.
+        isolates.retain(|(owner, handle)| {
+            *owner != thread || handle.request_interrupt(log_stall_stack, std::ptr::null_mut())
+        });
+    }
+    std::thread::sleep(OVERRUN_STACK_WINDOW);
+    if STALL_CAPTURE_PENDING.swap(false, Ordering::SeqCst) {
+        tracing::warn!(stalled_ms, "browser stall: no JavaScript executing (native or host code)");
+    }
+}
+
+extern "C" fn log_stall_stack(
+    isolate: deno_core::v8::UnsafeRawIsolatePtr,
+    _data: *mut std::ffi::c_void,
+) {
+    if !STALL_CAPTURE_PENDING.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    match current_frames(isolate) {
+        Some(frames) => tracing::warn!(frames = %frames, "browser stall stack"),
+        None => tracing::warn!("browser stall: isolate interrupted outside JavaScript"),
+    }
 }
 
 /// Last path segment of a script URL, without query or fragment. Inline

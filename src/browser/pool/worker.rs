@@ -1925,6 +1925,7 @@ pub(super) fn browser_thread(
                     super::loop_lag::LOOP_LAG_TICK,
                     super::loop_lag::LOOP_STALL_WARN,
                 ));
+                super::loop_lag::spawn_stall_sampler(super::loop_lag::LOOP_STALL_WARN);
                 let gateway_poll_tick = Duration::from_millis(cfg.server.gateway_poll_tick_ms);
                 let browser = match build_browser(&cfg) {
                     Ok(b) => b,

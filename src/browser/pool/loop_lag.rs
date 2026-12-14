@@ -7,6 +7,8 @@
 //! late each tick ran, so that head-of-line blocking is measured, not guessed.
 //! It records durations only: no provider, page, URL or content.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::time::{Instant, MissedTickBehavior};
@@ -18,6 +20,81 @@ pub(super) const LOOP_LAG_TICK: Duration = Duration::from_millis(100);
 /// Lag at or above this is counted as a stall and logged.
 pub(super) const LOOP_STALL_WARN: Duration = Duration::from_secs(1);
 
+/// How often the stall sampler checks the monitor's last tick.
+const SAMPLER_PERIOD: Duration = Duration::from_millis(250);
+
+/// The browser worker thread the sampler inspects (replaced on restart).
+static BROWSER_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+/// Milliseconds since `sampler_epoch()` of the monitor's last tick; 0 = none.
+static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+
+fn sampler_epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(sampler_epoch().elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Start (once per process) a thread that notices a stall while it is still
+/// in progress and logs what the browser thread is doing (#1912): the
+/// synchronous engine op and the executing script frames. The monitor can
+/// only report a stall after it ended, when the culprit is gone.
+/// Call on the browser worker thread.
+pub(super) fn spawn_stall_sampler(stall: Duration) {
+    if let Ok(mut thread) = BROWSER_THREAD.lock() {
+        *thread = Some(std::thread::current().id());
+    }
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("browser-stall-sampler".into())
+            .spawn(move || {
+                let mut sampled_tick = 0;
+                loop {
+                    std::thread::sleep(SAMPLER_PERIOD);
+                    let Some(thread) = BROWSER_THREAD.lock().ok().and_then(|thread| *thread) else {
+                        continue;
+                    };
+                    let last = LAST_TICK_MS.load(Ordering::Relaxed);
+                    if let Some(behind) =
+                        stall_in_progress(last, now_ms(), &mut sampled_tick, stall)
+                    {
+                        tracing::warn!(
+                            stalled_ms = u64::try_from(behind.as_millis()).unwrap_or(u64::MAX),
+                            "browser thread stall in progress; sampling"
+                        );
+                        obscura_js::cdp_watchdog::log_stall_snapshot(thread, behind);
+                    }
+                }
+            });
+    });
+}
+
+/// One sample per stall: returns how long the monitor has been silent when
+/// that exceeds `stall` and this silence has not been sampled yet.
+fn stall_in_progress(
+    last: u64,
+    now: u64,
+    sampled_tick: &mut u64,
+    stall: Duration,
+) -> Option<Duration> {
+    if last == 0 || last == *sampled_tick {
+        return None;
+    }
+    let behind = Duration::from_millis(now.saturating_sub(last));
+    if behind < stall {
+        return None;
+    }
+    *sampled_tick = last;
+    Some(behind)
+}
+
 /// Runs until the owning `LocalSet` is dropped.
 pub(super) async fn monitor_loop_lag(metrics: MetricsRegistry, tick: Duration, stall: Duration) {
     let mut ticker = tokio::time::interval(tick);
@@ -26,6 +103,7 @@ pub(super) async fn monitor_loop_lag(metrics: MetricsRegistry, tick: Duration, s
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let scheduled = ticker.tick().await;
+        LAST_TICK_MS.store(now_ms(), Ordering::Relaxed);
         let lag = Instant::now().saturating_duration_since(scheduled);
         let stalled = lag >= stall;
         metrics
@@ -62,6 +140,124 @@ mod tests {
                 .parse()
                 .unwrap(),
         )
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn capture_logs(captured: &Captured) -> tracing::subscriber::DefaultGuard {
+        let writer = captured.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    #[test]
+    fn one_sample_per_stall_only_after_the_threshold() {
+        let mut sampled = 0;
+        let stall = Duration::from_millis(1_000);
+        assert_eq!(
+            stall_in_progress(0, 5_000, &mut sampled, stall),
+            None,
+            "no tick yet"
+        );
+        assert_eq!(
+            stall_in_progress(4_500, 5_000, &mut sampled, stall),
+            None,
+            "fresh tick"
+        );
+        assert_eq!(
+            stall_in_progress(3_500, 5_000, &mut sampled, stall),
+            Some(Duration::from_millis(1_500))
+        );
+        assert_eq!(
+            stall_in_progress(3_500, 6_000, &mut sampled, stall),
+            None,
+            "same stall once"
+        );
+        assert_eq!(
+            stall_in_progress(7_000, 8_200, &mut sampled, stall),
+            Some(Duration::from_millis(1_200)),
+            "a later stall is sampled again"
+        );
+    }
+
+    /// While a page script blocks the thread, a snapshot from another thread
+    /// names the executing function and script, without stopping it; with
+    /// no JavaScript running it says so instead.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stall_snapshot_names_the_blocking_script_frames() {
+        let captured = Captured::default();
+        let _guard = capture_logs(&captured);
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,%3Chtml%3E%3Cbody%3E%3C/body%3E%3C/html%3E")
+            .await
+            .unwrap();
+
+        let browser_thread = std::thread::current().id();
+        let sampler_logs = captured.clone();
+        let sampler = std::thread::spawn(move || {
+            let _guard = capture_logs(&sampler_logs);
+            std::thread::sleep(Duration::from_millis(250));
+            obscura_js::cdp_watchdog::log_stall_snapshot(
+                browser_thread,
+                Duration::from_millis(250),
+            );
+        });
+        let finished = page.evaluate(
+            "(function cgSyntheticBusyLoop() { const t = Date.now(); while (Date.now() - t < 800) {} return 7; })()",
+        );
+        sampler.join().unwrap();
+        assert_eq!(
+            finished.as_f64(),
+            Some(7.0),
+            "the snapshot never stops the script"
+        );
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let stack = text
+            .lines()
+            .find(|line| line.contains("browser stall stack"))
+            .unwrap_or_else(|| panic!("no stack line: {text}"));
+        assert!(stack.contains("cgSyntheticBusyLoop@"), "{stack}");
+
+        captured.0.lock().unwrap().clear();
+        let sampler_logs = captured.clone();
+        let sampler = std::thread::spawn(move || {
+            let _guard = capture_logs(&sampler_logs);
+            std::thread::sleep(Duration::from_millis(100));
+            obscura_js::cdp_watchdog::log_stall_snapshot(
+                browser_thread,
+                Duration::from_millis(100),
+            );
+        });
+        // Host code blocking the thread, no JavaScript running.
+        std::thread::sleep(Duration::from_millis(400));
+        sampler.join().unwrap();
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("no JavaScript executing"), "{text}");
+        assert!(!text.contains("browser stall stack"), "{text}");
+        // The isolate services its queued interrupt later, outside the window.
+        let _ = page.evaluate("1");
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !text.contains("browser stall stack"),
+            "late interrupt stays silent: {text}"
+        );
     }
 
     /// A blocking script on one page delays another page's due poll, and the

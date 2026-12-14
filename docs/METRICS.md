@@ -69,6 +69,18 @@ late each tick ran (#1833):
   one also logs `browser thread event loop stalled; all provider pages were
   blocked` with `lag_ms`.
 
+While a stall is still in progress (no tick for 1 s), a sampler thread logs
+`browser thread stall in progress; sampling` and then what the thread is
+doing, without stopping it (#1912):
+
+- `browser stall inside a native op` with `op`: a synchronous engine op.
+- `browser stall stack` with `frames`: the executing script frames, as
+  `function@script-file:line:column` (the file name's last path segment only).
+- `browser stall: no JavaScript executing (native or host code)`: gateway or
+  engine Rust code, such as layout.
+
+No arguments, source text or page content are logged.
+
 These series have no labels: lag belongs to the shared thread, not to a
 provider. To find which provider's work caused a stall, read them together
 with the per-provider `gateway_poll_tick_ms`, the Meta AI step durations and
