@@ -413,7 +413,33 @@ pub(crate) fn code_block_structure_forensics(page: &Page) -> Option<String> {
                     const cls = String(cur.className && cur.className.baseVal === undefined ? cur.className : '').split(/\s+/).filter(Boolean).slice(0, 4).join('.');
                     chain.push(cur.tagName.toLowerCase() + (cls ? '.' + cls : '') + ' texts=' + texts + ' max=' + maxLen + ' inControls=' + controls);
                 }
-                return chain.join(' < ');
+                // Nearest non-empty text node before the code in document
+                // order: its length, its own tag/class chain and the depth at
+                // which it meets the code's ancestry. No text.
+                let preceding = 'none';
+                const all = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                let last = null;
+                for (let t = all.nextNode(); t; t = all.nextNode()) {
+                    if (code.contains(t)) break;
+                    if ((t.data || '').trim()) last = t;
+                }
+                if (last) {
+                    const own = [];
+                    let meet = -1;
+                    for (let cur = last.parentElement, d = 0; cur && d < 14; cur = cur.parentElement, d++) {
+                        if (cur.contains(code)) { meet = d; break; }
+                        const cls = String(cur.className && cur.className.baseVal === undefined ? cur.className : '').split(/\s+/).filter(Boolean).slice(0, 4).join('.');
+                        own.push(cur.tagName.toLowerCase() + (cls ? '.' + cls : '') + (cur.matches('button, [role="button"]') ? '[control]' : ''));
+                    }
+                    let codeDepth = -1;
+                    if (meet >= 0) {
+                        const meetEl = (() => { let c = last.parentElement; for (let i = 0; i < meet; i++) c = c.parentElement; return c; })();
+                        codeDepth = 0;
+                        for (let c = code; c && c !== meetEl; c = c.parentElement) codeDepth++;
+                    }
+                    preceding = 'len=' + last.data.trim().length + ' meetUp=' + meet + ' codeDepth=' + codeDepth + ' chain=' + own.join(' < ');
+                }
+                return chain.join(' < ') + ' || preceding: ' + preceding;
             });
         })()"#,
     );
