@@ -712,14 +712,16 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
         return [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n');
     };
     // Language label shown in a code block's header, outside the code body.
-    // A code block's header is the nearest ancestor (up to six levels) whose
+    // A code block's header is the nearest ancestor (up to ten levels) whose
     // other text is only short header chrome: at most six nodes of at most
     // 40 chars (language label plus control words such as "Copy code").
     // Longer text means surrounding prose and stops the search. Returns the
     // container, its chrome text nodes and the language label, if any.
     const CODE_HEADER_WORDS = new Set(['copy', 'copy code', 'copied', 'copied!', 'edit', 'run', 'download', 'wrap', 'code', 'show more', 'show less', 'preview', 'expand', 'collapse']);
     const codeBlockHeader = code => {
-        for (let cur = code.parentElement, depth = 0; cur && depth < 6; cur = cur.parentElement, depth++) {
+        // Live ChatGPT: the header row shares an ancestor with the <pre> seven
+        // levels up. Prose or another code block still stops the search.
+        for (let cur = code.parentElement, depth = 0; cur && depth < 10; cur = cur.parentElement, depth++) {
             // An ancestor holding prose structure (or another code block) is
             // the reply, not this block's wrapper: stop.
             const proseOrOtherCode = Array.from(cur.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, blockquote, table, pre, code'))
@@ -1730,6 +1732,24 @@ mod transparent_response_probe_tests {
             "<div data-testid=\"bot-message\"><p>Code:</p><div class=\"block\">\
              <div class=\"header\"><span>Python</span><span>Copy code</span></div>\
              <pre><code>def g():\n    return 1</code></pre></div></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Code:\n\n```python\ndef g():\n    return 1\n```")
+        );
+    }
+
+    #[tokio::test]
+    async fn chatgpt_code_header_seven_levels_above_pre_supplies_the_language() {
+        // Shape from live forensics (#1894): the label sits in a header row
+        // whose common ancestor with the <pre> is seven levels above it.
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Code:</p><div class=\"codeblock\">\
+             <div class=\"flex items-center\"><div class=\"truncate\">Python</div><button>Copy code</button></div>\
+             <div class=\"grid\"><div class=\"cell\"><div class=\"inline\"><div class=\"scroll\"><div class=\"relative\">\
+             <div class=\"chatgpt-code-scrollport\"><pre class=\"m-0\"><code>def g():\n    return 1</code></pre>\
+             </div></div></div></div></div></div></div></div>",
         )
         .await;
         assert_eq!(
