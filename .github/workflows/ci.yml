@@ -190,6 +190,11 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      # The [patch]ed vendored engine ships gateway fixes (#1905); run its own
+      # suite too. Serial: several tests measure event-loop timing.
+      - name: Run vendored obscura-js tests
+        run: cargo test --locked -p obscura-js -- --test-threads=1
+
       - name: Run SQLite memory benchmark smoke test
         run: cargo bench --profile dev --locked --bench memory_sqlite -- --smoke
 

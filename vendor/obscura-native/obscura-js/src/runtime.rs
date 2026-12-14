@@ -4601,6 +4601,23 @@ mod tests {
     #[cfg(obscura_external_bootstrap)]
     #[test]
     fn snapshot_core_methods_have_bytecode_before_first_use() {
+        // V8 flags apply only before the first isolate in the process. Under
+        // a full test run another test usually starts V8 first, so run this
+        // check in a fresh child of the same test binary (#1905).
+        const CHILD: &str = "OBSCURA_NATIVES_SYNTAX_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "runtime::tests::snapshot_core_methods_have_bytecode_before_first_use",
+                    "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "child run failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child must actually run the check");
+            return;
+        }
         crate::v8_flags::set_v8_flags("--allow-natives-syntax");
         let mut rt = super::ObscuraJsRuntime::new();
         assert_eq!(rt.evaluate(r#"(() => {

@@ -766,7 +766,7 @@ index 32f7acf..9d06d24 100644
 +    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..df434db 100644
+index 866027d..5f7140a 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -1065,6 +1065,536 @@ async fn op_fetch_body(
@@ -1596,7 +1596,28 @@ index 866027d..df434db 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -7781,6 +8409,9 @@ pub fn build_extension() -> Extension {
+@@ -5549,8 +6177,19 @@ mod tests {
+         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let addr = listener.local_addr().unwrap();
+         tokio::spawn(async move {
+-            use tokio::io::AsyncWriteExt;
++            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+             let (mut sock, _) = listener.accept().await.unwrap();
++            // Read the request head first. Closing a socket with unread
++            // request bytes sends RST, which raced the client into a
++            // connection error before it read the response (#1904).
++            let mut request = Vec::new();
++            let mut buf = [0u8; 1024];
++            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
++                match sock.read(&mut buf).await {
++                    Ok(0) | Err(_) => break,
++                    Ok(n) => request.extend_from_slice(&buf[..n]),
++                }
++            }
+             let mut header = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
+             if with_content_length {
+                 header.push_str(&format!("Content-Length: {body_len}\r\n"));
+@@ -7781,6 +8420,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
@@ -1607,7 +1628,7 @@ index 866027d..df434db 100644
          op_set_cookie(),
          op_storage_access(),
 diff --git a/obscura-js/src/runtime.rs b/obscura-js/src/runtime.rs
-index e9398b1..5d0f22d 100644
+index e9398b1..f0e077a 100644
 --- a/obscura-js/src/runtime.rs
 +++ b/obscura-js/src/runtime.rs
 @@ -431,7 +431,14 @@ impl Drop for WatchdogToken {
@@ -1649,7 +1670,31 @@ index e9398b1..5d0f22d 100644
          }
          fired
      }
-@@ -6046,6 +6060,160 @@ mod tests {
+@@ -4587,6 +4601,23 @@ mod tests {
+     #[cfg(obscura_external_bootstrap)]
+     #[test]
+     fn snapshot_core_methods_have_bytecode_before_first_use() {
++        // V8 flags apply only before the first isolate in the process. Under
++        // a full test run another test usually starts V8 first, so run this
++        // check in a fresh child of the same test binary (#1905).
++        const CHILD: &str = "OBSCURA_NATIVES_SYNTAX_CHILD";
++        if std::env::var_os(CHILD).is_none() {
++            let output = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", "runtime::tests::snapshot_core_methods_have_bytecode_before_first_use",
++                    "--test-threads=1", "--nocapture"])
++                .env(CHILD, "1")
++                .output()
++                .unwrap();
++            assert!(output.status.success(), "child run failed:\n{}\n{}",
++                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
++            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"),
++                "child must actually run the check");
++            return;
++        }
+         crate::v8_flags::set_v8_flags("--allow-natives-syntax");
+         let mut rt = super::ObscuraJsRuntime::new();
+         assert_eq!(rt.evaluate(r#"(() => {
+@@ -6046,6 +6077,160 @@ mod tests {
          );
      }
  
