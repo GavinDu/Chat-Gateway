@@ -8408,6 +8408,33 @@ function _bodyToUint8Array(body) {
   return new TextEncoder().encode(String(body));
 }
 
+// A ReadableStream body (new Response(stream)) is kept as the stream itself.
+// Stringifying it delivered the bytes of "[object Object]" (#1876).
+function _isReadableStreamBody(body) {
+  return body != null && typeof body === 'object' && !ArrayBuffer.isView(body)
+    && !(body instanceof ArrayBuffer) && typeof body.getReader === 'function';
+}
+
+async function _readStreamBodyBytes(stream) {
+  if (stream.locked) throw new TypeError("Body is already consumed");
+  const reader = stream.getReader();
+  const parts = [];
+  let total = 0;
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    if (!(value instanceof Uint8Array)) {
+      throw new TypeError("Failed to read the body: received a non-Uint8Array chunk");
+    }
+    parts.push(value);
+    total += value.length;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) { out.set(part, offset); offset += part.length; }
+  return out;
+}
+
 function _arrayBufferFromBytes(bytes) {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }
@@ -9226,7 +9253,8 @@ if (typeof Response === 'undefined') {
       } else if (this.status === 204 || this.status === 205 || this.status === 304) {
         body = null;
       }
-      this._bodyBytes = _bodyToUint8Array(body);
+      this._sourceStream = _isReadableStreamBody(body) ? body : null;
+      this._bodyBytes = this._sourceStream ? new Uint8Array() : _bodyToUint8Array(body);
       this.ok = this.status >= 200 && this.status < 300;
       this.headers = new Headers(headers);
       this.type = internal ? (init.type || 'default') : 'default';
@@ -9251,12 +9279,27 @@ if (typeof Response === 'undefined') {
       if (this._bodyAborted) throw this._bodyAbortReason;
     }
     async _bodyBytesForConsumption() {
+      if (this._sourceStream) return _readStreamBodyBytes(this._sourceStream);
       if (this._chunkBody) return this._chunkBody.readAll();
       return this._fetchBody ? await this._fetchBody.promise : this._bodyBytes;
     }
     get body() {
       if (this._bodyNull) return null;
       if (this._bodyUsed) throw new TypeError("Body is already consumed");
+      if (this._sourceStream) {
+        if (!this._bodyStream) {
+          // Hand out the caller's own stream; reading it disturbs the body.
+          const response = this;
+          const stream = this._sourceStream;
+          const getReader = stream.getReader;
+          stream.getReader = function (...args) {
+            if (response._sourceStream === stream) response._bodyUsed = true;
+            return getReader.apply(this, args);
+          };
+          this._bodyStream = stream;
+        }
+        return this._bodyStream;
+      }
       if (!this._bodyStream) {
         this._bodyStream = new ReadableStream({
           start: (controller) => {
@@ -9332,7 +9375,19 @@ if (typeof Response === 'undefined') {
       if (this._chunkBody && (this._bodyUsed || this._bodyStream?.locked)) {
         throw new TypeError("Body is already consumed");
       }
+      if (this._sourceStream && (this._bodyUsed || this._sourceStream.locked)) {
+        throw new TypeError("Body is already consumed");
+      }
       const copy = _createInternalResponse(this._bodyNull ? null : this._bodyBytes, { status: this.status, statusText: this.statusText, headers: this.headers, type: this.type, url: this.url, redirected: this.redirected });
+      if (this._sourceStream) {
+        // Detach first so tee()'s own getReader() does not disturb this body.
+        const original = this._sourceStream;
+        this._sourceStream = null;
+        const [mine, theirs] = original.tee();
+        this._sourceStream = mine;
+        this._bodyStream = null;
+        copy._sourceStream = theirs;
+      }
       if (this._chunkBody) copy._chunkBody = this._chunkBody.clone();
       if (this._fetchBody) {
         const promise = this._fetchBody.promise.then(bytes => bytes.slice());

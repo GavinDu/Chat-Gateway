@@ -12,7 +12,7 @@ index 936d1f7..a3593ab 100644
  # fetch()/XHR be routed through it so JS-level requests carry the same Chrome
  # TLS fingerprint and client hints as stealth navigation.
 diff --git a/obscura-js/js/bootstrap.js b/obscura-js/js/bootstrap.js
-index c77d520..63917d6 100644
+index c77d520..95428ae 100644
 --- a/obscura-js/js/bootstrap.js
 +++ b/obscura-js/js/bootstrap.js
 @@ -3983,9 +3983,11 @@ const _innerTextBlockDisplays = new Set([
@@ -126,7 +126,41 @@ index c77d520..63917d6 100644
  }
  
  const _elementStyles = new WeakMap();
-@@ -8462,6 +8508,142 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
+@@ -8362,6 +8408,33 @@ function _bodyToUint8Array(body) {
+   return new TextEncoder().encode(String(body));
+ }
+ 
++// A ReadableStream body (new Response(stream)) is kept as the stream itself.
++// Stringifying it delivered the bytes of "[object Object]" (#1876).
++function _isReadableStreamBody(body) {
++  return body != null && typeof body === 'object' && !ArrayBuffer.isView(body)
++    && !(body instanceof ArrayBuffer) && typeof body.getReader === 'function';
++}
++
++async function _readStreamBodyBytes(stream) {
++  if (stream.locked) throw new TypeError("Body is already consumed");
++  const reader = stream.getReader();
++  const parts = [];
++  let total = 0;
++  while (true) {
++    const {value, done} = await reader.read();
++    if (done) break;
++    if (!(value instanceof Uint8Array)) {
++      throw new TypeError("Failed to read the body: received a non-Uint8Array chunk");
++    }
++    parts.push(value);
++    total += value.length;
++  }
++  const out = new Uint8Array(total);
++  let offset = 0;
++  for (const part of parts) { out.set(part, offset); offset += part.length; }
++  return out;
++}
++
+ function _arrayBufferFromBytes(bytes) {
+   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+ }
+@@ -8462,6 +8535,142 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
    return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
  }
  
@@ -269,7 +303,7 @@ index c77d520..63917d6 100644
  const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
    init = init || {};
    const request = input instanceof Request ? input : null;
-@@ -8549,13 +8731,33 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch")
+@@ -8549,13 +8758,33 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch")
    });
    _attachResponseAbort(response, signal);
    if (typeof parsed.bodyRid === 'number') {
@@ -310,7 +344,17 @@ index c77d520..63917d6 100644
    } else cleanup();
    if (parsed.requestId) {
      Object.defineProperty(response, "__obscuraRequestId", {
-@@ -9037,14 +9239,21 @@ if (typeof Response === 'undefined') {
+@@ -9024,7 +9253,8 @@ if (typeof Response === 'undefined') {
+       } else if (this.status === 204 || this.status === 205 || this.status === 304) {
+         body = null;
+       }
+-      this._bodyBytes = _bodyToUint8Array(body);
++      this._sourceStream = _isReadableStreamBody(body) ? body : null;
++      this._bodyBytes = this._sourceStream ? new Uint8Array() : _bodyToUint8Array(body);
+       this.ok = this.status >= 200 && this.status < 300;
+       this.headers = new Headers(headers);
+       this.type = internal ? (init.type || 'default') : 'default';
+@@ -9037,21 +9267,44 @@ if (typeof Response === 'undefined') {
        this._bodyStream = null;
        this._bodyUsed = false;
        this._fetchBody = null;
@@ -326,13 +370,28 @@ index c77d520..63917d6 100644
        if (this._bodyAborted) throw this._bodyAbortReason;
      }
 +    async _bodyBytesForConsumption() {
++      if (this._sourceStream) return _readStreamBodyBytes(this._sourceStream);
 +      if (this._chunkBody) return this._chunkBody.readAll();
 +      return this._fetchBody ? await this._fetchBody.promise : this._bodyBytes;
 +    }
      get body() {
        if (this._bodyNull) return null;
        if (this._bodyUsed) throw new TypeError("Body is already consumed");
-@@ -9052,6 +9261,7 @@ if (typeof Response === 'undefined') {
++      if (this._sourceStream) {
++        if (!this._bodyStream) {
++          // Hand out the caller's own stream; reading it disturbs the body.
++          const response = this;
++          const stream = this._sourceStream;
++          const getReader = stream.getReader;
++          stream.getReader = function (...args) {
++            if (response._sourceStream === stream) response._bodyUsed = true;
++            return getReader.apply(this, args);
++          };
++          this._bodyStream = stream;
++        }
++        return this._bodyStream;
++      }
+       if (!this._bodyStream) {
          this._bodyStream = new ReadableStream({
            start: (controller) => {
              if (this._bodyAborted) { controller.error(this._bodyAbortReason); return; }
@@ -340,7 +399,7 @@ index c77d520..63917d6 100644
              const deliver = (bytes) => {
                if (bytes.length) controller.enqueue(bytes);
                controller.close();
-@@ -9061,6 +9271,7 @@ if (typeof Response === 'undefined') {
+@@ -9061,6 +9314,7 @@ if (typeof Response === 'undefined') {
            },
            cancel: () => {
              this._bodyUsed = true;
@@ -348,7 +407,7 @@ index c77d520..63917d6 100644
              if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
                __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
              }
-@@ -9072,9 +9283,38 @@ if (typeof Response === 'undefined') {
+@@ -9072,9 +9326,38 @@ if (typeof Response === 'undefined') {
          const response = this;
          const stream = this._bodyStream;
          const getReader = stream.getReader.bind(stream);
@@ -388,7 +447,7 @@ index c77d520..63917d6 100644
          };
          stream.releaseLock = function () {
            response._bodyUsed = true;
-@@ -9084,12 +9324,16 @@ if (typeof Response === 'undefined') {
+@@ -9084,12 +9367,28 @@ if (typeof Response === 'undefined') {
        return this._bodyStream;
      }
      get bodyUsed() { return this._bodyUsed; }
@@ -404,12 +463,24 @@ index c77d520..63917d6 100644
 +      if (this._chunkBody && (this._bodyUsed || this._bodyStream?.locked)) {
 +        throw new TypeError("Body is already consumed");
 +      }
++      if (this._sourceStream && (this._bodyUsed || this._sourceStream.locked)) {
++        throw new TypeError("Body is already consumed");
++      }
        const copy = _createInternalResponse(this._bodyNull ? null : this._bodyBytes, { status: this.status, statusText: this.statusText, headers: this.headers, type: this.type, url: this.url, redirected: this.redirected });
++      if (this._sourceStream) {
++        // Detach first so tee()'s own getReader() does not disturb this body.
++        const original = this._sourceStream;
++        this._sourceStream = null;
++        const [mine, theirs] = original.tee();
++        this._sourceStream = mine;
++        this._bodyStream = null;
++        copy._sourceStream = theirs;
++      }
 +      if (this._chunkBody) copy._chunkBody = this._chunkBody.clone();
        if (this._fetchBody) {
          const promise = this._fetchBody.promise.then(bytes => bytes.slice());
          promise.catch(() => {});
-@@ -16402,6 +16646,17 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
+@@ -16402,6 +16701,17 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
  
  globalThis.opener = null;
  
@@ -427,7 +498,7 @@ index c77d520..63917d6 100644
  globalThis.Worker = class Worker {
    constructor(url) {
      this.onmessage = null;
-@@ -16440,9 +16695,9 @@ globalThis.Worker = class Worker {
+@@ -16440,9 +16750,9 @@ globalThis.Worker = class Worker {
        onmessage: null,
        WorkerGlobalScope: function WorkerGlobalScope() {},
        DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
@@ -439,7 +510,7 @@ index c77d520..63917d6 100644
          if (worker.onmessage) worker.onmessage(evt);
          const ls = worker._listeners['message'] || [];
          for (const h of ls) h(evt);
-@@ -16487,22 +16742,23 @@ globalThis.Worker = class Worker {
+@@ -16487,22 +16797,23 @@ globalThis.Worker = class Worker {
      } finally {
        if (!this._terminated) {
          this._scope = scope;
@@ -1499,7 +1570,7 @@ index 866027d..38e8fce 100644
          op_set_cookie(),
          op_storage_access(),
 diff --git a/obscura-js/src/runtime.rs b/obscura-js/src/runtime.rs
-index e9398b1..1ec9e33 100644
+index e9398b1..5d0f22d 100644
 --- a/obscura-js/src/runtime.rs
 +++ b/obscura-js/src/runtime.rs
 @@ -431,7 +431,14 @@ impl Drop for WatchdogToken {
@@ -1541,10 +1612,107 @@ index e9398b1..1ec9e33 100644
          }
          fired
      }
-@@ -6046,6 +6060,63 @@ mod tests {
+@@ -6046,6 +6060,160 @@ mod tests {
          );
      }
  
++    #[tokio::test(flavor = "current_thread")]
++    async fn teed_response_body_branches_yield_original_byte_chunks() {
++        // #1876: both tee() branches must deliver the original Uint8Array
++        // chunks, so an in-page tap cannot corrupt the page's own reader.
++        let mut rt = setup_runtime("<html><body></body></html>");
++        rt.execute_script(
++            "tee-byte-chunks",
++            r#"
++            globalThis.__teeResult = null;
++            (async () => {
++                const source = new ReadableStream({
++                    start(controller) {
++                        controller.enqueue(new TextEncoder().encode('data: one\n\n'));
++                        controller.enqueue(new TextEncoder().encode('data: two\n\n'));
++                        controller.close();
++                    },
++                });
++                const [left, right] = new Response(source).body.tee();
++                const drain = async (stream) => {
++                    const reader = stream.getReader();
++                    const kinds = [];
++                    let text = '';
++                    const decoder = new TextDecoder();
++                    while (true) {
++                        const { value, done } = await reader.read();
++                        if (done) break;
++                        kinds.push(Object.prototype.toString.call(value));
++                        text += decoder.decode(value, { stream: true });
++                    }
++                    return { kinds: [...new Set(kinds)], text };
++                };
++                const [a, b] = await Promise.all([drain(left), drain(right)]);
++                __teeResult = { a, b, ctor: ReadableStream.name };
++            })().catch(error => { __teeResult = { error: String(error) }; });
++        "#,
++        )
++        .unwrap();
++        rt.run_event_loop_bounded(100).await.unwrap();
++        let expected = serde_json::json!({
++            "kinds": ["[object Uint8Array]"],
++            "text": "data: one\n\ndata: two\n\n",
++        });
++        let result = rt.evaluate("__teeResult").unwrap();
++        assert_eq!(result["a"], expected, "{result}");
++        assert_eq!(result["b"], expected, "{result}");
++    }
++
++    #[tokio::test(flavor = "current_thread")]
++    async fn response_constructed_from_stream_reads_its_bytes() {
++        // #1876: new Response(stream) stringified the stream.
++        let mut rt = setup_runtime("<html><body></body></html>");
++        rt.execute_script(
++            "response-stream-body",
++            r#"
++            globalThis.__streamBody = null;
++            const make = () => new ReadableStream({
++                start(controller) {
++                    controller.enqueue(new TextEncoder().encode('{"a":'));
++                    controller.enqueue(new TextEncoder().encode('1}'));
++                    controller.close();
++                },
++            });
++            (async () => {
++                const plain = new Response(make());
++                const before = plain.bodyUsed;
++                const text = await plain.text();
++                const original = new Response(make());
++                const copy = original.clone();
++                const [json, copied] = await Promise.all([original.json(), copy.text()]);
++                const direct = new Response(make());
++                const reader = direct.body.getReader();
++                const first = await reader.read();
++                const bad = new Response(new ReadableStream({
++                    start(c) { c.enqueue('not bytes'); c.close(); },
++                }));
++                let badError = null;
++                try { await bad.text(); } catch (error) { badError = error.name; }
++                __streamBody = {
++                    before, after: plain.bodyUsed, text, json, copied,
++                    directUsed: direct.bodyUsed,
++                    firstChunk: new TextDecoder().decode(first.value), badError,
++                };
++            })().catch(error => { __streamBody = { error: String(error) }; });
++        "#,
++        )
++        .unwrap();
++        rt.run_event_loop_bounded(100).await.unwrap();
++        assert_eq!(
++            rt.evaluate("__streamBody").unwrap(),
++            serde_json::json!({
++                "before": false, "after": true, "text": "{\"a\":1}", "json": {"a": 1},
++                "copied": "{\"a\":1}", "directUsed": true, "firstChunk": "{\"a\":",
++                "badError": "TypeError",
++            })
++        );
++    }
++
 +    #[tokio::test(flavor = "current_thread")]
 +    async fn worker_messages_carry_transferred_ports() {
 +        // #1877: a page worker connects through `{ports: [port]}` of the
