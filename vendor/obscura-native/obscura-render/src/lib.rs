@@ -38,6 +38,8 @@ pub mod telemetry {
         InactiveQueries,
         /// One query-enabled pass from the previous stable geometry.
         QueryFastPath,
+        /// The same with a full cascade, when previous styles were unusable.
+        QueryFastPathFull,
         /// The fast path was tried, geometry changed, convergence ran.
         QueryFastPathMiss,
         /// Ordinary multi-pass container-query convergence.
@@ -50,6 +52,7 @@ pub mod telemetry {
                 Self::NoQueries => "no_queries",
                 Self::InactiveQueries => "inactive_queries",
                 Self::QueryFastPath => "query_fast_path",
+                Self::QueryFastPathFull => "query_fast_path_full",
                 Self::QueryFastPathMiss => "query_fast_path_miss",
                 Self::QueryConverged => "query_converged",
             }

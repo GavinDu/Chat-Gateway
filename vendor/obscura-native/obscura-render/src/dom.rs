@@ -5028,10 +5028,19 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     let stable_snapshot = retained
         .as_mut()
         .and_then(|retained| retained.container_snapshot.take());
-    if let Some(snapshot) = stable_snapshot.filter(|_| {
-        stylesheet_cache_hit && shadow_sheets.is_empty() && sheet.has_container_queries()
-    }) {
-        if let Some(mut maps) = retained.take() {
+    if let Some(snapshot) = stable_snapshot.filter(|_| sheet.has_container_queries()) {
+        // Prefer reusing undirtied final styles. When they cannot be reused
+        // (stylesheet change, shadow scope, conservative selector, broad
+        // animation damage), the stable geometry still can: one full
+        // query-enabled cascade against it replaces 2+ convergence passes
+        // whenever it reproduces that geometry (#1918). Soundness rests only
+        // on that fixed-point check, exactly as in the convergence loop.
+        let mut reuse = None;
+        if !shadow_sheets.is_empty() {
+            crate::telemetry::note_style_fallback("shadow_scope");
+        } else if !stylesheet_cache_hit {
+            crate::telemetry::note_style_fallback("stylesheet_changed");
+        } else if let Some(mut maps) = retained.take() {
             let connected = std::iter::once(tree.document())
                 .chain(rendered_descendants(tree, tree.document()))
                 .collect::<HashSet<_>>();
@@ -5042,62 +5051,66 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                     if !(has_animation_damage
                         && dirty.len().saturating_mul(2) >= maps.styles.len()) =>
                 {
-                    let retained_fresh =
-                        maps.styles.keys().filter(|node| dirty.contains(node)).count();
-                    let retained_reused = maps.styles.len() - retained_fresh;
-                    let timeline_before = animation_timeline.clone();
-                    let (mut laid, _, query, cascade_time) = layout_dom_once(
-                        tree,
-                        viewport,
-                        intrinsic,
-                        fonts,
-                        &sheet,
-                        &shadow_sheets,
-                        Some(&snapshot),
-                        Some((maps, dirty)),
-                        animation_sample,
-                        animation_timeline,
-                    );
-                    let next = container_snapshot(tree, &laid);
-                    if next == snapshot {
-                        // The query-disabled seed predates this mutation;
-                        // a later fallback must not reuse it.
-                        if let Some(seed) = query_seed.as_deref_mut() {
-                            *seed = None;
-                        }
-                        laid.stable_container_snapshot = Some(next);
-                        crate::telemetry::record_layout(
-                            crate::telemetry::LayoutPath::QueryFastPath,
-                            retained_reused,
-                            retained_fresh,
-                            stylesheet_cache_hit,
-                        );
-                        if timing {
-                            eprintln!(
-                                "[timing] parse+index={:?} stylesheet_cache_hit={} cascade_total={:?} cq_passes=1 cq_termination=GeometryStable cq_fast_path=hit retained_reused={} retained_fresh={} retained_fallback=0",
-                                t_parse, stylesheet_cache_hit, cascade_time, retained_reused, retained_fresh,
-                            );
-                        }
-                        return (
-                            laid,
-                            ContainerLayoutTelemetry {
-                                passes: 1,
-                                termination: ContainerLayoutTermination::GeometryStable,
-                                query,
-                                retained_reused,
-                                retained_fresh,
-                                retained_fallback: 0,
-                            },
-                        );
-                    }
-                    *animation_timeline = timeline_before;
-                    fast_path_missed = true;
-                    if timing {
-                        eprintln!("[timing] cq_fast_path=miss container geometry changed");
-                    }
+                    reuse = Some((maps, dirty));
                 }
-                _ => retained = Some(maps),
+                RetainedStylePlan::Reuse { .. } => {
+                    crate::telemetry::note_style_fallback("animation_coverage");
+                    retained = Some(maps);
+                }
+                RetainedStylePlan::Full => retained = Some(maps),
             }
+        }
+        let (path, retained_reused, retained_fresh) = match &reuse {
+            Some((maps, dirty)) => {
+                let fresh = maps.styles.keys().filter(|node| dirty.contains(node)).count();
+                (crate::telemetry::LayoutPath::QueryFastPath, maps.styles.len() - fresh, fresh)
+            }
+            None => (crate::telemetry::LayoutPath::QueryFastPathFull, 0, 0),
+        };
+        let timeline_before = animation_timeline.clone();
+        let (mut laid, _, query, cascade_time) = layout_dom_once(
+            tree,
+            viewport,
+            intrinsic,
+            fonts,
+            &sheet,
+            &shadow_sheets,
+            Some(&snapshot),
+            reuse,
+            animation_sample,
+            animation_timeline,
+        );
+        let next = container_snapshot(tree, &laid);
+        if next == snapshot {
+            // The query-disabled seed predates this mutation;
+            // a later fallback must not reuse it.
+            if let Some(seed) = query_seed.as_deref_mut() {
+                *seed = None;
+            }
+            laid.stable_container_snapshot = Some(next);
+            crate::telemetry::record_layout(path, retained_reused, retained_fresh, stylesheet_cache_hit);
+            if timing {
+                eprintln!(
+                    "[timing] parse+index={:?} stylesheet_cache_hit={} cascade_total={:?} cq_passes=1 cq_termination=GeometryStable cq_fast_path={} retained_reused={} retained_fresh={} retained_fallback=0",
+                    t_parse, stylesheet_cache_hit, cascade_time, path.label(), retained_reused, retained_fresh,
+                );
+            }
+            return (
+                laid,
+                ContainerLayoutTelemetry {
+                    passes: 1,
+                    termination: ContainerLayoutTermination::GeometryStable,
+                    query,
+                    retained_reused,
+                    retained_fresh,
+                    retained_fallback: 0,
+                },
+            );
+        }
+        *animation_timeline = timeline_before;
+        fast_path_missed = true;
+        if timing {
+            eprintln!("[timing] cq_fast_path=miss container geometry changed");
         }
     }
 
