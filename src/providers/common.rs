@@ -694,6 +694,11 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     const CODE_HEADER_WORDS = new Set(['copy', 'copy code', 'copied', 'copied!', 'edit', 'run', 'download', 'wrap', 'code', 'show more', 'show less', 'preview', 'expand', 'collapse']);
     const codeBlockHeader = code => {
         for (let cur = code.parentElement, depth = 0; cur && depth < 6; cur = cur.parentElement, depth++) {
+            // An ancestor holding prose structure (or another code block) is
+            // the reply, not this block's wrapper: stop.
+            const proseOrOtherCode = Array.from(cur.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, blockquote, table, pre, code'))
+                .some(el => !code.contains(el) && !el.contains(code));
+            if (proseOrOtherCode) return null;
             const chrome = [];
             let prose = false;
             const walker = document.createTreeWalker(cur, NodeFilter.SHOW_TEXT);
@@ -707,6 +712,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
             if (prose) return null;
             if (!chrome.length) continue;
             const label = chrome.find(text => {
+                if (text.parentElement && text.parentElement.closest(RESPONSE_CONTROL)) return false;
                 const value = text.data.trim().toLowerCase();
                 return !CODE_HEADER_WORDS.has(value) && codeLanguage(value) !== '';
             }) || null;
@@ -729,8 +735,9 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     // Header labels consumed as a fence language; never emitted as prose.
     const consumedCodeLabels = new Set();
     const markCodeLabels = root => {
-        for (const code of root.querySelectorAll('code, .cm-editor')) {
-            if (!isStandaloneCodeBlock(code)) continue;
+        for (const code of root.querySelectorAll('pre, code, .cm-editor')) {
+            if (code.tagName !== 'PRE' && !isStandaloneCodeBlock(code)) continue;
+            if (code.tagName === 'PRE' && code.parentElement?.closest('pre')) continue;
             const header = codeBlockHeader(code);
             // All header chrome is part of the code block, never prose.
             if (header) for (const text of header.chrome) consumedCodeLabels.add(text);
@@ -777,6 +784,12 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
         for (const el of [code, pre]) {
             const match = /(?:^|\s)(?:language|lang)-([^\s]+)/.exec(el.className && el.className.baseVal === undefined ? el.className : '');
             if (match) { lang = sanitize(match[1]); if (lang) break; }
+        }
+        if (!lang) {
+            // Header label outside <pre>, in the block's wrapper (live
+            // ChatGPT streams a sibling "Python" header above the <pre>).
+            const header = codeBlockHeader(pre);
+            if (header && header.label) lang = sanitize(header.label.data);
         }
         if (!lang && code !== pre) {
             // Header label: visible text inside <pre> but outside <code>.
@@ -1484,8 +1497,11 @@ mod transparent_response_probe_tests {
         )
         .await;
         let text = probe.text.expect("response text");
-        assert!(
-            text.contains("```\ndef g():\n    return 1\n```"),
+        // The sibling header label now supplies the fence language and is
+        // not repeated as prose.
+        assert_eq!(
+            text.trim(),
+            "```python\ndef g():\n    return 1\n```",
             "got {text:?}"
         );
         assert_eq!(probe.code_blindness, None);
@@ -1679,6 +1695,20 @@ mod transparent_response_probe_tests {
         assert_eq!(
             probe.text.as_deref().map(str::trim),
             Some("Here is the function you asked for.\n\n```python\ndef g():\n    return 'X'\n```")
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_block_with_a_sibling_header_label_uses_it_as_the_language() {
+        let probe = probe_fixture(
+            "<div data-testid=\"bot-message\"><p>Code:</p><div class=\"block\">\
+             <div class=\"header\"><span>Python</span><span>Copy code</span></div>\
+             <pre><code>def g():\n    return 1</code></pre></div></div>",
+        )
+        .await;
+        assert_eq!(
+            probe.text.as_deref().map(str::trim),
+            Some("Code:\n\n```python\ndef g():\n    return 1\n```")
         );
     }
 
