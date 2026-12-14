@@ -2212,11 +2212,11 @@ mod engine_regression_tests {
             true,
         ));
         let mut page = obscura_browser::Page::new("cancelled-stream-page".to_owned(), context);
-        // (path, body, terminal marker) per observed response.
-        type Seen = Vec<(String, String, Option<String>)>;
+        // (path, body, terminal marker, request-header names) per response.
+        type Seen = Vec<(String, String, Option<String>, Vec<String>)>;
         let seen: Arc<Mutex<Seen>> = Arc::default();
         let sink = Arc::clone(&seen);
-        page.on_response(Arc::new(move |_info, response| {
+        page.on_response(Arc::new(move |info, response| {
             let path = response.url.path().to_owned();
             if path == "/held" || path == "/complete" {
                 sink.lock().unwrap().push((
@@ -2226,6 +2226,15 @@ mod engine_regression_tests {
                         .headers
                         .get(obscura_js::ops::STREAM_TERMINAL_HEADER)
                         .cloned(),
+                    {
+                        let mut names: Vec<_> = info
+                            .headers
+                            .keys()
+                            .map(|k| k.to_ascii_lowercase())
+                            .collect();
+                        names.sort();
+                        names
+                    },
                 ));
             }
         }));
@@ -2242,7 +2251,10 @@ mod engine_regression_tests {
                     const reader = held.body.getReader();
                     await reader.read();
                     await reader.cancel();
-                    const complete = await fetch('/complete', { method: 'POST' });
+                    const complete = await fetch('/complete', {
+                        method: 'POST',
+                        headers: { 'x-cg-request-probe': '1' },
+                    });
                     await complete.text();
                     globalThis.__cgCancelDone = true;
                 })().catch(() => { globalThis.__cgCancelDone = 'error'; });
@@ -2277,6 +2289,17 @@ mod engine_regression_tests {
             complete[0].2, None,
             "a clean EOF stays an ordinary response"
         );
+        // Response callbacks carry the request's headers, not the response's.
+        assert!(
+            complete[0]
+                .3
+                .iter()
+                .any(|name| name == "x-cg-request-probe"),
+            "{seen:?}"
+        );
+        for (.., names) in &seen {
+            assert!(!names.iter().any(|name| name == "content-type"), "{seen:?}");
+        }
         server.abort();
     }
 

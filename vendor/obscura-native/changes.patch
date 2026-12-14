@@ -766,7 +766,7 @@ index 32f7acf..9d06d24 100644
 +    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..5f7140a 100644
+index 866027d..65775ee 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -1065,6 +1065,536 @@ async fn op_fetch_body(
@@ -1356,7 +1356,7 @@ index 866027d..5f7140a 100644
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +5098,84 @@ async fn fetch_url_inner(
+@@ -4550,39 +5098,85 @@ async fn fetch_url_inner(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1398,7 +1398,8 @@ index 866027d..5f7140a 100644
 +                    );
 +                    let info = RequestInfo {
 +                        url: resp.url.clone(), method: current_method.as_str().to_string(),
-+                        headers: resp_headers.clone(), resource_type,
++                        // Request headers of the final hop, not the response's (#1913).
++                        headers: current_headers.clone(), resource_type,
 +                    };
 +                    cbs.fire_response(&info, &resp).await;
 +                }
@@ -1470,7 +1471,7 @@ index 866027d..5f7140a 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5222,7 @@ async fn stealth_fetch_all(
+@@ -4629,6 +5223,7 @@ async fn stealth_fetch_all(
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -1478,7 +1479,7 @@ index 866027d..5f7140a 100644
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4676,7 +5270,7 @@ async fn stealth_fetch_all(
+@@ -4676,7 +5271,7 @@ async fn stealth_fetch_all(
              }
          });
          let r = stealth
@@ -1487,7 +1488,7 @@ index 866027d..5f7140a 100644
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5390,7 @@ async fn stealth_fetch_all(
+@@ -4796,7 +5391,7 @@ async fn stealth_fetch_all(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1496,7 +1497,7 @@ index 866027d..5f7140a 100644
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5398,71 @@ async fn stealth_fetch_all(
+@@ -4804,37 +5399,72 @@ async fn stealth_fetch_all(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1536,7 +1537,8 @@ index 866027d..5f7140a 100644
 +                    );
 +                    let info = RequestInfo {
 +                        url: resp.url.clone(), method: current_method.clone(),
-+                        headers: resp_headers.clone(), resource_type,
++                        // Request headers of the final hop, not the response's (#1913).
++                        headers: current_headers.clone(), resource_type,
 +                    };
 +                    cbs.fire_response(&info, &resp).await;
 +                }
@@ -1596,7 +1598,7 @@ index 866027d..5f7140a 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -5549,8 +6177,19 @@ mod tests {
+@@ -5549,8 +6179,19 @@ mod tests {
          let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
          let addr = listener.local_addr().unwrap();
          tokio::spawn(async move {
@@ -1617,7 +1619,7 @@ index 866027d..5f7140a 100644
              let mut header = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
              if with_content_length {
                  header.push_str(&format!("Content-Length: {body_len}\r\n"));
-@@ -7781,6 +8420,9 @@ pub fn build_extension() -> Extension {
+@@ -7781,6 +8422,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
