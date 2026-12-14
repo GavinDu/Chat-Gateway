@@ -55,6 +55,9 @@ class NativeBridgeTests(unittest.TestCase):
         base = {"v": 1, "id": "a" * 32, "command": "ping"}
         self.assertTrue(bridge.request_valid(dict(base, command="chatgpt_account")))
         self.assertFalse(bridge.request_valid(dict(base, command="chatgpt_account", args=["private"])))
+        for command in ("metaai_account", "metaai_graphql_headers"):
+            self.assertTrue(bridge.request_valid(dict(base, command=command)))
+            self.assertFalse(bridge.request_valid(dict(base, command=command, args=["private"])))
         for change in ({"command": "reload_commit"}, {"command": "shell"},
                        {"v": True}, {"id": "../bad"}, {"args": ["secret"]}):
             self.assertFalse(bridge.request_valid(dict(base, **change)))

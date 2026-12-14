@@ -132,6 +132,16 @@
           reply(true,projectNativeChatgptAccount(evidence));
           break;
         }
+        case "metaai_account":
+        case "metaai_graphql_headers": {
+          if (busy()) { reply(false,"busy"); break; }
+          const mode = request.command === "metaai_account" ? "account" : "graphql_headers";
+          const evidence = await nativeMetaaiDiagnostic(mode,
+            async () => source === port && await allowed() && source === port);
+          if (!await allowed() || source !== port) return;
+          reply(true,projectNativeMetaaiDiagnostic(evidence));
+          break;
+        }
         case "reload_extension":
           if (busy() || (prepared && prepared.until > Date.now())) { reply(false,"busy"); break; }
           prepared = {id:request.id,until:Date.now()+10000};

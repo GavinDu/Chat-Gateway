@@ -1,4 +1,4 @@
-importScripts("shared.js", "credential_probe.js", "native_account_diagnostics.js");
+importScripts("shared.js", "credential_probe.js", "native_account_diagnostics.js", "native_metaai_diagnostics.js");
 
 const debounceTimers = new Map();
 // Internal API snapshots contain only fixed health categories and timestamps.

@@ -21,7 +21,7 @@ The CLI uses a private directory (~/.chat-gateway-native, mode 0700), a Unix dom
 
 ## Contract
 
-Version 1 commands: ping, diagnostics, reload_extension, chatgpt_account. No arbitrary shell, eval, cookie exports or provider login automation. Only the fixed account command may reuse an official ChatGPT tab or open one temporary inactive `https://chatgpt.com/` tab. It closes only its own still-inactive tab; existing and user-activated tabs are preserved. Diagnostics project only fixed provider names, booleans, category enums and bounded ChatGPT cookie-context counts. Gateway status comes from the existing read-only relay diagnostics API; counts come from the authorized Chrome capture attempt. A saved session is not verified authentication or successful chat. No raw gateway response, account identifier, cookie, token or URL is returned.
+Version 1 commands: ping, diagnostics, reload_extension, chatgpt_account, metaai_account, metaai_graphql_headers. No arbitrary shell, eval, cookie exports or provider login automation. Only the fixed account command may reuse an official ChatGPT tab or open one temporary inactive `https://chatgpt.com/` tab. It closes only its own still-inactive tab; existing and user-activated tabs are preserved. Diagnostics project only fixed provider names, booleans, category enums and bounded ChatGPT cookie-context counts. Gateway status comes from the existing read-only relay diagnostics API; counts come from the authorized Chrome capture attempt. A saved session is not verified authentication or successful chat. No raw gateway response, account identifier, cookie, token or URL is returned.
 
 Reload is refused while provider sync, consent mutation or scheduled refresh is active. A successful preparation is not proof of completion. Host forwards the accepted response to the CLI before sending a matching internal reload_commit. The worker records the request receipt before calling runtime.reload. CLI waits up to 75 seconds for a different worker instance with the same receipt. This provides correlated restart evidence, not proof that a new source version was installed; compare reported version and use actual Chrome acceptance to verify source changes. No automatic retry of the reload command. Failure may be indeterminate; inspect ping before manually retrying. Pending browser debounce timers may be lost on reload; existing startup and periodic resync remain responsible for restoration.
 
@@ -99,3 +99,26 @@ returns one, the complete upload still fails before persistence. Cookie metadata
 consent, permission, owner and empty-snapshot fences remain unchanged. The gateway
 must independently validate the imported first-party session; Chrome account
 verification and upload status alone never establish successful Obscura chat.
+
+### Meta AI diagnostics (0.3.6)
+
+Two fixed, read-only commands, each with the same fences as `chatgpt_account`:
+an enabled, linked Meta AI provider; current host permission; an unchanged
+gateway owner; and the bridge lease before any tab or script.
+
+- `python3 scripts/native_reload_bridge.py metaai_account` reads Meta AI's own
+  server-rendered viewer flags (`isAuthenticated`, `isLoggedIn`,
+  `isLoggedOut`) in an official `https://www.meta.ai/` tab. It reuses one if
+  open, or opens a temporary inactive tab. The classification is the same as
+  the gateway's account probe (#1329, #1910). It returns only
+  `outcome` (`verified` / `unauthenticated` / `unknown`) and a fixed `reason`.
+  Any navigation during the read voids the verdict.
+- `python3 scripts/native_reload_bridge.py metaai_graphql_headers` registers
+  `metaai_graphql_observer.js` in the page's main world at document start,
+  opens a fresh inactive `https://www.meta.ai/` tab, and observes for 15 seconds.
+  It records, for the page's own POSTs to `/api/graphql`, only the **header
+  names** the page set and the response status, then unregisters the observer
+  and closes its own tab (#1903). Requests pass through unchanged. Header
+  values, bodies, cookies and URLs never leave the page. While registered, the
+  observer also loads in any other Meta AI page opened in that window, and
+  only records there.
