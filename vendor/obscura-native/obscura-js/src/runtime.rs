@@ -6061,6 +6061,103 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn teed_response_body_branches_yield_original_byte_chunks() {
+        // #1876: both tee() branches must deliver the original Uint8Array
+        // chunks, so an in-page tap cannot corrupt the page's own reader.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "tee-byte-chunks",
+            r#"
+            globalThis.__teeResult = null;
+            (async () => {
+                const source = new ReadableStream({
+                    start(controller) {
+                        controller.enqueue(new TextEncoder().encode('data: one\n\n'));
+                        controller.enqueue(new TextEncoder().encode('data: two\n\n'));
+                        controller.close();
+                    },
+                });
+                const [left, right] = new Response(source).body.tee();
+                const drain = async (stream) => {
+                    const reader = stream.getReader();
+                    const kinds = [];
+                    let text = '';
+                    const decoder = new TextDecoder();
+                    while (true) {
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        kinds.push(Object.prototype.toString.call(value));
+                        text += decoder.decode(value, { stream: true });
+                    }
+                    return { kinds: [...new Set(kinds)], text };
+                };
+                const [a, b] = await Promise.all([drain(left), drain(right)]);
+                __teeResult = { a, b, ctor: ReadableStream.name };
+            })().catch(error => { __teeResult = { error: String(error) }; });
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        let expected = serde_json::json!({
+            "kinds": ["[object Uint8Array]"],
+            "text": "data: one\n\ndata: two\n\n",
+        });
+        let result = rt.evaluate("__teeResult").unwrap();
+        assert_eq!(result["a"], expected, "{result}");
+        assert_eq!(result["b"], expected, "{result}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_constructed_from_stream_reads_its_bytes() {
+        // #1876: new Response(stream) stringified the stream.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "response-stream-body",
+            r#"
+            globalThis.__streamBody = null;
+            const make = () => new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode('{"a":'));
+                    controller.enqueue(new TextEncoder().encode('1}'));
+                    controller.close();
+                },
+            });
+            (async () => {
+                const plain = new Response(make());
+                const before = plain.bodyUsed;
+                const text = await plain.text();
+                const original = new Response(make());
+                const copy = original.clone();
+                const [json, copied] = await Promise.all([original.json(), copy.text()]);
+                const direct = new Response(make());
+                const reader = direct.body.getReader();
+                const first = await reader.read();
+                const bad = new Response(new ReadableStream({
+                    start(c) { c.enqueue('not bytes'); c.close(); },
+                }));
+                let badError = null;
+                try { await bad.text(); } catch (error) { badError = error.name; }
+                __streamBody = {
+                    before, after: plain.bodyUsed, text, json, copied,
+                    directUsed: direct.bodyUsed,
+                    firstChunk: new TextDecoder().decode(first.value), badError,
+                };
+            })().catch(error => { __streamBody = { error: String(error) }; });
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__streamBody").unwrap(),
+            serde_json::json!({
+                "before": false, "after": true, "text": "{\"a\":1}", "json": {"a": 1},
+                "copied": "{\"a\":1}", "directUsed": true, "firstChunk": "{\"a\":",
+                "badError": "TypeError",
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn worker_messages_carry_transferred_ports() {
         // #1877: a page worker connects through `{ports: [port]}` of the
         // first message; without MessageEvent.ports it threw on every load.
