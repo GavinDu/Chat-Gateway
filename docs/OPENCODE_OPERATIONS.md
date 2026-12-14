@@ -40,7 +40,10 @@ requests on a real repository (#1872). The gateway cannot see or stop those
 actions. **Disable connectors and agent tools on any account used by the
 gateway.** A send the gateway cannot confirm is no longer failed over or
 retried (#1870, HTTP 424 `provider_delivery_unknown`), so one prompt is not
-delivered twice. A timeout after a confirmed send is still retryable (#1880).
+delivered twice. The same applies to a timeout once a provider has accepted
+the request (#1880): it ends with the same 424 rather than a retryable 429,
+because the prompt may already be in the conversation. Resend deliberately if
+you still need the answer.
 
 ## Stop retries of failed sessions
 
