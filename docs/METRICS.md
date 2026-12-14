@@ -53,6 +53,29 @@ no provider names, cookie values, session identifiers or URLs.
 has no fresh assistant content; generation means partial content arrived before
 the shared deadline expired. None is evidence of a successful answer.
 
+## Browser-thread loop lag
+
+All provider pages share one browser thread (a single Tokio `LocalSet`, because
+Obscura pages are not `Send`). Synchronous work on that thread, such as a long
+`page.evaluate`, a heavy page script or V8 garbage collection, delays every
+provider at once. A monitor ticks on that thread every 100 ms and records how
+late each tick ran (#1833):
+
+- `gateway_browser_loop_lag_seconds`: histogram of tick lag. An idle or healthy
+  thread stays in the lowest bucket. It is absent until the browser worker has
+  started.
+- `gateway_browser_loop_lag_max_seconds`: the worst lag since process start.
+- `gateway_browser_loop_stalls_total`: ticks that were at least 1 s late. Each
+  one also logs `browser thread event loop stalled; all provider pages were
+  blocked` with `lag_ms`.
+
+These series have no labels: lag belongs to the shared thread, not to a
+provider. To find which provider's work caused a stall, read them together
+with the per-provider `gateway_poll_tick_ms`, the Meta AI step durations and
+the `V8 watchdog overrun` log lines. Material lag (stalls during normal use)
+justifies splitting the browser thread per provider; that is a separate design
+decision.
+
 ## Performance measurement contract
 
 See [the telemetry design and metric catalog](PERFORMANCE_TELEMETRY.md) for phase
