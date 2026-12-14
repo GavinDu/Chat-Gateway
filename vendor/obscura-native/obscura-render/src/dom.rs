@@ -3750,6 +3750,7 @@ fn add_relational_tree_invalidation(
                 }
             }
             if invalidation.unrepresentable_outer_path {
+                crate::telemetry::note_style_fallback("relational_unrepresentable");
                 if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
                     eprintln!(
                         "[timing] retained-style fallback reason=relational-unrepresentable rule_order={} anchor={} mutation={mutation:?}",
@@ -4162,6 +4163,7 @@ fn retained_style_plan(
                                 new_parent.index(),
                             );
                         }
+                        crate::telemetry::note_style_fallback("style_element_changed");
                         return RetainedStylePlan::Full;
                     }
                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
@@ -4200,6 +4202,7 @@ fn retained_style_plan(
                                 old_parent.index(),
                             );
                         }
+                        crate::telemetry::note_style_fallback("style_element_changed");
                         return RetainedStylePlan::Full;
                     }
                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
@@ -4221,6 +4224,7 @@ fn retained_style_plan(
                                 node.index(),
                             );
                         }
+                        crate::telemetry::note_style_fallback("style_element_changed");
                         return RetainedStylePlan::Full;
                     }
                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
@@ -4249,7 +4253,10 @@ fn retained_style_plan(
         }
         let name = mutation.name.to_ascii_lowercase();
         match retained_attribute_mutation_kind(tree, mutation.node, &name) {
-            RetainedAttributeMutationKind::Full => return RetainedStylePlan::Full,
+            RetainedAttributeMutationKind::Full => {
+                crate::telemetry::note_style_fallback("attribute_full");
+                return RetainedStylePlan::Full;
+            },
             RetainedAttributeMutationKind::Subtree => {
                 // Mapped hints and native-control sizing enter the mutable
                 // LayoutStyle graph. Re-cascade from specified values before
@@ -4303,6 +4310,7 @@ fn retained_style_plan(
         for dependency in dependencies {
             let reaches = dependency.reaches;
             if reaches.contains(crate::css::InvalidationReaches::CONSERVATIVE) {
+                crate::telemetry::note_style_fallback("conservative_selector");
                 return RetainedStylePlan::Full;
             }
             if reaches.contains(crate::css::InvalidationReaches::SELF)
@@ -5016,6 +5024,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     // reproduces it, this single pass is already the GeometryStable result.
     // Otherwise drop it and run the ordinary two-pass convergence.
     let mut retained = retained;
+    let mut fast_path_missed = false;
     let stable_snapshot = retained
         .as_mut()
         .and_then(|retained| retained.container_snapshot.take());
@@ -5057,6 +5066,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                             *seed = None;
                         }
                         laid.stable_container_snapshot = Some(next);
+                        crate::telemetry::record_layout(
+                            crate::telemetry::LayoutPath::QueryFastPath,
+                            retained_reused,
+                            retained_fresh,
+                            stylesheet_cache_hit,
+                        );
                         if timing {
                             eprintln!(
                                 "[timing] parse+index={:?} stylesheet_cache_hit={} cascade_total={:?} cq_passes=1 cq_termination=GeometryStable cq_fast_path=hit retained_reused={} retained_fresh={} retained_fallback=0",
@@ -5076,6 +5091,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                         );
                     }
                     *animation_timeline = timeline_before;
+                    fast_path_missed = true;
                     if timing {
                         eprintln!("[timing] cq_fast_path=miss container geometry changed");
                     }
@@ -5106,9 +5122,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 .iter()
                 .all(|mutation| matches!(mutation, RetainedStyleMutation::Resource));
         if !shadow_sheets.is_empty() && !resource_only {
+            crate::telemetry::note_style_fallback("shadow_scope");
             return None;
         }
         if !stylesheet_cache_hit {
+            crate::telemetry::note_style_fallback("stylesheet_changed");
             return None;
         }
         let active_containers = retained
@@ -5150,6 +5168,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 if has_animation_damage
                     && dirty.len().saturating_mul(2) >= retained.styles.len()
                 {
+                    crate::telemetry::note_style_fallback("animation_coverage");
                     if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
                         eprintln!(
                             "[timing] retained-style fallback reason=animation-dirty-coverage dirty={} retained={}",
@@ -5210,6 +5229,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 retained_fallback
             );
         }
+        crate::telemetry::record_layout(crate::telemetry::LayoutPath::NoQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
         return (
             laid,
             ContainerLayoutTelemetry {
@@ -5260,6 +5280,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 retained_fallback
             );
         }
+        crate::telemetry::record_layout(crate::telemetry::LayoutPath::InactiveQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
         return (
             laid,
             ContainerLayoutTelemetry {
@@ -5430,6 +5451,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             retained_fallback
         );
     }
+    crate::telemetry::record_layout(
+        if fast_path_missed {
+            crate::telemetry::LayoutPath::QueryFastPathMiss
+        } else {
+            crate::telemetry::LayoutPath::QueryConverged
+        },
+        retained_reused,
+        retained_fresh,
+        stylesheet_cache_hit,
+    );
     (
         laid,
         ContainerLayoutTelemetry {

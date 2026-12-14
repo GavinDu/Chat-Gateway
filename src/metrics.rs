@@ -135,6 +135,11 @@ struct MetricData {
     metaai_steps: BTreeMap<&'static str, FineHistogram>,
     browser_loop_lag: BTreeMap<String, FineHistogram>,
     browser_loop_stalls: BTreeMap<String, u64>,
+    render_rebuilds: BTreeMap<(String, &'static str), FineHistogram>,
+    render_reuses: BTreeMap<String, u64>,
+    render_styles: BTreeMap<(String, &'static str), u64>,
+    render_style_fallbacks: BTreeMap<(String, &'static str), u64>,
+    render_stylesheet_reparses: BTreeMap<String, u64>,
     requests: BTreeMap<(String, u16), u64>,
     chat_kinds: BTreeMap<(&'static str, &'static str), u64>,
     phase_ms: BTreeMap<(String, &'static str), Histogram>,
@@ -284,6 +289,43 @@ impl MetricsRegistry {
                 .entry(shard.to_owned())
                 .or_default() += u64::from(stalled);
         }
+    }
+
+    /// Merge one drained render-path telemetry snapshot of a browser shard
+    /// (#1918). Paths and reasons are fixed engine labels; no page content.
+    pub(crate) fn record_render_telemetry(
+        &self,
+        shard: &str,
+        telemetry: &obscura_js::render_telemetry::RenderTelemetry,
+    ) {
+        let Ok(mut data) = self.data.lock() else {
+            return;
+        };
+        for (path, elapsed) in &telemetry.rebuilds {
+            data.render_rebuilds
+                .entry((shard.to_owned(), path))
+                .or_default()
+                .observe(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+        }
+        *data.render_reuses.entry(shard.to_owned()).or_default() += telemetry.reuses;
+        *data
+            .render_styles
+            .entry((shard.to_owned(), "reused"))
+            .or_default() += telemetry.styles_reused;
+        *data
+            .render_styles
+            .entry((shard.to_owned(), "fresh"))
+            .or_default() += telemetry.styles_fresh;
+        for (reason, count) in &telemetry.style_fallbacks {
+            *data
+                .render_style_fallbacks
+                .entry((shard.to_owned(), reason))
+                .or_default() += count;
+        }
+        *data
+            .render_stylesheet_reparses
+            .entry(shard.to_owned())
+            .or_default() += telemetry.stylesheet_cache_misses;
     }
 
     /// Record one browser polling tick and the number of DOM evaluations used.
@@ -463,6 +505,53 @@ impl MetricsRegistry {
                 "gateway_browser_loop_lag_seconds",
                 "gateway_browser_loop_lag_max_seconds",
                 &format!("shard=\"{}\"", escape_label(shard)),
+            );
+        }
+        let _ = writeln!(out, "# TYPE gateway_render_rebuild_max_seconds gauge\n# TYPE gateway_render_rebuild_seconds histogram");
+        for ((shard, path), histogram) in &data.render_rebuilds {
+            histogram.render_named(
+                &mut out,
+                "gateway_render_rebuild_seconds",
+                "gateway_render_rebuild_max_seconds",
+                &format!("shard=\"{}\",path=\"{path}\"", escape_label(shard)),
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# TYPE gateway_render_layout_reads_reused_total counter"
+        );
+        for (shard, count) in &data.render_reuses {
+            let _ = writeln!(
+                out,
+                "gateway_render_layout_reads_reused_total{{shard=\"{}\"}} {count}",
+                escape_label(shard)
+            );
+        }
+        let _ = writeln!(out, "# TYPE gateway_render_styles_total counter");
+        for ((shard, kind), count) in &data.render_styles {
+            let _ = writeln!(
+                out,
+                "gateway_render_styles_total{{shard=\"{}\",kind=\"{kind}\"}} {count}",
+                escape_label(shard)
+            );
+        }
+        let _ = writeln!(out, "# TYPE gateway_render_style_fallbacks_total counter");
+        for ((shard, reason), count) in &data.render_style_fallbacks {
+            let _ = writeln!(
+                out,
+                "gateway_render_style_fallbacks_total{{shard=\"{}\",reason=\"{reason}\"}} {count}",
+                escape_label(shard)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# TYPE gateway_render_stylesheet_reparses_total counter"
+        );
+        for (shard, count) in &data.render_stylesheet_reparses {
+            let _ = writeln!(
+                out,
+                "gateway_render_stylesheet_reparses_total{{shard=\"{}\"}} {count}",
+                escape_label(shard)
             );
         }
         let _ = writeln!(out, "# TYPE gateway_browser_loop_stalls_total counter");
@@ -774,6 +863,12 @@ mod tests {
             "# TYPE gateway_metaai_step_duration_seconds histogram\n",
             "# TYPE gateway_browser_loop_lag_max_seconds gauge\n",
             "# TYPE gateway_browser_loop_lag_seconds histogram\n",
+            "# TYPE gateway_render_rebuild_max_seconds gauge\n",
+            "# TYPE gateway_render_rebuild_seconds histogram\n",
+            "# TYPE gateway_render_layout_reads_reused_total counter\n",
+            "# TYPE gateway_render_styles_total counter\n",
+            "# TYPE gateway_render_style_fallbacks_total counter\n",
+            "# TYPE gateway_render_stylesheet_reparses_total counter\n",
             "# TYPE gateway_browser_loop_stalls_total counter\n",
             "# TYPE gateway_http_requests_total counter\n",
             "# TYPE gateway_http_handler_duration_ms histogram\n",
@@ -909,6 +1004,31 @@ mod fine_histogram_tests {
         assert!(text.contains("le=\"+Inf\"} 5"));
         assert!(text.contains("_sum{stage=\"baseline_probe\"} 302.210124"));
         assert!(text.contains("_count{stage=\"baseline_probe\"} 5"));
+    }
+
+    #[test]
+    fn render_telemetry_renders_bounded_shard_path_and_reason_labels() {
+        let metrics = MetricsRegistry::default();
+        let mut telemetry = obscura_js::render_telemetry::RenderTelemetry {
+            rebuilds: vec![("query_fast_path", std::time::Duration::from_millis(60))],
+            reuses: 4,
+            styles_reused: 1723,
+            styles_fresh: 17,
+            stylesheet_cache_misses: 1,
+            ..Default::default()
+        };
+        telemetry.style_fallbacks.insert("stylesheet_changed", 2);
+        metrics.record_render_telemetry("chatgpt", &telemetry);
+        metrics.record_render_telemetry("chatgpt", &telemetry);
+        let text = metrics.render_with_provider_states(&[]);
+        assert!(text.contains(
+            "gateway_render_rebuild_seconds_count{shard=\"chatgpt\",path=\"query_fast_path\"} 2\n"
+        ));
+        assert!(text.contains("gateway_render_rebuild_max_seconds{shard=\"chatgpt\",path=\"query_fast_path\"} 0.060000\n"));
+        assert!(text.contains("gateway_render_layout_reads_reused_total{shard=\"chatgpt\"} 8\n"));
+        assert!(text.contains("gateway_render_styles_total{shard=\"chatgpt\",kind=\"fresh\"} 34\n"));
+        assert!(text.contains("gateway_render_style_fallbacks_total{shard=\"chatgpt\",reason=\"stylesheet_changed\"} 4\n"));
+        assert!(text.contains("gateway_render_stylesheet_reparses_total{shard=\"chatgpt\"} 2\n"));
     }
 
     #[test]
