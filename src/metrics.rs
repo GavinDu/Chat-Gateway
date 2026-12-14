@@ -79,32 +79,53 @@ impl FineHistogram {
         self.max_us = self.max_us.max(us);
     }
     fn render(&self, out: &mut String, stage: &str) {
+        self.render_named(
+            out,
+            "gateway_metaai_step_duration_seconds",
+            "gateway_metaai_step_max_seconds",
+            &format!("stage=\"{stage}\""),
+        );
+    }
+    fn render_named(&self, out: &mut String, metric: &str, max_metric: &str, labels: &str) {
+        let (open, sep) = if labels.is_empty() {
+            ("", "")
+        } else {
+            (labels, ",")
+        };
+        let wrap = |inner: &str| {
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("{{{inner}}}")
+            }
+        };
         let _ = writeln!(
             out,
-            "gateway_metaai_step_max_seconds{{stage=\"{stage}\"}} {:.6}",
+            "{max_metric}{} {:.6}",
+            wrap(open),
             self.max_us as f64 / 1_000_000.0
         );
-        let metric = "gateway_metaai_step_duration_seconds";
         let mut cumulative = 0;
         for (index, bound) in BOUNDS.iter().enumerate() {
             cumulative += self.buckets[index];
             let _ = writeln!(
                 out,
-                "{metric}_bucket{{stage=\"{stage}\",le=\"{}\"}} {cumulative}",
+                "{metric}_bucket{{{open}{sep}le=\"{}\"}} {cumulative}",
                 *bound as f64 / 1000.0
             );
         }
         cumulative += self.buckets[BOUNDS.len()];
         let _ = writeln!(
             out,
-            "{metric}_bucket{{stage=\"{stage}\",le=\"+Inf\"}} {cumulative}"
+            "{metric}_bucket{{{open}{sep}le=\"+Inf\"}} {cumulative}"
         );
         let _ = writeln!(
             out,
-            "{metric}_sum{{stage=\"{stage}\"}} {:.6}",
+            "{metric}_sum{} {:.6}",
+            wrap(open),
             self.sum_us as f64 / 1_000_000.0
         );
-        let _ = writeln!(out, "{metric}_count{{stage=\"{stage}\"}} {}", self.count);
+        let _ = writeln!(out, "{metric}_count{} {}", wrap(open), self.count);
     }
 }
 
@@ -112,6 +133,8 @@ impl FineHistogram {
 struct MetricData {
     chatgpt_attempt_sequence: u64,
     metaai_steps: BTreeMap<&'static str, FineHistogram>,
+    browser_loop_lag: FineHistogram,
+    browser_loop_stalls: u64,
     requests: BTreeMap<(String, u16), u64>,
     chat_kinds: BTreeMap<(&'static str, &'static str), u64>,
     phase_ms: BTreeMap<(String, &'static str), Histogram>,
@@ -244,6 +267,16 @@ impl MetricsRegistry {
                 .entry(route.to_owned())
                 .or_default()
                 .observe(duration_ms);
+        }
+    }
+
+    /// Record how late one browser-thread timer tick ran (microseconds).
+    /// The browser thread is a single LocalSet; lag is synchronous work that
+    /// blocked every provider at once. `stalled` marks ticks over the warn bound.
+    pub(crate) fn record_browser_loop_lag(&self, lag_us: u64, stalled: bool) {
+        if let Ok(mut data) = self.data.lock() {
+            data.browser_loop_lag.observe(lag_us);
+            data.browser_loop_stalls += u64::from(stalled);
         }
     }
 
@@ -416,6 +449,21 @@ impl MetricsRegistry {
         for (stage, histogram) in &data.metaai_steps {
             histogram.render(&mut out, stage);
         }
+        let _ = writeln!(out, "# TYPE gateway_browser_loop_lag_max_seconds gauge\n# TYPE gateway_browser_loop_lag_seconds histogram");
+        // Empty until the browser worker's first tick; never render a zero max.
+        if data.browser_loop_lag.count > 0 {
+            data.browser_loop_lag.render_named(
+                &mut out,
+                "gateway_browser_loop_lag_seconds",
+                "gateway_browser_loop_lag_max_seconds",
+                "",
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# TYPE gateway_browser_loop_stalls_total counter\ngateway_browser_loop_stalls_total {}",
+            data.browser_loop_stalls
+        );
 
         let _ = writeln!(out, "# TYPE gateway_http_requests_total counter");
         for ((route, status), count) in &data.requests {
@@ -715,6 +763,10 @@ mod tests {
         let expected = concat!(
             "# TYPE gateway_metaai_step_max_seconds gauge\n",
             "# TYPE gateway_metaai_step_duration_seconds histogram\n",
+            "# TYPE gateway_browser_loop_lag_max_seconds gauge\n",
+            "# TYPE gateway_browser_loop_lag_seconds histogram\n",
+            "# TYPE gateway_browser_loop_stalls_total counter\n",
+            "gateway_browser_loop_stalls_total 0\n",
             "# TYPE gateway_http_requests_total counter\n",
             "# TYPE gateway_http_handler_duration_ms histogram\n",
             "# TYPE gateway_provider_queue_duration_ms histogram\n",
@@ -849,6 +901,20 @@ mod fine_histogram_tests {
         assert!(text.contains("le=\"+Inf\"} 5"));
         assert!(text.contains("_sum{stage=\"baseline_probe\"} 302.210124"));
         assert!(text.contains("_count{stage=\"baseline_probe\"} 5"));
+    }
+
+    #[test]
+    fn browser_loop_lag_renders_unlabelled_histogram_max_and_stalls() {
+        let metrics = MetricsRegistry::default();
+        metrics.record_browser_loop_lag(400, false);
+        metrics.record_browser_loop_lag(1_500_000, true);
+        let text = metrics.render_with_provider_states(&[]);
+        assert!(text.contains("gateway_browser_loop_lag_max_seconds 1.500000\n"));
+        assert!(text.contains("gateway_browser_loop_lag_seconds_bucket{le=\"0.005\"} 1\n"));
+        assert!(text.contains("gateway_browser_loop_lag_seconds_bucket{le=\"2\"} 2\n"));
+        assert!(text.contains("gateway_browser_loop_lag_seconds_sum 1.500400\n"));
+        assert!(text.contains("gateway_browser_loop_lag_seconds_count 2\n"));
+        assert!(text.contains("gateway_browser_loop_stalls_total 1\n"));
     }
 }
 

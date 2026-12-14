@@ -1919,6 +1919,12 @@ pub(super) fn browser_thread(
                 provider_sessions.invalidate_all_credentials();
                 let worker_id = uuid::Uuid::new_v4();
                 let worker_started = Instant::now();
+                // Measures synchronous stalls shared by every provider page (#1833).
+                tokio::task::spawn_local(super::loop_lag::monitor_loop_lag(
+                    metrics.clone(),
+                    super::loop_lag::LOOP_LAG_TICK,
+                    super::loop_lag::LOOP_STALL_WARN,
+                ));
                 let gateway_poll_tick = Duration::from_millis(cfg.server.gateway_poll_tick_ms);
                 let browser = match build_browser(&cfg) {
                     Ok(b) => b,

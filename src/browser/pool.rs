@@ -22,6 +22,8 @@ mod browser_factory;
 mod diagnostics;
 #[path = "pool/login_helpers.rs"]
 mod login_helpers;
+#[path = "pool/loop_lag.rs"]
+mod loop_lag;
 #[path = "pool/navigation.rs"]
 mod navigation;
 #[path = "pool/page_cache.rs"]
