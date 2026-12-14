@@ -8836,6 +8836,8 @@ fn ensure_prepared_render_with_base_url(
         incompatible || prepared.animation_sample() != animation_sample
     }) || !state.pending_style_mutations.is_empty();
     if needs_rebuild {
+        // #1918: the synchronous unit a layout read pays, by layout path.
+        let rebuild_started = std::time::Instant::now();
         if let Some(dom) = state.dom.as_ref() {
             state.animation_timeline.materialize_start_candidates(dom);
         }
@@ -8906,6 +8908,9 @@ fn ensure_prepared_render_with_base_url(
         }
         state.prepared_render = Some(prepared);
         state.resolved_scroll = None;
+        obscura_render::telemetry::record_rebuild(rebuild_started.elapsed());
+    } else {
+        obscura_render::telemetry::record_reuse();
     }
     state.prepared_render.as_ref()
 }
@@ -8938,6 +8943,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
                     || prepared.can_reuse_geometry_for_animation_sample(state.animation_sample))
         });
     if reusable {
+        obscura_render::telemetry::record_reuse();
         return state.prepared_render.as_ref();
     }
     ensure_prepared_render_with_base_url(state, base_url)
@@ -8981,6 +8987,7 @@ fn ensure_prepared_box_metrics(
         })
         && (state.pending_style_mutations.is_empty() || paint_only_inline_styles);
     if reusable {
+        obscura_render::telemetry::record_reuse();
         return state.prepared_render.as_ref();
     }
     ensure_prepared_render_with_base_url(state, base_url)

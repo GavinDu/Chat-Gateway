@@ -831,8 +831,22 @@ index 32f7acf..9d06d24 100644
 +    );
 +    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
+diff --git a/obscura-js/src/lib.rs b/obscura-js/src/lib.rs
+index ae47e5c..3976cf8 100644
+--- a/obscura-js/src/lib.rs
++++ b/obscura-js/src/lib.rs
+@@ -19,6 +19,9 @@ pub use v8_flags::set_v8_flags;
+ 
+ // Screenshot rasterization (PNG bytes) from the render layer. Available when the
+ // render feature (which enables obscura-render/paint) is compiled in.
++/// Content-free per-thread render-path telemetry (#1918).
++#[cfg(feature = "render")]
++pub use obscura_render::telemetry as render_telemetry;
+ #[cfg(feature = "render")]
+ pub use obscura_render::{
+     configure_font_directories, screenshot_png, screenshot_png_scrolled,
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..b89d981 100644
+index 866027d..778fac5 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -1065,6 +1065,536 @@ async fn op_fetch_body(
@@ -1792,6 +1806,41 @@ index 866027d..b89d981 100644
          op_get_cookies(),
          op_set_cookie(),
          op_storage_access(),
+@@ -8130,6 +8836,8 @@ fn ensure_prepared_render_with_base_url(
+         incompatible || prepared.animation_sample() != animation_sample
+     }) || !state.pending_style_mutations.is_empty();
+     if needs_rebuild {
++        // #1918: the synchronous unit a layout read pays, by layout path.
++        let rebuild_started = std::time::Instant::now();
+         if let Some(dom) = state.dom.as_ref() {
+             state.animation_timeline.materialize_start_candidates(dom);
+         }
+@@ -8200,6 +8908,9 @@ fn ensure_prepared_render_with_base_url(
+         }
+         state.prepared_render = Some(prepared);
+         state.resolved_scroll = None;
++        obscura_render::telemetry::record_rebuild(rebuild_started.elapsed());
++    } else {
++        obscura_render::telemetry::record_reuse();
+     }
+     state.prepared_render.as_ref()
+ }
+@@ -8232,6 +8943,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
+                     || prepared.can_reuse_geometry_for_animation_sample(state.animation_sample))
+         });
+     if reusable {
++        obscura_render::telemetry::record_reuse();
+         return state.prepared_render.as_ref();
+     }
+     ensure_prepared_render_with_base_url(state, base_url)
+@@ -8275,6 +8987,7 @@ fn ensure_prepared_box_metrics(
+         })
+         && (state.pending_style_mutations.is_empty() || paint_only_inline_styles);
+     if reusable {
++        obscura_render::telemetry::record_reuse();
+         return state.prepared_render.as_ref();
+     }
+     ensure_prepared_render_with_base_url(state, base_url)
 diff --git a/obscura-js/src/runtime.rs b/obscura-js/src/runtime.rs
 index e9398b1..21758f9 100644
 --- a/obscura-js/src/runtime.rs
@@ -2760,7 +2809,7 @@ index 81d5235..d8cf8c7 100644
                          for alternative in alternatives {
                              note_selector_dependencies(
 diff --git a/obscura-render/src/dom.rs b/obscura-render/src/dom.rs
-index 16279c1..c0afff1 100644
+index 16279c1..02dcc0b 100644
 --- a/obscura-render/src/dom.rs
 +++ b/obscura-render/src/dom.rs
 @@ -305,6 +305,10 @@ impl OverflowClip {
@@ -2928,7 +2977,7 @@ index 16279c1..c0afff1 100644
              };
          if !triggered {
              continue;
-@@ -3587,6 +3709,46 @@ fn add_relational_tree_invalidation(
+@@ -3587,7 +3709,48 @@ fn add_relational_tree_invalidation(
              if !invalidation.anchor_may_match(tree, anchor) {
                  continue;
              }
@@ -2973,9 +3022,55 @@ index 16279c1..c0afff1 100644
 +                }
 +            }
              if invalidation.unrepresentable_outer_path {
++                crate::telemetry::note_style_fallback("relational_unrepresentable");
                  if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
                      eprintln!(
-@@ -4848,6 +5010,81 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+                         "[timing] retained-style fallback reason=relational-unrepresentable rule_order={} anchor={} mutation={mutation:?}",
+@@ -4000,6 +4163,7 @@ fn retained_style_plan(
+                                 new_parent.index(),
+                             );
+                         }
++                        crate::telemetry::note_style_fallback("style_element_changed");
+                         return RetainedStylePlan::Full;
+                     }
+                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+@@ -4038,6 +4202,7 @@ fn retained_style_plan(
+                                 old_parent.index(),
+                             );
+                         }
++                        crate::telemetry::note_style_fallback("style_element_changed");
+                         return RetainedStylePlan::Full;
+                     }
+                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+@@ -4059,6 +4224,7 @@ fn retained_style_plan(
+                                 node.index(),
+                             );
+                         }
++                        crate::telemetry::note_style_fallback("style_element_changed");
+                         return RetainedStylePlan::Full;
+                     }
+                     if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+@@ -4087,7 +4253,10 @@ fn retained_style_plan(
+         }
+         let name = mutation.name.to_ascii_lowercase();
+         match retained_attribute_mutation_kind(tree, mutation.node, &name) {
+-            RetainedAttributeMutationKind::Full => return RetainedStylePlan::Full,
++            RetainedAttributeMutationKind::Full => {
++                crate::telemetry::note_style_fallback("attribute_full");
++                return RetainedStylePlan::Full;
++            },
+             RetainedAttributeMutationKind::Subtree => {
+                 // Mapped hints and native-control sizing enter the mutable
+                 // LayoutStyle graph. Re-cascade from specified values before
+@@ -4141,6 +4310,7 @@ fn retained_style_plan(
+         for dependency in dependencies {
+             let reaches = dependency.reaches;
+             if reaches.contains(crate::css::InvalidationReaches::CONSERVATIVE) {
++                crate::telemetry::note_style_fallback("conservative_selector");
+                 return RetainedStylePlan::Full;
+             }
+             if reaches.contains(crate::css::InvalidationReaches::SELF)
+@@ -4848,6 +5018,89 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
      let shadow_sheets = collect_shadow_stylesheets(tree, viewport, media_type);
      let t_parse = t0.elapsed();
  
@@ -2985,6 +3080,7 @@ index 16279c1..c0afff1 100644
 +    // reproduces it, this single pass is already the GeometryStable result.
 +    // Otherwise drop it and run the ordinary two-pass convergence.
 +    let mut retained = retained;
++    let mut fast_path_missed = false;
 +    let stable_snapshot = retained
 +        .as_mut()
 +        .and_then(|retained| retained.container_snapshot.take());
@@ -3026,6 +3122,12 @@ index 16279c1..c0afff1 100644
 +                            *seed = None;
 +                        }
 +                        laid.stable_container_snapshot = Some(next);
++                        crate::telemetry::record_layout(
++                            crate::telemetry::LayoutPath::QueryFastPath,
++                            retained_reused,
++                            retained_fresh,
++                            stylesheet_cache_hit,
++                        );
 +                        if timing {
 +                            eprintln!(
 +                                "[timing] parse+index={:?} stylesheet_cache_hit={} cascade_total={:?} cq_passes=1 cq_termination=GeometryStable cq_fast_path=hit retained_reused={} retained_fresh={} retained_fallback=0",
@@ -3045,6 +3147,7 @@ index 16279c1..c0afff1 100644
 +                        );
 +                    }
 +                    *animation_timeline = timeline_before;
++                    fast_path_missed = true;
 +                    if timing {
 +                        eprintln!("[timing] cq_fast_path=miss container geometry changed");
 +                    }
@@ -3057,7 +3160,43 @@ index 16279c1..c0afff1 100644
      // Only the owning PreparedRender can supply an initial-pass cache. Its
      // ordered stylesheet/media/viewport key and ordinary damage planner still
      // govern reuse. Query-enabled final styles never enter this cache.
-@@ -5098,6 +5335,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -4869,9 +5122,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+                 .iter()
+                 .all(|mutation| matches!(mutation, RetainedStyleMutation::Resource));
+         if !shadow_sheets.is_empty() && !resource_only {
++            crate::telemetry::note_style_fallback("shadow_scope");
+             return None;
+         }
+         if !stylesheet_cache_hit {
++            crate::telemetry::note_style_fallback("stylesheet_changed");
+             return None;
+         }
+         let active_containers = retained
+@@ -4913,6 +5168,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+                 if has_animation_damage
+                     && dirty.len().saturating_mul(2) >= retained.styles.len()
+                 {
++                    crate::telemetry::note_style_fallback("animation_coverage");
+                     if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
+                         eprintln!(
+                             "[timing] retained-style fallback reason=animation-dirty-coverage dirty={} retained={}",
+@@ -4973,6 +5229,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+                 retained_fallback
+             );
+         }
++        crate::telemetry::record_layout(crate::telemetry::LayoutPath::NoQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
+         return (
+             laid,
+             ContainerLayoutTelemetry {
+@@ -5023,6 +5280,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+                 retained_fallback
+             );
+         }
++        crate::telemetry::record_layout(crate::telemetry::LayoutPath::InactiveQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
+         return (
+             laid,
+             ContainerLayoutTelemetry {
+@@ -5098,6 +5356,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          if pass == 2 && shadow_sheets.is_empty() && laid.styles.len() <= 8192 {
              if let Some(query_seed) = query_seed.as_deref_mut() {
                  *query_seed = Some(RetainedStyleMaps {
@@ -3065,7 +3204,7 @@ index 16279c1..c0afff1 100644
                      styles: std::mem::take(&mut laid.styles),
                      custom_properties: std::mem::take(&mut laid.custom_properties),
                  });
-@@ -5164,6 +5402,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5164,6 +5423,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          cascade_time += fallback_cascade;
      }
  
@@ -3077,7 +3216,24 @@ index 16279c1..c0afff1 100644
      if timing {
          let (r, i, c, a, l, u) = sheet.debug_stats();
          eprintln!(
-@@ -7895,6 +8138,7 @@ fn layout_dom_once(
+@@ -5187,6 +5451,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+             retained_fallback
+         );
+     }
++    crate::telemetry::record_layout(
++        if fast_path_missed {
++            crate::telemetry::LayoutPath::QueryFastPathMiss
++        } else {
++            crate::telemetry::LayoutPath::QueryConverged
++        },
++        retained_reused,
++        retained_fresh,
++        stylesheet_cache_hit,
++    );
+     (
+         laid,
+         ContainerLayoutTelemetry {
+@@ -7895,6 +8169,7 @@ fn layout_dom_once(
  
      (
          DomLayout {
@@ -3085,7 +3241,7 @@ index 16279c1..c0afff1 100644
              rects,
              grid_overflow,
              inline_fragments,
-@@ -17749,6 +17993,7 @@ mod tests {
+@@ -17749,6 +18024,7 @@ mod tests {
                  new_value: Some("armed".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -3093,7 +3249,7 @@ index 16279c1..c0afff1 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -17776,6 +18021,7 @@ mod tests {
+@@ -17776,6 +18052,7 @@ mod tests {
                  new_value: Some("".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -3101,7 +3257,7 @@ index 16279c1..c0afff1 100644
                  styles: std::mem::take(&mut active.styles),
                  custom_properties: std::mem::take(&mut active.custom_properties),
              };
-@@ -17864,6 +18110,7 @@ mod tests {
+@@ -17864,6 +18141,7 @@ mod tests {
              .into(),
          ];
          let retained = RetainedStyleMaps {
@@ -3109,7 +3265,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -17985,6 +18232,7 @@ mod tests {
+@@ -17985,6 +18263,7 @@ mod tests {
              &mut timeline,
          );
          let retained = RetainedStyleMaps {
@@ -3117,7 +3273,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18066,6 +18314,7 @@ mod tests {
+@@ -18066,6 +18345,7 @@ mod tests {
          tree.append_child(popup, first);
          tree.append_child(popup, second);
          let retained = RetainedStyleMaps {
@@ -3125,7 +3281,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18136,6 +18385,7 @@ mod tests {
+@@ -18136,6 +18416,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -3133,7 +3289,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18356,6 +18606,7 @@ mod tests {
+@@ -18356,6 +18637,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -3141,7 +3297,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18455,6 +18706,7 @@ mod tests {
+@@ -18455,6 +18737,7 @@ mod tests {
              node.set_attribute(case.attribute, case.new_value.into())
          });
          let retained = RetainedStyleMaps {
@@ -3149,7 +3305,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18793,6 +19045,7 @@ mod tests {
+@@ -18793,6 +19076,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -3157,7 +3313,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18841,6 +19094,7 @@ mod tests {
+@@ -18841,6 +19125,7 @@ mod tests {
          expectation: RetainedDifferentialExpectation,
      ) -> DomLayout {
          let retained = RetainedStyleMaps {
@@ -3165,7 +3321,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19102,6 +19356,108 @@ mod tests {
+@@ -19102,6 +19387,108 @@ mod tests {
          );
      }
  
@@ -3274,7 +3430,7 @@ index 16279c1..c0afff1 100644
      #[test]
      fn retained_relational_styles_match_forced_full_direction_matrix() {
          use RetainedDifferentialExpectation::Incremental;
-@@ -19452,6 +19808,7 @@ mod tests {
+@@ -19452,6 +19839,7 @@ mod tests {
                  }
              };
              let retained = RetainedStyleMaps {
@@ -3282,7 +3438,7 @@ index 16279c1..c0afff1 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19620,6 +19977,7 @@ mod tests {
+@@ -19620,6 +20008,7 @@ mod tests {
                  }.into());
              }
              let retained = RetainedStyleMaps {
@@ -3290,7 +3446,7 @@ index 16279c1..c0afff1 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19766,6 +20124,7 @@ mod tests {
+@@ -19766,6 +20155,7 @@ mod tests {
          );
          tree.append_child(host, signal);
          let retained = RetainedStyleMaps {
@@ -3298,7 +3454,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19815,6 +20174,7 @@ mod tests {
+@@ -19815,6 +20205,7 @@ mod tests {
          );
          tree.append_child(list, insert);
          let retained = RetainedStyleMaps {
@@ -3306,7 +3462,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19870,6 +20230,7 @@ mod tests {
+@@ -19870,6 +20261,7 @@ mod tests {
          );
          tree.insert_before(stable, watcher);
          let retained = RetainedStyleMaps {
@@ -3314,7 +3470,7 @@ index 16279c1..c0afff1 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -20376,6 +20737,7 @@ mod tests {
+@@ -20376,6 +20768,7 @@ mod tests {
                  else { node.remove_attribute_ns("", "size"); }
              });
              let retained = RetainedStyleMaps {
@@ -3465,6 +3621,165 @@ index 125c1d6..9c01c7c 100644
          .iter()
          .filter(|event| {
              boundary_event_on_line(item, event, line_start, line_end)
+diff --git a/obscura-render/src/lib.rs b/obscura-render/src/lib.rs
+index bbddd9b..c45a0f2 100644
+--- a/obscura-render/src/lib.rs
++++ b/obscura-render/src/lib.rs
+@@ -14,6 +14,154 @@
+ use taffy::prelude::*;
+ 
+ pub mod css;
++/// Content-free render-path telemetry (#1918).
++///
++/// Records, per thread, which path each layout took, how many computed
++/// styles were reused, why retained styles were not reusable, and how long
++/// each prepared-render rebuild took. Only fixed labels and counts: no node
++/// ids, selectors, URLs or page text. Thread-local because a page and its
++/// layouts live on one thread; an embedder drains it on that same thread.
++pub mod telemetry {
++    use std::cell::RefCell;
++    use std::collections::BTreeMap;
++    use std::time::Duration;
++
++    /// Bound on buffered rebuild samples between two drains.
++    const MAX_SAMPLES: usize = 4096;
++
++    /// Which layout path produced a preparation.
++    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++    pub enum LayoutPath {
++        /// The stylesheet has no container queries: one pass.
++        NoQueries,
++        /// Container queries exist but no container or subject is active: one pass.
++        InactiveQueries,
++        /// One query-enabled pass from the previous stable geometry.
++        QueryFastPath,
++        /// The fast path was tried, geometry changed, convergence ran.
++        QueryFastPathMiss,
++        /// Ordinary multi-pass container-query convergence.
++        QueryConverged,
++    }
++
++    impl LayoutPath {
++        pub fn label(self) -> &'static str {
++            match self {
++                Self::NoQueries => "no_queries",
++                Self::InactiveQueries => "inactive_queries",
++                Self::QueryFastPath => "query_fast_path",
++                Self::QueryFastPathMiss => "query_fast_path_miss",
++                Self::QueryConverged => "query_converged",
++            }
++        }
++    }
++
++    /// Drained counters. Labels are fixed `&'static str`s.
++    #[derive(Clone, Debug, Default)]
++    pub struct RenderTelemetry {
++        /// Rebuild duration per layout path, one sample per prepared render.
++        pub rebuilds: Vec<(&'static str, Duration)>,
++        /// Layout reads answered from the existing prepared render.
++        pub reuses: u64,
++        /// Computed styles reused from the previous cascade vs recomputed.
++        pub styles_reused: u64,
++        pub styles_fresh: u64,
++        /// Why previous styles could not be reused, by fixed reason.
++        pub style_fallbacks: BTreeMap<&'static str, u64>,
++        /// Layouts whose author stylesheet was re-parsed (cache miss).
++        pub stylesheet_cache_misses: u64,
++    }
++
++    #[derive(Default)]
++    struct State {
++        data: RenderTelemetry,
++        last_path: Option<LayoutPath>,
++        pending_fallback: Option<&'static str>,
++    }
++
++    thread_local! {
++        static STATE: RefCell<State> = RefCell::new(State::default());
++    }
++
++    fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
++        STATE.try_with(|state| f(&mut state.borrow_mut())).ok()
++    }
++
++    /// Take and reset this thread's counters.
++    pub fn take() -> RenderTelemetry {
++        with(|state| std::mem::take(&mut state.data)).unwrap_or_default()
++    }
++
++    /// The layout path a cascade/layout took, with its style reuse statistics.
++    pub(crate) fn record_layout(
++        path: LayoutPath,
++        styles_reused: usize,
++        styles_fresh: usize,
++        stylesheet_cache_hit: bool,
++    ) {
++        with(|state| {
++            state.last_path = Some(path);
++            state.data.styles_reused += styles_reused as u64;
++            state.data.styles_fresh += styles_fresh as u64;
++            state.data.stylesheet_cache_misses += u64::from(!stylesheet_cache_hit);
++            if let Some(reason) = state.pending_fallback.take() {
++                *state.data.style_fallbacks.entry(reason).or_default() += 1;
++            }
++        });
++    }
++
++    /// Why the previous computed styles were not reused for this cascade. The
++    /// first reason noted before the cascade completes is the one counted.
++    pub(crate) fn note_style_fallback(reason: &'static str) {
++        with(|state| {
++            state.pending_fallback.get_or_insert(reason);
++        });
++    }
++
++    /// One prepared-render rebuild (the synchronous unit a layout read pays),
++    /// attributed to the path of the layout it ran.
++    pub fn record_rebuild(elapsed: Duration) {
++        with(|state| {
++            let path = state.last_path.take().map_or("unknown", LayoutPath::label);
++            if state.data.rebuilds.len() < MAX_SAMPLES {
++                state.data.rebuilds.push((path, elapsed));
++            }
++        });
++    }
++
++    /// A layout read served by the existing prepared render.
++    pub fn record_reuse() {
++        with(|state| state.data.reuses += 1);
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++
++        #[test]
++        fn drains_paths_reasons_and_reuse_on_the_recording_thread_only() {
++            let _ = take();
++            note_style_fallback("stylesheet_changed");
++            note_style_fallback("ignored_second_reason");
++            record_layout(LayoutPath::QueryFastPath, 10, 2, false);
++            record_rebuild(Duration::from_millis(7));
++            record_reuse();
++            record_rebuild(Duration::from_millis(1));
++            let other = std::thread::spawn(take).join().unwrap();
++            assert!(other.rebuilds.is_empty(), "telemetry is per thread");
++            let data = take();
++            assert_eq!(
++                data.rebuilds,
++                vec![("query_fast_path", Duration::from_millis(7)), ("unknown", Duration::from_millis(1))]
++            );
++            assert_eq!((data.reuses, data.styles_reused, data.styles_fresh), (1, 10, 2));
++            assert_eq!(data.stylesheet_cache_misses, 1);
++            assert_eq!(data.style_fallbacks.get("stylesheet_changed"), Some(&1));
++            assert_eq!(data.style_fallbacks.len(), 1);
++            assert!(take().rebuilds.is_empty(), "take resets");
++        }
++    }
++}
+ pub use css::{CssMediaType, Stylesheet, StylesheetCache};
+ 
+ pub mod style;
 diff --git a/obscura-render/src/paint.rs b/obscura-render/src/paint.rs
 index 76f8b46..da7bd0f 100644
 --- a/obscura-render/src/paint.rs

@@ -90,6 +90,34 @@ the `V8 watchdog overrun` log lines. Material lag (stalls during normal use)
 on the shared shard means a provider there needs its own thread; add it to
 `obscura.dedicated_provider_threads`.
 
+## Render-path telemetry
+
+The embedded engine records, per browser thread, how each layout read was
+served (#1918). The gateway drains it about once a second, labelled `shard`:
+
+- `gateway_render_rebuild_seconds{shard,path}` (histogram) and
+  `gateway_render_rebuild_max_seconds{shard,path}`: synchronous prepared-render
+  rebuilds, the unit a script pays when it reads layout after a DOM change.
+  `path` is one of:
+  - `no_queries`: the stylesheet has no container queries;
+  - `inactive_queries`: container queries exist but none is active;
+  - `query_fast_path`: one pass from the previous stable container geometry;
+  - `query_fast_path_miss`: the fast path was tried but geometry changed;
+  - `query_converged`: ordinary multi-pass container-query convergence;
+  - `unknown`: a rebuild with no recorded layout.
+- `gateway_render_layout_reads_reused_total{shard}`: layout reads served
+  without a rebuild.
+- `gateway_render_styles_total{shard,kind}`: computed styles `reused` from the
+  previous cascade or recomputed (`fresh`).
+- `gateway_render_style_fallbacks_total{shard,reason}`: why the previous styles
+  could not be reused (`stylesheet_changed`, `shadow_scope`,
+  `animation_coverage`, `style_element_changed`, `attribute_full`,
+  `conservative_selector`, `relational_unrepresentable`).
+- `gateway_render_stylesheet_reparses_total{shard}`: layouts that re-parsed the
+  author stylesheet because it changed.
+
+All labels are fixed engine strings. No node ids, selectors, URLs or page text.
+
 ## Performance measurement contract
 
 See [the telemetry design and metric catalog](PERFORMANCE_TELEMETRY.md) for phase

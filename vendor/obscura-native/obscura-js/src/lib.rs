@@ -19,6 +19,9 @@ pub use v8_flags::set_v8_flags;
 
 // Screenshot rasterization (PNG bytes) from the render layer. Available when the
 // render feature (which enables obscura-render/paint) is compiled in.
+/// Content-free per-thread render-path telemetry (#1918).
+#[cfg(feature = "render")]
+pub use obscura_render::telemetry as render_telemetry;
 #[cfg(feature = "render")]
 pub use obscura_render::{
     configure_font_directories, screenshot_png, screenshot_png_scrolled,

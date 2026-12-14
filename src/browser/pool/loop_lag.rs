@@ -20,6 +20,9 @@ pub(super) const LOOP_LAG_TICK: Duration = Duration::from_millis(100);
 /// Lag at or above this is counted as a stall and logged.
 pub(super) const LOOP_STALL_WARN: Duration = Duration::from_secs(1);
 
+/// Ticks between render-telemetry drains (about one second at 100 ms).
+const RENDER_TELEMETRY_EVERY_TICKS: u64 = 10;
+
 /// How often the stall sampler checks the monitor's last tick.
 const SAMPLER_PERIOD: Duration = Duration::from_millis(250);
 
@@ -111,10 +114,17 @@ pub(super) async fn monitor_loop_lag(
     // After a stall, resume the cadence from now instead of firing a burst of
     // catch-up ticks that would each report the same stall again.
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ticks: u64 = 0;
     loop {
         let scheduled = ticker.tick().await;
         if let Some(probe) = &probe {
             probe.record_tick();
+        }
+        // Drain this thread's render-path telemetry about once a second
+        // (#1918); it is per thread, so it belongs to this shard.
+        ticks = ticks.wrapping_add(1);
+        if ticks.is_multiple_of(RENDER_TELEMETRY_EVERY_TICKS) {
+            metrics.record_render_telemetry(&shard, &obscura_js::render_telemetry::take());
         }
         let lag = Instant::now().saturating_duration_since(scheduled);
         let stalled = lag >= stall;
@@ -276,6 +286,50 @@ mod tests {
             !text.contains("browser stall stack"),
             "late interrupt stays silent: {text}"
         );
+    }
+
+    /// Layout reads on this thread are drained into the shard's metrics with
+    /// their fixed layout-path label (#1918).
+    #[tokio::test(flavor = "current_thread")]
+    async fn render_rebuilds_on_the_browser_thread_reach_shard_metrics() {
+        let metrics = MetricsRegistry::default();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let browser = obscura_core::Browser::builder()
+                    .stealth(false)
+                    .build()
+                    .unwrap();
+                let mut page = browser.new_page().await.unwrap();
+                page.goto("data:text/html,%3Chtml%3E%3Cbody%3E%3Cp%20id=p%3Ea%3C/p%3E%3C/body%3E%3C/html%3E")
+                    .await
+                    .unwrap();
+                let _ = obscura_js::render_telemetry::take();
+                let monitor = tokio::task::spawn_local(monitor_loop_lag(
+                    metrics.clone(),
+                    "chatgpt".to_owned(),
+                    Duration::from_millis(10),
+                    Duration::from_secs(5),
+                    None,
+                ));
+                for _ in 0..3 {
+                    let height = page.evaluate("(() => { const p = document.getElementById('p'); p.textContent += ' synthetic'; return p.clientHeight; })()");
+                    assert!(height.as_f64().is_some(), "layout read ran: {height}");
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                monitor.abort();
+            })
+            .await;
+        let text = metrics.render_with_provider_states(&[]);
+        let rebuilds = text
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(
+                    "gateway_render_rebuild_seconds_count{shard=\"chatgpt\",path=\"no_queries\"} ",
+                )
+            })
+            .unwrap_or_else(|| panic!("no rebuild series: {text}"));
+        assert!(rebuilds.parse::<u64>().unwrap() >= 3, "{rebuilds}");
+        assert!(text.contains("gateway_render_styles_total{shard=\"chatgpt\",kind=\"fresh\"}"));
     }
 
     /// The sampler thread itself notices a live stall of its browser thread

@@ -14,6 +14,154 @@
 use taffy::prelude::*;
 
 pub mod css;
+/// Content-free render-path telemetry (#1918).
+///
+/// Records, per thread, which path each layout took, how many computed
+/// styles were reused, why retained styles were not reusable, and how long
+/// each prepared-render rebuild took. Only fixed labels and counts: no node
+/// ids, selectors, URLs or page text. Thread-local because a page and its
+/// layouts live on one thread; an embedder drains it on that same thread.
+pub mod telemetry {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// Bound on buffered rebuild samples between two drains.
+    const MAX_SAMPLES: usize = 4096;
+
+    /// Which layout path produced a preparation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum LayoutPath {
+        /// The stylesheet has no container queries: one pass.
+        NoQueries,
+        /// Container queries exist but no container or subject is active: one pass.
+        InactiveQueries,
+        /// One query-enabled pass from the previous stable geometry.
+        QueryFastPath,
+        /// The fast path was tried, geometry changed, convergence ran.
+        QueryFastPathMiss,
+        /// Ordinary multi-pass container-query convergence.
+        QueryConverged,
+    }
+
+    impl LayoutPath {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::NoQueries => "no_queries",
+                Self::InactiveQueries => "inactive_queries",
+                Self::QueryFastPath => "query_fast_path",
+                Self::QueryFastPathMiss => "query_fast_path_miss",
+                Self::QueryConverged => "query_converged",
+            }
+        }
+    }
+
+    /// Drained counters. Labels are fixed `&'static str`s.
+    #[derive(Clone, Debug, Default)]
+    pub struct RenderTelemetry {
+        /// Rebuild duration per layout path, one sample per prepared render.
+        pub rebuilds: Vec<(&'static str, Duration)>,
+        /// Layout reads answered from the existing prepared render.
+        pub reuses: u64,
+        /// Computed styles reused from the previous cascade vs recomputed.
+        pub styles_reused: u64,
+        pub styles_fresh: u64,
+        /// Why previous styles could not be reused, by fixed reason.
+        pub style_fallbacks: BTreeMap<&'static str, u64>,
+        /// Layouts whose author stylesheet was re-parsed (cache miss).
+        pub stylesheet_cache_misses: u64,
+    }
+
+    #[derive(Default)]
+    struct State {
+        data: RenderTelemetry,
+        last_path: Option<LayoutPath>,
+        pending_fallback: Option<&'static str>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        STATE.try_with(|state| f(&mut state.borrow_mut())).ok()
+    }
+
+    /// Take and reset this thread's counters.
+    pub fn take() -> RenderTelemetry {
+        with(|state| std::mem::take(&mut state.data)).unwrap_or_default()
+    }
+
+    /// The layout path a cascade/layout took, with its style reuse statistics.
+    pub(crate) fn record_layout(
+        path: LayoutPath,
+        styles_reused: usize,
+        styles_fresh: usize,
+        stylesheet_cache_hit: bool,
+    ) {
+        with(|state| {
+            state.last_path = Some(path);
+            state.data.styles_reused += styles_reused as u64;
+            state.data.styles_fresh += styles_fresh as u64;
+            state.data.stylesheet_cache_misses += u64::from(!stylesheet_cache_hit);
+            if let Some(reason) = state.pending_fallback.take() {
+                *state.data.style_fallbacks.entry(reason).or_default() += 1;
+            }
+        });
+    }
+
+    /// Why the previous computed styles were not reused for this cascade. The
+    /// first reason noted before the cascade completes is the one counted.
+    pub(crate) fn note_style_fallback(reason: &'static str) {
+        with(|state| {
+            state.pending_fallback.get_or_insert(reason);
+        });
+    }
+
+    /// One prepared-render rebuild (the synchronous unit a layout read pays),
+    /// attributed to the path of the layout it ran.
+    pub fn record_rebuild(elapsed: Duration) {
+        with(|state| {
+            let path = state.last_path.take().map_or("unknown", LayoutPath::label);
+            if state.data.rebuilds.len() < MAX_SAMPLES {
+                state.data.rebuilds.push((path, elapsed));
+            }
+        });
+    }
+
+    /// A layout read served by the existing prepared render.
+    pub fn record_reuse() {
+        with(|state| state.data.reuses += 1);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn drains_paths_reasons_and_reuse_on_the_recording_thread_only() {
+            let _ = take();
+            note_style_fallback("stylesheet_changed");
+            note_style_fallback("ignored_second_reason");
+            record_layout(LayoutPath::QueryFastPath, 10, 2, false);
+            record_rebuild(Duration::from_millis(7));
+            record_reuse();
+            record_rebuild(Duration::from_millis(1));
+            let other = std::thread::spawn(take).join().unwrap();
+            assert!(other.rebuilds.is_empty(), "telemetry is per thread");
+            let data = take();
+            assert_eq!(
+                data.rebuilds,
+                vec![("query_fast_path", Duration::from_millis(7)), ("unknown", Duration::from_millis(1))]
+            );
+            assert_eq!((data.reuses, data.styles_reused, data.styles_fresh), (1, 10, 2));
+            assert_eq!(data.stylesheet_cache_misses, 1);
+            assert_eq!(data.style_fallbacks.get("stylesheet_changed"), Some(&1));
+            assert_eq!(data.style_fallbacks.len(), 1);
+            assert!(take().rebuilds.is_empty(), "take resets");
+        }
+    }
+}
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
 
 pub mod style;
