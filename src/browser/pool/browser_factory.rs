@@ -2148,6 +2148,139 @@ mod engine_regression_tests {
     }
 
     #[tokio::test]
+    async fn cancelled_stream_body_reaches_response_callbacks_once() {
+        cancelled_stream_body_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn stealth_cancelled_stream_body_reaches_response_callbacks_once() {
+        cancelled_stream_body_fixture(true).await;
+    }
+
+    /// #1875: a streamed SSE body the page cancels never reached clean EOF,
+    /// so response callbacks (and the opt-in raw capture) never saw it.
+    async fn cancelled_stream_body_fixture(stealth: bool) {
+        use axum::{
+            body::Body,
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
+        use futures_util::StreamExt;
+        use std::sync::{Arc, Mutex};
+        use std::{convert::Infallible, time::Duration};
+
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>cancel fixture</body>") }),
+            )
+            .route(
+                "/held",
+                post(|| async {
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, Infallible>("data: partial\n\n")
+                    })
+                    .chain(futures_util::stream::once(async {
+                        std::future::pending::<Result<&'static str, Infallible>>().await
+                    }));
+                    (
+                        [("content-type", "text/event-stream")],
+                        Body::from_stream(first),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/complete",
+                post(|| async {
+                    (
+                        [("content-type", "text/event-stream")],
+                        "data: whole\n\ndata: [DONE]\n\n",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let context = Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+            "cancelled-stream-fixture".to_owned(),
+            None,
+            stealth,
+            None,
+            None,
+            true,
+        ));
+        let mut page = obscura_browser::Page::new("cancelled-stream-page".to_owned(), context);
+        // (path, body, terminal marker) per observed response.
+        type Seen = Vec<(String, String, Option<String>)>;
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        page.on_response(Arc::new(move |_info, response| {
+            let path = response.url.path().to_owned();
+            if path == "/held" || path == "/complete" {
+                sink.lock().unwrap().push((
+                    path,
+                    String::from_utf8_lossy(&response.body).into_owned(),
+                    response
+                        .headers
+                        .get(obscura_js::ops::STREAM_TERMINAL_HEADER)
+                        .cloned(),
+                ));
+            }
+        }));
+        let url = format!("http://{address}/");
+        tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+            .await
+            .expect("loopback navigation must finish")
+            .unwrap();
+        page.evaluate(
+            r#"(() => {
+                globalThis.__cgCancelDone = false;
+                (async () => {
+                    const held = await fetch('/held', { method: 'POST' });
+                    const reader = held.body.getReader();
+                    await reader.read();
+                    await reader.cancel();
+                    const complete = await fetch('/complete', { method: 'POST' });
+                    await complete.text();
+                    globalThis.__cgCancelDone = true;
+                })().catch(() => { globalThis.__cgCancelDone = 'error'; });
+            })()"#,
+        );
+        for _ in 0..60 {
+            page.settle(50).await;
+            let done = page
+                .evaluate("globalThis.__cgCancelDone === true")
+                .as_bool()
+                == Some(true);
+            if done && seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+        }
+        let seen = seen.lock().unwrap().clone();
+        let held: Vec<_> = seen.iter().filter(|(path, ..)| path == "/held").collect();
+        assert_eq!(
+            held.len(),
+            1,
+            "cancelled body is reported exactly once: {seen:?}"
+        );
+        assert!(held[0].1.contains("data: partial"), "{seen:?}");
+        assert_eq!(held[0].2.as_deref(), Some("cancelled"), "{seen:?}");
+        let complete: Vec<_> = seen
+            .iter()
+            .filter(|(path, ..)| path == "/complete")
+            .collect();
+        assert_eq!(complete.len(), 1, "{seen:?}");
+        assert!(complete[0].1.contains("data: [DONE]"), "{seen:?}");
+        assert_eq!(
+            complete[0].2, None,
+            "a clean EOF stays an ordinary response"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn pinned_chatgpt_aborts_open_http_body_and_recovers_on_same_page() {
         pinned_chatgpt_abort_sse_fixture(false).await;
     }

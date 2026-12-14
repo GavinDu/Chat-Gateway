@@ -1086,7 +1086,24 @@ impl FetchChunkReader {
 struct FetchChunkBody {
     reader: FetchChunkReader,
     bytes: Vec<u8>,
-    finish: Box<dyn FnOnce(Vec<u8>) -> AsyncResult<Vec<u8>>>,
+    finish: Box<dyn FnOnce(Vec<u8>, Option<&'static str>) -> AsyncResult<Vec<u8>>>,
+}
+
+/// Response header that marks a streamed body which ended before clean EOF
+/// (`cancelled` or `read_error`). Response callbacks then get the bytes read
+/// so far, once, so opt-in captures see streamed bodies the page abandons
+/// (#1875). No completion event is recorded for such a body.
+pub const STREAM_TERMINAL_HEADER: &str = "x-obscura-body-terminal";
+
+impl FetchChunkBody {
+    /// Report a body that ended early to response callbacks, then drop it.
+    async fn abandon(self, reason: &'static str) {
+        let FetchChunkBody { reader, bytes, finish } = self;
+        drop(reader);
+        if !bytes.is_empty() {
+            let _ = finish(bytes, Some(reason)).await;
+        }
+    }
 }
 
 // Opt-in, metadata-only native resource observations. These are deliberately
@@ -1452,7 +1469,14 @@ impl Resource for FetchChunkResource {
     fn close(self: Rc<Self>) {
         if let Some(receipt) = &self.receipt { receipt.close(); }
         self.cancel.cancel();
-        self.body.borrow_mut().take();
+        // A page that cancels its reader between reads closes the resource
+        // with no read pending; report what it had read before dropping it.
+        let body = self.body.borrow_mut().take();
+        if let Some(body) = body {
+            if !body.bytes.is_empty() {
+                deno_core::unsync::spawn(body.abandon("cancelled"));
+            }
+        }
     }
 }
 
@@ -1463,6 +1487,17 @@ impl Drop for FetchChunkResource {
             receipt.emit("resource_dropped");
         }
     }
+}
+
+fn stream_terminal_headers(
+    headers: &HashMap<String, String>,
+    terminal: Option<&'static str>,
+) -> HashMap<String, String> {
+    let mut headers = headers.clone();
+    if let Some(reason) = terminal {
+        headers.insert(STREAM_TERMINAL_HEADER.to_owned(), reason.to_owned());
+    }
+    headers
 }
 
 impl FetchChunkBody {
@@ -1532,7 +1567,7 @@ async fn op_fetch_body_chunk(
             let FetchChunkBody { reader, bytes, finish } = body;
             drop(reader);
             // Keep request guards alive through terminal callbacks.
-            let result = finish(bytes).or_cancel(resource.cancel.clone()).await
+            let result = finish(bytes, None).or_cancel(resource.cancel.clone()).await
                 .map_err(|_| deno_error::JsErrorBox::generic("Response body was cancelled"))
                 .and_then(|result| result).map(|_| Vec::new());
             if let Some(receipt) = read_receipt {
@@ -1545,12 +1580,12 @@ async fn op_fetch_body_chunk(
             if let Some(receipt) = read_receipt {
                 receipt.settle(None, Some(if resource.cancel.is_canceled() { "cancelled" } else { "read_error" }));
             }
-            drop(body);
+            body.abandon(if resource.cancel.is_canceled() { "cancelled" } else { "read_error" }).await;
             Err(error)
         }
         _ => {
             if let Some(receipt) = read_receipt { receipt.settle(None, Some("cancelled")); }
-            drop(body);
+            body.abandon("cancelled").await;
             Err(deno_error::JsErrorBox::generic("Response body was cancelled"))
         }
     };
@@ -5074,14 +5109,14 @@ async fn fetch_url_inner(
     } else { None };
     // A resource must not form an ownership cycle with its OpState table.
     let body_state = Rc::downgrade(&state);
-    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
+    let finish = move |resp_bytes: Vec<u8>, terminal: Option<&'static str>| -> AsyncResult<Vec<u8>> {
         Box::pin(async move {
             let _page_in_flight = _page_in_flight;
             let mut network_guard = network_guard;
             if let Some(ref cbs) = callbacks {
                 if cbs.has_response_callbacks().await {
                     let resp = fetch_response(
-                        current_url.as_str(), status, resp_headers.clone(),
+                        current_url.as_str(), status, stream_terminal_headers(&resp_headers, terminal),
                         resp_bytes.to_vec(), redirected_from,
                     );
                     let info = RequestInfo {
@@ -5090,6 +5125,7 @@ async fn fetch_url_inner(
                     };
                     cbs.fire_response(&info, &resp).await;
                 }
+                if terminal.is_some() { return Ok(resp_bytes); }
             }
             if let Some(state) = body_state.upgrade() {
                 record_js_network_completion(&state, JsNetworkEvent {
@@ -5139,7 +5175,7 @@ async fn fetch_url_inner(
     }
     let body = Box::pin(async move {
         let bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
-        finish(bytes).await
+        finish(bytes, None).await
     });
     fetch_body_result(&state, metadata, body, internal_load, cancel).await
 }
@@ -5370,14 +5406,14 @@ async fn stealth_fetch_all(
             redirects_followed != 0, "wreq", status)
     } else { None };
     let body_state = Rc::downgrade(&state);
-    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
+    let finish = move |resp_bytes: Vec<u8>, terminal: Option<&'static str>| -> AsyncResult<Vec<u8>> {
         Box::pin(async move {
             let _page_in_flight = page_in_flight;
             let mut network_guard = network_guard;
             if let Some(ref cbs) = callbacks {
                 if cbs.has_response_callbacks().await {
                     let resp = fetch_response(
-                        current_url.as_str(), status, resp_headers.clone(),
+                        current_url.as_str(), status, stream_terminal_headers(&resp_headers, terminal),
                         resp_bytes.clone(), redirected_from,
                     );
                     let info = RequestInfo {
@@ -5387,6 +5423,7 @@ async fn stealth_fetch_all(
                     cbs.fire_response(&info, &resp).await;
                 }
             }
+            if terminal.is_some() { return Ok(resp_bytes); }
             if let Some(state) = body_state.upgrade() {
                 let mut event = network_guard.event.take().unwrap();
                 event.url = current_url;
@@ -5425,7 +5462,7 @@ async fn stealth_fetch_all(
             .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))? {
             bytes.extend_from_slice(&chunk);
         }
-        finish(bytes).await
+        finish(bytes, None).await
     });
     fetch_body_result(&state, metadata, body, internal_load, cancel).await
 }
