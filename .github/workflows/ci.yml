@@ -95,6 +95,36 @@ jobs:
       - name: Verify isolated Docker HTTP and graceful-shutdown smoke
         run: bash scripts/docker-runtime-smoke.sh chat-gateway-rs:ci
 
+  # The vendored obscura-net/render crates are not root workspace members and
+  # need upstream files outside crates/; the runner rebuilds Obscura's layout
+  # and runs each test in its own process, as upstream's nextest does (#1909).
+  obscura-vendor-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev llvm-dev
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Restore lean Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          key: obscura-vendor-tests
+      - name: Run vendored obscura-net and obscura-render tests
+        run: |
+          set -euo pipefail
+          rev="$(sed -n 's/.*obscura-core = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)"
+          test -n "$rev"
+          repo="$RUNNER_TEMP/obscura-upstream"
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/h4ckf0r0day/obscura.git "$repo"
+          git -C "$repo" checkout --quiet "$rev"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/obscura-vendor" bash scripts/test_obscura_vendor_crates.sh "$repo"
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
