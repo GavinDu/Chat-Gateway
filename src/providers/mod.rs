@@ -2508,7 +2508,8 @@ pub(crate) async fn run_send_with_terminal_url(
             adapter.response_probe(page, check_body_challenge)
         };
         probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
-        turn_stream_done |= probe.stream_done;
+        turn_stream_done |=
+            probe.stream_done || probe.turn_completes > baseline_probe.turn_completes;
         let completion_idle = if turn_stream_done {
             completion_idle.min(STREAM_DONE_IDLE)
         } else {

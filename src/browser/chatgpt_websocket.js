@@ -106,6 +106,13 @@
             Object.defineProperty(globalThis, '__chatGatewayProviderRefusals', {value: count + 1, configurable: true, writable: true, enumerable: false});
           } catch (_) {}
         }
+        // The provider announced a finished turn (ChatGPT). Count only.
+        if (packet.turn_complete === true) {
+          try {
+            const count = Number(globalThis.__chatGatewayTurnCompletes) || 0;
+            Object.defineProperty(globalThis, '__chatGatewayTurnCompletes', {value: count + 1, configurable: true, writable: true, enumerable: false});
+          } catch (_) {}
+        }
         // The gateway decoded the provider's own cumulative Markdown for this
         // reply (Meta AI). Keep only the latest snapshot per response id; the
         // response probe prefers it over lossy rendered-DOM extraction.
