@@ -47,7 +47,10 @@ cp "$repo/scripts/obscura-vendor-tests.Cargo.lock" "$work/crates/Cargo.lock"
 
 manifest="$work/crates/Cargo.toml"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target}
+# The features the gateway builds them with: paint holds the incremental
+# render/prepare path and its tests; stealth the wreq transport.
 cargo test --locked --manifest-path "$manifest" -p obscura-net -p obscura-render --no-run \
+  --features obscura-render/paint,obscura-net/stealth \
   --message-format=json-render-diagnostics >"$work/build.json"
 python3 -I -c '
 import json, sys

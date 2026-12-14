@@ -305,6 +305,10 @@ impl OverflowClip {
 
 /// Per-element border boxes after layout, in viewport coordinates.
 pub struct DomLayout {
+    /// The container geometry this layout's styles were evaluated against,
+    /// when container-query convergence ended `GeometryStable` (#1918). The
+    /// next preparation can start from it instead of two full passes.
+    pub(crate) stable_container_snapshot: Option<crate::css::ContainerSnapshot>,
     pub rects: HashMap<NodeId, Rect>,
     /// Native grid track extents beyond the content box, including unoccupied
     /// tracks. Only element scroll containers expose these through CSSOM.
@@ -588,6 +592,9 @@ impl From<TreeStyleMutation> for RetainedStyleMutation {
 pub(crate) struct RetainedStyleMaps {
     pub styles: HashMap<NodeId, crate::LayoutStyle>,
     pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    /// Container geometry these (final) styles were evaluated against, kept
+    /// only when the previous layout converged `GeometryStable` (#1918).
+    pub container_snapshot: Option<crate::css::ContainerSnapshot>,
 }
 
 /// Dense identifier for one scrolling area in a prepared render. Index zero
@@ -5003,6 +5010,81 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     let shadow_sheets = collect_shadow_stylesheets(tree, viewport, media_type);
     let t_parse = t0.elapsed();
 
+    // #1918: like a browser, start a query-enabled cascade from the previous
+    // final styles and the container geometry they were evaluated against.
+    // Undirtied styles stay valid under that same geometry; if the new layout
+    // reproduces it, this single pass is already the GeometryStable result.
+    // Otherwise drop it and run the ordinary two-pass convergence.
+    let mut retained = retained;
+    let stable_snapshot = retained
+        .as_mut()
+        .and_then(|retained| retained.container_snapshot.take());
+    if let Some(snapshot) = stable_snapshot.filter(|_| {
+        stylesheet_cache_hit && shadow_sheets.is_empty() && sheet.has_container_queries()
+    }) {
+        if let Some(mut maps) = retained.take() {
+            let connected = std::iter::once(tree.document())
+                .chain(rendered_descendants(tree, tree.document()))
+                .collect::<HashSet<_>>();
+            maps.styles.retain(|node, _| connected.contains(node));
+            maps.custom_properties.retain(|node, _| connected.contains(node));
+            match retained_style_plan(tree, &sheet, mutations) {
+                RetainedStylePlan::Reuse { dirty, has_animation_damage }
+                    if !(has_animation_damage
+                        && dirty.len().saturating_mul(2) >= maps.styles.len()) =>
+                {
+                    let retained_fresh =
+                        maps.styles.keys().filter(|node| dirty.contains(node)).count();
+                    let retained_reused = maps.styles.len() - retained_fresh;
+                    let timeline_before = animation_timeline.clone();
+                    let (mut laid, _, query, cascade_time) = layout_dom_once(
+                        tree,
+                        viewport,
+                        intrinsic,
+                        fonts,
+                        &sheet,
+                        &shadow_sheets,
+                        Some(&snapshot),
+                        Some((maps, dirty)),
+                        animation_sample,
+                        animation_timeline,
+                    );
+                    let next = container_snapshot(tree, &laid);
+                    if next == snapshot {
+                        // The query-disabled seed predates this mutation;
+                        // a later fallback must not reuse it.
+                        if let Some(seed) = query_seed.as_deref_mut() {
+                            *seed = None;
+                        }
+                        laid.stable_container_snapshot = Some(next);
+                        if timing {
+                            eprintln!(
+                                "[timing] parse+index={:?} stylesheet_cache_hit={} cascade_total={:?} cq_passes=1 cq_termination=GeometryStable cq_fast_path=hit retained_reused={} retained_fresh={} retained_fallback=0",
+                                t_parse, stylesheet_cache_hit, cascade_time, retained_reused, retained_fresh,
+                            );
+                        }
+                        return (
+                            laid,
+                            ContainerLayoutTelemetry {
+                                passes: 1,
+                                termination: ContainerLayoutTermination::GeometryStable,
+                                query,
+                                retained_reused,
+                                retained_fresh,
+                                retained_fallback: 0,
+                            },
+                        );
+                    }
+                    *animation_timeline = timeline_before;
+                    if timing {
+                        eprintln!("[timing] cq_fast_path=miss container geometry changed");
+                    }
+                }
+                _ => retained = Some(maps),
+            }
+        }
+    }
+
     // Only the owning PreparedRender can supply an initial-pass cache. Its
     // ordered stylesheet/media/viewport key and ordinary damage planner still
     // govern reuse. Query-enabled final styles never enter this cache.
@@ -5253,6 +5335,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         if pass == 2 && shadow_sheets.is_empty() && laid.styles.len() <= 8192 {
             if let Some(query_seed) = query_seed.as_deref_mut() {
                 *query_seed = Some(RetainedStyleMaps {
+                    container_snapshot: None,
                     styles: std::mem::take(&mut laid.styles),
                     custom_properties: std::mem::take(&mut laid.custom_properties),
                 });
@@ -5319,6 +5402,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         cascade_time += fallback_cascade;
     }
 
+    // Only a GeometryStable result evaluated its styles against exactly the
+    // geometry it produced; that is the precondition of the fast path above.
+    if termination == ContainerLayoutTermination::GeometryStable {
+        laid.stable_container_snapshot = Some(container_snapshot(tree, &laid));
+    }
     if timing {
         let (r, i, c, a, l, u) = sheet.debug_stats();
         eprintln!(
@@ -8050,6 +8138,7 @@ fn layout_dom_once(
 
     (
         DomLayout {
+            stable_container_snapshot: None,
             rects,
             grid_overflow,
             inline_fragments,
@@ -17904,6 +17993,7 @@ mod tests {
                 new_value: Some("armed".into()),
             }.into()];
             let retained = RetainedStyleMaps {
+                container_snapshot: None,
                 styles: std::mem::take(&mut initial.styles),
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
@@ -17931,6 +18021,7 @@ mod tests {
                 new_value: Some("".into()),
             }.into()];
             let retained = RetainedStyleMaps {
+                container_snapshot: None,
                 styles: std::mem::take(&mut active.styles),
                 custom_properties: std::mem::take(&mut active.custom_properties),
             };
@@ -18019,6 +18110,7 @@ mod tests {
             .into(),
         ];
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -18140,6 +18232,7 @@ mod tests {
             &mut timeline,
         );
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -18221,6 +18314,7 @@ mod tests {
         tree.append_child(popup, first);
         tree.append_child(popup, second);
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -18291,6 +18385,7 @@ mod tests {
             node.set_attribute("autocomplete", "off".into())
         });
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -18511,6 +18606,7 @@ mod tests {
             node.set_attribute("autocomplete", "off".into())
         });
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -18610,6 +18706,7 @@ mod tests {
             node.set_attribute(case.attribute, case.new_value.into())
         });
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -18948,6 +19045,7 @@ mod tests {
             node.set_attribute("autocomplete", "off".into())
         });
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -18996,6 +19094,7 @@ mod tests {
         expectation: RetainedDifferentialExpectation,
     ) -> DomLayout {
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -19709,6 +19808,7 @@ mod tests {
                 }
             };
             let retained = RetainedStyleMaps {
+                container_snapshot: None,
                 styles: std::mem::take(&mut initial.styles),
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
@@ -19877,6 +19977,7 @@ mod tests {
                 }.into());
             }
             let retained = RetainedStyleMaps {
+                container_snapshot: None,
                 styles: std::mem::take(&mut initial.styles),
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
@@ -20023,6 +20124,7 @@ mod tests {
         );
         tree.append_child(host, signal);
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -20072,6 +20174,7 @@ mod tests {
         );
         tree.append_child(list, insert);
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -20127,6 +20230,7 @@ mod tests {
         );
         tree.insert_before(stable, watcher);
         let retained = RetainedStyleMaps {
+            container_snapshot: None,
             styles: std::mem::take(&mut initial.styles),
             custom_properties: std::mem::take(&mut initial.custom_properties),
         };
@@ -20633,6 +20737,7 @@ mod tests {
                 else { node.remove_attribute_ns("", "size"); }
             });
             let retained = RetainedStyleMaps {
+                container_snapshot: None,
                 styles: std::mem::take(&mut initial.styles),
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
