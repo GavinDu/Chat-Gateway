@@ -2265,6 +2265,7 @@ pub(crate) async fn run_send_with_terminal_url(
     // That is an explicit done signal: the 15 s idle grace is then only a
     // one-second settle (#136). The two-snapshot final check still applies.
     let mut turn_stream_done = false;
+    let mut logged_unlabelled_fence = false;
     let baseline_response_count = baseline_probe.count;
     let baseline_populated_count = baseline_probe.populated_count;
     let baseline = baseline_probe.text.filter(|t| !t.is_empty());
@@ -2508,6 +2509,26 @@ pub(crate) async fn run_send_with_terminal_url(
             adapter.response_probe(page, check_body_challenge)
         };
         probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
+        // ChatGPT renders a transient structure mid-stream (a label line plus
+        // an unlabelled fence) that is sealed before the final block renders.
+        // Record its content-free shape the first time it appears (#1894).
+        if !logged_unlabelled_fence
+            && probe
+                .text
+                .as_deref()
+                .is_some_and(common::has_unlabelled_code_fence)
+        {
+            logged_unlabelled_fence = true;
+            if let Some(structure) = common::code_block_structure_forensics(page) {
+                tracing::info!(
+                    provider = adapter.name(),
+                    request_id = ?loop_request_id,
+                    polls = poll_count,
+                    structure = structure.as_str(),
+                    "code block without a language mid-stream (content-free structure)"
+                );
+            }
+        }
         turn_stream_done |=
             probe.stream_done || probe.turn_completes > baseline_probe.turn_completes;
         let completion_idle = if turn_stream_done {
