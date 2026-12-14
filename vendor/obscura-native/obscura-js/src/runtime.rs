@@ -713,6 +713,7 @@ impl ObscuraJsRuntime {
             }
 
             let isolate_handle = runtime.v8_isolate().thread_safe_handle();
+            crate::cdp_watchdog::register_stall_isolate(isolate_handle.clone());
             let heap_limit_state = std::sync::Arc::new(HeapLimitState::default());
             install_heap_limit_guard(
                 &mut runtime,
