@@ -569,6 +569,11 @@ mod attempt_diagnostics_tests {
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
+            // Callsite interest is cached process-wide; a parallel test with a
+            // different subscriber can leave these callsites marked
+            // uninterested, dropping an event here (#1890). Rebuild it for
+            // this thread's subscriber before emitting.
+            tracing::callsite::rebuild_interest_cache();
             let mut observed = diagnostics();
             observed.observe_chunk(&chunk("PRIVATE_CONTENT_SENTINEL", false));
             let body = async_stream::stream! {
