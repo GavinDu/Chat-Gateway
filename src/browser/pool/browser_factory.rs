@@ -2232,6 +2232,110 @@ mod engine_regression_tests {
         );
     }
 
+    /// Scripted same-origin fetch()/XHR carry browser Fetch Metadata (#1903).
+    async fn scripted_fetch_metadata_fixture(stealth: bool) {
+        use axum::{
+            http::HeaderMap,
+            routing::{get, post},
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        type Seen = Arc<Mutex<Vec<(String, Option<String>, Option<String>, Option<String>)>>>;
+        let seen: Seen = Arc::default();
+        let sink = Arc::clone(&seen);
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>metadata fixture</body>") }),
+            )
+            .route(
+                "/api/echo",
+                post(move |headers: HeaderMap| {
+                    let sink = Arc::clone(&sink);
+                    async move {
+                        let value = |name: &str| {
+                            headers
+                                .get(name)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned)
+                        };
+                        sink.lock().unwrap().push((
+                            value("x-transport").unwrap_or_default(),
+                            value("sec-fetch-site"),
+                            value("sec-fetch-mode"),
+                            value("sec-fetch-dest"),
+                        ));
+                        "ok"
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let context = Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+            "fetch-metadata-fixture".to_owned(),
+            None,
+            stealth,
+            None,
+            None,
+            true,
+        ));
+        let mut page = obscura_browser::Page::new("fetch-metadata-page".to_owned(), context);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            page.navigate(&format!("http://{address}/")),
+        )
+        .await
+        .expect("loopback navigation must finish")
+        .unwrap();
+        page.evaluate(
+            r#"(() => {
+                globalThis.__cgDone = false;
+                (async () => {
+                    await (await fetch('/api/echo', {method: 'POST', headers: {'x-transport': 'fetch'}, body: '{}'})).text();
+                    await new Promise(resolve => {
+                        const xhr = new XMLHttpRequest();
+                        xhr.open('POST', '/api/echo');
+                        xhr.setRequestHeader('x-transport', 'xhr');
+                        xhr.onloadend = resolve;
+                        xhr.send('{}');
+                    });
+                    globalThis.__cgDone = true;
+                })().catch(() => { globalThis.__cgDone = 'error'; });
+            })()"#,
+        );
+        for _ in 0..60 {
+            page.settle(50).await;
+            if page.evaluate("globalThis.__cgDone === true").as_bool() == Some(true) {
+                break;
+            }
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for (transport, site, mode, dest) in &seen {
+            assert_eq!(
+                site.as_deref(),
+                Some("same-origin"),
+                "{transport}: {seen:?}"
+            );
+            assert_eq!(mode.as_deref(), Some("cors"), "{transport}: {seen:?}");
+            assert_eq!(dest.as_deref(), Some("empty"), "{transport}: {seen:?}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scripted_fetch_and_xhr_send_fetch_metadata() {
+        scripted_fetch_metadata_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn stealth_scripted_fetch_and_xhr_send_fetch_metadata() {
+        scripted_fetch_metadata_fixture(true).await;
+    }
+
     #[tokio::test]
     async fn cancelled_stream_body_reaches_response_callbacks_once() {
         cancelled_stream_body_fixture(false).await;

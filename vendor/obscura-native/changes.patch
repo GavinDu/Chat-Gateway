@@ -832,7 +832,7 @@ index 32f7acf..9d06d24 100644
 +    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..65775ee 100644
+index 866027d..b89d981 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -1065,6 +1065,536 @@ async fn op_fetch_body(
@@ -1372,7 +1372,50 @@ index 866027d..65775ee 100644
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -3927,6 +4457,10 @@ async fn fetch_url_inner(
+@@ -3512,6 +4042,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
+     cross_origin || !matches!(method, "GET" | "HEAD")
+ }
+ 
++/// Fetch Metadata for a scripted `fetch()`/XHR hop, as browsers send them:
++/// `sec-fetch-dest: empty`, the request mode, and the site relation of the
++/// least-trusted URL seen so far in the redirect chain (`rank`: 0
++/// same-origin, 1 same-site, 2 cross-site). Engine-internal and resource
++/// loads keep their own headers (#1903).
++fn scripted_fetch_metadata(
++    resource_type: ResourceType,
++    internal_load: bool,
++    initiator: Option<&url::Url>,
++    target: &str,
++    mode: &str,
++    rank: &mut u8,
++) -> Option<[(&'static str, &'static str); 3]> {
++    if internal_load || !matches!(resource_type, ResourceType::Fetch | ResourceType::Xhr) {
++        return None;
++    }
++    let target = url::Url::parse(target).ok();
++    let hop = match (initiator, target.as_ref()) {
++        (Some(source), Some(target)) if source.origin() == target.origin() => 0,
++        (Some(source), Some(target)) if same_site(source, target) => 1,
++        _ => 2,
++    };
++    *rank = (*rank).max(hop);
++    let site = match *rank {
++        0 => "same-origin",
++        1 => "same-site",
++        _ => "cross-site",
++    };
++    let mode = match mode {
++        "no-cors" => "no-cors",
++        "same-origin" => "same-origin",
++        _ => "cors",
++    };
++    Some([("sec-fetch-site", site), ("sec-fetch-mode", mode), ("sec-fetch-dest", "empty")])
++}
++
+ /// Strip headers that must not survive a redirect. On a redirect that changes
+ /// origin, credential headers (`Authorization`, `Proxy-Authorization`, an
+ /// explicit `Cookie`) are removed so they are not forwarded to a different
+@@ -3927,6 +4493,10 @@ async fn fetch_url_inner(
          url
      );
  
@@ -1383,7 +1426,7 @@ index 866027d..65775ee 100644
      let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
          let state_borrow = state.borrow();
          let gs = state_borrow.borrow::<SharedState>().clone();
-@@ -4188,7 +4722,20 @@ async fn fetch_url_inner(
+@@ -4188,7 +4758,20 @@ async fn fetch_url_inner(
                      headers: custom_headers.clone(),
                      resource_type,
                  };
@@ -1405,7 +1448,7 @@ index 866027d..65775ee 100644
              }
          }
      }
-@@ -4306,6 +4853,7 @@ async fn fetch_url_inner(
+@@ -4306,6 +4889,7 @@ async fn fetch_url_inner(
                  cancel,
                  network_guard,
                  resource_type,
@@ -1413,7 +1456,34 @@ index 866027d..65775ee 100644
              )
              .await;
          }
-@@ -4542,7 +5090,7 @@ async fn fetch_url_inner(
+@@ -4325,6 +4909,7 @@ async fn fetch_url_inner(
+     let mut redirected_from = Vec::new();
+     let mut crossed_origin = is_cross_origin;
+     let cookie_initiator = url::Url::parse(&page_origin).ok();
++    let mut fetch_site_rank = 0u8;
+     let response = loop {
+         let mut req = client
+             .request(current_method.clone(), &current_url)
+@@ -4337,6 +4922,18 @@ async fn fetch_url_inner(
+         if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
+             req = req.header("Origin", &page_origin);
+         }
++        if let Some(metadata) = scripted_fetch_metadata(
++            resource_type,
++            internal_load,
++            cookie_initiator.as_ref(),
++            &current_url,
++            &mode,
++            &mut fetch_site_rank,
++        ) {
++            for (name, value) in metadata {
++                req = req.header(name, value);
++            }
++        }
+ 
+         let credentials_allowed = credentials.allows(&page_origin, &current_url);
+         if credentials_allowed {
+@@ -4542,7 +5139,7 @@ async fn fetch_url_inner(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1422,7 +1492,7 @@ index 866027d..65775ee 100644
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +5098,85 @@ async fn fetch_url_inner(
+@@ -4550,39 +5147,85 @@ async fn fetch_url_inner(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1537,7 +1607,7 @@ index 866027d..65775ee 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5223,7 @@ async fn stealth_fetch_all(
+@@ -4629,6 +5272,7 @@ async fn stealth_fetch_all(
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -1545,7 +1615,34 @@ index 866027d..65775ee 100644
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4676,7 +5271,7 @@ async fn stealth_fetch_all(
+@@ -4642,6 +5286,7 @@ async fn stealth_fetch_all(
+         .map(|request_origin| request_origin != page_origin)
+         .unwrap_or(false);
+     let cookie_initiator = url::Url::parse(&page_origin).ok();
++    let mut fetch_site_rank = 0u8;
+ 
+     let response = loop {
+         let parsed_current = match url::Url::parse(&current_url) {
+@@ -4660,6 +5305,18 @@ async fn stealth_fetch_all(
+         if sends_origin_header(&current_method, current_is_cross_origin) {
+             req_headers.insert("origin".to_string(), page_origin.clone());
+         }
++        if let Some(metadata) = scripted_fetch_metadata(
++            resource_type,
++            internal_load,
++            cookie_initiator.as_ref(),
++            &current_url,
++            &mode,
++            &mut fetch_site_rank,
++        ) {
++            for (name, value) in metadata {
++                req_headers.insert(name.to_string(), value.to_string());
++            }
++        }
+         for (k, v) in &current_headers {
+             req_headers.insert(k.to_lowercase(), v.clone());
+         }
+@@ -4676,7 +5333,7 @@ async fn stealth_fetch_all(
              }
          });
          let r = stealth
@@ -1554,7 +1651,7 @@ index 866027d..65775ee 100644
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5391,7 @@ async fn stealth_fetch_all(
+@@ -4796,7 +5453,7 @@ async fn stealth_fetch_all(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1563,7 +1660,7 @@ index 866027d..65775ee 100644
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5399,72 @@ async fn stealth_fetch_all(
+@@ -4804,37 +5461,72 @@ async fn stealth_fetch_all(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1664,7 +1761,7 @@ index 866027d..65775ee 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -5549,8 +6179,19 @@ mod tests {
+@@ -5549,8 +6241,19 @@ mod tests {
          let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
          let addr = listener.local_addr().unwrap();
          tokio::spawn(async move {
@@ -1685,7 +1782,7 @@ index 866027d..65775ee 100644
              let mut header = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
              if with_content_length {
                  header.push_str(&format!("Content-Length: {body_len}\r\n"));
-@@ -7781,6 +8422,9 @@ pub fn build_extension() -> Extension {
+@@ -7781,6 +8484,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
