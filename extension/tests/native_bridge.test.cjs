@@ -32,6 +32,8 @@ async function fixture(granted = true, unavailableAttempts = 0, initiallyDisable
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../native_account_diagnostics.js"),"utf8"),sandbox);
   sandbox.nativeChatgptAccountDiagnostic=async lease=>{calls.account=(calls.account||0)+1;return await lease()?{provider:"chatgpt",context:"chrome_native_diagnostic",authentication:"verified",reason:"bearer_account_confirmed",http_status:200,auth_mode:"bearer",checked_at:new Date().toISOString(),exported_snapshot_verified:false,token:"SECRET"}:null;};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../native_metaai_diagnostics.js"),"utf8"),sandbox);
+  sandbox.nativeMetaaiDiagnostic=async(mode,lease)=>{calls.metaai=[...(calls.metaai||[]),mode];if(!await lease())return null;return mode==="account"?{provider:"metaai",context:"chrome_native_diagnostic",mode,outcome:"verified",reason:"first_party_viewer_flags",flags:"SECRET"}:{provider:"metaai",context:"chrome_native_diagnostic",mode,outcome:"observed",reason:"graphql_observed",records:[{transport:"fetch",status:403,headers:["accept","SECRET VALUE"],body:"SECRET"}]};};
   vm.runInNewContext(source,sandbox);
   await tick();
   async function send(command,id="b".repeat(32),extra={}) {
@@ -167,4 +169,17 @@ test("fixed native account command projects evidence, rejects arguments and refu
   const f=await fixture();const r=await f.send("chatgpt_account");assert.equal(r.ok,true);assert.equal(r.result.reason,"bearer_account_confirmed");assert.equal(r.result.auth_mode,"bearer");assert.doesNotMatch(JSON.stringify(r),/SECRET|checked_at/);
   assert.equal(f.calls.account,1);f.tasks.set("chatgpt",true);assert.equal((await f.send("chatgpt_account")).error,"busy");assert.equal(f.calls.account,1);
   const count=f.sent.length;await f.send("chatgpt_account","b".repeat(32),{args:["private"]});assert.equal(f.sent.length,count);
+});
+
+test("fixed Meta AI commands project only verdicts, header names and statuses",async()=>{
+  const f=await fixture();
+  const account=await f.send("metaai_account");
+  assert.equal(account.ok,true);assert.equal(account.result.outcome,"verified");assert.equal(account.result.mode,"account");
+  const graphql=await f.send("metaai_graphql_headers","c".repeat(32));
+  assert.equal(graphql.ok,true);assert.deepEqual(JSON.parse(JSON.stringify(graphql.result.records)),[{transport:"fetch",status:403,headers:["accept"]}]);
+  assert.doesNotMatch(JSON.stringify([account,graphql]),/SECRET/);
+  assert.deepEqual(f.calls.metaai,["account","graphql_headers"]);
+  f.tasks.set("metaai",true);assert.equal((await f.send("metaai_account","d".repeat(32))).error,"busy");
+  assert.equal(f.calls.metaai.length,2);
+  const count=f.sent.length;await f.send("metaai_graphql_headers","e".repeat(32),{args:["private"]});assert.equal(f.sent.length,count);
 });
