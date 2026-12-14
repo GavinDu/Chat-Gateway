@@ -101,7 +101,10 @@ served (#1918). The gateway drains it about once a second, labelled `shard`:
   `path` is one of:
   - `no_queries`: the stylesheet has no container queries;
   - `inactive_queries`: container queries exist but none is active;
-  - `query_fast_path`: one pass from the previous stable container geometry;
+  - `query_fast_path`: one pass from the previous stable container geometry,
+    reusing undirtied styles;
+  - `query_fast_path_full`: the same one pass with a full cascade, when the
+    previous styles could not be reused (see the fallback reasons below);
   - `query_fast_path_miss`: the fast path was tried but geometry changed;
   - `query_converged`: ordinary multi-pass container-query convergence;
   - `unknown`: a rebuild with no recorded layout.

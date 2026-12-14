@@ -13399,7 +13399,7 @@ mod tests {
     /// Every flush must still equal a fresh full preparation, pixels included.
     #[test]
     fn stable_container_geometry_fast_path_matches_full_preparation() {
-        let tree = parse_html(r#"<style>
+        let tree = parse_html(r#"<style id=sheet>
             #outer {container-type:inline-size;width:220px}
             #inner {container-type:inline-size;width:80px}
             .item {width:20px;height:10px;background:red}
@@ -13447,6 +13447,34 @@ mod tests {
         }.into()], 5.0);
         case.set_attribute(&tree, outer, "style", "width:220px", 6.0);
         assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(100.0));
+
+        // A stylesheet edit cannot reuse computed styles, but the stable
+        // geometry still holds: one full query-enabled cascade (#1918).
+        let sheet = tree.get_element_by_id("sheet").unwrap();
+        let sheet_text = tree.children(sheet)[0];
+        let edit = |extra: &str| {
+            tree.with_node_mut(sheet_text, |node| {
+                if let obscura_dom::tree::NodeData::Text { contents } = &mut node.data {
+                    let base = contents.split("/*edit*/").next().unwrap_or_default().to_owned();
+                    *contents = format!("{base}/*edit*/{extra}").into();
+                }
+            });
+        };
+        edit("#free{color:green}");
+        case.flush(&tree, &[crate::dom::TreeStyleMutation::Text {
+            node: sheet_text, parent: Some(sheet),
+        }.into()], 7.0);
+        let current = case.previous.as_ref().unwrap();
+        assert!(current.query_seed.is_none(), "full one-pass path drops the stale seed");
+        assert!(current.layout.stable_container_snapshot.is_some());
+        assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(100.0));
+
+        // A stylesheet edit that resizes a container misses and re-converges.
+        edit("#outer{width:90px !important}");
+        case.flush(&tree, &[crate::dom::TreeStyleMutation::Text {
+            node: sheet_text, parent: Some(sheet),
+        }.into()], 8.0);
+        assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(20.0));
     }
 
     #[test]
@@ -13616,7 +13644,13 @@ mod tests {
         case.set_attribute(&tree, damage, "style", "height:10px", 600.0);
         let current = case.previous.as_ref().unwrap();
         assert_eq!(current.layout.styles[&target].opacity, Some(1.0));
-        assert!(current.query_seed.as_ref().unwrap().styles[&target].waapi_sample_state.is_none());
+        // No reuse state may keep the cancelled sample: neither a retained
+        // seed nor, after the one-pass path (#1918), the final styles.
+        assert_query_reuse_state(current);
+        assert!(current.layout.styles[&target].waapi_sample_state.is_none());
+        if let Some(seed) = current.query_seed.as_ref() {
+            assert!(seed.styles[&target].waapi_sample_state.is_none());
+        }
     }
 
     #[test]
