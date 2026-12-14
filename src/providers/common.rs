@@ -394,8 +394,9 @@ pub(crate) fn has_unlabelled_code_fence(text: &str) -> bool {
 pub(crate) fn code_block_structure_forensics(page: &Page) -> Option<String> {
     let value = page.evaluate(
         r#"(() => {
-            const codes = Array.from(document.querySelectorAll('pre, code, .cm-editor, [class*="code"]'))
-                .filter(el => /\n/.test(el.textContent || '') && !el.parentElement?.closest('pre, code, .cm-editor'))
+            // Outermost code-like elements, including one-line blocks.
+            const codes = Array.from(document.querySelectorAll('pre, code, .cm-editor'))
+                .filter(el => (el.textContent || '').trim() && !el.parentElement?.closest('pre, code, .cm-editor'))
                 .slice(-2);
             return codes.map(code => {
                 const chain = [];
