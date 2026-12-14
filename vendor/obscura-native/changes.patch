@@ -766,10 +766,10 @@ index 32f7acf..9d06d24 100644
 +    assert_eq!(inner_text_probe(html, "#paragraphs").await, json!("one\n\ntwo"));
 +}
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..38e8fce 100644
+index 866027d..df434db 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
-@@ -1065,6 +1065,501 @@ async fn op_fetch_body(
+@@ -1065,6 +1065,536 @@ async fn op_fetch_body(
      result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
  }
  
@@ -794,7 +794,24 @@ index 866027d..38e8fce 100644
 +struct FetchChunkBody {
 +    reader: FetchChunkReader,
 +    bytes: Vec<u8>,
-+    finish: Box<dyn FnOnce(Vec<u8>) -> AsyncResult<Vec<u8>>>,
++    finish: Box<dyn FnOnce(Vec<u8>, Option<&'static str>) -> AsyncResult<Vec<u8>>>,
++}
++
++/// Response header that marks a streamed body which ended before clean EOF
++/// (`cancelled` or `read_error`). Response callbacks then get the bytes read
++/// so far, once, so opt-in captures see streamed bodies the page abandons
++/// (#1875). No completion event is recorded for such a body.
++pub const STREAM_TERMINAL_HEADER: &str = "x-obscura-body-terminal";
++
++impl FetchChunkBody {
++    /// Report a body that ended early to response callbacks, then drop it.
++    async fn abandon(self, reason: &'static str) {
++        let FetchChunkBody { reader, bytes, finish } = self;
++        drop(reader);
++        if !bytes.is_empty() {
++            let _ = finish(bytes, Some(reason)).await;
++        }
++    }
 +}
 +
 +// Opt-in, metadata-only native resource observations. These are deliberately
@@ -1160,7 +1177,14 @@ index 866027d..38e8fce 100644
 +    fn close(self: Rc<Self>) {
 +        if let Some(receipt) = &self.receipt { receipt.close(); }
 +        self.cancel.cancel();
-+        self.body.borrow_mut().take();
++        // A page that cancels its reader between reads closes the resource
++        // with no read pending; report what it had read before dropping it.
++        let body = self.body.borrow_mut().take();
++        if let Some(body) = body {
++            if !body.bytes.is_empty() {
++                deno_core::unsync::spawn(body.abandon("cancelled"));
++            }
++        }
 +    }
 +}
 +
@@ -1171,6 +1195,17 @@ index 866027d..38e8fce 100644
 +            receipt.emit("resource_dropped");
 +        }
 +    }
++}
++
++fn stream_terminal_headers(
++    headers: &HashMap<String, String>,
++    terminal: Option<&'static str>,
++) -> HashMap<String, String> {
++    let mut headers = headers.clone();
++    if let Some(reason) = terminal {
++        headers.insert(STREAM_TERMINAL_HEADER.to_owned(), reason.to_owned());
++    }
++    headers
 +}
 +
 +impl FetchChunkBody {
@@ -1240,7 +1275,7 @@ index 866027d..38e8fce 100644
 +            let FetchChunkBody { reader, bytes, finish } = body;
 +            drop(reader);
 +            // Keep request guards alive through terminal callbacks.
-+            let result = finish(bytes).or_cancel(resource.cancel.clone()).await
++            let result = finish(bytes, None).or_cancel(resource.cancel.clone()).await
 +                .map_err(|_| deno_error::JsErrorBox::generic("Response body was cancelled"))
 +                .and_then(|result| result).map(|_| Vec::new());
 +            if let Some(receipt) = read_receipt {
@@ -1253,12 +1288,12 @@ index 866027d..38e8fce 100644
 +            if let Some(receipt) = read_receipt {
 +                receipt.settle(None, Some(if resource.cancel.is_canceled() { "cancelled" } else { "read_error" }));
 +            }
-+            drop(body);
++            body.abandon(if resource.cancel.is_canceled() { "cancelled" } else { "read_error" }).await;
 +            Err(error)
 +        }
 +        _ => {
 +            if let Some(receipt) = read_receipt { receipt.settle(None, Some("cancelled")); }
-+            drop(body);
++            body.abandon("cancelled").await;
 +            Err(deno_error::JsErrorBox::generic("Response body was cancelled"))
 +        }
 +    };
@@ -1271,7 +1306,7 @@ index 866027d..38e8fce 100644
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -3927,6 +4422,10 @@ async fn fetch_url_inner(
+@@ -3927,6 +4457,10 @@ async fn fetch_url_inner(
          url
      );
  
@@ -1282,7 +1317,7 @@ index 866027d..38e8fce 100644
      let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
          let state_borrow = state.borrow();
          let gs = state_borrow.borrow::<SharedState>().clone();
-@@ -4188,7 +4687,20 @@ async fn fetch_url_inner(
+@@ -4188,7 +4722,20 @@ async fn fetch_url_inner(
                      headers: custom_headers.clone(),
                      resource_type,
                  };
@@ -1304,7 +1339,7 @@ index 866027d..38e8fce 100644
              }
          }
      }
-@@ -4306,6 +4818,7 @@ async fn fetch_url_inner(
+@@ -4306,6 +4853,7 @@ async fn fetch_url_inner(
                  cancel,
                  network_guard,
                  resource_type,
@@ -1312,7 +1347,7 @@ index 866027d..38e8fce 100644
              )
              .await;
          }
-@@ -4542,7 +5055,7 @@ async fn fetch_url_inner(
+@@ -4542,7 +5090,7 @@ async fn fetch_url_inner(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1321,7 +1356,7 @@ index 866027d..38e8fce 100644
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +5063,83 @@ async fn fetch_url_inner(
+@@ -4550,39 +5098,84 @@ async fn fetch_url_inner(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1351,14 +1386,14 @@ index 866027d..38e8fce 100644
 -                    headers: resp_headers.clone(), resource_type,
 -                };
 -                cbs.fire_response(&info, &resp).await;
-+    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
++    let finish = move |resp_bytes: Vec<u8>, terminal: Option<&'static str>| -> AsyncResult<Vec<u8>> {
 +        Box::pin(async move {
 +            let _page_in_flight = _page_in_flight;
 +            let mut network_guard = network_guard;
 +            if let Some(ref cbs) = callbacks {
 +                if cbs.has_response_callbacks().await {
 +                    let resp = fetch_response(
-+                        current_url.as_str(), status, resp_headers.clone(),
++                        current_url.as_str(), status, stream_terminal_headers(&resp_headers, terminal),
 +                        resp_bytes.to_vec(), redirected_from,
 +                    );
 +                    let info = RequestInfo {
@@ -1367,6 +1402,7 @@ index 866027d..38e8fce 100644
 +                    };
 +                    cbs.fire_response(&info, &resp).await;
 +                }
++                if terminal.is_some() { return Ok(resp_bytes); }
 +            }
 +            if let Some(state) = body_state.upgrade() {
 +                record_js_network_completion(&state, JsNetworkEvent {
@@ -1430,11 +1466,11 @@ index 866027d..38e8fce 100644
 +    }
 +    let body = Box::pin(async move {
 +        let bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
-+        finish(bytes).await
++        finish(bytes, None).await
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5186,7 @@ async fn stealth_fetch_all(
+@@ -4629,6 +5222,7 @@ async fn stealth_fetch_all(
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -1442,7 +1478,7 @@ index 866027d..38e8fce 100644
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4676,7 +5234,7 @@ async fn stealth_fetch_all(
+@@ -4676,7 +5270,7 @@ async fn stealth_fetch_all(
              }
          });
          let r = stealth
@@ -1451,7 +1487,7 @@ index 866027d..38e8fce 100644
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5354,7 @@ async fn stealth_fetch_all(
+@@ -4796,7 +5390,7 @@ async fn stealth_fetch_all(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1460,7 +1496,7 @@ index 866027d..38e8fce 100644
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5362,70 @@ async fn stealth_fetch_all(
+@@ -4804,37 +5398,71 @@ async fn stealth_fetch_all(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1488,14 +1524,14 @@ index 866027d..38e8fce 100644
 -                    headers: resp_headers.clone(), resource_type,
 -                };
 -                cbs.fire_response(&info, &resp).await;
-+    let finish = move |resp_bytes: Vec<u8>| -> AsyncResult<Vec<u8>> {
++    let finish = move |resp_bytes: Vec<u8>, terminal: Option<&'static str>| -> AsyncResult<Vec<u8>> {
 +        Box::pin(async move {
 +            let _page_in_flight = page_in_flight;
 +            let mut network_guard = network_guard;
 +            if let Some(ref cbs) = callbacks {
 +                if cbs.has_response_callbacks().await {
 +                    let resp = fetch_response(
-+                        current_url.as_str(), status, resp_headers.clone(),
++                        current_url.as_str(), status, stream_terminal_headers(&resp_headers, terminal),
 +                        resp_bytes.clone(), redirected_from,
 +                    );
 +                    let info = RequestInfo {
@@ -1505,6 +1541,7 @@ index 866027d..38e8fce 100644
 +                    cbs.fire_response(&info, &resp).await;
 +                }
              }
++            if terminal.is_some() { return Ok(resp_bytes); }
 +            if let Some(state) = body_state.upgrade() {
 +                let mut event = network_guard.event.take().unwrap();
 +                event.url = current_url;
@@ -1555,11 +1592,11 @@ index 866027d..38e8fce 100644
 -            record_js_network_completion(&state, event, &String::from_utf8_lossy(&resp_bytes), false);
 -        } else { network_guard.event = None; }
 -        Ok(resp_bytes)
-+        finish(bytes).await
++        finish(bytes, None).await
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -7781,6 +8372,9 @@ pub fn build_extension() -> Extension {
+@@ -7781,6 +8409,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
