@@ -133,8 +133,8 @@ impl FineHistogram {
 struct MetricData {
     chatgpt_attempt_sequence: u64,
     metaai_steps: BTreeMap<&'static str, FineHistogram>,
-    browser_loop_lag: FineHistogram,
-    browser_loop_stalls: u64,
+    browser_loop_lag: BTreeMap<String, FineHistogram>,
+    browser_loop_stalls: BTreeMap<String, u64>,
     requests: BTreeMap<(String, u16), u64>,
     chat_kinds: BTreeMap<(&'static str, &'static str), u64>,
     phase_ms: BTreeMap<(String, &'static str), Histogram>,
@@ -273,10 +273,16 @@ impl MetricsRegistry {
     /// Record how late one browser-thread timer tick ran (microseconds).
     /// The browser thread is a single LocalSet; lag is synchronous work that
     /// blocked every provider at once. `stalled` marks ticks over the warn bound.
-    pub(crate) fn record_browser_loop_lag(&self, lag_us: u64, stalled: bool) {
+    pub(crate) fn record_browser_loop_lag(&self, shard: &str, lag_us: u64, stalled: bool) {
         if let Ok(mut data) = self.data.lock() {
-            data.browser_loop_lag.observe(lag_us);
-            data.browser_loop_stalls += u64::from(stalled);
+            data.browser_loop_lag
+                .entry(shard.to_owned())
+                .or_default()
+                .observe(lag_us);
+            *data
+                .browser_loop_stalls
+                .entry(shard.to_owned())
+                .or_default() += u64::from(stalled);
         }
     }
 
@@ -450,20 +456,23 @@ impl MetricsRegistry {
             histogram.render(&mut out, stage);
         }
         let _ = writeln!(out, "# TYPE gateway_browser_loop_lag_max_seconds gauge\n# TYPE gateway_browser_loop_lag_seconds histogram");
-        // Empty until the browser worker's first tick; never render a zero max.
-        if data.browser_loop_lag.count > 0 {
-            data.browser_loop_lag.render_named(
+        // One series per browser worker shard (#1912); absent until its first tick.
+        for (shard, histogram) in &data.browser_loop_lag {
+            histogram.render_named(
                 &mut out,
                 "gateway_browser_loop_lag_seconds",
                 "gateway_browser_loop_lag_max_seconds",
-                "",
+                &format!("shard=\"{}\"", escape_label(shard)),
             );
         }
-        let _ = writeln!(
-            out,
-            "# TYPE gateway_browser_loop_stalls_total counter\ngateway_browser_loop_stalls_total {}",
-            data.browser_loop_stalls
-        );
+        let _ = writeln!(out, "# TYPE gateway_browser_loop_stalls_total counter");
+        for (shard, stalls) in &data.browser_loop_stalls {
+            let _ = writeln!(
+                out,
+                "gateway_browser_loop_stalls_total{{shard=\"{}\"}} {stalls}",
+                escape_label(shard)
+            );
+        }
 
         let _ = writeln!(out, "# TYPE gateway_http_requests_total counter");
         for ((route, status), count) in &data.requests {
@@ -766,7 +775,6 @@ mod tests {
             "# TYPE gateway_browser_loop_lag_max_seconds gauge\n",
             "# TYPE gateway_browser_loop_lag_seconds histogram\n",
             "# TYPE gateway_browser_loop_stalls_total counter\n",
-            "gateway_browser_loop_stalls_total 0\n",
             "# TYPE gateway_http_requests_total counter\n",
             "# TYPE gateway_http_handler_duration_ms histogram\n",
             "# TYPE gateway_provider_queue_duration_ms histogram\n",
@@ -906,15 +914,18 @@ mod fine_histogram_tests {
     #[test]
     fn browser_loop_lag_renders_unlabelled_histogram_max_and_stalls() {
         let metrics = MetricsRegistry::default();
-        metrics.record_browser_loop_lag(400, false);
-        metrics.record_browser_loop_lag(1_500_000, true);
+        metrics.record_browser_loop_lag("chatgpt", 400, false);
+        metrics.record_browser_loop_lag("chatgpt", 1_500_000, true);
         let text = metrics.render_with_provider_states(&[]);
-        assert!(text.contains("gateway_browser_loop_lag_max_seconds 1.500000\n"));
-        assert!(text.contains("gateway_browser_loop_lag_seconds_bucket{le=\"0.005\"} 1\n"));
-        assert!(text.contains("gateway_browser_loop_lag_seconds_bucket{le=\"2\"} 2\n"));
-        assert!(text.contains("gateway_browser_loop_lag_seconds_sum 1.500400\n"));
-        assert!(text.contains("gateway_browser_loop_lag_seconds_count 2\n"));
-        assert!(text.contains("gateway_browser_loop_stalls_total 1\n"));
+        assert!(text.contains("gateway_browser_loop_lag_max_seconds{shard=\"chatgpt\"} 1.500000\n"));
+        assert!(text.contains(
+            "gateway_browser_loop_lag_seconds_bucket{shard=\"chatgpt\",le=\"0.005\"} 1\n"
+        ));
+        assert!(text
+            .contains("gateway_browser_loop_lag_seconds_bucket{shard=\"chatgpt\",le=\"2\"} 2\n"));
+        assert!(text.contains("gateway_browser_loop_lag_seconds_sum{shard=\"chatgpt\"} 1.500400\n"));
+        assert!(text.contains("gateway_browser_loop_lag_seconds_count{shard=\"chatgpt\"} 2\n"));
+        assert!(text.contains("gateway_browser_loop_stalls_total{shard=\"chatgpt\"} 1\n"));
     }
 }
 

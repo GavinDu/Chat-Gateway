@@ -507,6 +507,7 @@ impl ProviderSessionRegistry {
     /// from the disposed browser context. The request diagnostic is scoped to
     /// that worker's generation, even if its five-minute TTL has not elapsed.
     /// Do not change persisted sessions or separate provider readiness here.
+    #[cfg(test)]
     pub fn invalidate_all_credentials(&self) {
         let mut lifecycle = self.lifecycle.lock();
         if let Ok(ref mut lifecycle) = lifecycle {
@@ -516,6 +517,28 @@ impl ProviderSessionRegistry {
         if let Ok(mut attempts) = self.last_request_attempts.lock() {
             attempts.epoch = uuid::Uuid::new_v4();
             attempts.slots.clear();
+        }
+    }
+
+    /// Like [`Self::invalidate_all_credentials`] for one browser worker
+    /// shard: only `providers` lose their execution epoch and proofs, so a
+    /// restart of one shard never invalidates another shard's live pages.
+    /// The request-diagnostic epoch is process-wide and still rotates; an
+    /// in-flight request on another shard then only loses its diagnostic slot.
+    pub fn invalidate_credentials_for(&self, providers: &[&str]) {
+        if let Ok(mut lifecycle) = self.lifecycle.lock() {
+            for provider in providers {
+                if let Some(epoch) = lifecycle.execution_epochs.for_provider(provider) {
+                    *epoch = ExecutionEpoch(uuid::Uuid::new_v4());
+                }
+                lifecycle.credential_proofs.by_provider.remove(*provider);
+            }
+        }
+        if let Ok(mut attempts) = self.last_request_attempts.lock() {
+            attempts.epoch = uuid::Uuid::new_v4();
+            attempts
+                .slots
+                .retain(|provider, _| !providers.contains(provider));
         }
     }
 
@@ -1408,6 +1431,27 @@ mod credential_evidence_lifecycle_tests {
         assert!(!reg.credentials_verified("chatgpt"));
         assert!(reg.record_credentials_verified("chatgpt", second));
         assert!(reg.credentials_verified("chatgpt"));
+    }
+
+    #[test]
+    fn shard_invalidation_keeps_other_providers_proofs_and_epochs() {
+        let reg = ProviderSessionRegistry::default();
+        let chatgpt = reg.begin_credential_verification("chatgpt").unwrap();
+        let metaai = reg.begin_credential_verification("metaai").unwrap();
+        assert!(reg.record_credentials_verified("chatgpt", chatgpt));
+        assert!(reg.record_credentials_verified("metaai", metaai));
+        let chatgpt_epoch = reg.execution_epoch("chatgpt");
+        let metaai_epoch = reg.execution_epoch("metaai");
+
+        reg.invalidate_credentials_for(&["chatgpt"]);
+
+        assert!(!reg.credentials_verified("chatgpt"));
+        assert_ne!(reg.execution_epoch("chatgpt"), chatgpt_epoch);
+        assert!(
+            reg.credentials_verified("metaai"),
+            "other shard keeps its proof"
+        );
+        assert_eq!(reg.execution_epoch("metaai"), metaai_epoch);
     }
 
     #[test]
