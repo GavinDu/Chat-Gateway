@@ -1059,7 +1059,7 @@ fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
          AND (?2 = 0 OR (status != 'in_flight' AND COALESCE(answered, 0) = 0)) \
          AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR provider = ?4 OR trail LIKE '%' || ?4 || '[%') \
          AND (?5 IS NULL OR path = ?5) \
-         ORDER BY started_at_ms DESC LIMIT ?6 OFFSET ?7"
+         ORDER BY started_at_ms DESC, request_id DESC LIMIT ?6 OFFSET ?7"
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement
