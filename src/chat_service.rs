@@ -941,12 +941,21 @@ impl ProgressDeadline {
         self.last_progress = Some(tokio::time::Instant::now());
     }
 
+    /// Before content: the absolute provider cap. After content: the stall
+    /// cutoff, which may run one cutoff past the cap so an answer that is
+    /// already arriving can finish (#1937). The browser worker's own grace
+    /// (one completion window + 5 s) ends first, so it reports the outcome.
     pub(crate) fn deadline(&self) -> tokio::time::Instant {
         match self.last_progress {
-            Some(last) => last
-                .checked_add(self.cutoff)
-                .unwrap_or(self.absolute)
-                .min(self.absolute),
+            Some(last) => {
+                let grace_cap = self
+                    .absolute
+                    .checked_add(self.cutoff)
+                    .unwrap_or(self.absolute);
+                last.checked_add(self.cutoff)
+                    .unwrap_or(grace_cap)
+                    .min(grace_cap)
+            }
             None => self.absolute,
         }
     }
@@ -2450,6 +2459,28 @@ mod tests {
         assert!(deadline > now + Duration::from_secs(44));
         assert!(deadline <= now + Duration::from_secs(46));
         assert!(deadline < absolute);
+    }
+
+    #[test]
+    fn progress_deadline_lets_an_arriving_answer_finish_past_the_cap() {
+        // #1937: ChatGPT Thinking delivered its first content 6 s before a
+        // 150 s cap; the cap must not discard an answer that is arriving.
+        use super::ProgressDeadline;
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let absolute = now + Duration::from_secs(6);
+        let mut tracker =
+            ProgressDeadline::with_margin(absolute, Duration::from_secs(15), Duration::ZERO);
+        assert_eq!(
+            tracker.deadline(),
+            absolute,
+            "no content yet: the cap decides"
+        );
+        tracker.note_progress();
+        let deadline = tracker.deadline();
+        assert!(deadline > absolute);
+        assert!(deadline <= absolute + Duration::from_secs(15));
+        assert!(deadline > now + Duration::from_secs(14));
     }
 
     #[test]

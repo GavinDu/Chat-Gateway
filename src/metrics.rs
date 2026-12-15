@@ -259,7 +259,11 @@ impl MetricsRegistry {
     /// idempotency key live in logs, never in labels.
     pub(crate) fn record_chat_lifecycle(&self, outcome: &str) {
         let outcome = match outcome {
-            "success" | "error" | "busy" | "validation_error" | "dispatched_stream" => outcome,
+            // `refused` and `delivery_unknown` end a request without an
+            // answer for distinct reasons; folding them into `unclassified`
+            // hid both during the 2026-12-15 OpenCode e2e.
+            "success" | "error" | "busy" | "validation_error" | "dispatched_stream" | "refused"
+            | "delivery_unknown" => outcome,
             _ => "unclassified",
         };
         if let Ok(mut data) = self.data.lock() {
@@ -767,10 +771,14 @@ mod tests {
         registry.record_chat_lifecycle("success");
         registry.record_chat_lifecycle("dispatched_stream");
         registry.record_chat_lifecycle("injected-outcome");
+        registry.record_chat_lifecycle("refused");
+        registry.record_chat_lifecycle("delivery_unknown");
         let text = registry.render_with_provider_states(&[]);
         assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"success\"} 1"));
         assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"dispatched_stream\"} 1"));
         assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"unclassified\"} 1"));
+        assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"refused\"} 1"));
+        assert!(text.contains("gateway_chat_lifecycle_total{outcome=\"delivery_unknown\"} 1"));
         assert!(!text.contains("injected-outcome"));
     }
 

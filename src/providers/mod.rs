@@ -2169,6 +2169,28 @@ pub async fn run_send(
     .await;
 }
 
+/// Margin past one `completion_idle` window so the stable-text completion
+/// fallback (which fires after exactly `completion_idle` of quiet) wins the
+/// race against the grace expiry.
+const COMPLETION_GRACE_MARGIN: Duration = Duration::from_secs(5);
+
+/// An answer that is already arriving may finish past `timeout`: while fresh
+/// content landed within the last completion window, allow at most one more
+/// window (#1937). Live: ChatGPT Thinking produced its first and only 7.5 KB
+/// delta at 144 s of a 150 s cap; the cap discarded the complete answer
+/// before its completion signal. A stall still fails at the idle cutoff, and
+/// a never-started response still fails at `timeout`.
+fn completion_grace_active(
+    elapsed: Duration,
+    timeout: Duration,
+    completion_idle: Duration,
+    last_delta_at: Option<Instant>,
+) -> bool {
+    let window = completion_idle.saturating_add(COMPLETION_GRACE_MARGIN);
+    last_delta_at.is_some_and(|at| at.elapsed() < window)
+        && elapsed < timeout.saturating_add(window)
+}
+
 /// Record the URL from the same DOM probe that confirmed terminal response
 /// completion, not a later independent page read.
 #[allow(clippy::too_many_arguments)]
@@ -2431,7 +2453,9 @@ pub(crate) async fn run_send_with_terminal_url(
             return;
         }
 
-        if start.elapsed() > timeout {
+        if start.elapsed() > timeout
+            && !completion_grace_active(start.elapsed(), timeout, completion_idle, last_delta_at)
+        {
             // Distinguish a send that never yielded fresh assistant content
             // from an answer whose partial text arrived but never completed.
             // Neither path is successful; preserving the typed failure prevents
@@ -3484,12 +3508,50 @@ mod response_delta_tracker_tests {
 #[cfg(test)]
 mod response_completion_tests {
     use super::{
-        completion_idle_ticks, completion_ready, ticks_for_grace, DoneSignal,
-        COMPLETION_IDLE_TICKS, EXPLICIT_DONE_IDLE_TICKS,
+        completion_grace_active, completion_idle_ticks, completion_ready, ticks_for_grace,
+        DoneSignal, COMPLETION_IDLE_TICKS, EXPLICIT_DONE_IDLE_TICKS,
     };
     use std::time::Duration;
 
     const DEFAULT_POLL_TICK: Duration = Duration::from_millis(350);
+
+    #[test]
+    fn completion_grace_only_extends_an_answer_that_is_arriving() {
+        use std::time::{Duration, Instant};
+        let timeout = Duration::from_secs(150);
+        let idle = Duration::from_secs(15);
+        // No content yet: the cap stays absolute.
+        assert!(!completion_grace_active(
+            Duration::from_secs(151),
+            timeout,
+            idle,
+            None
+        ));
+        // Fresh content (live #1937: first delta at 144 s): keep waiting.
+        let fresh = Instant::now();
+        assert!(completion_grace_active(
+            Duration::from_secs(151),
+            timeout,
+            idle,
+            Some(fresh)
+        ));
+        // Never beyond one completion window (+margin) past the cap.
+        assert!(!completion_grace_active(
+            Duration::from_secs(171),
+            timeout,
+            idle,
+            Some(fresh)
+        ));
+        // Content that went quiet longer than the window: a stall, fail now.
+        if let Some(stale) = Instant::now().checked_sub(Duration::from_secs(25)) {
+            assert!(!completion_grace_active(
+                Duration::from_secs(151),
+                timeout,
+                idle,
+                Some(stale)
+            ));
+        }
+    }
 
     #[test]
     fn shortened_response_is_never_mistaken_for_stable_completion() {

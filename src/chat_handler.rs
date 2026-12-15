@@ -1001,7 +1001,16 @@ pub(super) async fn run(
         // otherwise fall through to the historical error mapping below.
         let all_busy = candidate_count > 0 && busy_count == candidate_count;
         let pool_head = candidates.first().map(String::as_str).unwrap_or("pool");
-        match chat_service::availability_decision(&state, &candidates) {
+        // Only providers that can still take THIS request decide the wait: a
+        // provider that already refused it looks available but is skipped,
+        // which made the pool spin 1 s at a time until the budget ran out
+        // instead of waiting for the real cooldown (#1938).
+        let admissible: Vec<String> = candidates
+            .iter()
+            .filter(|name| !rejections.contains(name))
+            .cloned()
+            .collect();
+        match chat_service::availability_decision(&state, &admissible) {
             chat_service::AvailabilityDecision::Admit => {
                 // Apparent availability but the pass admitted nothing
                 // (permit race, pacing, worker flap). Back off briefly so a
