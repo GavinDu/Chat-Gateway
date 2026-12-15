@@ -37,7 +37,8 @@ runtime state from `/health` before each capture.
 e2e/
   README.md
   collect.sh               # health + metrics + correlated safe log lines
-  evidence/                # provider matrix, reconstruction contract, templates
+  evidence/                # provider matrix, reconstruction contract, templates, private-capture guide
+  private/                 # gitignored; owner-only raw exports
   cases/<date>-<slug>/
     observations.md
     health.json
@@ -54,10 +55,12 @@ e2e/
 bash e2e/collect.sh <case-dir> [minutes-back]
 ```
 
-The collector intentionally does not capture request/response bodies or
-reconstruct conversations. Use the evidence framework to document the
-source capture separately. Never add unrestricted body/network logging
-to the gateway. Commit only sanitized observations and synthetic fixtures
+`collect.sh` intentionally does not capture request/response bodies or
+reconstruct conversations. For private, content-bearing evidence use the
+request audit (`docs/REQUEST_AUDIT.md`) and
+`scripts/collect_e2e_evidence.py`, which writes to the gitignored
+`e2e/private/` tree (see `evidence/private-capture.md`). Never write
+bodies to shared logs or diagnostics. Commit only sanitized observations and synthetic fixtures
 on a `docs/e2e-...` branch through the normal PR workflow.
 
 ## Index

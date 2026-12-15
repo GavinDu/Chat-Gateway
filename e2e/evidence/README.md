@@ -45,7 +45,7 @@ e2e/
 
 Raw prompts, responses, provider page markup, conversation transcripts, attachments and images can contain personal, confidential, or account data. They MUST NOT be committed to Git, attached to public issues/PRs, or copied into synthetic fixtures.
 
-For user-authorized raw captures, keep originals only in the operator's private, access-controlled evidence store (outside the repository; encrypted at rest). In the repository, commit only:
+For user-authorized raw captures, keep originals only in the operator's private, access-controlled evidence store (encrypted at rest). `scripts/collect_e2e_evidence.py` writes to the gitignored `e2e/private/` tree with owner-only permissions; see [private-capture.md](private-capture.md). In the repository, commit only:
 - sanitized metadata and bounded metrics;
 - synthetic request/response fixtures authored specifically for tests;
 - content-part types, counts, byte lengths, safe hashes, and redacted comparison findings;
@@ -66,9 +66,11 @@ Do not capture authorization/cookie headers, browser storage, full URLs with que
 
 ## Existing telemetry
 
-Use `bash e2e/collect.sh <case-dir> [minutes-back]` for health, Prometheus metrics and request-correlated completion logs. The collector intentionally does not capture request/response bodies. See `docs/METRICS.md` and `docs/PERFORMANCE_TELEMETRY.md` for metric meanings and measurement boundaries.
+Use `bash e2e/collect.sh <case-dir> [minutes-back]` for health, Prometheus metrics and request-correlated completion logs. That collector intentionally does not capture request/response bodies.
 
-The current telemetry cannot independently reconstruct original provider-side text, markdown syntax, attachment bytes, or image payloads. That requires an explicit source capture supplied by the operator or a separately reviewed provider-network capture implementation. Do not turn on unrestricted network/body logging.
+The gateway's request audit (`docs/REQUEST_AUDIT.md`, `/v1/audit/requests`) records every `/v1/*` request with its delivered response, provider attempt spans, dispatched prompts and provider errors in an owner-only SQLite store. Start any investigation there. `scripts/collect_e2e_evidence.py` exports those records plus stored conversations into `e2e/private/runs/`; that export is private and must never be committed. See `docs/METRICS.md` and `docs/PERFORMANCE_TELEMETRY.md` for metric meanings and measurement boundaries.
+
+The current telemetry cannot independently reconstruct original provider-side text, markdown syntax, attachment bytes, or image payloads. That requires an explicit source capture supplied by the operator or a separately reviewed provider-network capture implementation. Do not write bodies to shared logs or diagnostics; content belongs only in the owner-only audit store or private exports.
 
 ## Acceptance checklist
 
