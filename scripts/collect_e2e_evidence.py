@@ -30,11 +30,17 @@ class CaptureError(Exception):
     pass
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class GatewayClient:
     def __init__(self, base_url: str, api_key: str | None, timeout: float):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.headers = {"Accept": "application/json"}
+        self.opener = urllib.request.build_opener(NoRedirectHandler)
         if api_key:
             self.headers["Authorization"] = f"Bearer {api_key}"
 
@@ -42,7 +48,7 @@ class GatewayClient:
         url = self.base_url + path
         request = urllib.request.Request(url, headers=self.headers, method="GET")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 body = response.read()
                 if json_response:
                     try:
@@ -150,7 +156,7 @@ def capture(args) -> Path:
     output_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(output_root, 0o700)
 
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     run_dir = output_root / run_id
     run_dir.mkdir(mode=0o700)
     os.chmod(run_dir, 0o700)
