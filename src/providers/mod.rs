@@ -523,6 +523,8 @@ struct ResponseDeltaTracker {
     // text; comparing against the raw snapshot (not the emitted prefix)
     // preserves terminal detection while holding text back.
     last_snapshot: String,
+    // Set once the tracker switched to the provider stream reply.
+    rebased: bool,
 }
 
 impl ResponseDeltaTracker {
@@ -532,6 +534,7 @@ impl ResponseDeltaTracker {
             emitted: String::new(),
             held: String::new(),
             last_snapshot: String::new(),
+            rebased: false,
         }
     }
 
@@ -539,6 +542,23 @@ impl ResponseDeltaTracker {
     /// Completion always follows static text, so the held block is final.
     fn flush(&mut self) -> String {
         std::mem::take(&mut self.held)
+    }
+
+    /// Switch to the provider's authoritative stream reply when it does not
+    /// continue what was already emitted from page text. The emitted prefix
+    /// is always sealed (ends at a blank line), so the reply follows it as a
+    /// new paragraph; the never-emitted held block is dropped. At most once
+    /// per turn, so a flapping source cannot repeat the reply.
+    fn rebase_onto_stream_reply(&mut self, text: &str) -> bool {
+        if self.rebased || self.emitted.is_empty() || text.starts_with(self.emitted.as_str()) {
+            return false;
+        }
+        self.rebased = true;
+        self.baseline = None;
+        self.emitted.clear();
+        self.held.clear();
+        self.last_snapshot.clear();
+        true
     }
 
     fn observe(&mut self, text: &str) -> DeltaObservation {
@@ -2532,7 +2552,25 @@ pub(crate) async fn run_send_with_terminal_url(
             });
             adapter.response_probe(page, check_body_challenge)
         };
-        probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
+        let adopted_stream_reply = probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
+        // An agentic turn renders narration ("I'm creating ...") before its
+        // tool calls; that page text may already be streamed when the
+        // provider's own reply arrives and does not continue it. Keep the
+        // sent narration as a finished paragraph and stream the reply after
+        // it, instead of rejecting every reply update as a rewrite (#1942).
+        if adopted_stream_reply
+            && probe
+                .text
+                .as_deref()
+                .is_some_and(|text| tracker.rebase_onto_stream_reply(text))
+        {
+            tracing::info!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                polls = poll_count,
+                "provider stream reply does not continue the streamed page text; appending it"
+            );
+        }
         // ChatGPT renders a transient structure mid-stream (a label line plus
         // an unlabelled fence) that is sealed before the final block renders.
         // Record its content-free shape the first time it appears (#1894).
@@ -3395,6 +3433,36 @@ mod response_delta_tracker_tests {
             tracker.observe("CHANGED\n\n**Pla"),
             DeltaObservation::InvalidBoundary
         );
+    }
+
+    #[test]
+    fn stream_reply_after_streamed_narration_is_appended_not_dropped() {
+        // #1942 (Meta AI agent turn): page narration is streamed before the
+        // tool calls; the provider's own reply then arrives and does not
+        // continue it. Before the fix every reply update was rejected and
+        // only the held narration fragment was flushed as "complete".
+        let mut tracker = ResponseDeltaTracker::new(None);
+        let mut output = String::new();
+        let narration = "I'm building a scaffold.\n\nI'm creating ";
+        if let DeltaObservation::Delta(delta) = tracker.observe(narration) {
+            output.push_str(&delta);
+        }
+        assert_eq!(output, "I'm building a scaffold.\n\n");
+        let reply =
+            "Set up the scaffold.\n\n- [README](container:///e2e/README.md)\n\n```\ne2e/runs/\n```";
+        assert_eq!(tracker.observe(reply), DeltaObservation::InvalidBoundary);
+        assert!(tracker.rebase_onto_stream_reply(reply));
+        if let DeltaObservation::Delta(delta) = tracker.observe(reply) {
+            output.push_str(&delta);
+        }
+        output.push_str(&tracker.flush());
+        assert_eq!(output, format!("I'm building a scaffold.\n\n{reply}"));
+        // Once per turn, and never when the reply already continues output.
+        assert!(!tracker.rebase_onto_stream_reply("something else"));
+        let mut continuing = ResponseDeltaTracker::new(None);
+        let _ = continuing.observe("Intro\n\nmore");
+        assert!(!continuing.rebase_onto_stream_reply("Intro\n\nmore text"));
+        assert!(!ResponseDeltaTracker::new(None).rebase_onto_stream_reply("x"));
     }
 
     #[test]
