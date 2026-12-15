@@ -5,3 +5,9 @@ config.yaml
 config.yaml.focus-flags.json
 sessions/
 data/
+
+# Local E2E evidence contains prompts, responses and conversation history.
+# Keep only this explanatory README in version control.
+/evidence/*
+!/evidence/README.md
+/evidence/**/*
