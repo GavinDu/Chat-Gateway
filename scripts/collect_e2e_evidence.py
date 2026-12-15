@@ -176,7 +176,8 @@ def capture(args) -> Path:
         "sources": {},
         "warnings": [
             "This is a point-in-time snapshot; /metrics counters are process-lifetime "
-            "counters, not interval rates.",
+            "counters, not interval rates. Audit pagination can race with concurrent "
+            "requests or retention sweeps.",
             "Audit content and conversation exports may contain sensitive prompts, "
             "responses, personal data, or proprietary source code.",
         ],
@@ -202,39 +203,47 @@ def capture(args) -> Path:
 
     audit_requests: list[dict] = []
     audit_details: list[dict] = []
-    audit_path = "/v1/audit/requests?" + urllib.parse.urlencode({
-        "limit": 1000,
-        **({"since_ms": args.since_ms} if args.since_ms is not None else {}),
-    })
     try:
-        audit_index = client.get(audit_path)
-        audit_requests = audit_index.get("requests", [])
-        write_json(run_dir / "audit" / "index.json", audit_index)
-        details_dir = run_dir / "audit" / "requests"
-        for item in audit_requests:
-            try:
-                request_id = safe_id(item.get("request_id"))
-                detail = client.get("/v1/audit/requests/" + urllib.parse.quote(request_id))
-                write_json(details_dir / f"{request_id}.json", detail)
-                audit_details.append(detail)
-            except CaptureError as exc:
-                manifest.setdefault("record_errors", []).append({
-                    "source": "audit_detail", "reason": str(exc)
-                })
-        total = audit_index.get("summary", {}).get("total")
+        offset = 0
+        audit_summary = None
+        while True:
+            query = {"limit": 1000, "offset": offset}
+            if args.since_ms is not None:
+                query["since_ms"] = args.since_ms
+            page = client.get("/v1/audit/requests?" + urllib.parse.urlencode(query))
+            audit_summary = page.get("summary", audit_summary)
+            rows = page.get("requests", [])
+            audit_requests.extend(rows)
+            details_dir = run_dir / "audit" / "requests"
+            for item in rows:
+                try:
+                    request_id = safe_id(item.get("request_id"))
+                    detail = client.get("/v1/audit/requests/" + urllib.parse.quote(request_id))
+                    write_json(details_dir / f"{request_id}.json", detail)
+                    audit_details.append(detail)
+                except CaptureError as exc:
+                    manifest.setdefault("record_errors", []).append({
+                        "source": "audit_detail", "reason": str(exc)
+                    })
+            offset += len(rows)
+            if len(rows) < 1000:
+                break
+        write_json(run_dir / "audit" / "index.json", {
+            "summary": audit_summary, "requests": audit_requests
+        })
+        total = audit_summary.get("total") if audit_summary else None
         manifest["sources"]["audit"] = {
             "status": "captured",
             "listed": len(audit_requests),
             "details": len(audit_details),
             "reported_total_since_filter": total,
             "complete": total is None or total <= len(audit_requests),
-            "limit": 1000,
+            "page_size": 1000,
         }
         if total is not None and total > len(audit_requests):
             manifest["warnings"].append(
-                "Audit API returned only the newest 1000 matching requests; older "
-                "records remain in the local audit database and need a local DB export "
-                "or narrower time-window capture."
+                "Audit pagination ended before the server-reported total; the export "
+                "may have raced with retention or concurrent writes."
             )
     except CaptureError as exc:
         manifest["sources"]["audit"] = {"status": "unavailable", "reason": str(exc)}
