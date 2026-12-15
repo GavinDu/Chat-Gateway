@@ -18,7 +18,7 @@ The collector is read-only. It does not restart the gateway, send prompts,
 change provider sessions, or delete conversations. It captures:
 
 - `/health`, `/ready`, `/v1/models` and the raw Prometheus `/metrics` snapshot;
-- up to the newest 1,000 request-audit records, with each full detail record:
+- all retained request-audit records (paged in batches of 1,000), with each full detail record:
   original client request body, delivered JSON/SSE response, reconstructed text,
   provider-attempt spans, dispatched prompts, provider errors, partial output,
   retries/related trace requests and timings;
@@ -46,9 +46,11 @@ do not attach it to public issues/PRs, and do not sync it to shared storage.
 Share only a separately reviewed, sanitized summary.
 
 The gateway audit database is itself owner-private and is the source of truth.
-Its default retention is 14 days / 50,000 requests; a snapshot can preserve the
-newest 1,000 API-visible records, but cannot recover data already expired or
-dropped. Check `gateway_audit_events_dropped_total` in `metrics.prom`.
+Its default retention is 14 days / 50,000 requests. The collector paginates the
+API to export all records still retained and visible to the selected owner key.
+Concurrent writes or retention sweeps can still make a multi-page export
+non-transactional; preserve the manifest's completeness warning. Check
+`gateway_audit_events_dropped_total` in `metrics.prom`.
 
 The collector captures a point-in-time Prometheus scrape. Counters are
 process-lifetime totals; use deltas between timestamped snapshots for rates.
