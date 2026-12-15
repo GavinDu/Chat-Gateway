@@ -1,0 +1,357 @@
+//! ChatGPT's own reply stream, decoded from the page's conversation responses.
+//!
+//! ChatGPT renders some answers through its DIL rich-markup runner. When that
+//! runner fails inside the embedded browser the page shows only "This response
+//! couldn't load" although the answer was delivered (#1933). The answer is in
+//! the `POST /backend-api/f/conversation` (and `/resume`) event stream, which
+//! the page observer receives as a buffered body once each response finishes.
+//! This decoder replays that stream's delta encoding and returns the final
+//! assistant answer as Markdown. Nothing here logs content.
+
+use serde_json::Value;
+
+/// Bound the retained stream so a runaway response cannot grow memory.
+const MAX_RETAINED_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct Message {
+    id: String,
+    final_answer: bool,
+    text: String,
+}
+
+/// Accumulates every conversation response body seen during one attempt.
+#[derive(Debug, Default)]
+pub(crate) struct ReplyStream {
+    messages: Vec<Message>,
+    current: Option<usize>,
+    last_op: Option<(String, String)>,
+    done: bool,
+    started: usize,
+    finished: usize,
+    retained_bytes: usize,
+}
+
+/// The conversation endpoints whose bodies carry the reply. `prepare` and
+/// other `/f/conversation/*` calls carry none.
+pub(crate) fn is_reply_stream_request(method: &str, url: &url::Url) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && url.host_str() == Some("chatgpt.com")
+        && matches!(
+            url.path(),
+            "/backend-api/f/conversation" | "/backend-api/f/conversation/resume"
+        )
+}
+
+impl ReplyStream {
+    pub(crate) fn request_started(&mut self) {
+        self.started = self.started.saturating_add(1);
+    }
+
+    /// Feed one finished response body (the stream or a resume of it).
+    pub(crate) fn response_finished(&mut self, body: &[u8]) {
+        self.finished = self.finished.saturating_add(1);
+        self.retained_bytes = self.retained_bytes.saturating_add(body.len());
+        if self.retained_bytes > MAX_RETAINED_BODY_BYTES {
+            return;
+        }
+        let text = String::from_utf8_lossy(body);
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                self.done = true;
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<Value>(data) {
+                self.apply_event(&event);
+            }
+        }
+    }
+
+    /// A conversation request is still streaming (its body has not arrived).
+    pub(crate) fn pending(&self) -> bool {
+        self.started > self.finished
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        self.done
+    }
+
+    /// The final assistant answer (all final-channel fragments in order) once
+    /// the stream has ended, converted from DIL markup to Markdown.
+    pub(crate) fn final_reply(&self) -> Option<(String, String)> {
+        if !self.done {
+            return None;
+        }
+        let mut finals = self.messages.iter().filter(|message| message.final_answer);
+        let first = finals.next()?;
+        let mut text = first.text.clone();
+        for message in finals {
+            text.push_str(&message.text);
+        }
+        let text = dil_markup_to_markdown(&text);
+        (!text.trim().is_empty()).then(|| (first.id.clone(), text))
+    }
+
+    fn apply_event(&mut self, event: &Value) {
+        let Some(object) = event.as_object() else {
+            return;
+        };
+        if object.get("type").and_then(Value::as_str) == Some("message_stream_complete") {
+            self.done = true;
+            return;
+        }
+        let path = object.get("p").and_then(Value::as_str);
+        let op = object.get("o").and_then(Value::as_str);
+        let Some(value) = object.get("v") else {
+            return;
+        };
+        if let Some(message) = value
+            .get("message")
+            .filter(|_| matches!(path, None | Some("")))
+        {
+            self.add_message(message);
+            return;
+        }
+        match (path, op, value) {
+            // A patch is a list of operations; with no path/op it is implied.
+            (None | Some(""), None | Some("patch"), Value::Array(operations)) => {
+                for operation in operations {
+                    let (Some(path), Some(op)) = (
+                        operation.get("p").and_then(Value::as_str),
+                        operation.get("o").and_then(Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    if let Some(value) = operation.get("v") {
+                        self.apply_operation(path, op, value);
+                        self.last_op = Some((path.to_owned(), op.to_owned()));
+                    }
+                }
+            }
+            (Some(path), Some(op), value) if !path.is_empty() => {
+                self.apply_operation(path, op, value);
+                self.last_op = Some((path.to_owned(), op.to_owned()));
+            }
+            // A bare value continues the previous path and operation.
+            (None, None, Value::String(_)) => {
+                if let Some((path, op)) = self.last_op.clone() {
+                    self.apply_operation(&path, &op, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_message(&mut self, message: &Value) {
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let role = message.pointer("/author/role").and_then(Value::as_str);
+        let recipient = message.get("recipient").and_then(Value::as_str);
+        let channel = message.get("channel").and_then(Value::as_str);
+        let content_type = message
+            .pointer("/content/content_type")
+            .and_then(Value::as_str);
+        let text = message
+            .pointer("/content/parts/0")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let final_answer = role == Some("assistant")
+            && recipient.is_none_or(|recipient| recipient == "all")
+            && matches!(channel, None | Some("final"))
+            && content_type == Some("text");
+        if let Some(index) = self.messages.iter().position(|known| known.id == id) {
+            self.messages[index].final_answer = final_answer;
+            self.messages[index].text = text;
+            self.current = Some(index);
+        } else {
+            self.messages.push(Message {
+                id: id.to_owned(),
+                final_answer,
+                text,
+            });
+            self.current = Some(self.messages.len() - 1);
+        }
+        self.last_op = None;
+    }
+
+    fn apply_operation(&mut self, path: &str, op: &str, value: &Value) {
+        let Some(message) = self.current.and_then(|index| self.messages.get_mut(index)) else {
+            return;
+        };
+        match (path, op, value) {
+            ("/message/content/parts/0", "append", Value::String(text)) => {
+                message.text.push_str(text);
+            }
+            ("/message/content/parts/0", "replace", Value::String(text)) => {
+                message.text.clone_from(text);
+            }
+            // Commentary and tool-addressed messages are never the answer.
+            ("/message/channel", "replace", Value::String(channel)) => {
+                message.final_answer &= channel == "final";
+            }
+            ("/message/recipient", "replace", Value::String(recipient)) => {
+                message.final_answer &= recipient == "all";
+            }
+            _ => {}
+        }
+    }
+}
+
+/// DIL answers wrap Markdown in layout tags (`<box ...>`, `<text ...>`) and
+/// indent the wrapped content. Drop the tags and that indentation outside
+/// code fences; plain Markdown answers pass through unchanged.
+fn dil_markup_to_markdown(text: &str) -> String {
+    let tag = regex_lite_tag();
+    if !text.lines().any(|line| tag.is_match(line)) {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut in_fence = false;
+    let mut blank_run = 0;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            output.push_str(line.trim_start());
+            output.push('\n');
+            blank_run = 0;
+            continue;
+        }
+        if in_fence {
+            output.push_str(line);
+            output.push('\n');
+            continue;
+        }
+        let stripped = tag.replace_all(line, "");
+        let stripped = stripped.trim();
+        if stripped.is_empty() {
+            blank_run += 1;
+            if blank_run == 1 {
+                output.push('\n');
+            }
+            continue;
+        }
+        blank_run = 0;
+        output.push_str(stripped);
+        output.push('\n');
+    }
+    output.trim().to_owned()
+}
+
+fn regex_lite_tag() -> regex::Regex {
+    // Lowercase element names only, so Markdown autolinks and `<` text stay.
+    regex::Regex::new(r"</?[a-z][a-z0-9-]*(\s+[a-zA-Z_:][-a-zA-Z0-9_:.]*(=(\{[^}]*\}|\x22[^\x22]*\x22|'[^']*'|[^\s>]+))?)*\s*/?>")
+        .expect("static DIL tag regex")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(stream: &mut ReplyStream, events: &[&str]) {
+        let body: String = events
+            .iter()
+            .map(|event| format!("event: delta\ndata: {event}\n\n"))
+            .collect();
+        stream.request_started();
+        stream.response_finished(body.as_bytes());
+    }
+
+    const ASSISTANT_FINAL: &str = r##"{"v":{"message":{"id":"m-final","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["#"]}}},"c":3}"##;
+
+    #[test]
+    fn decodes_append_patch_and_bare_continuations_across_resumes() {
+        let mut stream = ReplyStream::default();
+        feed(
+            &mut stream,
+            &[
+                "\"v1\"",
+                r#"{"v":{"message":{"id":"m-user","author":{"role":"user"},"recipient":"all","content":{"content_type":"text","parts":["question"]}}}}"#,
+                r#"{"v":{"message":{"id":"m-tool","author":{"role":"assistant"},"recipient":"api_tool.call_tool","content":{"content_type":"code","parts":[]}}}}"#,
+                ASSISTANT_FINAL,
+                r#"{"o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":" Title\n\n"},{"p":"/message/metadata/x","o":"replace","v":1}]}"#,
+                r#"{"v":[{"p":"/message/content/parts/0","o":"append","v":"First "}]}"#,
+                r#"{"v":"line"}"#,
+            ],
+        );
+        // The first body was cut before [DONE]: still pending an answer.
+        assert!(!stream.done());
+        assert_eq!(stream.final_reply(), None);
+        feed(
+            &mut stream,
+            &[
+                r#"{"p":"/message/content/parts/0","o":"append","v":" continues."}"#,
+                r#"{"type":"message_stream_complete"}"#,
+            ],
+        );
+        assert!(stream.done() && !stream.pending());
+        assert_eq!(
+            stream.final_reply(),
+            Some((
+                "m-final".to_owned(),
+                "# Title\n\nFirst line continues.".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn commentary_and_tool_messages_are_not_the_answer() {
+        let mut stream = ReplyStream::default();
+        feed(
+            &mut stream,
+            &[
+                r#"{"v":{"message":{"id":"c","author":{"role":"assistant"},"recipient":"all","channel":"commentary","content":{"content_type":"text","parts":["narration"]}}}}"#,
+                r#"{"v":{"message":{"id":"t","author":{"role":"tool"},"recipient":"all","content":{"content_type":"text","parts":["tool output"]}}}}"#,
+            ],
+        );
+        stream.response_finished(b"data: [DONE]\n\n");
+        assert_eq!(stream.final_reply(), None);
+    }
+
+    #[test]
+    fn final_fragments_concatenate_and_dil_tags_become_markdown() {
+        let mut stream = ReplyStream::default();
+        feed(
+            &mut stream,
+            &[
+                r#"{"v":{"message":{"id":"a","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["Intro\n\n<box background=\"surface-secondary\" padding={2}>\n    **Step**\n\n    <text color=\"secondary\" size=\"xs\">Detail</text>\n"]}}}}"#,
+                r#"{"v":{"message":{"id":"b","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["</box>\n\n```rust\n    let x = 1;\n```\nSee <https://example.com>."]}}}}"#,
+                "[DONE]",
+            ],
+        );
+        let (id, text) = stream.final_reply().expect("answer");
+        assert_eq!(id, "a");
+        assert_eq!(
+            text,
+            "Intro\n\n**Step**\n\nDetail\n\n```rust\n    let x = 1;\n```\nSee <https://example.com>."
+        );
+    }
+
+    #[test]
+    fn only_reply_stream_endpoints_are_observed() {
+        let url = |path: &str| url::Url::parse(&format!("https://chatgpt.com{path}")).unwrap();
+        assert!(is_reply_stream_request(
+            "POST",
+            &url("/backend-api/f/conversation")
+        ));
+        assert!(is_reply_stream_request(
+            "post",
+            &url("/backend-api/f/conversation/resume")
+        ));
+        assert!(!is_reply_stream_request(
+            "POST",
+            &url("/backend-api/f/conversation/prepare")
+        ));
+        assert!(!is_reply_stream_request(
+            "GET",
+            &url("/backend-api/f/conversation")
+        ));
+        let other = url::Url::parse("https://example.com/backend-api/f/conversation").unwrap();
+        assert!(!is_reply_stream_request("POST", &other));
+    }
+}

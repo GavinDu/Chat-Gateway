@@ -726,6 +726,77 @@ fn is_provider_failure_notice(provider: &str, text: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
+mod chatgpt_reply_source_tests {
+    use super::{adopt_chatgpt_reply_source, chatgpt_reply_source_pending};
+    use crate::providers::chatgpt::reply_stream::ReplyStream;
+    use crate::providers::common::decode_response_probe;
+    use std::sync::Mutex;
+
+    const ANSWER: &[u8] = br#"data: {"v":{"message":{"id":"m","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["The answer."]}}}}
+
+data: [DONE]
+
+"#;
+
+    fn notice_probe() -> crate::providers::common::ResponseProbe {
+        decode_response_probe(
+            serde_json::json!({"text": "This response couldn\u{2019}t load", "count": 1}),
+        )
+    }
+
+    #[test]
+    fn render_failure_notice_waits_for_and_adopts_the_reply_stream() {
+        let source = Mutex::new(ReplyStream::default());
+        source.lock().unwrap().request_started();
+        let mut probe = notice_probe();
+        // Stream still open: not adoptable yet, and the notice must wait.
+        assert!(chatgpt_reply_source_pending(Some(&source)));
+        assert!(!adopt_chatgpt_reply_source(
+            "chatgpt",
+            Some(&source),
+            &mut probe
+        ));
+        source.lock().unwrap().response_finished(ANSWER);
+        assert!(!chatgpt_reply_source_pending(Some(&source)));
+        assert!(adopt_chatgpt_reply_source(
+            "chatgpt",
+            Some(&source),
+            &mut probe
+        ));
+        assert_eq!(probe.text.as_deref(), Some("The answer."));
+        assert!(probe.stream_done);
+    }
+
+    #[test]
+    fn rendered_answers_and_other_providers_are_left_alone() {
+        let source = Mutex::new(ReplyStream::default());
+        source.lock().unwrap().request_started();
+        source.lock().unwrap().response_finished(ANSWER);
+        let mut rendered =
+            decode_response_probe(serde_json::json!({"text": "Page text", "count": 1}));
+        assert!(!adopt_chatgpt_reply_source(
+            "chatgpt",
+            Some(&source),
+            &mut rendered
+        ));
+        assert_eq!(rendered.text.as_deref(), Some("Page text"));
+        let mut probe = notice_probe();
+        assert!(!adopt_chatgpt_reply_source("chatgpt", None, &mut probe));
+        assert!(!chatgpt_reply_source_pending(None));
+        // A stream that ended without an answer stays a failure.
+        let empty = Mutex::new(ReplyStream::default());
+        empty.lock().unwrap().request_started();
+        empty.lock().unwrap().response_finished(b"data: [DONE]\n\n");
+        assert!(!chatgpt_reply_source_pending(Some(&empty)));
+        assert!(!adopt_chatgpt_reply_source(
+            "chatgpt",
+            Some(&empty),
+            &mut probe
+        ));
+    }
+}
+
+#[cfg(test)]
 mod provider_failure_notice_tests {
     use super::is_provider_failure_notice;
 
@@ -2224,6 +2295,101 @@ pub(crate) async fn run_send_with_terminal_url(
     chunks: mpsc::Sender<Result<ProviderChunk>>,
     terminal_url: &mut Option<String>,
 ) {
+    // ChatGPT: observe this attempt's own conversation stream, so an answer
+    // whose rich-markup render fails in the page can still be delivered
+    // (#1933). Observers are page-scoped and removed when the attempt ends.
+    let reply_source = (adapter.name() == "chatgpt").then(|| {
+        let source = Arc::new(std::sync::Mutex::new(
+            chatgpt::reply_stream::ReplyStream::default(),
+        ));
+        let on_request = Arc::clone(&source);
+        let request_id = page.on_request(Arc::new(move |info| {
+            if chatgpt::reply_stream::is_reply_stream_request(&info.method, &info.url) {
+                if let Ok(mut source) = on_request.lock() {
+                    source.request_started();
+                }
+            }
+        }));
+        let on_response = Arc::clone(&source);
+        let response_id = page.on_response(Arc::new(move |info, response| {
+            if chatgpt::reply_stream::is_reply_stream_request(&info.method, &info.url) {
+                if let Ok(mut source) = on_response.lock() {
+                    source.response_finished(&response.body);
+                }
+            }
+        }));
+        (source, request_id, response_id)
+    });
+    run_send_loop(
+        adapter,
+        page,
+        prompt,
+        timeout,
+        poll_tick,
+        policy,
+        chunks,
+        terminal_url,
+        reply_source.as_ref().map(|(source, _, _)| source.as_ref()),
+    )
+    .await;
+    if let Some((_, request_id, response_id)) = reply_source {
+        page.off_request(request_id);
+        page.off_response(response_id);
+    }
+}
+
+/// How long a "couldn't load" notice may wait for the attempt's still-open
+/// reply stream before it is treated as the provider failure it reads as.
+const CHATGPT_RENDER_FAILURE_STREAM_GRACE: Duration = Duration::from_secs(120);
+
+/// When ChatGPT's page shows its "couldn't load" notice but the attempt's own
+/// conversation stream ended with a final answer, use that answer (#1933).
+fn adopt_chatgpt_reply_source(
+    provider: &str,
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+    probe: &mut common::ResponseProbe,
+) -> bool {
+    let Some(source) = source else {
+        return false;
+    };
+    if !is_provider_failure_notice(provider, probe.text.as_deref()) {
+        return false;
+    }
+    let Some((_, text)) = source.lock().ok().and_then(|source| source.final_reply()) else {
+        return false;
+    };
+    probe.text = Some(text);
+    probe.stream_done = true;
+    true
+}
+
+/// The attempt's conversation stream is still open, so a "couldn't load"
+/// notice is not yet a final failure.
+fn chatgpt_reply_source_pending(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> bool {
+    source
+        .and_then(|source| {
+            source
+                .lock()
+                .ok()
+                .map(|source| source.pending() && !source.done())
+        })
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_send_loop(
+    adapter: Arc<dyn SiteAdapter>,
+    page: &mut Page,
+    prompt: String,
+    timeout: Duration,
+    poll_tick: Duration,
+    policy: ProviderSendPolicy,
+    chunks: mpsc::Sender<Result<ProviderChunk>>,
+    terminal_url: &mut Option<String>,
+    reply_source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) {
     *terminal_url = None;
     use crate::metaai_timing::{Step, Timer};
     use chatgpt::attempt_diagnostics::{self as observation, Stage};
@@ -2408,6 +2574,9 @@ pub(crate) async fn run_send_with_terminal_url(
         .then(|| regex::Regex::new(r"\[\d+\]").expect("static regex"));
     let mut citation_filter = citation_re.as_ref().map(|_| CitationDeltaFilter::new());
     let mut tracker = ResponseDeltaTracker::new(baseline.take());
+    // First time the final probe showed ChatGPT's "couldn't load" notice
+    // while the attempt's reply stream was still open (#1933).
+    let mut render_failed_since: Option<Instant> = None;
     let mut stable_ticks = 0u32;
     let mut last_delta_at: Option<Instant> = None;
     let mut fresh_stop = FreshStopSignal::new(baseline_probe.streaming);
@@ -2553,6 +2722,14 @@ pub(crate) async fn run_send_with_terminal_url(
             adapter.response_probe(page, check_body_challenge)
         };
         let adopted_stream_reply = probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
+        if adopt_chatgpt_reply_source(adapter.name(), reply_source, &mut probe) {
+            tracing::info!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                polls = poll_count,
+                "page could not render the reply; using the provider reply stream"
+            );
+        }
         // An agentic turn renders narration ("I'm creating ...") before its
         // tool calls; that page text may already be streamed when the
         // provider's own reply arrives and does not continue it. Keep the
@@ -2816,6 +2993,7 @@ pub(crate) async fn run_send_with_terminal_url(
                             adapter.response_probe(page, true)
                         };
                         final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
+                        adopt_chatgpt_reply_source(adapter.name(), reply_source, &mut final_probe);
                         metrics.record_browser_poll(
                             adapter.name(),
                             1,
@@ -3001,6 +3179,7 @@ pub(crate) async fn run_send_with_terminal_url(
                     adapter.response_probe(page, true)
                 };
                 final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
+                adopt_chatgpt_reply_source(adapter.name(), reply_source, &mut final_probe);
                 metrics.record_browser_poll(
                     adapter.name(),
                     1,
@@ -3054,6 +3233,21 @@ pub(crate) async fn run_send_with_terminal_url(
                     fresh_stop.saw_fresh_generation(),
                     confirmed_post_answer_affordance,
                 ) {
+                    stable_ticks = 0;
+                    continue;
+                }
+                // The page shows ChatGPT's "couldn't load" notice while this
+                // attempt's own reply stream is still open: the render failed,
+                // the answer may not have. Keep waiting for the stream (#1933);
+                // the attempt deadline still bounds the wait.
+                if emitted_bytes == 0
+                    && is_provider_failure_notice(adapter.name(), final_probe.text.as_deref())
+                    && chatgpt_reply_source_pending(reply_source)
+                    && render_failed_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        < CHATGPT_RENDER_FAILURE_STREAM_GRACE
+                {
                     stable_ticks = 0;
                     continue;
                 }
