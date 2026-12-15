@@ -221,7 +221,8 @@ def capture(args) -> Path:
                     audit_details.append(detail)
                 except CaptureError as exc:
                     manifest.setdefault("record_errors", []).append({
-                        "source": "audit_detail", "reason": str(exc)
+                        "source": "audit_detail", "resource_id": request_id,
+                        "reason": str(exc)
                     })
             offset += len(rows)
             if len(rows) < 1000:
@@ -235,7 +236,8 @@ def capture(args) -> Path:
             "listed": len(audit_requests),
             "details": len(audit_details),
             "reported_total_since_filter": total,
-            "complete": total is None or total <= len(audit_requests),
+            "complete": (total is None or total <= len(audit_requests))
+                        and len(audit_details) == len(audit_requests),
             "page_size": 1000,
         }
         if total is not None and total > len(audit_requests):
@@ -280,7 +282,8 @@ def capture(args) -> Path:
                     conversation_count += 1
                 except CaptureError as exc:
                     manifest.setdefault("record_errors", []).append({
-                        "source": "conversation_export", "reason": str(exc)
+                        "source": "conversation_export", "resource_id": conversation_id,
+                        "reason": str(exc)
                     })
             manifest["sources"]["conversations"] = {
                 "status": "captured",
