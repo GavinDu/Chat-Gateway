@@ -7,6 +7,9 @@ This complements [the verification standard](../docs/PROVIDER_VERIFICATION_STAND
 ### Shareable, versioned evidence
 For real provider traffic, retain only UTC timestamps, opaque run/attempt IDs, provider/model, transport/request kind, runtime build identity, observed lifecycle events, typed outcome/error category, timings, byte/event/content-part counts, health, Prometheus series and bounded resource metrics. Never store real prompts, replies, attachment bytes, image URLs, DOM HTML, cookies, tokens, account identifiers, private conversation/thread IDs or raw WebSocket frames in Git, issues, CI artifacts or shared logs.
 
+### Owner-private request audit
+Every `/v1/*` request is recorded with its delivered response, provider attempt spans, dispatched prompts and provider errors in the owner-only audit store (`docs/REQUEST_AUDIT.md`). `scripts/collect_e2e_evidence.py` exports it, plus stored conversations, to the gitignored `e2e/private/` tree. Start investigations at `/v1/audit/requests`.
+
 ### Owner-private raw captures
 The code has an opt-in capture facility controlled by CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_DIR. It writes owner-only files (directory 0700, file 0600) and is disabled when unset. It can retain buffered HTTP response bodies, request/response metadata and, where the ChatGPT bridge is wired, WebSocket frames. DOM snapshots are captured only at explicit call sites.
 

@@ -73,6 +73,6 @@ on a `docs/e2e-...` branch through the normal PR workflow.
   terminates the attempts. See #1648, #1649, PRs #1790/#1791.
 - `cases/2026-12-10-code-block-truncation-verdict/` — MetaAI code-block
   text existed in DOM textContent but was absent from extracted text;
-  source-side capture is still needed to complete reconstruction.
+  source-stream fidelity was completed in #1817 (closed 2026-12-13).
 - `cases/2026-12-15-provider-baseline/` — source audit with live runtime
   collection explicitly blocked; no live prompts were sent.

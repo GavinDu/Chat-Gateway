@@ -14,7 +14,7 @@
 | Provider | Catalog | Work scope | Live status in this run | Known evidence / open concern |
 | --- | --- | --- | --- | --- |
 | ChatGPT | Registered | Active browser-backed scope | Blocked / not observed | #1732 acceptance remains separate; #1918 tracks browser layout cost, with #1925 merged performance work; current live metrics not captured |
-| Meta AI | Registered | Active browser-backed scope | Blocked / not observed | #1814 established code-block extraction blindness; #1817 source fidelity still needs grounded capture; historical long-task stall case exists |
+| Meta AI | Registered | Active browser-backed scope | Blocked / not observed | #1814 established code-block extraction blindness; #1817 source-stream code-block fidelity was closed as completed on 2026-12-13; historical long-task stall case exists |
 | Claude | Registered | Deferred / not selected | Not run | No current live acceptance in this run |
 | Gemini | Registered | Deferred / not selected | Not run | No current live acceptance in this run |
 | Grok | Registered | Deferred / not selected | Not run | No current live acceptance in this run |
