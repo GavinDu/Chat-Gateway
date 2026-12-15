@@ -1419,6 +1419,37 @@ mod tests {
     }
 
     #[test]
+    fn request_list_offset_pages_are_deterministic() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        for id in ["req-001", "req-002", "req-003"] {
+            let trace = audit.begin(&request(id, None), b"{}").unwrap();
+            *trace.http_status.lock().unwrap() = Some(200);
+            trace.finish("completed", b"{}", 2, false);
+            drop(trace);
+        }
+        audit.flush();
+        let page = list_requests(
+            &dir.join("audit.sqlite3"),
+            &ListQuery {
+                limit: Some(2),
+                offset: Some(1),
+                ..ListQuery::default()
+            },
+        )
+        .unwrap();
+        let ids = page["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["request_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["req-002", "req-001"]);
+        assert_eq!(page["summary"]["total"], 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stream_errors_and_failed_outcomes_are_unanswered() {
         let dir = temp_dir();
         let audit = store(&dir);
