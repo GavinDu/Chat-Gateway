@@ -50,6 +50,42 @@ effect like the 2026-12-13 one would have shown up as a new branch.
 | 4 | Meta AI refuses the Build agent prompt ("blocked by our security system") | A provider safety filter (#1873 family) | Not evaded, by policy. With ChatGPT able to finish (fix 1), `cg-auto` gets an answer |
 | 5 | Compaction of the old session (86 KB) | The session was too large: Meta AI refused it, and ChatGPT produced no first output in 150 s | Start new sessions. The 24K context limit keeps compactions small, and the 300 s ChatGPT cap gives Thinking time |
 
-## Pass 2
+## Pass 2: gateway `1e8007a5` (fixes #1937, #1938, ChatGPT cap 300 s)
 
-See below. It was recorded after the fixes were deployed.
+This was a fresh OpenCode session with the same agent, model and prompt.
+
+| Time (UTC) | Request | Kind | Request size | Duration | HTTP | Answered | Trail |
+|---|---|---|---|---|---|---|---|
+| 14:19:48 | `ccdab28b` | primary | 20,741 B | 198.7 s | 502 | no (`error`) | metaai refused at 4.2 s; chatgpt dispatched at 4.3 s, no content, then "failed to produce a reply" at 198.7 s |
+| 14:23:07 | `1dcba069` | primary (OpenCode retry) | 20,741 B | 10.8 s | none (`client_disconnected`) | no | chatgpt cooling down (skipped); metaai refused at 4.5 s; one cooldown wait, not a spin (#1938 fix confirmed); the operator interrupted it before it reached ChatGPT |
+
+**Answered: 0 of 2.**
+
+**ChatGPT connector side effect (#1872).** While `ccdab28b` was running,
+ChatGPT's own agent treated the Build prompt as a task for itself. Using
+the GitHub connector linked to the owner's ChatGPT account, it pushed branch
+`feat/e2e-evidence-collector` (7 commits, 14:22:17–14:23:04 UTC) to the real
+repository. No PR was opened and `main` was untouched. The ChatGPT page
+returned no reply text, so the gateway reported a provider failure (502).
+This matches the 2026-12-13 incident. The OpenCode turn was interrupted to
+stop further retries.
+
+The #1937 fix was not exercised: ChatGPT produced no reply content this time.
+
+## Conclusions
+
+1. **Duration and delivery.** All 5 OpenCode Build-agent requests across both
+   passes went unanswered: 4 got an error response (150–199 s for ChatGPT
+   attempts, 29 s for the refusal), and 1 was cancelled by the client. Synthetic
+   controls answered: ChatGPT in 23 s, Meta AI in 6 s. The audit closed every
+   request with a status; none was left without a record.
+2. **This prompt cannot be served by `cg-auto` as is.** Meta AI refuses the
+   Build agent prompt every time (safety filter). ChatGPT treats it as a task
+   for its own agent and connectors instead of answering it, which has a
+   real-world side effect on the repository.
+3. **Gateway fixes shipped from this e2e:** #1937 (a complete answer was
+   discarded at the cap), #1938 (pool spin after a refusal), and labelled
+   lifecycle outcomes.
+4. **Remaining work:** #1872 (connector side effects: disable connectors in
+   the ChatGPT account, or use the tool-less `gateway` agent), and #1933
+   (ChatGPT failure detail).
