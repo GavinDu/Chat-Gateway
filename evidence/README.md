@@ -5,7 +5,13 @@ OpenCode E2E investigations.
 
 ## Capture a reconstructable snapshot
 
-From the repository root, with the intended gateway already running:
+From the repository root, first run the offline collector tests:
+
+```sh
+python3 -B -m unittest scripts/test_collect_e2e_evidence.py
+```
+
+Then, with the intended gateway already running:
 
 ```sh
 python3 -B scripts/collect_e2e_evidence.py \
