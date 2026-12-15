@@ -1,7 +1,7 @@
 (() => {
   const metaEditor = __ELEMENT__;
   if (!['https://www.meta.ai', 'https://meta.ai'].includes(location.origin)) return false;
-  const selector = 'div[contenteditable="true"][role="textbox"]';
+  const selector = __METAAI_EDITOR__;
   const eligible = node => {
     try {
       return node.matches(selector) && node.getClientRects().length > 0 &&

@@ -24,18 +24,19 @@ pub struct MistralAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/mistral.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/mistral.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://chat.mistral.ai",
-    picker: &["button.model-selector", "text:div=Mistral Large", "select"],
-    input: &[
-        "textarea[placeholder*=\"Ask\"]",
-        "div[contenteditable=\"true\"]",
-        "textarea.chat-input",
-    ],
-    send: &["button[aria-label=\"Send\"]", "button.submit"],
-    response: &["div.markdown", "div.assistant-message", "div.prose"],
-    model_keywords: "mistral|codestral|pixtral|ministral",
-    model_pairs: &[],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]

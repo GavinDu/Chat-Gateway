@@ -1,0 +1,38 @@
+# Meta AI (www.meta.ai) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order.
+selectors:
+  picker:
+    - 'text:button=Llama'
+    - 'div.model-switcher'
+    - 'button[aria-label*="model"]'
+  input:
+    - 'div[contenteditable="true"][role="textbox"]'
+    - 'textarea[placeholder*="Ask"]'
+    - 'div[contenteditable="true"]'
+  send:
+    - 'button[aria-label="Send"]'
+    - 'button:has(svg[data-testid="send"])'
+  response:
+    - 'div[data-testid="bot-message"]'
+    - 'div.message.assistant'
+    - 'div.prose'
+    - '[data-message-author-role="assistant"]'
+    - '[data-testid*="bot-message"]'
+    - '[data-testid*="assistant"]'
+    - '.assistant-response'
+    - '.bot-message'
+model_keywords: 'metaai|meta|llama'
+model_pairs:
+  - trigger: "button[aria-label*='model' i], button[aria-label*='llama' i], [data-testid*='model' i], [data-model-selector]"
+    options: "[role='menuitem'], [role='option'], [data-model-option]"
+  - trigger: "[role='button'][aria-haspopup='menu']"
+    options: "[role='menuitem'], [role='option']"
+extras:
+  # The Lexical composer. Paste and Enter go only to exactly one visible,
+  # focused editor; the plain form is used before Lexical marks it.
+  editor: 'div[contenteditable="true"][role="textbox"]'
+  lexical_editor: 'div[contenteditable="true"][role="textbox"][data-lexical-editor="true"]'
+  # Where a sent prompt appears as the user's turn (send acknowledgment),
+  # and the reply body that must never count as that turn.
+  user_turn_candidates: 'main div,main p'
+  reply_body: 'div.prose'

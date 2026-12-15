@@ -1,0 +1,22 @@
+# Gemini (gemini.google.com) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order.
+selectors:
+  picker:
+    - 'button.model-picker'
+    - 'mat-select'
+    - 'text:button=Gemini'
+  input:
+    - 'rich-textarea[aria-label]'
+    - 'div[contenteditable="true"][role="textbox"]'
+    - 'div[contenteditable="true"]'
+  send:
+    - 'button[aria-label="Send message"]'
+    - 'button.send-button'
+  response:
+    - 'model-response'
+    - 'div.response-container'
+    - 'div.model-response-text'
+model_keywords: 'gemini'
+model_pairs:
+  - trigger: "button[aria-label*='model' i], [data-test-id*='model' i], .bard-mode-switcher"
+    options: "[role='menuitem'], [role='option'], mat-option, [data-test-id*='model-option' i]"

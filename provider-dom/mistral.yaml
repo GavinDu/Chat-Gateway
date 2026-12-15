@@ -1,0 +1,20 @@
+# Mistral (chat.mistral.ai) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order.
+selectors:
+  picker:
+    - 'button.model-selector'
+    - 'text:div=Mistral Large'
+    - 'select'
+  input:
+    - 'textarea[placeholder*="Ask"]'
+    - 'div[contenteditable="true"]'
+    - 'textarea.chat-input'
+  send:
+    - 'button[aria-label="Send"]'
+    - 'button.submit'
+  response:
+    - 'div.markdown'
+    - 'div.assistant-message'
+    - 'div.prose'
+model_keywords: 'mistral|codestral|pixtral|ministral'
+model_pairs: []

@@ -89,23 +89,35 @@ pub struct MetaAIAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/metaai.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/metaai.rs"));
+}
+
+/// A Meta AI page script with its selectors from `provider-dom/metaai.yaml`.
+/// Apply before any caller data (a prompt) is substituted into the source.
+pub(crate) fn page_script(source: &str) -> String {
+    source
+        .replace("__METAAI_EDITOR__", &common::js_string(dom::EDITOR))
+        .replace(
+            "__METAAI_LEXICAL_EDITOR__",
+            &common::js_string(dom::LEXICAL_EDITOR),
+        )
+        .replace(
+            "__METAAI_USER_TURN_CANDIDATES__",
+            &common::js_string(dom::USER_TURN_CANDIDATES),
+        )
+        .replace("__METAAI_REPLY_BODY__", &common::js_string(dom::REPLY_BODY))
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://www.meta.ai",
-    picker: &["text:button=Llama", "div.model-switcher", "button[aria-label*=\"model\"]"],
-    input: &["div[contenteditable=\"true\"][role=\"textbox\"]", "textarea[placeholder*=\"Ask\"]", "div[contenteditable=\"true\"]"],
-    send: &["button[aria-label=\"Send\"]", "button:has(svg[data-testid=\"send\"])"],
-    response: &[
-        "div[data-testid=\"bot-message\"]",
-        "div.message.assistant",
-        "div.prose",
-        "[data-message-author-role=\"assistant\"]",
-        "[data-testid*=\"bot-message\"]",
-        "[data-testid*=\"assistant\"]",
-        ".assistant-response",
-        ".bot-message",
-    ],
-    model_keywords: "metaai|meta|llama",
-    model_pairs: &[("button[aria-label*='model' i], button[aria-label*='llama' i], [data-testid*='model' i], [data-model-selector]", "[role='menuitem'], [role='option'], [data-model-option]"), ("[role='button'][aria-haspopup='menu']", "[role='menuitem'], [role='option']")],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]
@@ -260,7 +272,7 @@ mod native_flow_regressions {
     }
 
     fn script(source: &str, origin: &str, prompt: &str) -> String {
-        source
+        super::page_script(source)
             .replace("__COMPOSER_TEXT__", include_str!("metaai_composer_text.js"))
             .replace("location.origin", &serde_json::to_string(origin).unwrap())
             .replace("__PROMPT__", &serde_json::to_string(prompt).unwrap())
@@ -406,7 +418,7 @@ line two</div>
         let mut page = browser.new_page().await.unwrap();
         fixture(&mut page, r#"<section style="pointer-events:none"><div id="editor" contenteditable="true" role="textbox" data-lexical-editor="true" style="pointer-events:auto">draft</div></section>"#).await;
         page.evaluate("document.querySelector('#editor').focus()");
-        let helper = include_str!("metaai_composer_pointer.js")
+        let helper = super::page_script(include_str!("metaai_composer_pointer.js"))
             .replace("location.origin", "'https://www.meta.ai'")
             .replace("__ELEMENT__", "el");
         let probe =

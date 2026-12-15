@@ -925,10 +925,10 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
         const ordinary = () => node.querySelector('*')
             ? visibleText(node)
             : (node.textContent || '');
-        if (!node.matches('[class*="DilResponseRoot-"]')) return ordinary();
-        const blocks = Array.from(node.querySelectorAll('[class*="MarkdownRoot-"]'))
+        if (!node.matches(__CHATGPT_RESPONSE_ROOT__)) return ordinary();
+        const blocks = Array.from(node.querySelectorAll(__CHATGPT_MARKDOWN_BLOCK__))
             .filter(block => {
-                const parentBlock = block.parentElement?.closest('[class*="MarkdownRoot-"]');
+                const parentBlock = block.parentElement?.closest(__CHATGPT_MARKDOWN_BLOCK__);
                 if (parentBlock && node.contains(parentBlock)) return false;
                 if (!block.getClientRects().length ||
                     block.closest('button, [role="button"], [hidden], [inert], [aria-hidden="true"]')) return false;
@@ -946,6 +946,22 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     };
 "#;
 
+/// A selector or label as a JavaScript string literal for page scripts.
+pub(crate) fn js_string(value: &str) -> String {
+    serde_json::to_string(value).expect("a &str always serializes")
+}
+
+/// The rendered-text helper with ChatGPT's reply structure from provider-dom.
+pub(crate) fn response_rendered_text_js() -> String {
+    use crate::providers::chatgpt::dom;
+    RESPONSE_RENDERED_TEXT_JS
+        .replace("__CHATGPT_RESPONSE_ROOT__", &js_string(dom::RESPONSE_ROOT))
+        .replace(
+            "__CHATGPT_MARKDOWN_BLOCK__",
+            &js_string(dom::MARKDOWN_BLOCK),
+        )
+}
+
 /// Read response text, response-node count, and streaming state in one
 /// JavaScript evaluation per polling tick.
 pub fn response_probe(
@@ -960,7 +976,8 @@ pub fn response_probe(
         return ResponseProbe::default();
     };
     let nontransparent = nontransparent_ancestors_expression("el");
-    let response_text_js = RESPONSE_RENDERED_TEXT_JS;
+    let response_text_js = response_rendered_text_js();
+    let chatgpt_response_root = js_string(crate::providers::chatgpt::dom::RESPONSE_ROOT);
     let script = format!(
         r#"(() => {{
             const selectors = {selectors};
@@ -1286,7 +1303,7 @@ pub fn response_probe(
                                 }})(),
                             }}));
                         let dil = false;
-                        try {{ dil = lastResponseNode.matches('[class*="DilResponseRoot-"]'); }} catch (_) {{}}
+                        try {{ dil = lastResponseNode.matches({chatgpt_response_root}); }} catch (_) {{}}
                         replyControls = {{
                             turnScope: turn ? String(turn.tagName || "").toLowerCase() : null,
                             nodeIsDil: dil,
@@ -2502,7 +2519,9 @@ fn nontransparent_ancestors_expression(element: &str) -> String {
 /// button itself overrides the inherited style to pointer-events:auto.
 /// Keep the JS loop-local distinct from callers' button/input names.
 fn pointer_enabled_ancestors_expression(element: &str) -> String {
-    let metaai_editor = include_str!("metaai_composer_pointer.js").replace("__ELEMENT__", element);
+    let metaai_editor =
+        crate::providers::metaai::page_script(include_str!("metaai_composer_pointer.js"))
+            .replace("__ELEMENT__", element);
     format!(
         "(() => {{ for (let pointerAncestor = {element}; pointerAncestor; pointerAncestor = pointerAncestor.parentElement) {{ if (window.getComputedStyle(pointerAncestor).pointerEvents === 'none') return {metaai_editor}; }} return true; }})()"
     )
@@ -3483,12 +3502,12 @@ pub async fn human_type(page: &Page, selectors: &[&str], text: &str) -> anyhow::
 
 pub(crate) async fn submit_metaai_focused(page: &mut Page, prompt: &str) -> anyhow::Result<()> {
     let expected = serde_json::to_string(prompt)?;
-    let read = include_str!("metaai_user_turn.js")
+    let read = crate::providers::metaai::page_script(include_str!("metaai_user_turn.js"))
         .replace("__COMPOSER_TEXT__", include_str!("metaai_composer_text.js"))
         .replace("__PROMPT__", &expected);
     let dispatch_timer = StepTimer::start(TimingStep::SendDispatch);
     let before = page.evaluate(&read)["count"].as_f64().unwrap_or(0.0);
-    let send = include_str!("metaai_keyboard_send.js")
+    let send = crate::providers::metaai::page_script(include_str!("metaai_keyboard_send.js"))
         .replace("__COMPOSER_TEXT__", include_str!("metaai_composer_text.js"))
         .replace("__PROMPT__", &expected);
     let status = page.evaluate(&send);
@@ -3534,7 +3553,7 @@ pub(crate) async fn type_provider_prompt(
             .copied()
             .find(|selector| visible_composer_exists(page, &[*selector]))
             .ok_or_else(|| anyhow::anyhow!("actionable provider composer unavailable"))?;
-        let script = include_str!("metaai_paste.js")
+        let script = crate::providers::metaai::page_script(include_str!("metaai_paste.js"))
             .replace("__SELECTOR__", &serde_json::to_string(selector)?)
             .replace("__PROMPT__", &serde_json::to_string(text)?);
         if page.evaluate(&script).as_bool() != Some(true) {
@@ -3652,8 +3671,9 @@ async fn prepare_typing<'a>(
     // ProseMirror paste handler. Its native paste acknowledgment is useful
     // only if the exact rendered draft survives the existing verification.
     // Never set a synthetic value or textContent for failed rich-text edits.
+    let chatgpt_form_composer = js_string(crate::providers::chatgpt::dom::FORM_COMPOSER);
     let chatgpt_paste_js = format!(
-        r#"if (el.matches('form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]')) {{
+        r#"if (el.matches({chatgpt_form_composer})) {{
             // A follow-up request can find a stale draft restored into the
             // editor. ProseMirror keeps its own selection and syncs it from
             // the DOM only on selectionchange, so the DOM range above alone
@@ -5487,7 +5507,7 @@ pub fn probe_selector_groups(
 pub fn last_element_text(page: &Page, selector: &str) -> Option<String> {
     let sel_js = serde_json::to_string(selector).ok()?;
     let nontransparent = nontransparent_ancestors_expression("node");
-    let response_text_js = RESPONSE_RENDERED_TEXT_JS;
+    let response_text_js = response_rendered_text_js();
     let js = format!(
         r#"(() => {{
             const nodes = Array.from(document.querySelectorAll({sel_js}));
@@ -6405,10 +6425,11 @@ fn composer_disappearance_forensics(page: &Page, selector: &str) -> Option<Strin
     let selector_js = serde_json::to_string(selector).ok()?;
     let el_js = visible_input_query(&selector_js);
     let draft = composer_draft_expression("el");
+    let composer_form = js_string(crate::providers::chatgpt::dom::COMPOSER_FORM);
     let value = page.evaluate(&format!(
         r#"(() => {{
             const el = {el_js};
-            const form = (el && el.closest('form')) || document.querySelector('form[data-chatgpt-composer]');
+            const form = (el && el.closest('form')) || document.querySelector({composer_form});
             const count = q => {{ try {{ return form ? form.querySelectorAll(q).length : -1; }} catch (_) {{ return -1; }} }};
             const formText = form ? String(form.innerText || form.textContent || '') : '';
             return {{

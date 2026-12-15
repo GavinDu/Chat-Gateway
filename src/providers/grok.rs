@@ -11,29 +11,19 @@ pub struct GrokAdapter {
 }
 
 // Keep explicit send controls only; generic submit/SVG fallbacks can hit unrelated forms.
+/// Generated from `provider-dom/grok.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/grok.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://grok.com",
-    picker: &[
-        "text:button=Grok",
-        "select.model-selector",
-        "div.model-picker",
-    ],
-    input: &[
-        // Exact existing chat identifiers beat broad Ask/search candidates.
-        // Never derive new production selectors from synthetic fixtures.
-        "textarea[aria-label=\"Ask Grok anything\"]",
-        "textarea[name=\"message\"]",
-        "div[contenteditable=\"true\"][role=\"textbox\"]",
-        "textarea[placeholder*=\"Ask\"]",
-    ],
-    send: &["button[aria-label=\"Send\"]", "button.send-button"],
-    response: &[
-        "div[data-testid=\"grok-response\"]",
-        "div.markdown",
-        "div.response-content",
-    ],
-    model_keywords: "grok",
-    model_pairs: &[],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]

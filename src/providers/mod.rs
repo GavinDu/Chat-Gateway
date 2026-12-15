@@ -4985,3 +4985,44 @@ mod provider_refusal_send_terminal_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod provider_dom_tests {
+    use super::{chatgpt, common, metaai, ADAPTERS};
+
+    #[test]
+    fn every_adapter_has_exactly_one_provider_dom_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("provider-dom");
+        let mut files: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let mut ids: Vec<String> = ADAPTERS.iter().map(|spec| spec.id.to_owned()).collect();
+        files.sort();
+        ids.sort();
+        assert_eq!(files, ids, "provider-dom/<id>.yaml per adapter, no strays");
+    }
+
+    #[test]
+    fn page_scripts_receive_every_provider_dom_selector() {
+        for source in [
+            include_str!("metaai_composer_pointer.js"),
+            include_str!("metaai_keyboard_send.js"),
+            include_str!("metaai_paste.js"),
+            include_str!("metaai_user_turn.js"),
+        ] {
+            let script = metaai::page_script(source);
+            assert!(!script.contains("__METAAI_"), "unfilled Meta AI selector");
+        }
+        assert!(metaai::page_script(include_str!("metaai_user_turn.js"))
+            .contains(&common::js_string(metaai::dom::LEXICAL_EDITOR)));
+        let rendered = common::response_rendered_text_js();
+        assert!(
+            !rendered.contains("__CHATGPT_"),
+            "unfilled ChatGPT selector"
+        );
+        assert!(rendered.contains(&common::js_string(chatgpt::dom::MARKDOWN_BLOCK)));
+    }
+}

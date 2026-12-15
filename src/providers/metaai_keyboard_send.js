@@ -4,7 +4,7 @@
   const nontransparent=node=>{for(let n=node;n;n=n.parentElement){if(Number(getComputedStyle(n).opacity)===0)return false;}return true;};
   const visible=node=>nontransparent(node) && node.getClientRects().length>0 && getComputedStyle(node).visibility!=='hidden' && !node.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],[aria-readonly="true"],dialog,[role="dialog"],[role="search"]');
   if(Array.from(document.querySelectorAll('[aria-modal="true"],dialog[open]')).some(node=>node.getClientRects().length>0 && getComputedStyle(node).visibility!=='hidden' && !node.closest('[hidden],[inert],[aria-hidden="true"]')))return 'modal';
-  const editors=Array.from(document.querySelectorAll('div[contenteditable="true"][role="textbox"][data-lexical-editor="true"]')).filter(visible);
+  const editors=Array.from(document.querySelectorAll(__METAAI_LEXICAL_EDITOR__)).filter(visible);
   if(editors.length!==1 || document.activeElement!==editors[0])return 'editor_unavailable';
   const editor=editors[0];if((__COMPOSER_TEXT__)(editor)!==expected)return 'draft_changed';
   const controls=Array.from(document.querySelectorAll('button,[role="button"]')).filter(button=>visible(button) && (button.getAttribute('aria-label')||button.innerText||'').trim().toLowerCase()==='send');

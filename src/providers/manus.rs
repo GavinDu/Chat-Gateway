@@ -18,34 +18,19 @@ pub struct ManusAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/manus.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/manus.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://manus.im/app",
-    picker: &[
-        "button[aria-label*='model' i]",
-        "[data-testid*='model-selector' i]",
-    ],
-    input: &[
-        "textarea[placeholder*='Ask' i]",
-        "textarea[placeholder*='message' i]",
-        "[contenteditable='true'][role='textbox']",
-        "div.ProseMirror[contenteditable='true']",
-        "textarea",
-    ],
-    send: &[
-        "button[aria-label='Send']",
-        "button[aria-label*='Send' i]",
-        "button[type='submit']",
-    ],
-    response: &[
-        "[data-message-role='assistant']",
-        "[data-role='assistant']",
-        "[data-testid='assistant-message']",
-        "[data-testid*='assistant-response' i]",
-        "div.markdown-body",
-        "div.prose",
-    ],
-    model_keywords: "manus|lite|max",
-    model_pairs: &[],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]
