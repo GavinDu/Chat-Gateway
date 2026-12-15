@@ -18,7 +18,6 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import defaultdict
 from pathlib import Path
 
 VERSION = "1.0"
@@ -45,7 +44,6 @@ class GatewayClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = response.read()
-                content_type = response.headers.get("Content-Type", "")
                 if json_response:
                     try:
                         return json.loads(body.decode("utf-8"))
