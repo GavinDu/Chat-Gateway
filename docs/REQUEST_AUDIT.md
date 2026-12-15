@@ -31,7 +31,11 @@ Both endpoints need the admin scope when API keys are configured.
 ```sh
 # Newest requests plus a status summary; filter to what did not get an answer
 curl -s 'http://127.0.0.1:8080/v1/audit/requests?unanswered=1&limit=20' | jq
-# Other filters: status=client_disconnected, provider=chatgpt, path=/v1/chat/completions, since_ms=<epoch ms>
+# Evidence export pagination: limit is capped at 1000; offset is zero-based
+curl -s 'http://127.0.0.1:8080/v1/audit/requests?limit=1000&offset=1000' | jq
+# Other filters: status=client_disconnected, provider=chatgpt, path=/v1/chat/completions, since_ms=<epoch ms>.
+# offset supports paging; order is deterministic by started_at_ms and request_id.
+# Multi-page exports can still race with new writes or retention sweeps.
 
 # One request (by request id or trace id), with spans and related retries
 curl -s http://127.0.0.1:8080/v1/audit/requests/<request_id> | jq
