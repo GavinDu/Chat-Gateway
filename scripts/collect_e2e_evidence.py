@@ -231,19 +231,25 @@ def capture(args) -> Path:
             "summary": audit_summary, "requests": audit_requests
         })
         total = audit_summary.get("total") if audit_summary else None
+        request_ids = [row.get("request_id") for row in audit_requests]
+        unique_ids = {value for value in request_ids if isinstance(value, str)}
+        duplicate_count = len(request_ids) - len(unique_ids)
         manifest["sources"]["audit"] = {
             "status": "captured",
             "listed": len(audit_requests),
+            "unique_request_ids": len(unique_ids),
+            "duplicate_rows": duplicate_count,
             "details": len(audit_details),
             "reported_total_since_filter": total,
-            "complete": (total is None or total <= len(audit_requests))
-                        and len(audit_details) == len(audit_requests),
+            "complete": (total is None or total == len(unique_ids))
+                        and duplicate_count == 0
+                        and len(audit_details) == len(unique_ids),
             "page_size": 1000,
         }
-        if total is not None and total > len(audit_requests):
+        if duplicate_count or (total is not None and total != len(unique_ids)):
             manifest["warnings"].append(
-                "Audit pagination ended before the server-reported total; the export "
-                "may have raced with retention or concurrent writes."
+                "Audit pagination did not match the server-reported unique record count; "
+                "the export may have raced with retention or concurrent writes."
             )
     except CaptureError as exc:
         manifest["sources"]["audit"] = {"status": "unavailable", "reason": str(exc)}
