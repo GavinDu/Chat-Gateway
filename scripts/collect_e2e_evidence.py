@@ -311,7 +311,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=os.environ.get(
         "CHAT_GATEWAY_URL", "http://127.0.0.1:8080"))
-    parser.add_argument("--output", default="evidence/runs")
+    parser.add_argument("--output", default="e2e/private/runs")
     parser.add_argument("--since-ms", type=int,
                         help="Only include audit requests at/after this Unix epoch ms.")
     parser.add_argument("--timeout", type=float, default=30.0)
