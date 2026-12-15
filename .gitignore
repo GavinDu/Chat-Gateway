@@ -6,9 +6,5 @@ config.yaml.focus-flags.json
 sessions/
 data/
 
-# Local E2E evidence contains prompts, responses and conversation history.
-# Keep only sanitized documentation and inventory in version control.
-/evidence/*
-/evidence/**/*
-!/evidence/README.md
-!/evidence/PROVIDER_INVENTORY.md
+# Raw E2E evidence contains prompts, responses and conversation history.
+/e2e/private/
