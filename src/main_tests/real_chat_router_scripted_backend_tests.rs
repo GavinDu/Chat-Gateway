@@ -5506,3 +5506,46 @@ mod request_audit {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// #1938: after a refusal, the provider that refused must not make the pool
+/// believe something is admissible; it waits for the real cooldown instead
+/// of spinning 1 s at a time.
+#[tokio::test]
+async fn real_router_refusal_waits_for_cooldown_instead_of_spinning() {
+    let dir = std::env::temp_dir().join(format!("cg-audit-spin-{}", uuid::Uuid::new_v4()));
+    let audit = crate::audit::AuditStore::open(
+        &crate::audit::AuditConfig::default(),
+        &dir.join("audit.sqlite3"),
+    )
+    .unwrap();
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, _) = fixture_with_audit(
+        &["metaai", "chatgpt"],
+        vec![refusal(), refusal()],
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig {
+            availability_wait_seconds: 3,
+            ..config::ServerConfig::default()
+        },
+        audit,
+    );
+    state.provider_sessions.record_probe_failure("chatgpt");
+    let response = send(app, false, "fake-model", "refused_spin_001").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let record = state.audit.record_for_test(&id).unwrap();
+    let spins = record["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|span| span["attrs"]["reason"] == "admitted_nothing")
+        .count();
+    assert_eq!(spins, 0, "{:#?}", record["spans"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

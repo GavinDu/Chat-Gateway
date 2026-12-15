@@ -80,7 +80,7 @@ providers:
   - name: chatgpt
     enabled: false
     priority: 4
-    timeout_seconds: 150
+    timeout_seconds: 300 # Thinking turns reach first content after ~144 s; absolute cap only (#1937)
     queue_timeout_seconds: 30
     session_pool_size: 1
     min_request_interval_ms: 5000
