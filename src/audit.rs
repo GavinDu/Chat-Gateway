@@ -985,6 +985,8 @@ pub(crate) struct ListQuery {
     provider: Option<String>,
     path: Option<String>,
     since_ms: Option<i64>,
+    /// Zero-based pagination offset for evidence export.
+    offset: Option<u32>,
 }
 
 fn truthy(value: Option<&str>) -> bool {
@@ -1050,13 +1052,14 @@ fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
     let connection = read_connection(path)?;
     let limit = i64::from(query.limit.unwrap_or(50).clamp(1, 1000));
     let since = query.since_ms.unwrap_or(0);
+    let offset = i64::from(query.offset.unwrap_or(0));
     let unanswered = truthy(query.unanswered.as_deref());
     let sql = format!(
         "SELECT {SUMMARY_COLUMNS} FROM requests WHERE started_at_ms >= ?1 \
          AND (?2 = 0 OR (status != 'in_flight' AND COALESCE(answered, 0) = 0)) \
          AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR provider = ?4 OR trail LIKE '%' || ?4 || '[%') \
          AND (?5 IS NULL OR path = ?5) \
-         ORDER BY started_at_ms DESC LIMIT ?6"
+         ORDER BY started_at_ms DESC, request_id DESC LIMIT ?6 OFFSET ?7"
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement
@@ -1067,7 +1070,8 @@ fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
                 query.status,
                 query.provider,
                 query.path,
-                limit
+                limit,
+                offset
             ],
             summary_row,
         )?
@@ -1411,6 +1415,37 @@ mod tests {
         .unwrap();
         assert_eq!(list["summary"]["unanswered"], 2);
         assert_eq!(list["requests"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn request_list_offset_pages_are_deterministic() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        for id in ["req-001", "req-002", "req-003"] {
+            let trace = audit.begin(&request(id, None), b"{}").unwrap();
+            *trace.http_status.lock().unwrap() = Some(200);
+            trace.finish("completed", b"{}", 2, false);
+            drop(trace);
+        }
+        audit.flush();
+        let page = list_requests(
+            &dir.join("audit.sqlite3"),
+            &ListQuery {
+                limit: Some(2),
+                offset: Some(1),
+                ..ListQuery::default()
+            },
+        )
+        .unwrap();
+        let ids = page["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["request_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["req-002", "req-001"]);
+        assert_eq!(page["summary"]["total"], 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
