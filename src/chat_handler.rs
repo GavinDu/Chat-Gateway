@@ -163,6 +163,7 @@ fn pool_attempt_trail(outcomes: &[PoolAttemptOutcome]) -> Option<String> {
 /// `request_id` only within one HTTP request.
 struct ChatLifecycle<'a> {
     metrics: &'a crate::metrics::MetricsRegistry,
+    audit: &'a crate::audit::AuditStore,
     request_id: &'a str,
     idempotency_key: Option<&'a str>,
     model: &'a str,
@@ -175,6 +176,15 @@ struct ChatLifecycle<'a> {
 
 fn log_chat_lifecycle(lifecycle: ChatLifecycle<'_>) {
     lifecycle.metrics.record_chat_lifecycle(lifecycle.outcome);
+    lifecycle
+        .audit
+        .annotate(lifecycle.request_id, |annotation| {
+            annotation.model = Some(lifecycle.model.to_owned());
+            annotation.stream = Some(lifecycle.stream);
+            annotation.outcome = Some(lifecycle.outcome.to_owned());
+            annotation.attempts = Some(lifecycle.attempts);
+            annotation.trail = lifecycle.trail.map(str::to_owned);
+        });
     tracing::info!(
         request_id = lifecycle.request_id,
         idempotency_key = ?lifecycle.idempotency_key,
@@ -320,6 +330,7 @@ fn persistence_failure_log_category(_error: &anyhow::Error) -> &'static str {
 /// the argument-count lint as lifecycle fields grow.
 struct AttemptFailure<'a> {
     provider_sessions: &'a crate::provider_state::ProviderSessionRegistry,
+    audit: &'a crate::audit::AuditStore,
     diagnostic_epoch: Option<uuid::Uuid>,
     request_id: &'a str,
     idempotency_key: Option<&'a str>,
@@ -355,6 +366,17 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
         diagnostic_epoch = ?failure.diagnostic_epoch,
         published,
         "provider attempt failed"
+    );
+    failure.audit.span(
+        failure.request_id,
+        "attempt_failed",
+        Some(failure.provider),
+        None,
+        serde_json::json!({
+            "stage": failure.stage,
+            "reason": failure.reason,
+            "duration_ms": duration_ms,
+        }),
     );
 }
 
@@ -473,6 +495,7 @@ pub(super) async fn run(
         Err(response) => {
             log_chat_lifecycle(ChatLifecycle {
                 metrics: &state.metrics,
+                audit: &state.audit,
                 request_id: &request_id,
                 idempotency_key: idempotency_key.as_deref(),
                 model: "unknown",
@@ -497,10 +520,17 @@ pub(super) async fn run(
         .map(|message| message.content.len())
         .sum();
     tracing::info!(request_id = %request_id, idempotency_key = ?idempotency_key, request_kind, stream = req.stream, message_count = req.messages.len(), input_bytes, "chat request accepted");
+    state.audit.annotate(&request_id, |annotation| {
+        annotation.owner_key_id = Some(owner_key_id.clone());
+        annotation.model = Some(req.model.clone());
+        annotation.request_kind = Some(request_kind.to_owned());
+        annotation.stream = Some(req.stream);
+    });
     let log_lifecycle =
         |model: &str, stream: bool, outcome: &'static str, attempts: usize, trail: Option<&str>| {
             log_chat_lifecycle(ChatLifecycle {
                 metrics: &state.metrics,
+                audit: &state.audit,
                 request_id: &request_id,
                 idempotency_key: idempotency_key.as_deref(),
                 model,
@@ -639,6 +669,7 @@ pub(super) async fn run(
                     );
                     record_safe_attempt_failure(AttemptFailure {
                         provider_sessions: &state.provider_sessions,
+                        audit: &state.audit,
                         diagnostic_epoch,
                         request_id: &request_id,
                         idempotency_key: idempotency_key.as_deref(),
@@ -685,7 +716,20 @@ pub(super) async fn run(
                 state
                     .chat_service
                     .requires_execution_receipt(&provider_name),
+            )
+            .with_audit(state.audit.sink(&request_id));
+            diagnostics.audit_dispatch(
+                &provider_prompt,
+                serde_json::json!({
+                    "queue_ms": queue_ms,
+                    "model": provider_model,
+                    "continues_thread": has_history && thread_url.is_some(),
+                    "timeout_ms": provider_timeout.as_millis().min(u64::MAX as u128) as u64,
+                }),
             );
+            state.audit.annotate(&request_id, |annotation| {
+                annotation.provider = Some(provider_name.clone());
+            });
             let backend_admission_started = Instant::now();
             let backend_admission = state
                 .chat_service
@@ -746,6 +790,7 @@ pub(super) async fn run(
                     );
                     record_safe_attempt_failure(AttemptFailure {
                         provider_sessions: &state.provider_sessions,
+                        audit: &state.audit,
                         diagnostic_epoch,
                         request_id: &request_id,
                         idempotency_key: idempotency_key.as_deref(),
@@ -804,6 +849,7 @@ pub(super) async fn run(
                         );
                         record_safe_attempt_failure(AttemptFailure {
                             provider_sessions: &state.provider_sessions,
+                            audit: &state.audit,
                             diagnostic_epoch,
                             request_id: &request_id,
                             idempotency_key: idempotency_key.as_deref(),
@@ -966,6 +1012,13 @@ pub(super) async fn run(
                     break 'pool all_busy;
                 }
                 let step = ADMIT_BACKOFF.min(remaining);
+                state.audit.span(
+                    &request_id,
+                    "availability_wait",
+                    None,
+                    None,
+                    serde_json::json!({ "wait_ms": step.as_millis().min(u64::MAX as u128) as u64, "reason": "admitted_nothing" }),
+                );
                 state.metrics.record_chat_phase(
                     pool_head,
                     "availability_wait",
@@ -979,6 +1032,13 @@ pub(super) async fn run(
                 if step.is_zero() {
                     break 'pool all_busy;
                 }
+                state.audit.span(
+                    &request_id,
+                    "availability_wait",
+                    None,
+                    None,
+                    serde_json::json!({ "wait_ms": step.as_millis().min(u64::MAX as u128) as u64, "reason": "providers_cooling_down" }),
+                );
                 tracing::info!(
                     request_id = %request_id,
                     idempotency_key = ?idempotency_key,

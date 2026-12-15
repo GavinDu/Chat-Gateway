@@ -1,0 +1,61 @@
+# Request-chain audit
+
+Every request to the OpenAI-compatible API (`/v1/*`) gets a durable audit
+record that pairs it with the response the client actually received, plus
+one span for each step in between: each provider attempt, the prompt that
+attempt sent, the provider's error text, partial output from a failed
+attempt, and availability waits. Failover (priority or round-robin) still
+runs as before. The audit record shows what each provider did, including
+attempts the client never saw because another provider answered (#1935).
+
+## What is recorded
+
+| Field | Meaning |
+|---|---|
+| `request_id` | Gateway `x-request-id` (also in every log line for the request) |
+| `trace_id` | From the client's W3C `traceparent` if it sent one, otherwise generated. Returned as `traceparent` and `x-trace-id` |
+| `request_body`, `request_headers` | Body as received; an allowlist of headers (never `Authorization` or cookies) |
+| `status` | `completed`, `stream_error`, `client_disconnected` (client left; partial response kept), `abandoned` (gateway stopped mid-request), or `in_flight` |
+| `answered` | The client received a complete 2xx response, and the chat handler, where it reports an outcome, recorded success |
+| `outcome`, `provider`, `attempts`, `trail` | Chat handler result, serving provider, and failover trail |
+| `response_body`, `response_text`, `response_errors` | Bytes as delivered (SSE or JSON), the answer text reassembled from them, and the error objects the client saw |
+| spans | `attempt_dispatched` (provider prompt), `backend_admitted`, `first_stream_event_failed`, `reducer_finished`, `attempt_failed`, `attempt_partial_output`, `availability_wait`: each with provider, attempt id (`span_id`), timings, worker receipt and `provider_error` |
+
+A record is opened when the request arrives and is always closed. If the
+gateway is killed mid-request, the next start marks the record `abandoned`.
+
+## Querying
+
+Both endpoints need the admin scope when API keys are configured.
+
+```sh
+# Newest requests plus a status summary; filter to what did not get an answer
+curl -s 'http://127.0.0.1:8080/v1/audit/requests?unanswered=1&limit=20' | jq
+# Other filters: status=client_disconnected, provider=chatgpt, path=/v1/chat/completions, since_ms=<epoch ms>
+
+# One request (by request id or trace id), with spans and related retries
+curl -s http://127.0.0.1:8080/v1/audit/requests/<request_id> | jq
+```
+
+`related` lists the other requests of the same logical call: those that
+share the client trace or the idempotency key (OpenCode retries).
+
+Health in `/metrics`: `gateway_audit_requests_closed_total{status}` (including
+`status="unanswered"`) and `gateway_audit_events_dropped_total`.
+
+## Storage and privacy
+
+- The database is `audit.sqlite3`, next to the conversation database
+  (`data/` locally, `/app/data` in Docker). `CHAT_GATEWAY_AUDIT_PATH`
+  overrides the location. The file is created owner-only (0600).
+- Content (prompts, answers, provider error text) is stored only in this
+  owner-private file, like conversation memory. Logs and metrics stay
+  content-free. Set `audit.capture_content: false` to keep only metadata,
+  timings and spans.
+- Retention: `audit.retention_days` (default 14) and `audit.max_requests`
+  (default 50,000 newest) are enforced by the writer thread every 10 minutes.
+- Writes go through a bounded queue to one writer thread, so requests never
+  wait on disk. If the queue fills, events are dropped and
+  `gateway_audit_events_dropped_total` counts them.
+- `/v1/audit/*` is not audited itself. Login, relay and health routes are
+  never audited, because they carry credentials or are noise.

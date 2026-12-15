@@ -37,6 +37,8 @@ pub(crate) struct AppState {
     /// Typed provider authentication and availability lifecycle.
     pub(crate) provider_sessions: ProviderSessionRegistry,
     pub(crate) metrics: crate::metrics::MetricsRegistry,
+    /// Request-chain audit store (#1935); disabled stores are no-ops.
+    pub(crate) audit: crate::audit::AuditStore,
 }
 
 /// A read-only eligibility probe must not consume a degraded provider's

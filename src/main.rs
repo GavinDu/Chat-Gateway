@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 mod api;
 mod app;
 mod app_state;
+mod audit;
 mod browser;
 pub mod chat_backend;
 mod chat_handler;
@@ -316,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         provider_guard: pool.provider_guard(),
         provider_sessions: pool.provider_sessions(),
         metrics: pool.metrics(),
+        audit: audit::AuditStore::open(&cfg.audit, &audit::default_path())?,
     });
 
     app::start_background_workers(&state);
@@ -334,6 +336,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/v1/models", get(api::models::models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/audit/requests", get(audit::list_handler))
+        .route("/v1/audit/requests/:id", get(audit::get_handler))
         .route("/v1/conversations", get(list_conversations))
         .route(
             "/v1/memory/settings",
@@ -419,6 +423,12 @@ async fn main() -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(
             state.cfg.auth.clone(),
             authenticate_api_key,
+        ))
+        // Request-chain audit (#1935): outside auth so rejections are
+        // recorded too, inside request-id assignment so records join logs.
+        .layer(middleware::from_fn_with_state(
+            state.audit.clone(),
+            audit::middleware,
         ))
         // Semantic message limits run after JSON parsing; cap the raw body too
         // so an oversized payload cannot consume unbounded memory before
@@ -1325,6 +1335,7 @@ fn authorize_api_request(
         || path == "/metrics"
         || path.starts_with("/v1/admin/")
         || path.starts_with("/v1/memory/")
+        || path.starts_with("/v1/audit/")
         || path == "/v1/conversations"
         || path.contains("/provider-threads/")
         || (path.starts_with("/v1/conversations/")
