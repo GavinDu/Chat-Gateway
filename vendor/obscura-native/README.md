@@ -38,3 +38,16 @@ a binary-searched position range (events are recorded in non-decreasing
 position); and fragment merging uses a keyed index. The captured page now
 lays out in ~0.25 s, and 600 inline owners take ~1.3 s in a debug build
 versus ~50 s before (`inline_layout_cost_tests`).
+
+## obscura-net: stealth transport idle timeout instead of a total deadline
+
+The stealth (wreq) client used a 30 s *total* request timeout, which also
+covered the response body. Page `fetch()` calls go through this client, so
+every ChatGPT reply stream was cut 30 s after it started. ChatGPT resumes a
+cut stream, but a cut inside its rich-markup (DIL) answer leaves the page
+showing "This response couldn't load" (#1933, #1944). The client now bounds
+connecting and every read (response headers, then each body frame) at 30 s,
+so a stream that keeps sending data or keepalives completes, and a silent
+server is still cut at the same bound. `stream_longer_than_idle_bound_completes`
+fails with the old total deadline; `stalled_stream_times_out_at_idle_bound`
+keeps the stall bound.
