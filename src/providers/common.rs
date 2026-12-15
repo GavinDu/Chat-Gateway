@@ -359,13 +359,16 @@ impl ResponseProbe {
     /// Use the provider-streamed Markdown as this probe's reply text when it
     /// belongs to a response that did not exist at the pre-send baseline.
     /// A previous turn's reply (same id as baseline) is never adopted.
-    pub fn adopt_stream_reply(&mut self, baseline_id: Option<&str>) {
+    /// Returns whether `text` now holds the provider-streamed reply.
+    pub fn adopt_stream_reply(&mut self, baseline_id: Option<&str>) -> bool {
         if let Some((id, text)) = &self.stream_reply {
             if Some(id.as_str()) != baseline_id {
                 self.text = Some(text.clone());
                 self.stream_done = self.stream_reply_done;
+                return true;
             }
         }
+        false
     }
 
     pub fn stream_reply_id(&self) -> Option<&str> {
