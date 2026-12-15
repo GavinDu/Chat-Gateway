@@ -471,7 +471,7 @@ fn decode_code_blindness(value: Option<&serde_json::Value>) -> Option<String> {
     Some(encoded)
 }
 
-fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
+pub(crate) fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
     let url = value
         .get("url")
         .and_then(serde_json::Value::as_str)
