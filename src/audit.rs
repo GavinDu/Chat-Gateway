@@ -985,6 +985,8 @@ pub(crate) struct ListQuery {
     provider: Option<String>,
     path: Option<String>,
     since_ms: Option<i64>,
+    /// Zero-based pagination offset for evidence export.
+    offset: Option<u32>,
 }
 
 fn truthy(value: Option<&str>) -> bool {
@@ -1050,13 +1052,14 @@ fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
     let connection = read_connection(path)?;
     let limit = i64::from(query.limit.unwrap_or(50).clamp(1, 1000));
     let since = query.since_ms.unwrap_or(0);
+    let offset = i64::from(query.offset.unwrap_or(0));
     let unanswered = truthy(query.unanswered.as_deref());
     let sql = format!(
         "SELECT {SUMMARY_COLUMNS} FROM requests WHERE started_at_ms >= ?1 \
          AND (?2 = 0 OR (status != 'in_flight' AND COALESCE(answered, 0) = 0)) \
          AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR provider = ?4 OR trail LIKE '%' || ?4 || '[%') \
          AND (?5 IS NULL OR path = ?5) \
-         ORDER BY started_at_ms DESC LIMIT ?6"
+         ORDER BY started_at_ms DESC LIMIT ?6 OFFSET ?7"
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement
@@ -1067,7 +1070,8 @@ fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
                 query.status,
                 query.provider,
                 query.path,
-                limit
+                limit,
+                offset
             ],
             summary_row,
         )?
