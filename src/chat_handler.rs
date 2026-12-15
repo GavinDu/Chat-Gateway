@@ -528,6 +528,7 @@ pub(super) async fn run(
         conversation_id.as_deref(),
         &req.messages,
         canonical_only,
+        chat_service::context_budget_for(request_kind),
     )
     .await
     {

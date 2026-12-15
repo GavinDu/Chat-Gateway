@@ -1553,6 +1553,7 @@ pub(crate) async fn prepare_chat_context(
     conversation_id: Option<&str>,
     incoming_messages: &[ChatMessage],
     canonical_only: bool,
+    context_budget: usize,
 ) -> Result<PreparedChatContext, Box<Response>> {
     let memory_egress_policy = memory_egress::MemoryEgressPolicy::from_env().map_err(|_| {
         Box::new(api_error(
@@ -1571,7 +1572,7 @@ pub(crate) async fn prepare_chat_context(
             .iter()
             .map(|message| context::estimate_message_tokens(&message.content).saturating_add(8))
             .sum();
-        let history_budget = CANONICAL_CONTEXT_BUDGET.saturating_sub(instruction_tokens);
+        let history_budget = context_budget.saturating_sub(instruction_tokens);
         if context::estimate_message_tokens(&user.content).saturating_add(8) > history_budget {
             return Err(Box::new(api_error(
                 StatusCode::BAD_REQUEST,
@@ -1582,7 +1583,7 @@ pub(crate) async fn prepare_chat_context(
         }
         (instructions, std::slice::from_ref(user), history_budget)
     } else {
-        (&[][..], incoming_messages, CANONICAL_CONTEXT_BUDGET)
+        (&[][..], incoming_messages, context_budget)
     };
     let mut prepared = prepare_chat_context_with_budget(
         state,
@@ -1593,6 +1594,7 @@ pub(crate) async fn prepare_chat_context(
         history_budget,
     )
     .await?;
+    prepared.context_token_budget = context_budget;
     if canonical_only {
         prepared.prompt =
             context::render_prompt_with_turn_instructions(&prepared.windowed, instructions);
@@ -1605,6 +1607,20 @@ pub(crate) async fn prepare_chat_context(
 }
 
 const CANONICAL_CONTEXT_BUDGET: usize = 8000;
+/// A compaction asks the model to summarize the conversation. In the
+/// ordinary window the history it should summarize was cut before the
+/// provider saw it, and the summary came back empty (#1932).
+const COMPACTION_CONTEXT_BUDGET: usize = 24_000;
+
+/// Context window for a request. The client-reported purpose only sizes the
+/// window; request validation still bounds every request, and it is never an
+/// authorization or provider-routing input.
+pub(crate) fn context_budget_for(request_kind: &str) -> usize {
+    match request_kind {
+        "compaction" => COMPACTION_CONTEXT_BUDGET,
+        _ => CANONICAL_CONTEXT_BUDGET,
+    }
+}
 const PERSONAL_MEMORY_BUDGET: usize = 512;
 
 #[cfg(test)]
@@ -3538,6 +3554,57 @@ mod optional_memory_context_priority_tests {
             content: "x".repeat(4096),
         };
         assert!(fit_personal_memory_to_candidate(prompt, vec![oversized], usize::MAX).is_empty());
+    }
+
+    #[tokio::test]
+    async fn compaction_window_keeps_history_the_ordinary_window_cuts() {
+        let (_, state) =
+            crate::real_chat_router_scripted_backend_tests::fixture(&["chatgpt"], vec![], None);
+        // ~12K tokens of history, then the summary instruction (#1932).
+        let incoming = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "be concise".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "h".repeat(48_000),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "noted".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Summarize the conversation.".into(),
+            },
+        ];
+        let prepare = |kind: &'static str| {
+            let state = state.clone();
+            let incoming = incoming.clone();
+            async move {
+                prepare_chat_context(
+                    &state,
+                    "compaction-owner",
+                    None,
+                    &incoming,
+                    false,
+                    context_budget_for(kind),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let ordinary = prepare("primary").await;
+        assert!(
+            !ordinary.prompt.contains(&"h".repeat(48_000)),
+            "ordinary window cuts it"
+        );
+        let compaction = prepare("compaction").await;
+        assert!(compaction.prompt.contains(&"h".repeat(48_000)));
+        assert!(compaction.prompt.contains("Summarize the conversation."));
+        assert_eq!(compaction.context_token_budget, COMPACTION_CONTEXT_BUDGET);
+        assert_eq!(context_budget_for("unspecified"), CANONICAL_CONTEXT_BUDGET);
     }
 
     #[tokio::test]

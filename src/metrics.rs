@@ -7,7 +7,9 @@ const BOUNDS: &[u64] = &[
     20_000, 25_000, 30_000, 40_000, 45_000, 50_000, 60_000, 90_000, 120_000, 180_000, 300_000,
 ];
 
-/// Client-reported diagnostic purpose, never an authorization/routing input.
+/// Client-reported purpose: diagnostics, and the context window size for a
+/// compaction (`chat_service::context_budget_for`). Never an authorization or
+/// provider-routing input.
 /// Unknown or untrusted values collapse into one bounded series.
 pub(crate) fn chat_request_kind(value: Option<&str>) -> &'static str {
     match value {
