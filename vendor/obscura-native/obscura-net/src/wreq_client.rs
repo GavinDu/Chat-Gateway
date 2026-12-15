@@ -292,6 +292,11 @@ pub struct StealthStreamingResponse {
     pub body: StealthBodyReader,
 }
 
+/// Connect and per-read idle bound for the stealth transport. A response
+/// may stream for longer as long as data (or a keepalive) keeps arriving.
+#[cfg(feature = "stealth")]
+const STEALTH_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[cfg(feature = "stealth")]
 impl StealthHttpClient {
     pub fn new(cookie_jar: Arc<CookieJar>) -> Self {
@@ -302,6 +307,20 @@ impl StealthHttpClient {
         cookie_jar: Arc<CookieJar>,
         proxy_url: Option<&str>,
         allow_private_network: bool,
+    ) -> Self {
+        Self::with_proxy_and_idle_timeout(
+            cookie_jar,
+            proxy_url,
+            allow_private_network,
+            STEALTH_IDLE_TIMEOUT,
+        )
+    }
+
+    fn with_proxy_and_idle_timeout(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        idle_timeout: Duration,
     ) -> Self {
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome145)
@@ -318,7 +337,11 @@ impl StealthHttpClient {
                     .allow_obsolete_multiline_headers_in_responses(true)
                     .build(),
             )
-            .timeout(Duration::from_secs(30))
+            // Bound connecting and every read (headers, then each body
+            // frame), not the whole exchange: a total deadline cut live
+            // event streams (ChatGPT replies) at 30 s mid-answer.
+            .connect_timeout(STEALTH_IDLE_TIMEOUT)
+            .read_timeout(idle_timeout)
             // SSRF guard: reject hostnames that resolve to a private/loopback
             // IP. Use the same opt-in as the `validate_url` calls below so
             // `--allow-private-network` reaches this transport (#793); the
@@ -871,6 +894,59 @@ mod tests {
         assert_eq!(allowed.status, 200);
         assert_eq!(allowed.body, b"ok");
         server.await.unwrap();
+    }
+
+    // Serve headers, then `chunks` body chunks `gap` apart (chunked encoding).
+    async fn trickle_server(chunks: usize, gap: Duration) -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/stream", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut buffer = [0u8; 1024];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+            ).await;
+            for _ in 0..chunks {
+                tokio::time::sleep(gap).await;
+                if stream.write_all(b"2\r\nok\r\n").await.is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+        (url, server)
+    }
+
+    // A live stream outlasting the idle bound must not be cut while data keeps
+    // arriving (a total deadline truncated ChatGPT replies at 30 s).
+    #[tokio::test]
+    async fn stream_longer_than_idle_bound_completes() {
+        let client = StealthHttpClient::with_proxy_and_idle_timeout(
+            Arc::new(CookieJar::new()), None, true, Duration::from_millis(600),
+        );
+        let (url, server) = trickle_server(6, Duration::from_millis(250)).await;
+        let response = client.fetch(&url).await.expect("stream completes");
+        assert_eq!(response.body, b"okokokokokok");
+        server.await.unwrap();
+    }
+
+    // A silent server is still bounded by the idle timeout.
+    #[tokio::test]
+    async fn stalled_stream_times_out_at_idle_bound() {
+        let client = StealthHttpClient::with_proxy_and_idle_timeout(
+            Arc::new(CookieJar::new()), None, true, Duration::from_millis(300),
+        );
+        let (url, server) = trickle_server(1, Duration::from_secs(3)).await;
+        let started = std::time::Instant::now();
+        assert!(client.fetch(&url).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.abort();
     }
 
     #[tokio::test]
