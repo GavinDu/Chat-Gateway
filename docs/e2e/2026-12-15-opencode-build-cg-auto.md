@@ -89,3 +89,35 @@ The #1937 fix was not exercised: ChatGPT produced no reply content this time.
 4. **Remaining work:** #1872 (connector side effects: disable connectors in
    the ChatGPT account, or use the tool-less `gateway` agent), and #1933
    (ChatGPT failure detail).
+
+## Pass 3 (owner-run, gateway `e446ee51`)
+
+The owner re-ran the same prompt in OpenCode Build / `cg-auto` and compared
+the result with each provider's own web answer.
+
+| Request | Duration | Delivered | What happened |
+|---|---|---|---|
+| `a10b40dc` | 57.5 s | no, HTTP 502 | Meta AI document denied at 15.2 s; ChatGPT failed at 41.8 s with 0 content bytes while its web UI showed a complete answer |
+| `43d02e93` (OpenCode retry) | 61.9 s | 196 B, reported as success | ChatGPT cooling and skipped; Meta AI's pre-tool narration delivered, its real ~2.5 KB answer dropped |
+
+Root causes, from the audit records and the owner-private raw capture:
+
+- **Meta AI (#1942).** Agent turn with tool calls. The narration rendered in
+  the page was streamed first; the authoritative WebSocket reply arrived
+  ~20 s later and did not continue it, so every update was rejected and only
+  the narration fragment was flushed as complete. Fixed in PR #1943: the
+  reply is streamed after the already-sent narration.
+- **ChatGPT, 30 s cut (#1944).** The embedded browser's stealth HTTP client
+  had a 30 s total timeout covering the body: every ChatGPT reply stream was
+  cut and resumed every ~30 s (seen in all captured runs). Fixed in PR #1945
+  (vendor correction: connect + per-read idle timeout).
+- **ChatGPT, DIL render failure (#1933).** ChatGPT's rich-markup (DIL) answer
+  renderer intermittently fails in the embedded browser and the page shows
+  only "This response couldn’t load"; the gateway read that as a provider
+  failure. It also happened without a cut (synthetic probe, 32 s). Fixed in
+  PR #1946: the attempt decodes ChatGPT's own conversation stream and delivers
+  its final answer when the page cannot render it.
+
+Post-fix synthetic check (gateway `9141c679`): a 37.7 KB ChatGPT answer
+streamed for 50 s and was delivered (HTTP 200). The render-failure fallback
+is covered by unit tests and awaits a live occurrence (#1933 stays open).
