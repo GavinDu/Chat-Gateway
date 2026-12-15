@@ -32,6 +32,26 @@ with a tool catalog:
 Sessions keep the agent they were created with. Resuming an old `build`
 session keeps using `build`; start a new session or switch with shift+tab.
 
+## Declare a context limit so compaction fits the gateway
+
+The gateway accepts at most 512 KiB of message text (1 MiB HTTP body) per
+request, and at most 128 KiB in the newest message. It forwards only a
+token-budgeted recent window (`memory.max_tokens`) to the provider. Without a
+model `limit`, OpenCode compacts only when its own window is full; a session
+at ~374K tokens (~1.5 MB) failed compaction with HTTP 400 (#1928). Give every
+gateway model a limit inside the gateway's caps (~4 bytes per token):
+
+```jsonc
+"auto": {
+  "name": "cg-auto",
+  "limit": { "context": 96000, "output": 8192 },
+  ...
+}
+```
+
+A session that already exceeds the caps cannot be compacted through the
+gateway: start a new session (or compact with a non-gateway model).
+
 ## Turn off provider-side connectors and agent tools
 
 ChatGPT runs its own tools for prompts it receives through the gateway. With

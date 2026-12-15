@@ -155,8 +155,14 @@ pub(crate) fn validate_chat_req(req: &ChatReq) -> Result<(), (&'static str, Stri
         ));
     }
     let mut total_content_bytes = 0usize;
+    let newest = req.messages.len() - 1;
     for (index, message) in req.messages.iter().enumerate() {
-        if message.content.len() > MAX_MESSAGE_BYTES {
+        // Only the newest message is always pasted into the provider; older
+        // turns are cut to the memory token budget before any provider sees
+        // them. Capping every turn rejected OpenCode's whole-history
+        // compaction over one old oversized message (#1928). The total cap
+        // below still bounds the request.
+        if index == newest && message.content.len() > MAX_MESSAGE_BYTES {
             return Err((
                 "message_too_large",
                 format!("messages[{index}].content exceeds the {MAX_MESSAGE_BYTES}-byte limit"),
