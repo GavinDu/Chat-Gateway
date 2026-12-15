@@ -2431,6 +2431,35 @@ mod api_contract_tests {
     }
 
     #[test]
+    fn oversized_history_message_is_accepted_when_the_newest_fits() {
+        // OpenCode compaction resends the whole history (#1928); an old turn
+        // over 128 KiB is cut by the memory budget, not pasted.
+        let req: ChatReq = serde_json::from_value(serde_json::json!({
+            "model": "auto",
+            "messages": [
+                {"role":"system","content":"be concise"},
+                {"role":"user","content":"x".repeat(200 * 1024)},
+                {"role":"assistant","content":"ok"},
+                {"role":"user","content":"Summarize the conversation."}
+            ]
+        }))
+        .unwrap();
+        assert!(validate_chat_req(&req).is_ok());
+        let newest_too_large: ChatReq = serde_json::from_value(serde_json::json!({
+            "model": "auto",
+            "messages": [
+                {"role":"user","content":"short"},
+                {"role":"user","content":"x".repeat(128 * 1024 + 1)}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_chat_req(&newest_too_large).unwrap_err().0,
+            "message_too_large"
+        );
+    }
+
+    #[test]
     fn rejects_total_content_over_limit_even_when_each_message_is_valid() {
         let req: ChatReq = serde_json::from_value(serde_json::json!({
             "model": "auto",
