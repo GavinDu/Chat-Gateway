@@ -27,7 +27,8 @@ contract, privacy boundary and reconstruction procedure;
 [evidence/provider-matrix.md](evidence/provider-matrix.md) for the nine
 adapter IDs and current investigation disposition; and
 [evidence/templates/run-record.md](evidence/templates/run-record.md) for
-the per-run record. Adapter existence does not prove runtime enablement.
+the per-run record. [PROVIDER_EVIDENCE.md](PROVIDER_EVIDENCE.md) defines evidence tiers and the
+content-free per-attempt event contract. Adapter existence does not prove runtime enablement.
 The active investigation scope is ChatGPT and Meta AI; refresh actual
 runtime state from `/health` before each capture.
 
@@ -37,6 +38,8 @@ runtime state from `/health` before each capture.
 e2e/
   README.md
   collect.sh               # health + metrics + correlated safe log lines
+  PROVIDER_EVIDENCE.md     # evidence tiers, attempt-event contract, coverage limits
+  provider-*.schema.json   # content-free attempt/summary schemas
   evidence/                # provider matrix, reconstruction contract, templates, private-capture guide
   private/                 # gitignored; owner-only raw exports
   cases/<date>-<slug>/
@@ -71,3 +74,5 @@ on a `docs/e2e-...` branch through the normal PR workflow.
 - `cases/2026-12-10-code-block-truncation-verdict/` — MetaAI code-block
   text existed in DOM textContent but was absent from extracted text;
   source-side capture is still needed to complete reconstruction.
+- `cases/2026-12-15-provider-baseline/` — source audit with live runtime
+  collection explicitly blocked; no live prompts were sent.
