@@ -126,6 +126,10 @@ pub(crate) struct AttemptDiagnostics {
     terminal: ObservedTerminal,
     reducer_finished: bool,
     pre_consumer_failure: bool,
+    /// Request-chain audit span sink (#1935); never keeps a record open.
+    audit: crate::audit::SpanSink,
+    /// Provider error text of this attempt, for the owner-private audit only.
+    last_error: Option<String>,
 }
 
 impl AttemptDiagnostics {
@@ -154,7 +158,53 @@ impl AttemptDiagnostics {
             terminal: ObservedTerminal::Pending,
             reducer_finished: false,
             pre_consumer_failure: false,
+            audit: crate::audit::SpanSink::default(),
+            last_error: None,
         }
+    }
+
+    /// Record every consumer boundary of this attempt as an audit span.
+    pub(crate) fn with_audit(mut self, audit: crate::audit::SpanSink) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    /// Owner-private audit of the prompt actually dispatched to the provider
+    /// (after context building), so a failed turn can be reconstructed.
+    pub(crate) fn audit_dispatch(&self, prompt: &str, attrs: serde_json::Value) {
+        let mut attrs = attrs;
+        attrs["prompt_bytes"] = serde_json::json!(prompt.len());
+        if let Some(text) = self.audit.content(prompt) {
+            attrs["prompt"] = serde_json::Value::String(text);
+        }
+        self.audit.span(
+            "attempt_dispatched",
+            Some(&self.provider),
+            Some(&self.attempt_id.to_string()),
+            attrs,
+        );
+    }
+
+    /// Owner-private audit of output a failed attempt produced before the
+    /// failure; it is never committed or sent to the client.
+    pub(crate) fn audit_partial_output(&self, content: &str) {
+        if content.is_empty() {
+            return;
+        }
+        let mut attrs = serde_json::json!({ "content_bytes": content.len() });
+        if let Some(text) = self.audit.content(content) {
+            attrs["content"] = serde_json::Value::String(text);
+        }
+        self.audit.span(
+            "attempt_partial_output",
+            Some(&self.provider),
+            Some(&self.attempt_id.to_string()),
+            attrs,
+        );
+    }
+
+    fn note_error(&mut self, error: &GatewayError) {
+        self.last_error = self.audit.content(&error.message);
     }
 
     /// Epoch sampled at HTTP request entry, not attested execution generation.
@@ -244,6 +294,7 @@ impl AttemptDiagnostics {
     }
 
     pub(crate) fn backend_admission_failed(&mut self, error: &GatewayError) {
+        self.note_error(error);
         self.terminal = ObservedTerminal::Error(error.kind);
         self.pre_consumer_failure = true;
         self.record("backend_admission_failed");
@@ -257,7 +308,10 @@ impl AttemptDiagnostics {
                 return;
             }
             FirstEvent::EmptyCompletion => self.terminal = ObservedTerminal::Done,
-            FirstEvent::Error(error) => self.terminal = ObservedTerminal::Error(error.kind),
+            FirstEvent::Error(error) => {
+                self.note_error(error);
+                self.terminal = ObservedTerminal::Error(error.kind)
+            }
             FirstEvent::Closed => self.terminal = ObservedTerminal::ChannelClosed,
             FirstEvent::Timeout => self.terminal = ObservedTerminal::FirstOutputTimeout,
         }
@@ -285,7 +339,10 @@ impl AttemptDiagnostics {
     pub(crate) fn observe(&mut self, event: &Result<ChatEvent, GatewayError>) {
         match event {
             Ok(chunk) => self.observe_chunk(chunk),
-            Err(error) => self.terminal = ObservedTerminal::Error(error.kind),
+            Err(error) => {
+                self.note_error(error);
+                self.terminal = ObservedTerminal::Error(error.kind)
+            }
         }
     }
 
@@ -316,6 +373,23 @@ impl AttemptDiagnostics {
             last_observed_ms = ?self.last_observed_ms,
             observed_elapsed_ms = self.elapsed_ms(),
             "provider response consumer observation"
+        );
+        self.audit.span(
+            boundary,
+            Some(&self.provider),
+            Some(&self.attempt_id.to_string()),
+            serde_json::json!({
+                "phase": format!("{:?}", self.phase),
+                "transport": format!("{:?}", self.transport),
+                "observed_terminal": format!("{:?}", self.terminal),
+                "worker_receipt": self.worker_receipt.map(|receipt| format!("{receipt:?}")),
+                "content_events": self.content_events,
+                "content_bytes": self.content_bytes,
+                "first_observed_ms": self.first_observed_ms,
+                "last_observed_ms": self.last_observed_ms,
+                "elapsed_ms": self.elapsed_ms(),
+                "provider_error": self.last_error,
+            }),
         );
     }
 }

@@ -135,6 +135,7 @@ mod model_list_tests {
             memory: config::MemoryConfig::default(),
             obscura: config::ObscuraConfig::default(),
             auth: config::AuthConfig::default(),
+            audit: Default::default(),
             providers: vec![
                 provider("chatgpt", true, &["gpt-live"]),
                 provider("claude", false, &["claude-disabled"]),
@@ -162,6 +163,7 @@ mod model_list_tests {
             memory: config::MemoryConfig::default(),
             obscura: config::ObscuraConfig::default(),
             auth: config::AuthConfig::default(),
+            audit: Default::default(),
             providers: vec![provider("chatgpt", true, &["gpt-live"])],
         };
         let cache = HashMap::from([(

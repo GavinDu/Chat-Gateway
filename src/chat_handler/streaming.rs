@@ -120,8 +120,10 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         // Publish the observed reducer failure before awaiting finalization.
         // Dropped bodies without a reducer failure are not provider errors.
         if let Some(error) = provider_gateway_error.as_ref() {
+            diagnostics.audit_partial_output(&full);
             record_safe_attempt_failure(AttemptFailure {
                 provider_sessions: &state_c.provider_sessions,
+                audit: &state_c.audit,
                 diagnostic_epoch,
                 request_id: &request_id_c,
                 idempotency_key: idempotency_key_c.as_deref(),
@@ -174,6 +176,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         };
         log_chat_lifecycle(ChatLifecycle {
             metrics: &state_c.metrics,
+            audit: &state_c.audit,
             request_id: &request_id_c,
             idempotency_key: idempotency_key_c.as_deref(),
             model: &model_c,

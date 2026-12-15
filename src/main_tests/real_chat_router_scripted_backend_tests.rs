@@ -86,11 +86,35 @@ pub(super) fn fixture_with_server_config(
     chat_store: Arc<dyn crate::memory::ChatConversationStore>,
     server: config::ServerConfig,
 ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+    fixture_with_audit(
+        providers,
+        scripted,
+        allowed,
+        memory,
+        chat_store,
+        server,
+        crate::audit::AuditStore::disabled(),
+    )
+}
+
+/// Fixture variant that also mounts the production request-id and audit
+/// middleware around the chat route, recording into `audit`.
+pub(super) fn fixture_with_audit(
+    providers: &[&str],
+    scripted: Vec<ScriptedSend>,
+    allowed: Option<Vec<String>>,
+    memory: Arc<UnifiedMemory>,
+    chat_store: Arc<dyn crate::memory::ChatConversationStore>,
+    server: config::ServerConfig,
+    audit: crate::audit::AuditStore,
+) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+    let audited = audit.enabled();
     let cfg = Arc::new(AppConfig {
         server,
         memory: config::MemoryConfig::default(),
         obscura: config::ObscuraConfig::default(),
         auth: config::AuthConfig::default(),
+        audit: Default::default(),
         providers: providers
             .iter()
             .enumerate()
@@ -116,6 +140,7 @@ pub(super) fn fixture_with_server_config(
         provider_guard: pool.provider_guard(),
         provider_sessions: pool.provider_sessions(),
         metrics: pool.metrics(),
+        audit,
     });
     // Use the same handler and State extraction as production: no copied
     // validation_endpoint or fake HTTP handler implementation.
@@ -128,6 +153,14 @@ pub(super) fn fixture_with_server_config(
             key_id: "local".to_owned(),
             provider_allowlist: Some(provider_allowlist),
         }));
+    }
+    if audited {
+        app = app
+            .layer(axum::middleware::from_fn_with_state(
+                state.audit.clone(),
+                crate::audit::middleware,
+            ))
+            .layer(axum::middleware::from_fn(super::attach_request_id));
     }
     (app, state, backend)
 }
@@ -5326,5 +5359,150 @@ async fn real_router_unknown_delivery_never_fails_over_or_invites_a_retry() {
             "no other provider may receive a possibly delivered prompt (stream={stream})"
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+/// Request-chain audit (#1935) through the production chat handler.
+mod request_audit {
+    use super::*;
+
+    fn audited(
+        providers: &[&str],
+        scripted: Vec<ScriptedSend>,
+    ) -> (Router, Arc<AppState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cg-audit-router-{}", uuid::Uuid::new_v4()));
+        let audit = crate::audit::AuditStore::open(
+            &crate::audit::AuditConfig::default(),
+            &dir.join("audit.sqlite3"),
+        )
+        .unwrap();
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        let (app, state, _) = fixture_with_audit(
+            providers,
+            scripted,
+            None,
+            memory.clone(),
+            memory,
+            config::ServerConfig {
+                availability_wait_seconds: 0,
+                ..config::ServerConfig::default()
+            },
+            audit,
+        );
+        (app, state, dir)
+    }
+
+    fn request_id(response: &Response) -> String {
+        response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn failover_records_every_attempt_prompt_error_and_the_delivered_answer() {
+        let (app, state, dir) = audited(
+            &["chatgpt", "claude"],
+            vec![
+                ScriptedSend::Events(vec![Err(GatewayError::provider_failure(
+                    "SYNTHETIC: This response couldn't load",
+                ))]),
+                response_events("SYNTHETIC answer from claude"),
+            ],
+        );
+        let response = send_prompt(
+            app,
+            false,
+            "auto",
+            "audit_failover_001",
+            "SYNTHETIC-AUDIT-PROMPT",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()["traceparent"]
+            .to_str()
+            .unwrap()
+            .starts_with("00-"));
+        let id = request_id(&response);
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+
+        let record = state.audit.record_for_test(&id).expect("audit record");
+        let request = &record["request"];
+        assert_eq!(request["status"], "completed");
+        assert_eq!(request["answered"], true);
+        assert_eq!(request["outcome"], "success");
+        assert_eq!(request["provider"], "claude");
+        assert_eq!(request["response_text"], "SYNTHETIC answer from claude");
+        assert_eq!(
+            request["request_body"]["messages"][0]["content"],
+            "SYNTHETIC-AUDIT-PROMPT"
+        );
+        let spans = record["spans"].as_array().unwrap();
+        let dispatched: Vec<_> = spans
+            .iter()
+            .filter(|span| span["name"] == "attempt_dispatched")
+            .collect();
+        assert_eq!(dispatched.len(), 2, "{spans:#?}");
+        assert!(dispatched[0]["attrs"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("SYNTHETIC-AUDIT-PROMPT"));
+        assert!(spans.iter().any(|span| span["provider"] == "chatgpt"
+            && span["attrs"]["provider_error"]
+                .as_str()
+                .is_some_and(|text| text.contains("couldn't load"))));
+        assert!(spans
+            .iter()
+            .any(|span| span["name"] == "attempt_failed" && span["provider"] == "chatgpt"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_requests_are_listed_as_unanswered_with_the_error_returned() {
+        let (app, state, dir) = audited(
+            &["chatgpt"],
+            vec![ScriptedSend::Events(vec![Err(
+                GatewayError::provider_failure("SYNTHETIC provider failure"),
+            )])],
+        );
+        let response = send(app, false, "chatgpt/fake-model", "audit_failed_001").await;
+        assert!(!response.status().is_success());
+        let id = request_id(&response);
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+
+        let record = state.audit.record_for_test(&id).unwrap();
+        assert_eq!(record["request"]["answered"], false);
+        assert_eq!(record["request"]["outcome"], "error");
+        assert!(record["request"]["response_errors"][0]["message"].is_string());
+        let unanswered = state.audit.unanswered_for_test().unwrap();
+        assert_eq!(unanswered["summary"]["unanswered"], 1);
+        assert_eq!(unanswered["requests"][0]["request_id"], id.as_str());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn streamed_answer_is_reconstructed_from_the_delivered_sse() {
+        let (app, state, dir) = audited(
+            &["chatgpt"],
+            vec![response_events("SYNTHETIC streamed answer")],
+        );
+        let response = send(app, true, "chatgpt/fake-model", "audit_stream_001").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = request_id(&response);
+        // Not finished until the client has read the body.
+        assert_eq!(
+            state.audit.record_for_test(&id).unwrap()["request"]["status"],
+            "in_flight"
+        );
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let record = state.audit.record_for_test(&id).unwrap();
+        assert_eq!(record["request"]["status"], "completed");
+        assert_eq!(record["request"]["answered"], true);
+        assert_eq!(record["request"]["stream"], true);
+        assert_eq!(
+            record["request"]["response_text"],
+            "SYNTHETIC streamed answer"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

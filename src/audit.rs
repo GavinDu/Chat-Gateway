@@ -1,0 +1,1521 @@
+//! Request-chain audit (#1935): every gateway API request is durably paired
+//! with the response the client actually received, plus the per-provider
+//! attempt spans in between.
+//!
+//! The model follows distributed tracing, scaled to one process:
+//!
+//! - **Instrumentation**: [`middleware`] opens a record when a `/v1/*` request
+//!   arrives and closes it when the response body has been fully delivered
+//!   (or dropped). Handler code adds spans through [`AuditStore::span`] /
+//!   [`SpanSink`] keyed by the gateway `x-request-id`.
+//! - **Context propagation**: a client W3C `traceparent` is adopted so client
+//!   retries of one logical call share a `trace_id`; otherwise one is
+//!   generated. Responses carry `traceparent` and `x-trace-id`.
+//! - **Local buffering agent**: events go through a bounded channel to one
+//!   writer thread that batches them into SQLite. The request path never
+//!   waits on disk; a full queue drops the event and counts it.
+//! - **Storage / query**: an owner-only (0600) SQLite file next to the
+//!   conversation database; `GET /v1/audit/requests[/{id}]` reads it.
+//!
+//! Every record is closed exactly once: `completed`, `stream_error`,
+//! `client_disconnected` (partial response kept), or `abandoned` (the
+//! gateway stopped mid-request; swept when the next process starts).
+//!
+//! Content (request bodies, prompts sent to providers, provider error text,
+//! responses) is stored ONLY here, owner-private like conversation memory.
+//! Logs stay content-free. `audit.capture_content: false` keeps metadata.
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderValue, Request, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use futures_util::Stream;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::{Path as FsPath, PathBuf},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex, Weak,
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Overrides the audit database location (default: next to the
+/// conversation database, `data/audit.sqlite3`).
+pub(crate) const AUDIT_PATH_ENV: &str = "CHAT_GATEWAY_AUDIT_PATH";
+/// Request bodies above this are rejected by the gateway anyway (axum
+/// DefaultBodyLimit); the middleware enforces the same cap while buffering.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const QUEUE_CAPACITY: usize = 4096;
+const WRITE_BATCH: usize = 512;
+const SWEEP_EVERY: Duration = Duration::from_secs(600);
+/// Header values worth keeping for investigation. Credentials (Authorization,
+/// Cookie) are never stored.
+const KEPT_HEADERS: &[&str] = &[
+    "user-agent",
+    "content-type",
+    "traceparent",
+    "tracestate",
+    "x-idempotency-key",
+    "x-chat-gateway-request-kind",
+    "x-chat-gateway-conversation-id",
+    "x-chat-gateway-conversation-mode",
+];
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or_default()
+}
+
+fn elapsed_ms(started: Instant) -> i64 {
+    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+/// Audit settings (`audit:` in config.yaml).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuditConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Store request/response/prompt bodies and provider error text.
+    #[serde(default = "default_true")]
+    pub capture_content: bool,
+    /// Delete records older than this many days; zero keeps them forever.
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    /// Keep at most this many newest request records; zero is unbounded.
+    #[serde(default = "default_max_requests")]
+    pub max_requests: u64,
+    /// Per-body capture cap (request, response, prompt, partial output).
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_retention_days() -> u32 {
+    14
+}
+fn default_max_requests() -> u64 {
+    50_000
+}
+fn default_max_body_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capture_content: true,
+            retention_days: default_retention_days(),
+            max_requests: default_max_requests(),
+            max_body_bytes: default_max_body_bytes(),
+        }
+    }
+}
+
+impl AuditConfig {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        if self.retention_days > 36_500 {
+            anyhow::bail!("audit.retention_days must be at most 36500");
+        }
+        if !(1024..=64 * 1024 * 1024).contains(&self.max_body_bytes) {
+            anyhow::bail!("audit.max_body_bytes must be between 1024 and 67108864");
+        }
+        Ok(())
+    }
+}
+
+/// Default database path: beside the conversation database.
+pub(crate) fn default_path() -> PathBuf {
+    if let Some(path) = std::env::var_os(AUDIT_PATH_ENV) {
+        return PathBuf::from(path);
+    }
+    let memory = std::env::var_os("CHAT_GATEWAY_MEMORY_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/conversations.sqlite3"));
+    memory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("audit.sqlite3"))
+        .unwrap_or_else(|| PathBuf::from("audit.sqlite3"))
+}
+
+enum Event {
+    Begin(Box<BeginRecord>),
+    Span(Box<SpanRecord>),
+    Finish(Box<FinishRecord>),
+    /// Acknowledged after every earlier event is committed.
+    Flush(mpsc::Sender<()>),
+}
+
+struct BeginRecord {
+    request_id: String,
+    trace_id: String,
+    parent_span_id: Option<String>,
+    started_at_ms: i64,
+    method: String,
+    path: String,
+    request_headers: String,
+    request_bytes: i64,
+    request_body: Option<Vec<u8>>,
+}
+
+struct SpanRecord {
+    request_id: String,
+    seq: i64,
+    at_ms: i64,
+    offset_ms: i64,
+    name: String,
+    provider: Option<String>,
+    span_id: Option<String>,
+    attrs: String,
+}
+
+struct FinishRecord {
+    request_id: String,
+    finished_at_ms: i64,
+    duration_ms: i64,
+    status: &'static str,
+    http_status: Option<u16>,
+    answered: bool,
+    annotation: Annotation,
+    response_bytes: i64,
+    response_body: Option<Vec<u8>>,
+    response_truncated: bool,
+}
+
+/// Handler-provided facts about a request, written with its final record.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Annotation {
+    pub(crate) owner_key_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) request_kind: Option<String>,
+    pub(crate) stream: Option<bool>,
+    pub(crate) outcome: Option<String>,
+    pub(crate) provider: Option<String>,
+    pub(crate) attempts: Option<usize>,
+    pub(crate) trail: Option<String>,
+}
+
+struct Shared {
+    tx: mpsc::SyncSender<Event>,
+    path: PathBuf,
+    capture_content: bool,
+    max_body_bytes: usize,
+    dropped_events: AtomicU64,
+    closed: Mutex<HashMap<&'static str, u64>>,
+    /// Open requests by gateway request id. Weak: only the middleware and
+    /// the response body own a record, so dropping both closes it.
+    in_flight: Mutex<HashMap<String, Weak<TraceInner>>>,
+}
+
+impl Shared {
+    fn send(&self, event: Event) {
+        if self.tx.try_send(event).is_err() {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn cap(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.capture_content
+            .then(|| bytes[..bytes.len().min(self.max_body_bytes)].to_vec())
+    }
+
+    fn cap_text(&self, text: &str) -> Option<String> {
+        if !self.capture_content {
+            return None;
+        }
+        let mut end = text.len().min(self.max_body_bytes);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(text[..end].to_owned())
+    }
+}
+
+/// Per-gateway audit store. Cloning shares one writer; a disabled store
+/// accepts every call as a no-op.
+#[derive(Clone, Default)]
+pub(crate) struct AuditStore {
+    shared: Option<Arc<Shared>>,
+}
+
+impl AuditStore {
+    pub(crate) fn disabled() -> Self {
+        Self { shared: None }
+    }
+
+    /// Open (or create) the audit database, close records a previous process
+    /// left open, and start the writer thread.
+    pub(crate) fn open(config: &crate::audit::AuditConfig, path: &FsPath) -> anyhow::Result<Self> {
+        if !config.enabled {
+            return Ok(Self::disabled());
+        }
+        let connection = open_connection(path)?;
+        let abandoned = connection.execute(
+            "UPDATE requests SET status = 'abandoned', answered = 0, finished_at_ms = ?1 \
+             WHERE status = 'in_flight'",
+            params![now_ms()],
+        )?;
+        if abandoned > 0 {
+            tracing::warn!(
+                abandoned,
+                "audit: requests left open by a previous gateway process were marked abandoned"
+            );
+        }
+        let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let retention = Retention {
+            days: config.retention_days,
+            max_requests: config.max_requests,
+        };
+        std::thread::Builder::new()
+            .name("audit-writer".into())
+            .spawn(move || writer_loop(connection, rx, retention))?;
+        Ok(Self {
+            shared: Some(Arc::new(Shared {
+                tx,
+                path: path.to_owned(),
+                capture_content: config.capture_content,
+                max_body_bytes: config.max_body_bytes,
+                dropped_events: AtomicU64::new(0),
+                closed: Mutex::new(HashMap::new()),
+                in_flight: Mutex::new(HashMap::new()),
+            })),
+        })
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    fn trace(&self, request_id: &str) -> Option<Arc<TraceInner>> {
+        self.shared
+            .as_ref()?
+            .in_flight
+            .lock()
+            .ok()?
+            .get(request_id)
+            .and_then(Weak::upgrade)
+    }
+
+    /// Merge handler facts into the open record (no-op when not audited).
+    pub(crate) fn annotate(&self, request_id: &str, update: impl FnOnce(&mut Annotation)) {
+        if let Some(trace) = self.trace(request_id) {
+            if let Ok(mut annotation) = trace.annotation.lock() {
+                update(&mut annotation);
+            }
+        }
+    }
+
+    /// Add one span event to an open record.
+    pub(crate) fn span(
+        &self,
+        request_id: &str,
+        name: &str,
+        provider: Option<&str>,
+        span_id: Option<&str>,
+        attrs: Value,
+    ) {
+        if let Some(trace) = self.trace(request_id) {
+            trace.span(name, provider, span_id, attrs);
+        }
+    }
+
+    /// Content capture helper: `Some(text)` (capped) when content is kept.
+    #[cfg(test)]
+    pub(crate) fn content(&self, text: &str) -> Option<String> {
+        self.shared.as_ref()?.cap_text(text)
+    }
+
+    /// Weak span handle for long-lived per-attempt state.
+    pub(crate) fn sink(&self, request_id: &str) -> SpanSink {
+        SpanSink {
+            trace: self.trace(request_id).map(|trace| Arc::downgrade(&trace)),
+        }
+    }
+
+    /// Block until every queued event is committed (tests and queries).
+    pub(crate) fn flush(&self) {
+        let Some(shared) = &self.shared else { return };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if shared.tx.send(Event::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    /// Prometheus text for the audit pipeline: records closed per status
+    /// (plus `unanswered`) and events dropped because the queue was full.
+    pub(crate) fn render_metrics(&self) -> String {
+        use std::fmt::Write;
+        let Some((dropped, closed)) = self.metrics_snapshot() else {
+            return String::new();
+        };
+        let mut out = String::new();
+        let _ = writeln!(out, "# TYPE gateway_audit_requests_closed_total counter");
+        for (status, count) in closed {
+            let _ = writeln!(
+                out,
+                "gateway_audit_requests_closed_total{{status=\"{status}\"}} {count}"
+            );
+        }
+        let _ = writeln!(out, "# TYPE gateway_audit_events_dropped_total counter");
+        let _ = writeln!(out, "gateway_audit_events_dropped_total {dropped}");
+        out
+    }
+
+    fn metrics_snapshot(&self) -> Option<(u64, Vec<(&'static str, u64)>)> {
+        let shared = self.shared.as_ref()?;
+        let mut closed: Vec<_> = shared
+            .closed
+            .lock()
+            .map(|map| map.iter().map(|(k, v)| (*k, *v)).collect())
+            .unwrap_or_default();
+        closed.sort();
+        Some((shared.dropped_events.load(Ordering::Relaxed), closed))
+    }
+
+    fn begin(&self, request: &Request<Body>, body: &[u8]) -> Option<Arc<TraceInner>> {
+        let shared = self.shared.as_ref()?.clone();
+        let headers = request.headers();
+        let request_id = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let (trace_id, parent_span_id) = match headers
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_traceparent)
+        {
+            Some((trace_id, parent)) => (trace_id, Some(parent)),
+            None => (uuid::Uuid::new_v4().simple().to_string(), None),
+        };
+        let kept: serde_json::Map<String, Value> = KEPT_HEADERS
+            .iter()
+            .filter_map(|name| {
+                headers
+                    .get(*name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| ((*name).to_owned(), Value::String(value.to_owned())))
+            })
+            .collect();
+        let trace = Arc::new(TraceInner {
+            shared: shared.clone(),
+            request_id: request_id.clone(),
+            trace_id: trace_id.clone(),
+            started: Instant::now(),
+            seq: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            http_status: Mutex::new(None),
+            annotation: Mutex::new(Annotation::default()),
+        });
+        shared.send(Event::Begin(Box::new(BeginRecord {
+            request_id: request_id.clone(),
+            trace_id,
+            parent_span_id,
+            started_at_ms: now_ms(),
+            method: request.method().to_string(),
+            path: request.uri().path().to_owned(),
+            request_headers: Value::Object(kept).to_string(),
+            request_bytes: body.len() as i64,
+            request_body: shared.cap(body),
+        })));
+        if let Ok(mut open) = shared.in_flight.lock() {
+            open.retain(|_, weak| weak.strong_count() > 0);
+            open.insert(request_id, Arc::downgrade(&trace));
+        }
+        Some(trace)
+    }
+
+    /// Test helper: flushed full record by request id or trace id.
+    #[cfg(test)]
+    pub(crate) fn record_for_test(&self, id: &str) -> Option<Value> {
+        self.flush();
+        get_request(&self.db_path()?, id).ok().flatten()
+    }
+
+    /// Test helper: flushed list response for `unanswered=1`.
+    #[cfg(test)]
+    pub(crate) fn unanswered_for_test(&self) -> Option<Value> {
+        self.flush();
+        list_requests(
+            &self.db_path()?,
+            &ListQuery {
+                unanswered: Some("1".into()),
+                ..ListQuery::default()
+            },
+        )
+        .ok()
+    }
+
+    fn db_path(&self) -> Option<PathBuf> {
+        self.shared.as_ref().map(|shared| shared.path.clone())
+    }
+}
+
+/// Weak per-attempt span handle; never keeps a record open.
+#[derive(Clone, Default)]
+pub(crate) struct SpanSink {
+    trace: Option<Weak<TraceInner>>,
+}
+
+impl SpanSink {
+    pub(crate) fn span(
+        &self,
+        name: &str,
+        provider: Option<&str>,
+        span_id: Option<&str>,
+        attrs: Value,
+    ) {
+        if let Some(trace) = self.trace.as_ref().and_then(Weak::upgrade) {
+            trace.span(name, provider, span_id, attrs);
+        }
+    }
+
+    pub(crate) fn content(&self, text: &str) -> Option<String> {
+        self.trace
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|trace| trace.shared.cap_text(text))
+    }
+}
+
+struct TraceInner {
+    shared: Arc<Shared>,
+    request_id: String,
+    trace_id: String,
+    started: Instant,
+    seq: AtomicU64,
+    closed: AtomicBool,
+    http_status: Mutex<Option<u16>>,
+    annotation: Mutex<Annotation>,
+}
+
+impl TraceInner {
+    fn span(&self, name: &str, provider: Option<&str>, span_id: Option<&str>, attrs: Value) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) as i64;
+        self.shared.send(Event::Span(Box::new(SpanRecord {
+            request_id: self.request_id.clone(),
+            seq,
+            at_ms: now_ms(),
+            offset_ms: elapsed_ms(self.started),
+            name: name.to_owned(),
+            provider: provider.map(str::to_owned),
+            span_id: span_id.map(str::to_owned),
+            attrs: attrs.to_string(),
+        })));
+    }
+
+    fn finish(&self, status: &'static str, body: &[u8], total_bytes: usize, truncated: bool) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let http_status = self.http_status.lock().ok().and_then(|status| *status);
+        let annotation = self
+            .annotation
+            .lock()
+            .map(|annotation| annotation.clone())
+            .unwrap_or_default();
+        // Answered: the client received a complete 2xx response and the
+        // handler (when it reports one) recorded a successful outcome.
+        let answered = status == "completed"
+            && http_status.is_some_and(|code| (200..300).contains(&code))
+            && annotation
+                .outcome
+                .as_deref()
+                .is_none_or(|outcome| outcome == "success");
+        if let Ok(mut closed) = self.shared.closed.lock() {
+            *closed.entry(status).or_default() += 1;
+            if !answered {
+                *closed.entry("unanswered").or_default() += 1;
+            }
+        }
+        if let Ok(mut open) = self.shared.in_flight.lock() {
+            open.remove(&self.request_id);
+        }
+        self.shared.send(Event::Finish(Box::new(FinishRecord {
+            request_id: self.request_id.clone(),
+            finished_at_ms: now_ms(),
+            duration_ms: elapsed_ms(self.started),
+            status,
+            http_status,
+            answered,
+            annotation,
+            response_bytes: total_bytes as i64,
+            response_body: self.shared.cap(body),
+            response_truncated: truncated || total_bytes > self.shared.max_body_bytes,
+        })));
+    }
+}
+
+impl Drop for TraceInner {
+    fn drop(&mut self) {
+        // The handler future was dropped before a response existed: the
+        // client went away while the gateway was still working.
+        self.finish("client_disconnected", &[], 0, false);
+    }
+}
+
+/// Parse a W3C `traceparent` into `(trace_id, parent_span_id)`.
+fn parse_traceparent(value: &str) -> Option<(String, String)> {
+    let mut parts = value.trim().split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent = parts.next()?;
+    let flags = parts.next()?;
+    let hex = |text: &str, len: usize| {
+        text.len() == len
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    (hex(version, 2)
+        && version != "ff"
+        && hex(trace_id, 32)
+        && trace_id.bytes().any(|b| b != b'0')
+        && hex(parent, 16)
+        && parent.bytes().any(|b| b != b'0')
+        && hex(flags, 2))
+    .then(|| (trace_id.to_owned(), parent.to_owned()))
+}
+
+/// Gateway span id for a request: the first 16 hex digits of its request id.
+fn gateway_span_id(request_id: &str) -> String {
+    let hex: String = request_id
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(16)
+        .collect();
+    format!("{hex:0>16}")
+}
+
+/// Routes audited by [`middleware`]: the OpenAI-compatible API surface.
+/// Login, relay and health traffic is excluded (credentials / noise), and
+/// the audit API never audits itself.
+pub(crate) fn audited_path(path: &str) -> bool {
+    path.starts_with("/v1/") && !path.starts_with("/v1/audit")
+}
+
+/// Instrumentation middleware: open a record, tee the response body, close
+/// the record when the client has received all of it (or went away).
+pub(crate) async fn middleware(
+    State(audit): State<AuditStore>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if !audit.enabled() || !audited_path(request.uri().path()) {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let request = Request::from_parts(parts, Body::empty());
+            let trace = audit.begin(&request, &[]);
+            let response = crate::api::api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "request_too_large",
+                "request body exceeds the 1 MiB limit",
+            );
+            return finish_response(trace, response).await;
+        }
+    };
+    let request = Request::from_parts(parts, Body::from(bytes.clone()));
+    let trace = audit.begin(&request, &bytes);
+    let response = next.run(request).await;
+    finish_response(trace, response).await
+}
+
+async fn finish_response(trace: Option<Arc<TraceInner>>, mut response: Response) -> Response {
+    let Some(trace) = trace else { return response };
+    if let Ok(mut status) = trace.http_status.lock() {
+        *status = Some(response.status().as_u16());
+    }
+    let headers = response.headers_mut();
+    let span_id = gateway_span_id(&trace.request_id);
+    if let Ok(value) = HeaderValue::from_str(&format!("00-{}-{span_id}-01", trace.trace_id)) {
+        headers.insert("traceparent", value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&trace.trace_id) {
+        headers.insert("x-trace-id", value);
+    }
+    let streaming = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    let (parts, body) = response.into_parts();
+    if streaming {
+        let stream = AuditedStream {
+            inner: body.into_data_stream(),
+            trace: Some(trace),
+            captured: Vec::new(),
+            total: 0,
+        };
+        return Response::from_parts(parts, Body::from_stream(stream));
+    }
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => {
+            trace.finish("completed", &bytes, bytes.len(), false);
+            Response::from_parts(parts, Body::from(bytes))
+        }
+        Err(_) => {
+            trace.finish("stream_error", &[], 0, true);
+            Response::from_parts(parts, Body::empty())
+        }
+    }
+}
+
+/// SSE body tee: forwards every frame unchanged and keeps a capped copy.
+struct AuditedStream {
+    inner: axum::body::BodyDataStream,
+    trace: Option<Arc<TraceInner>>,
+    captured: Vec<u8>,
+    total: usize,
+}
+
+impl Stream for AuditedStream {
+    type Item = Result<axum::body::Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.inner).poll_next(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(bytes))) => {
+                this.total = this.total.saturating_add(bytes.len());
+                if let Some(trace) = &this.trace {
+                    let room = trace
+                        .shared
+                        .max_body_bytes
+                        .saturating_sub(this.captured.len());
+                    if trace.shared.capture_content && room > 0 {
+                        this.captured
+                            .extend_from_slice(&bytes[..bytes.len().min(room)]);
+                    }
+                }
+            }
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(trace) = this.trace.take() {
+                    trace.finish("stream_error", &this.captured, this.total, false);
+                }
+            }
+            Poll::Ready(None) => {
+                if let Some(trace) = this.trace.take() {
+                    trace.finish("completed", &this.captured, this.total, false);
+                }
+            }
+            Poll::Pending => {}
+        }
+        polled
+    }
+}
+
+impl Drop for AuditedStream {
+    fn drop(&mut self) {
+        if let Some(trace) = self.trace.take() {
+            trace.finish("client_disconnected", &self.captured, self.total, false);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- storage
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS requests (
+    request_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    duration_ms INTEGER,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    http_status INTEGER,
+    answered INTEGER,
+    outcome TEXT,
+    owner_key_id TEXT,
+    model TEXT,
+    request_kind TEXT,
+    stream INTEGER,
+    idempotency_key TEXT,
+    provider TEXT,
+    attempts INTEGER,
+    trail TEXT,
+    request_headers TEXT,
+    request_bytes INTEGER NOT NULL DEFAULT 0,
+    request_body BLOB,
+    response_bytes INTEGER,
+    response_body BLOB,
+    response_truncated INTEGER
+);
+CREATE INDEX IF NOT EXISTS requests_started ON requests(started_at_ms);
+CREATE INDEX IF NOT EXISTS requests_trace ON requests(trace_id);
+CREATE INDEX IF NOT EXISTS requests_idempotency ON requests(idempotency_key);
+CREATE TABLE IF NOT EXISTS spans (
+    request_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    offset_ms INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    provider TEXT,
+    span_id TEXT,
+    attrs TEXT NOT NULL,
+    PRIMARY KEY (request_id, seq)
+);
+";
+
+fn open_connection(path: &FsPath) -> anyhow::Result<Connection> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let connection = Connection::open(path)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let _: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    connection.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    connection.execute_batch(SCHEMA)?;
+    Ok(connection)
+}
+
+struct Retention {
+    days: u32,
+    max_requests: u64,
+}
+
+fn writer_loop(mut connection: Connection, rx: mpsc::Receiver<Event>, retention: Retention) {
+    let mut last_sweep: Option<Instant> = None;
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while batch.len() < WRITE_BATCH {
+            match rx.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(_) => break,
+            }
+        }
+        let mut acks = Vec::new();
+        match connection.transaction() {
+            Ok(transaction) => {
+                for event in batch {
+                    match event {
+                        Event::Flush(ack) => acks.push(ack),
+                        event => {
+                            if let Err(error) = apply(&transaction, event) {
+                                tracing::warn!(%error, "audit: event write failed");
+                            }
+                        }
+                    }
+                }
+                if let Err(error) = transaction.commit() {
+                    tracing::warn!(%error, "audit: batch commit failed");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "audit: transaction could not start"),
+        }
+        for ack in acks {
+            let _ = ack.send(());
+        }
+        if last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY) {
+            last_sweep = Some(Instant::now());
+            if let Err(error) = sweep(&connection, &retention) {
+                tracing::warn!(%error, "audit: retention sweep failed");
+            }
+        }
+    }
+}
+
+fn apply(connection: &Connection, event: Event) -> rusqlite::Result<()> {
+    match event {
+        Event::Begin(record) => {
+            let idempotency_key = serde_json::from_str::<Value>(&record.request_headers)
+                .ok()
+                .and_then(|headers| {
+                    headers
+                        .get("x-idempotency-key")?
+                        .as_str()
+                        .map(str::to_owned)
+                });
+            connection.execute(
+                "INSERT OR REPLACE INTO requests (request_id, trace_id, parent_span_id, \
+                 started_at_ms, method, path, status, idempotency_key, request_headers, \
+                 request_bytes, request_body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'in_flight', ?7, ?8, ?9, ?10)",
+                params![
+                    record.request_id,
+                    record.trace_id,
+                    record.parent_span_id,
+                    record.started_at_ms,
+                    record.method,
+                    record.path,
+                    idempotency_key,
+                    record.request_headers,
+                    record.request_bytes,
+                    record.request_body,
+                ],
+            )?;
+        }
+        Event::Span(record) => {
+            connection.execute(
+                "INSERT OR REPLACE INTO spans (request_id, seq, at_ms, offset_ms, name, \
+                 provider, span_id, attrs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record.request_id,
+                    record.seq,
+                    record.at_ms,
+                    record.offset_ms,
+                    record.name,
+                    record.provider,
+                    record.span_id,
+                    record.attrs,
+                ],
+            )?;
+        }
+        Event::Finish(record) => {
+            let annotation = record.annotation;
+            connection.execute(
+                "UPDATE requests SET finished_at_ms = ?2, duration_ms = ?3, status = ?4, \
+                 http_status = ?5, answered = ?6, outcome = ?7, owner_key_id = ?8, model = ?9, \
+                 request_kind = ?10, stream = ?11, provider = ?12, attempts = ?13, trail = ?14, \
+                 response_bytes = ?15, response_body = ?16, response_truncated = ?17 \
+                 WHERE request_id = ?1",
+                params![
+                    record.request_id,
+                    record.finished_at_ms,
+                    record.duration_ms,
+                    record.status,
+                    record.http_status,
+                    record.answered,
+                    annotation.outcome,
+                    annotation.owner_key_id,
+                    annotation.model,
+                    annotation.request_kind,
+                    annotation.stream,
+                    annotation.provider,
+                    annotation.attempts.map(|count| count as i64),
+                    annotation.trail,
+                    record.response_bytes,
+                    record.response_body,
+                    record.response_truncated,
+                ],
+            )?;
+        }
+        Event::Flush(_) => {}
+    }
+    Ok(())
+}
+
+fn sweep(connection: &Connection, retention: &Retention) -> rusqlite::Result<()> {
+    if retention.days > 0 {
+        let cutoff = now_ms() - i64::from(retention.days) * 86_400_000;
+        connection.execute(
+            "DELETE FROM spans WHERE request_id IN \
+             (SELECT request_id FROM requests WHERE started_at_ms < ?1)",
+            params![cutoff],
+        )?;
+        connection.execute(
+            "DELETE FROM requests WHERE started_at_ms < ?1",
+            params![cutoff],
+        )?;
+    }
+    if retention.max_requests > 0 {
+        let keep = retention.max_requests.min(i64::MAX as u64) as i64;
+        let boundary: Option<i64> = connection
+            .query_row(
+                "SELECT started_at_ms FROM requests ORDER BY started_at_ms DESC LIMIT 1 OFFSET ?1",
+                params![keep],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(boundary) = boundary {
+            connection.execute(
+                "DELETE FROM spans WHERE request_id IN \
+                 (SELECT request_id FROM requests WHERE started_at_ms <= ?1)",
+                params![boundary],
+            )?;
+            connection.execute(
+                "DELETE FROM requests WHERE started_at_ms <= ?1",
+                params![boundary],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ query
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ListQuery {
+    limit: Option<u32>,
+    /// `1`/`true`: only requests that did not receive an answer.
+    unanswered: Option<String>,
+    status: Option<String>,
+    provider: Option<String>,
+    path: Option<String>,
+    since_ms: Option<i64>,
+}
+
+fn truthy(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "yes"))
+}
+
+fn audit_unavailable() -> Response {
+    crate::api::api_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        "audit_disabled",
+        "request audit is disabled (audit.enabled: false)",
+    )
+}
+
+fn query_failed() -> Response {
+    crate::api::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "audit_query_failed",
+        "the audit database could not be read",
+    )
+}
+
+const SUMMARY_COLUMNS: &str = "request_id, trace_id, started_at_ms, duration_ms, method, path, \
+     status, http_status, answered, outcome, model, request_kind, stream, idempotency_key, \
+     provider, attempts, trail, request_bytes, response_bytes";
+
+fn summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "request_id": row.get::<_, String>(0)?,
+        "trace_id": row.get::<_, String>(1)?,
+        "started_at_ms": row.get::<_, i64>(2)?,
+        "duration_ms": row.get::<_, Option<i64>>(3)?,
+        "method": row.get::<_, String>(4)?,
+        "path": row.get::<_, String>(5)?,
+        "status": row.get::<_, String>(6)?,
+        "http_status": row.get::<_, Option<i64>>(7)?,
+        "answered": row.get::<_, Option<bool>>(8)?,
+        "outcome": row.get::<_, Option<String>>(9)?,
+        "model": row.get::<_, Option<String>>(10)?,
+        "request_kind": row.get::<_, Option<String>>(11)?,
+        "stream": row.get::<_, Option<bool>>(12)?,
+        "idempotency_key": row.get::<_, Option<String>>(13)?,
+        "provider": row.get::<_, Option<String>>(14)?,
+        "attempts": row.get::<_, Option<i64>>(15)?,
+        "trail": row.get::<_, Option<String>>(16)?,
+        "request_bytes": row.get::<_, i64>(17)?,
+        "response_bytes": row.get::<_, Option<i64>>(18)?,
+    }))
+}
+
+fn read_connection(path: &FsPath) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    Ok(connection)
+}
+
+fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
+    let connection = read_connection(path)?;
+    let limit = i64::from(query.limit.unwrap_or(50).clamp(1, 1000));
+    let since = query.since_ms.unwrap_or(0);
+    let unanswered = truthy(query.unanswered.as_deref());
+    let sql = format!(
+        "SELECT {SUMMARY_COLUMNS} FROM requests WHERE started_at_ms >= ?1 \
+         AND (?2 = 0 OR (status != 'in_flight' AND COALESCE(answered, 0) = 0)) \
+         AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR provider = ?4 OR trail LIKE '%' || ?4 || '[%') \
+         AND (?5 IS NULL OR path = ?5) \
+         ORDER BY started_at_ms DESC LIMIT ?6"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement
+        .query_map(
+            params![
+                since,
+                unanswered,
+                query.status,
+                query.provider,
+                query.path,
+                limit
+            ],
+            summary_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut totals = connection.prepare(
+        "SELECT status, COALESCE(answered, 0), COUNT(*) FROM requests WHERE started_at_ms >= ?1 \
+         GROUP BY status, COALESCE(answered, 0)",
+    )?;
+    let mut by_status = serde_json::Map::new();
+    let (mut total, mut answered_total) = (0i64, 0i64);
+    for row in totals.query_map(params![since], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })? {
+        let (status, answered, count) = row?;
+        total += count;
+        if answered {
+            answered_total += count;
+        }
+        let entry = by_status.entry(status).or_insert(json!(0));
+        *entry = json!(entry.as_i64().unwrap_or(0) + count);
+    }
+    let in_flight = by_status
+        .get("in_flight")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Ok(json!({
+        "summary": {
+            "since_ms": since,
+            "total": total,
+            "answered": answered_total,
+            "unanswered": total - answered_total - in_flight,
+            "in_flight": in_flight,
+            "by_status": by_status,
+        },
+        "requests": rows,
+    }))
+}
+
+fn body_text(bytes: Option<Vec<u8>>) -> Value {
+    match bytes {
+        None => Value::Null,
+        Some(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
+        }
+    }
+}
+
+/// Reassemble what the client saw: SSE deltas concatenated, or the JSON
+/// completion's message; plus any error object the client received.
+fn reconstruct_response(body: &Value) -> (Option<String>, Vec<Value>) {
+    let mut errors = Vec::new();
+    match body {
+        Value::String(text) if text.contains("data:") => {
+            let mut content = String::new();
+            for line in text.lines() {
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(error) = chunk.get("error") {
+                    errors.push(error.clone());
+                }
+                if let Some(delta) = chunk
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                {
+                    content.push_str(delta);
+                }
+            }
+            (Some(content), errors)
+        }
+        Value::Object(_) => {
+            if let Some(error) = body.get("error") {
+                errors.push(error.clone());
+            }
+            let content = body
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (content, errors)
+        }
+        _ => (None, errors),
+    }
+}
+
+fn get_request(path: &FsPath, id: &str) -> rusqlite::Result<Option<Value>> {
+    let connection = read_connection(path)?;
+    let request_id: Option<String> = connection
+        .query_row(
+            "SELECT request_id FROM requests WHERE request_id = ?1 OR trace_id = ?1 \
+             ORDER BY started_at_ms DESC LIMIT 1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(request_id) = request_id else {
+        return Ok(None);
+    };
+    let detail = connection.query_row(
+        &format!(
+            "SELECT {SUMMARY_COLUMNS}, parent_span_id, owner_key_id, request_headers, \
+             request_body, response_body, response_truncated, finished_at_ms \
+             FROM requests WHERE request_id = ?1"
+        ),
+        params![request_id],
+        |row| {
+            let mut summary = summary_row(row)?;
+            let response_body = body_text(row.get(23)?);
+            let (response_text, response_errors) = reconstruct_response(&response_body);
+            let extra = json!({
+                "parent_span_id": row.get::<_, Option<String>>(19)?,
+                "owner_key_id": row.get::<_, Option<String>>(20)?,
+                "request_headers": row
+                    .get::<_, Option<String>>(21)?
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok()),
+                "request_body": body_text(row.get(22)?),
+                "response_body": response_body,
+                "response_text": response_text,
+                "response_errors": response_errors,
+                "response_truncated": row.get::<_, Option<bool>>(24)?,
+                "finished_at_ms": row.get::<_, Option<i64>>(25)?,
+            });
+            if let (Value::Object(base), Value::Object(extra)) = (&mut summary, extra) {
+                base.extend(extra);
+            }
+            Ok(summary)
+        },
+    )?;
+    let mut spans = connection.prepare(
+        "SELECT seq, at_ms, offset_ms, name, provider, span_id, attrs FROM spans \
+         WHERE request_id = ?1 ORDER BY seq",
+    )?;
+    let spans = spans
+        .query_map(params![request_id], |row| {
+            Ok(json!({
+                "seq": row.get::<_, i64>(0)?,
+                "at_ms": row.get::<_, i64>(1)?,
+                "offset_ms": row.get::<_, i64>(2)?,
+                "name": row.get::<_, String>(3)?,
+                "provider": row.get::<_, Option<String>>(4)?,
+                "span_id": row.get::<_, Option<String>>(5)?,
+                "attrs": serde_json::from_str::<Value>(&row.get::<_, String>(6)?).unwrap_or(Value::Null),
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Other requests of the same logical call: same client trace, or the
+    // same idempotency key (client retries).
+    let mut related = connection.prepare(&format!(
+        "SELECT {SUMMARY_COLUMNS} FROM requests WHERE request_id != ?1 AND \
+         (trace_id = (SELECT trace_id FROM requests WHERE request_id = ?1) OR \
+          (idempotency_key IS NOT NULL AND idempotency_key = \
+           (SELECT idempotency_key FROM requests WHERE request_id = ?1))) \
+         ORDER BY started_at_ms LIMIT 100"
+    ))?;
+    let related = related
+        .query_map(params![request_id], summary_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(
+        json!({ "request": detail, "spans": spans, "related": related }),
+    ))
+}
+
+/// `GET /v1/audit/requests`: newest records plus a status summary.
+pub(crate) async fn list_handler(
+    State(state): State<Arc<crate::app_state::AppState>>,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    let audit = state.audit.clone();
+    let Some(path) = audit.db_path() else {
+        return audit_unavailable();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        audit.flush();
+        list_requests(&path, &query)
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        _ => query_failed(),
+    }
+}
+
+/// `GET /v1/audit/requests/{request_id|trace_id}`: full record with spans.
+pub(crate) async fn get_handler(
+    State(state): State<Arc<crate::app_state::AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let audit = state.audit.clone();
+    let Some(path) = audit.db_path() else {
+        return audit_unavailable();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        audit.flush();
+        get_request(&path, &id)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(body))) => Json(body).into_response(),
+        Ok(Ok(None)) => crate::api::api_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "audit_record_not_found",
+            "no audit record has that request id or trace id",
+        ),
+        _ => query_failed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(dir: &FsPath) -> AuditStore {
+        AuditStore::open(&AuditConfig::default(), &dir.join("audit.sqlite3")).unwrap()
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cg-audit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(request_id: &str, traceparent: Option<&str>) -> Request<Body> {
+        let mut builder = Request::post("/v1/chat/completions")
+            .header("x-request-id", request_id)
+            .header("authorization", "Bearer secret-token")
+            .header("x-idempotency-key", "idem-1");
+        if let Some(value) = traceparent {
+            builder = builder.header("traceparent", value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn traceparent_parsing_accepts_only_valid_w3c_values() {
+        let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        assert_eq!(
+            parse_traceparent(valid),
+            Some((
+                "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+                "00f067aa0ba902b7".into()
+            ))
+        );
+        for invalid in [
+            "",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-short-00f067aa0ba902b7-01",
+        ] {
+            assert_eq!(parse_traceparent(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn every_record_is_closed_with_its_response_and_spans() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let trace = audit
+            .begin(
+                &request("req-1", None),
+                br#"{"model":"auto","messages":[]}"#,
+            )
+            .unwrap();
+        audit.annotate("req-1", |a| {
+            a.outcome = Some("success".into());
+            a.provider = Some("chatgpt".into());
+        });
+        audit.span(
+            "req-1",
+            "attempt_dispatched",
+            Some("chatgpt"),
+            Some("a1"),
+            json!({"prompt": "SYNTH"}),
+        );
+        *trace.http_status.lock().unwrap() = Some(200);
+        trace.finish(
+            "completed",
+            br#"{"choices":[{"message":{"content":"ANSWER"}}]}"#,
+            44,
+            false,
+        );
+        drop(trace);
+        audit.flush();
+
+        let detail = get_request(&dir.join("audit.sqlite3"), "req-1")
+            .unwrap()
+            .unwrap();
+        let request = &detail["request"];
+        assert_eq!(request["status"], "completed");
+        assert_eq!(request["answered"], true);
+        assert_eq!(request["provider"], "chatgpt");
+        assert_eq!(request["response_text"], "ANSWER");
+        assert_eq!(request["request_body"]["model"], "auto");
+        assert_eq!(request["idempotency_key"], "idem-1");
+        assert!(request["request_headers"].get("authorization").is_none());
+        assert_eq!(detail["spans"][0]["name"], "attempt_dispatched");
+        assert_eq!(detail["spans"][0]["attrs"]["prompt"], "SYNTH");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropped_handler_and_dropped_stream_are_recorded_as_disconnects() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        // Handler future dropped before any response existed.
+        drop(audit.begin(&request("req-early", None), b"{}").unwrap());
+        // Stream dropped mid-body: the partial SSE is kept.
+        let trace = audit.begin(&request("req-mid", None), b"{}").unwrap();
+        *trace.http_status.lock().unwrap() = Some(200);
+        let stream = AuditedStream {
+            inner: Body::empty().into_data_stream(),
+            trace: Some(trace),
+            captured: b"data: {\"choices\":[{\"delta\":{\"content\":\"PART\"}}]}\n\n".to_vec(),
+            total: 48,
+        };
+        drop(stream);
+        audit.flush();
+        let path = dir.join("audit.sqlite3");
+        let early = get_request(&path, "req-early").unwrap().unwrap();
+        assert_eq!(early["request"]["status"], "client_disconnected");
+        assert_eq!(early["request"]["answered"], false);
+        let mid = get_request(&path, "req-mid").unwrap().unwrap();
+        assert_eq!(mid["request"]["status"], "client_disconnected");
+        assert_eq!(mid["request"]["response_text"], "PART");
+        let list = list_requests(
+            &path,
+            &ListQuery {
+                unanswered: Some("1".into()),
+                ..ListQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(list["summary"]["unanswered"], 2);
+        assert_eq!(list["requests"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_errors_and_failed_outcomes_are_unanswered() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let trace = audit.begin(&request("req-sse", None), b"{}").unwrap();
+        audit.annotate("req-sse", |a| a.outcome = Some("error".into()));
+        *trace.http_status.lock().unwrap() = Some(200);
+        trace.finish(
+            "completed",
+            b"data: {\"error\":{\"code\":\"stream_failed\"}}\n\ndata: [DONE]\n\n",
+            60,
+            false,
+        );
+        drop(trace);
+        audit.flush();
+        let detail = get_request(&dir.join("audit.sqlite3"), "req-sse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail["request"]["answered"], false);
+        assert_eq!(
+            detail["request"]["response_errors"][0]["code"],
+            "stream_failed"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn client_trace_groups_retries_and_restart_abandons_open_records() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        {
+            let audit = store(&dir);
+            let first = audit.begin(&request("req-a", Some(parent)), b"{}").unwrap();
+            *first.http_status.lock().unwrap() = Some(503);
+            first.finish("completed", b"{}", 2, false);
+            drop(first);
+            let open = audit.begin(&request("req-b", Some(parent)), b"{}").unwrap();
+            audit.flush();
+            // Simulate a crash: the record never closes in this process.
+            std::mem::forget(open);
+        }
+        let reopened = store(&dir);
+        reopened.flush();
+        let detail = get_request(&path, "req-b").unwrap().unwrap();
+        assert_eq!(detail["request"]["status"], "abandoned");
+        assert_eq!(
+            detail["request"]["trace_id"],
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(detail["related"][0]["request_id"], "req-a");
+        let by_trace = get_request(&path, "4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        assert!(by_trace.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_only_mode_stores_no_content() {
+        let dir = temp_dir();
+        let config = AuditConfig {
+            capture_content: false,
+            ..AuditConfig::default()
+        };
+        let audit = AuditStore::open(&config, &dir.join("audit.sqlite3")).unwrap();
+        let trace = audit
+            .begin(&request("req-m", None), b"{\"secret\":1}")
+            .unwrap();
+        assert_eq!(audit.content("prompt"), None);
+        *trace.http_status.lock().unwrap() = Some(200);
+        trace.finish("completed", b"{\"x\":1}", 7, false);
+        drop(trace);
+        audit.flush();
+        let detail = get_request(&dir.join("audit.sqlite3"), "req-m")
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail["request"]["request_body"], Value::Null);
+        assert_eq!(detail["request"]["response_body"], Value::Null);
+        assert_eq!(detail["request"]["request_bytes"], 12);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let _audit = store(&dir);
+        let mode = std::fs::metadata(dir.join("audit.sqlite3"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audited_paths_exclude_credentials_noise_and_itself() {
+        assert!(audited_path("/v1/chat/completions"));
+        assert!(audited_path("/v1/models"));
+        assert!(!audited_path("/v1/audit/requests"));
+        assert!(!audited_path("/login/api/chatgpt/start"));
+        assert!(!audited_path("/relay/v1/status"));
+        assert!(!audited_path("/health"));
+    }
+}

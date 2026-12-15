@@ -140,6 +140,11 @@ Additional measurements:
 - `gateway_chat_phase_duration_ms{provider,phase}` separates `pacing`, `slot`,
   `provider_context`, `backend_admission` and `persistence`. Phases can nest:
   backend admission is inside provider work. Returned errors are observed too.
+- `gateway_audit_requests_closed_total{status}` counts audit records closed
+  per final status (`completed`, `stream_error`, `client_disconnected`) plus
+  `unanswered` for every record that did not deliver a successful answer.
+  `gateway_audit_events_dropped_total` counts audit events lost to a full
+  writer queue; it should stay 0 (see docs/REQUEST_AUDIT.md).
 - `gateway_provider_completion_decisions_total{provider,reason}` distinguishes
   `idle_grace` from `explicit_signal`. A browser decision is not proof of durable
   API success; use the existing canonical provider outcome counter as well.

@@ -63,8 +63,10 @@ pub(super) async fn json_provider_response(
             provider,
             Err(&error),
         );
+        diagnostics.audit_partial_output(&full);
         record_safe_attempt_failure(AttemptFailure {
             provider_sessions: &state.provider_sessions,
+            audit: &state.audit,
             diagnostic_epoch,
             request_id,
             idempotency_key,

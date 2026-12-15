@@ -17,6 +17,9 @@ pub struct AppConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Request-chain audit (#1935).
+    #[serde(default)]
+    pub audit: crate::audit::AuditConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -243,6 +246,7 @@ impl AppConfig {
         if self.memory.retention_days > 36_500 {
             anyhow::bail!("memory.retention_days must be 0 (disabled) or at most 36500 days");
         }
+        self.audit.validate()?;
         if self.memory.strategy != "sliding_window" {
             anyhow::bail!(
                 "unsupported memory.strategy '{}'; supported value: sliding_window",

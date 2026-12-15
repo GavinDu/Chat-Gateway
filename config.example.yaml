@@ -25,6 +25,17 @@ memory:
   strategy: "sliding_window"
   retention_days: 0  # 0 disables automatic conversation expiry
 
+# Request-chain audit (docs/REQUEST_AUDIT.md): every /v1 request is stored
+# with the response the client received and each provider attempt
+# (prompt sent, provider error text, partial output). Owner-only SQLite file
+# next to the conversation database (CHAT_GATEWAY_AUDIT_PATH overrides).
+audit:
+  enabled: true
+  capture_content: true   # false keeps metadata, timings and spans only
+  retention_days: 14      # 0 keeps records forever
+  max_requests: 50000     # newest records kept; 0 is unbounded
+  max_body_bytes: 4194304 # per captured body
+
 obscura:
   stealth: true
   max_cached_provider_pages: 2 # other enabled providers open on demand

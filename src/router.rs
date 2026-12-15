@@ -272,6 +272,7 @@ mod tests {
             memory: MemoryConfig::default(),
             obscura: ObscuraConfig::default(),
             auth: AuthConfig::default(),
+            audit: Default::default(),
             providers: vec![
                 ProviderConfig {
                     name: "claude".into(),

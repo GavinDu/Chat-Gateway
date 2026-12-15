@@ -55,8 +55,7 @@ pub(crate) async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> impl
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
-    (
-        headers,
-        state.metrics.render_with_provider_states(&provider_states),
-    )
+    let mut body = state.metrics.render_with_provider_states(&provider_states);
+    body.push_str(&state.audit.render_metrics());
+    (headers, body)
 }
