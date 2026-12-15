@@ -34,23 +34,27 @@ session keeps using `build`; start a new session or switch with shift+tab.
 
 ## Declare a context limit so compaction fits the gateway
 
-The gateway accepts at most 512 KiB of message text (1 MiB HTTP body) per
-request, and at most 128 KiB in the newest message. It forwards only a
-token-budgeted recent window (`memory.max_tokens`) to the provider. Without a
-model `limit`, OpenCode compacts only when its own window is full; a session
-at ~374K tokens (~1.5 MB) failed compaction with HTTP 400 (#1928). Give every
-gateway model a limit inside the gateway's caps (~4 bytes per token):
+The provider sees only a recent window of the conversation: 8,000 tokens for
+an ordinary turn, and 24,000 tokens for a compaction (the OpenCode plugin
+labels it with `x-chat-gateway-request-kind: compaction`). Requests are also
+capped at 512 KiB of message text and 128 KiB in the newest message.
+
+Without a model `limit`, OpenCode compacts only when its own window is full.
+A session at ~374K tokens failed compaction with HTTP 400 (#1928); with a
+larger limit the compaction is accepted but the history is cut before the
+provider sees it, and the summary comes back empty (#1932). Declare the
+compaction window as the model's context:
 
 ```jsonc
 "auto": {
   "name": "cg-auto",
-  "limit": { "context": 96000, "output": 8192 },
+  "limit": { "context": 24000, "output": 4096 },
   ...
 }
 ```
 
-A session that already exceeds the caps cannot be compacted through the
-gateway: start a new session (or compact with a non-gateway model).
+A session that already exceeds the window cannot be summarized faithfully
+through the gateway: start a new session.
 
 ## Turn off provider-side connectors and agent tools
 
