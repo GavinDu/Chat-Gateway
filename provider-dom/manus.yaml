@@ -1,0 +1,25 @@
+# Manus (manus.im) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order.
+selectors:
+  picker:
+    - "button[aria-label*='model' i]"
+    - "[data-testid*='model-selector' i]"
+  input:
+    - "textarea[placeholder*='Ask' i]"
+    - "textarea[placeholder*='message' i]"
+    - "[contenteditable='true'][role='textbox']"
+    - "div.ProseMirror[contenteditable='true']"
+    - 'textarea'
+  send:
+    - "button[aria-label='Send']"
+    - "button[aria-label*='Send' i]"
+    - "button[type='submit']"
+  response:
+    - "[data-message-role='assistant']"
+    - "[data-role='assistant']"
+    - "[data-testid='assistant-message']"
+    - "[data-testid*='assistant-response' i]"
+    - 'div.markdown-body'
+    - 'div.prose'
+model_keywords: 'manus|lite|max'
+model_pairs: []

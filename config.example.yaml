@@ -75,6 +75,7 @@ providers:
     min_request_interval_ms: 5000
     daily_request_cap: 100
     models: [gpt, chatgpt, gpt-5, gpt-4o, gpt-4o-mini, o1, o3-mini]
+    # Built-in selectors live in provider-dom/<provider>.yaml (compiled in).
     # Optional: override each selector role independently, without rebuilding.
     # A role's list replaces its built-in fallback list. Other roles retain defaults.
     # selectors:

@@ -1,0 +1,20 @@
+# Perplexity (www.perplexity.ai) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order.
+selectors:
+  picker:
+    - 'text:button=Sonar'
+    - 'div.model-selector'
+    - 'button[aria-label*="model"]'
+  input:
+    - 'textarea[placeholder*="Ask"]'
+    - 'div[contenteditable="true"][role="textbox"]'
+    - 'textarea[name="q"]'
+  send:
+    - 'button[aria-label="Submit"]'
+    - 'button:has(svg.lucide-arrow-up)'
+  response:
+    - 'div[data-testid="answer"]'
+    - 'div.prose'
+    - 'div.answer-container'
+model_keywords: 'perplexity|sonar'
+model_pairs: []

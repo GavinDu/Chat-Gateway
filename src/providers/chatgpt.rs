@@ -20,40 +20,27 @@ pub struct ChatGPTAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/chatgpt.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/chatgpt.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://chatgpt.com",
-    picker: &["button[data-testid=\"model-switcher\"]", "text:button=ChatGPT", "div#model-switcher"],
-    input: &["#prompt-textarea", "div#prompt-textarea[contenteditable=\"true\"]", "textarea[data-id=\"root\"]", "textarea#mobile-composer-prompt[name=\"prompt\"]", "form[data-chatgpt-composer] div.ProseMirror[contenteditable=\"true\"][role=\"textbox\"]"],
-    send: &["form[data-chatgpt-composer] button[aria-label=\"Send\"]", "button[data-testid=\"send-button\"]", "button[aria-label=\"Send prompt\"]", "form:has(textarea#mobile-composer-prompt[name=\"prompt\"]) button[aria-label=\"Send message\"]"],
-    response: &[
-        "[class*=\"DilResponseRoot-\"]",
-        "[data-message-author-role=\"assistant\"] div.markdown",
-        "[data-message-author-role=\"assistant\"] .prose",
-        "[data-message-author-role=\"assistant\"] [class*=\"markdown\"]",
-        "[data-message-author-role=\"assistant\"] [data-message-content]",
-        "[data-turn=\"assistant\"] div.markdown",
-        "[data-turn=\"assistant\"] .prose",
-        "[data-message-author-role=\"assistant\"]",
-        "article div.markdown",
-        "div[data-message-id] div.markdown",
-        "div.markdown",
-        "[class*=\"prose\"]",
-        "[data-testid*=\"message\"]",
-        "[data-testid*=\"assistant\"]",
-        "div[data-message-author-role=\"assistant\"]",
-    ],
-    model_keywords: "chatgpt|gpt|o1|o3|o4",
-    model_pairs: &[("button[data-testid='model-switcher-dropdown-button'], button[aria-label*='model' i], [data-testid='model-switcher-dropdown-button']", "[role='menuitem'], [role='option'], [data-testid*='model' i]")],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 /// A redesign fallback belongs to one actionable first-party chat form, not
 /// an unrelated search box, modal dialog, or duplicate editor.
 fn require_unambiguous_form_composer(page: &Page) -> Result<()> {
     let safe = page.evaluate(
-        r#"(() => {
-            const candidates = Array.from(document.querySelectorAll(
-                'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]'
-            )).filter(el => {
+        &r#"(() => {
+            const candidates = Array.from(document.querySelectorAll(__FORM_COMPOSER__)).filter(el => {
                 try {
                     return el.getClientRects().length > 0 &&
                         getComputedStyle(el).visibility !== 'hidden' &&
@@ -63,7 +50,8 @@ fn require_unambiguous_form_composer(page: &Page) -> Result<()> {
             });
             return candidates.length === 0 || (candidates.length === 1 &&
                 !candidates[0].closest('dialog, [role="dialog"], [role="search"]'));
-        })()"#,
+        })()"#
+            .replace("__FORM_COMPOSER__", &common::js_string(dom::FORM_COMPOSER)),
     );
     anyhow::ensure!(
         safe.as_bool() == Some(true),

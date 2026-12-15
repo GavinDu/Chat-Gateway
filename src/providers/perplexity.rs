@@ -10,29 +10,19 @@ pub struct PerplexityAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/perplexity.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/perplexity.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://www.perplexity.ai",
-    picker: &[
-        "text:button=Sonar",
-        "div.model-selector",
-        "button[aria-label*=\"model\"]",
-    ],
-    input: &[
-        "textarea[placeholder*=\"Ask\"]",
-        "div[contenteditable=\"true\"][role=\"textbox\"]",
-        "textarea[name=\"q\"]",
-    ],
-    send: &[
-        "button[aria-label=\"Submit\"]",
-        "button:has(svg.lucide-arrow-up)",
-    ],
-    response: &[
-        "div[data-testid=\"answer\"]",
-        "div.prose",
-        "div.answer-container",
-    ],
-    model_keywords: "perplexity|sonar",
-    model_pairs: &[],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]

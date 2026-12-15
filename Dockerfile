@@ -24,6 +24,8 @@ RUN cargo build --locked --release --features render,stealth
 # RUSTFLAGS above also apply to dependency build scripts: the Obscura/V8
 # build-script link can exhaust small builders before the final app is reached.
 # Build the actual application using the already compiled dependency artifacts.
+COPY build.rs ./
+COPY provider-dom ./provider-dom
 COPY src ./src
 COPY benches ./benches
 # Only the final application compilation sees immutable build provenance; the

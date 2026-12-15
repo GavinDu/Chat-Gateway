@@ -10,25 +10,19 @@ pub struct GeminiAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/gemini.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/gemini.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://gemini.google.com",
-    picker: &["button.model-picker", "mat-select", "text:button=Gemini"],
-    input: &[
-        "rich-textarea[aria-label]",
-        "div[contenteditable=\"true\"][role=\"textbox\"]",
-        "div[contenteditable=\"true\"]",
-    ],
-    send: &["button[aria-label=\"Send message\"]", "button.send-button"],
-    response: &[
-        "model-response",
-        "div.response-container",
-        "div.model-response-text",
-    ],
-    model_keywords: "gemini",
-    model_pairs: &[(
-        "button[aria-label*='model' i], [data-test-id*='model' i], .bard-mode-switcher",
-        "[role='menuitem'], [role='option'], mat-option, [data-test-id*='model-option' i]",
-    )],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]
