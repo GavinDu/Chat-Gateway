@@ -220,14 +220,15 @@ def capture(args) -> Path:
             audit_requests.extend(rows)
             details_dir = run_dir / "audit" / "requests"
             for item in rows:
+                request_id = item.get("request_id")
                 try:
-                    request_id = safe_id(item.get("request_id"))
+                    request_id = safe_id(request_id)
                     detail = client.get("/v1/audit/requests/" + urllib.parse.quote(request_id))
                     write_json(details_dir / f"{request_id}.json", detail)
                     audit_details.append(detail)
                 except CaptureError as exc:
                     manifest.setdefault("record_errors", []).append({
-                        "source": "audit_detail", "resource_id": request_id,
+                        "source": "audit_detail", "resource_id": str(request_id)[:128],
                         "reason": str(exc)
                     })
             offset += len(rows)
@@ -280,10 +281,9 @@ def capture(args) -> Path:
                 "count": len(conversation_rows), "conversations": conversation_rows
             })
             for row in conversation_rows:
-                conversation_id = safe_id(
-                    row.get("conversation_id") or row.get("id")
-                )
+                conversation_id = row.get("conversation_id") or row.get("id")
                 try:
+                    conversation_id = safe_id(conversation_id)
                     conversation = client.get(
                         "/v1/conversations/" + urllib.parse.quote(conversation_id)
                     )
@@ -294,7 +294,7 @@ def capture(args) -> Path:
                     conversation_count += 1
                 except CaptureError as exc:
                     manifest.setdefault("record_errors", []).append({
-                        "source": "conversation_export", "resource_id": conversation_id,
+                        "source": "conversation_export", "resource_id": str(conversation_id)[:128],
                         "reason": str(exc)
                     })
             manifest["sources"]["conversations"] = {

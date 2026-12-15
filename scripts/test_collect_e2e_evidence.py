@@ -39,5 +39,44 @@ class EvidenceSummaryTests(unittest.TestCase):
                     MODULE.safe_id(value)
 
 
+class CaptureRecordErrorTests(unittest.TestCase):
+    def test_unsafe_ids_are_recorded_not_fatal(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+
+        responses = {
+            "/v1/audit/requests?limit=1000&offset=0": {
+                "summary": {"total": 2},
+                "requests": [{"request_id": "../escape"}, {"request_id": "req-00000001"}],
+            },
+            "/v1/audit/requests/req-00000001": {"spans": []},
+            "/v1/conversations?limit=100&offset=0": {
+                "data": [{"id": "a/b"}, {"conversation_id": "conv-0000001"}],
+            },
+            "/v1/conversations/conv-0000001": {"messages": []},
+        }
+
+        def fake_get(_self, path, *, json_response=True):
+            if path in responses:
+                return responses[path]
+            raise MODULE.CaptureError("http_404")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(MODULE.GatewayClient, "get", fake_get):
+            args = SimpleNamespace(
+                base_url="http://127.0.0.1:8080", allow_remote=False, output=tmp,
+                timeout=1.0, label="t", commit=None, config_label=None,
+                since_ms=None, skip_conversations=False,
+            )
+            run_dir = MODULE.capture(args)
+            manifest = MODULE.json.loads((run_dir / "manifest.json").read_text())
+        sources = {e["source"] for e in manifest["record_errors"]}
+        self.assertEqual(sources, {"audit_detail", "conversation_export"})
+        self.assertEqual(manifest["sources"]["audit"]["details"], 1)
+        self.assertFalse(manifest["sources"]["audit"]["complete"])
+        self.assertEqual(manifest["sources"]["conversations"]["exported"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
