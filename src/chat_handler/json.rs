@@ -105,6 +105,17 @@ pub(super) async fn json_provider_response(
         ));
     }
 
+    let thread_observation = thread_observation.and_then(|mut rx| rx.try_recv().ok());
+    let reference = state.cfg.server.response_reference.then(|| {
+        crate::response_ref::reference(
+            provider,
+            thread_observation
+                .as_ref()
+                .and_then(|observation| observation.url_for(provider)),
+            conversation_id,
+            request_id,
+        )
+    });
     let persist_error = chat_service::finalize_provider_attempt(
         state,
         owner_key_id,
@@ -124,7 +135,7 @@ pub(super) async fn json_provider_response(
             provider_work_ms,
             request_started,
             stream_failed: false,
-            thread_observation: thread_observation.and_then(|mut rx| rx.try_recv().ok()),
+            thread_observation,
         },
     )
     .await;
@@ -144,14 +155,23 @@ pub(super) async fn json_provider_response(
         ));
     }
 
-    let body = json_completion_body(
+    // Stored memory keeps the plain answer; only the delivered copy carries
+    // the reference.
+    let delivered = match &reference {
+        Some(reference) => format!("{full}{}", crate::response_ref::footer(reference)),
+        None => full,
+    };
+    let mut body = json_completion_body(
         &CompletionIdentity::new(),
         conversation_id,
         request_id,
         &response_model,
-        &full,
+        &delivered,
         prompt_tokens,
     );
+    if let Some(reference) = reference {
+        body["x_response_ref"] = serde_json::json!(reference);
+    }
     let headers = completion_response_headers(conversation_id, provider, &response_model, false);
     Ok((headers, Json(body)).into_response())
 }

@@ -300,7 +300,7 @@ impl RequestRejections {
 /// HTTP 400 for a request a provider declined while no other provider could
 /// take it. The trail holds only provider names and fixed reason labels,
 /// never upstream text.
-fn all_providers_refused_response(trail: Option<&str>) -> Response {
+fn all_providers_refused_response(trail: Option<&str>, reference: Option<&str>) -> Response {
     let mut message = String::from(
         "a provider declined to answer this request (for example a safety filter) and no other \
          provider could take it; rephrase or shorten the request, or remove instructions the \
@@ -310,6 +310,11 @@ fn all_providers_refused_response(trail: Option<&str>) -> Response {
         message.push_str(" (");
         message.push_str(trail);
         message.push(')');
+    }
+    if let Some(reference) = reference {
+        message.push_str(" [ref ");
+        message.push_str(reference);
+        message.push(']');
     }
     crate::api::api_error(
         StatusCode::BAD_REQUEST,
@@ -1121,6 +1126,19 @@ pub(super) async fn run(
         | chat_service::AvailabilityDecision::Exhausted => None,
     };
 
+    // Same reference shape as a delivered answer, naming the last provider
+    // tried, so a failed turn can be traced in the request audit too.
+    let failure_reference = state.cfg.server.response_reference.then(|| {
+        crate::response_ref::reference(
+            attempted
+                .last()
+                .map(|outcome| outcome.provider.as_str())
+                .unwrap_or("gateway"),
+            None,
+            conversation_id.as_deref().unwrap_or_default(),
+            &request_id,
+        )
+    });
     if rejections.refusal_is_final(&candidates, &attempted) {
         // An eligible provider declined this exact request and no other
         // candidate made an attempt a retry could repeat. Like an
@@ -1140,7 +1158,10 @@ pub(super) async fn run(
             attempted.len(),
             pool_attempt_trail(&attempted).as_deref(),
         );
-        return all_providers_refused_response(pool_attempt_trail(&attempted).as_deref());
+        return all_providers_refused_response(
+            pool_attempt_trail(&attempted).as_deref(),
+            failure_reference.as_deref(),
+        );
     }
 
     // The final attempt error may originate from a provider HTML page, a
@@ -1166,6 +1187,7 @@ pub(super) async fn run(
         last_err.as_deref(),
         retry_after_secs,
         pool_attempt_trail(&attempted).as_deref(),
+        failure_reference.as_deref(),
     )
 }
 

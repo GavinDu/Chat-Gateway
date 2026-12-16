@@ -39,7 +39,18 @@ curl -s 'http://127.0.0.1:8080/v1/audit/requests?limit=1000&offset=1000' | jq
 
 # One request (by request id or trace id), with spans and related retries
 curl -s http://127.0.0.1:8080/v1/audit/requests/<request_id> | jq
+# ...or by the response reference shown at the end of an answer or error
+curl -s http://127.0.0.1:8080/v1/audit/requests/chatgpt-s6761c3a2-r53889bc0 | jq
 ```
+
+Every delivered answer ends with a response reference
+`<provider>-s<session>-r<request>` (`server.response_reference`, default on):
+the provider that answered, the first 8 characters of the provider's
+conversation id (from its thread URL, otherwise the gateway conversation id),
+and the first 8 characters of the gateway request id. Failed requests carry
+`[ref …]` in the error message, naming the last provider tried. The reference
+is stripped from assistant history the client sends back, so providers never
+see it and stored memory holds the plain answer.
 
 `related` lists the other requests of the same logical call: those that
 share the client trace or the idempotency key (OpenCode retries).

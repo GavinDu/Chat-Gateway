@@ -44,6 +44,7 @@ mod provider_state;
 mod providers;
 mod relay;
 mod request_security;
+mod response_ref;
 mod router;
 mod session;
 
@@ -2308,6 +2309,7 @@ fn unavailable_provider_response(
     _last_upstream_error: Option<&str>,
     retry_after_secs: Option<u64>,
     pool_trail: Option<&str>,
+    reference: Option<&str>,
 ) -> Response {
     // Name every provider that held a permit for this request, with its
     // terminal stage and reason, so clients and operators can see the
@@ -2317,6 +2319,9 @@ fn unavailable_provider_response(
     if let Some(trail) = pool_trail {
         message =
             format!("all configured providers failed ({trail}); check provider session status");
+    }
+    if let Some(reference) = reference {
+        message = format!("{message} [ref {reference}]");
     }
     // Pool exhaustion with a known recovery horizon is rate limiting, not a
     // backend failure: 429 makes OpenAI-compatible clients honor the
@@ -2354,7 +2359,7 @@ mod provider_failure_redaction_tests {
         let raw_upstream_error = "cookie=session-secret; Authorization: Bearer sensitive-token";
         // The public response must never serialize an arbitrary upstream
         // error, even if it resembles a credential or cookie.
-        let response = unavailable_provider_response(Some(raw_upstream_error), None, None);
+        let response = unavailable_provider_response(Some(raw_upstream_error), None, None, None);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();

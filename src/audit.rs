@@ -1174,6 +1174,21 @@ fn get_request(path: &FsPath, id: &str) -> rusqlite::Result<Option<Value>> {
             |row| row.get(0),
         )
         .optional()?;
+    // A response reference (`<provider>-s<session>-r<request>`) or a bare
+    // request-id prefix. The prefix holds only hex digits and '-', so it
+    // carries no LIKE wildcards; the newest match wins.
+    let request_id = match (request_id, crate::response_ref::audit_request_prefix(id)) {
+        (Some(found), _) => Some(found),
+        (None, Some(prefix)) => connection
+            .query_row(
+                "SELECT request_id FROM requests WHERE request_id LIKE ?1 || '%' \
+                 ORDER BY started_at_ms DESC LIMIT 1",
+                params![prefix],
+                |row| row.get(0),
+            )
+            .optional()?,
+        (None, None) => None,
+    };
     let Some(request_id) = request_id else {
         return Ok(None);
     };
@@ -1261,7 +1276,9 @@ pub(crate) async fn list_handler(
     }
 }
 
-/// `GET /v1/audit/requests/{request_id|trace_id}`: full record with spans.
+/// `GET /v1/audit/requests/{request_id|trace_id|response reference}`: full
+/// record with spans. A response reference or request-id prefix (8+ hex)
+/// selects the newest matching request.
 pub(crate) async fn get_handler(
     State(state): State<Arc<crate::app_state::AppState>>,
     Path(id): Path<String>,
@@ -1378,6 +1395,24 @@ mod tests {
         assert!(request["request_headers"].get("authorization").is_none());
         assert_eq!(detail["spans"][0]["name"], "attempt_dispatched");
         assert_eq!(detail["spans"][0]["attrs"]["prompt"], "SYNTH");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn response_reference_and_id_prefix_find_the_request() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let id = "53889bc0-59bd-45f0-9951-bfb3f3782256";
+        drop(audit.begin(&request(id, None), b"{}").unwrap());
+        audit.flush();
+        let path = dir.join("audit.sqlite3");
+        for key in ["chatgpt-s6761c3a2-r53889bc0", "53889bc0", "53889bc0-59bd"] {
+            let detail = get_request(&path, key).unwrap().unwrap();
+            assert_eq!(detail["request"]["request_id"], id, "{key}");
+        }
+        for key in ["chatgpt-s6761c3a2-rdeadbeef", "5388", "%"] {
+            assert!(get_request(&path, key).unwrap().is_none(), "{key}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

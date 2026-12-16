@@ -19,6 +19,12 @@ server:
   # still pins follow-ups to their provider; admission still skips unroutable entries.
   pool_strategy: priority
   chrome_profile_dir: ""
+  # End every delivered answer (and pool failure message) with a response
+  # reference `<provider>-s<session>-r<request>`, e.g. chatgpt-s6761c3a2-r53889bc0.
+  # session = provider conversation id (or gateway conversation id); request =
+  # gateway request id. GET /v1/audit/requests/<reference> opens that request.
+  # Removed from assistant history before prompts are built. Default true.
+  response_reference: true
 
 memory:
   max_tokens: 8000
