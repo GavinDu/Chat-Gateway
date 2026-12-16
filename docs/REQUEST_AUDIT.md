@@ -19,7 +19,7 @@ attempts the client never saw because another provider answered (#1935).
 | `answered` | The client received a complete 2xx response, and the chat handler, where it reports an outcome, recorded success |
 | `outcome`, `provider`, `attempts`, `trail` | Chat handler result, serving provider, and failover trail |
 | `response_body`, `response_text`, `response_errors` | Bytes as delivered (SSE or JSON), the answer text reassembled from them, and the error objects the client saw |
-| spans | `attempt_dispatched` (provider prompt), `backend_admitted`, `first_stream_event_failed`, `reducer_finished`, `attempt_failed`, `attempt_partial_output`, `availability_wait`: each with provider, attempt id (`span_id`), timings, worker receipt and `provider_error` |
+| spans | `attempt_dispatched` (provider prompt), `backend_admitted`, `first_stream_event_failed`, `reducer_finished`, `attempt_failed`, `attempt_partial_output`, `availability_wait`, `refusal_routing` (providers tried last because they refused this session recently), `follow_up` (attempt, reason, partial length): each with provider, attempt id (`span_id`), timings, worker receipt and `provider_error` |
 
 A record is opened when the request arrives and is always closed. If the
 gateway is killed mid-request, the next start marks the record `abandoned`.

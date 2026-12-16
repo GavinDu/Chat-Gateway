@@ -39,6 +39,8 @@ pub(crate) struct AppState {
     pub(crate) metrics: crate::metrics::MetricsRegistry,
     /// Request-chain audit store (#1935); disabled stores are no-ops.
     pub(crate) audit: crate::audit::AuditStore,
+    /// Content-free memory of provider refusals for routing (#1951).
+    pub(crate) refusal_memory: crate::refusal_memory::RefusalMemory,
 }
 
 /// A read-only eligibility probe must not consume a degraded provider's

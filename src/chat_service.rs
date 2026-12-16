@@ -2331,6 +2331,19 @@ impl ChatService {
             .await
     }
 
+    /// Same reducer, absolute deadline and idle cutoff as production JSON
+    /// collection, without attempt diagnostics (used for follow-ups, #1951).
+    pub(crate) async fn collect_with_idle_timeout(
+        &self,
+        events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
+        attempt_started: Instant,
+        max_wait: Duration,
+        idle: Duration,
+    ) -> CollectedResponse {
+        self.collect_inner(events, attempt_started, Some(max_wait), Some(idle), None)
+            .await
+    }
+
     /// Production JSON collection uses the same reducer and absolute deadline,
     /// plus an idle cutoff once content starts flowing (see ProgressDeadline).
     /// Dropping the consumer closes its receiver; this is not worker cleanup proof.

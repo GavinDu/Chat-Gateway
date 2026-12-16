@@ -12,6 +12,7 @@ use crate::chat_render::{
 };
 use crate::chat_request::{prepare_chat_request, PreparedChatRequest};
 
+mod follow_up;
 mod json;
 mod streaming;
 use json::json_provider_response;
@@ -56,6 +57,8 @@ struct StreamingAttempt {
     /// Mid-response stall cutoff (provider completion_idle_ms); only arms
     /// after the first content so slow first bytes never trip it.
     idle_timeout: std::time::Duration,
+    /// Configured follow-up for an answer that stops partway (#1951).
+    follow_up: Option<follow_up::FollowUpPlan>,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -89,6 +92,8 @@ struct JsonAttempt<'a> {
     /// Mid-response stall cutoff (provider completion_idle_ms); only arms
     /// after the first content so slow first bytes never trip it.
     idle_timeout: std::time::Duration,
+    /// Configured follow-up for an answer that stops partway (#1951).
+    follow_up: Option<follow_up::FollowUpPlan>,
 }
 
 /// One provider's last outcome in the pool loop, for the human-readable
@@ -591,6 +596,36 @@ pub(super) async fn run(
         }
     };
 
+    // Refusal-aware routing (#1951): a provider that refused this
+    // conversation or prompt shape recently is tried after the others.
+    let refusal_keys = crate::refusal_memory::RefusalMemory::keys(
+        &owner_key_id,
+        conversation_id.as_deref(),
+        &req.messages,
+    );
+    let mut candidates = candidates;
+    let demoted = state.refusal_memory.demote(&refusal_keys, &mut candidates);
+    if !demoted.is_empty() {
+        state.audit.span(
+            &request_id,
+            "refusal_routing",
+            None,
+            None,
+            serde_json::json!({ "demoted": demoted }),
+        );
+        tracing::info!(
+            request_id = %request_id,
+            idempotency_key = ?idempotency_key,
+            demoted = ?demoted,
+            "providers that recently refused this conversation are tried last"
+        );
+    }
+    let remember_refusal = |provider: &str, reason: &str| {
+        if reason == REFUSED_REASON {
+            state.refusal_memory.remember(&refusal_keys, provider);
+        }
+    };
+
     let candidate_count = candidates.len();
     // Pool loop: when a full candidate pass admits nothing, wait for the
     // earliest recoverable provider instead of failing fast, up to the
@@ -600,6 +635,16 @@ pub(super) async fn run(
     let availability_budget =
         std::time::Duration::from_secs(state.cfg.server.availability_wait_seconds);
     let availability_deadline = request_started + availability_budget;
+    // Once a provider refused this request, wait longer for another
+    // candidate's cooldown instead of failing the refused turn (#1951).
+    let refusal_deadline = if state.cfg.server.availability_wait_seconds == 0 {
+        availability_deadline
+    } else {
+        request_started
+            + availability_budget.max(std::time::Duration::from_secs(
+                state.cfg.server.refusal_wait_seconds,
+            ))
+    };
     // Assigned at the top of every pool pass before any break; the loop
     // always executes its body at least once. `attempted` accumulates the
     // per-provider trail across passes (admissions win over later skips).
@@ -735,6 +780,17 @@ pub(super) async fn run(
             state.audit.annotate(&request_id, |annotation| {
                 annotation.provider = Some(provider_name.clone());
             });
+            let follow_up_plan = follow_up::FollowUpPlan::for_attempt(
+                &state,
+                &provider_name,
+                if thread_url.is_some() {
+                    prompt.clone()
+                } else {
+                    provider_prompt.clone()
+                },
+                &provider_model,
+                provider_timeout,
+            );
             let backend_admission_started = Instant::now();
             let backend_admission = state
                 .chat_service
@@ -786,6 +842,7 @@ pub(super) async fn run(
                     );
                     let admission_reason = safe_backend_reason(Some(e.kind));
                     rejections.note(&provider_name, admission_reason);
+                    remember_refusal(&provider_name, admission_reason);
                     note_pool_attempt(
                         &mut attempted,
                         &provider_name,
@@ -845,6 +902,7 @@ pub(super) async fn run(
                             request_started,
                         );
                         rejections.note_after_admission(&provider_name, first_failure_reason);
+                        remember_refusal(&provider_name, first_failure_reason);
                         note_pool_attempt(
                             &mut attempted,
                             &provider_name,
@@ -893,6 +951,7 @@ pub(super) async fn run(
                     true,
                 );
                 let dispatch_trail = pool_attempt_trail(&dispatched);
+                state.refusal_memory.forget(&refusal_keys, &provider_name);
                 tracing::info!(
                     request_id = %request_id,
                     idempotency_key = ?idempotency_key,
@@ -929,6 +988,7 @@ pub(super) async fn run(
                     diagnostic_epoch,
                     idle_timeout: provider_idle_timeout,
                     response_model: serving_model(&state, &provider_name, &req.model),
+                    follow_up: follow_up_plan,
                 });
             }
 
@@ -958,10 +1018,14 @@ pub(super) async fn run(
                 diagnostic_epoch,
                 idle_timeout: provider_idle_timeout,
                 response_model: serving_model(&state, &provider_name, &req.model),
+                follow_up: follow_up_plan,
             })
             .await;
             match response {
                 Ok(response) => {
+                    if response.status().is_success() {
+                        state.refusal_memory.forget(&refusal_keys, &provider_name);
+                    }
                     let mut succeeded = attempted.clone();
                     note_pool_attempt(
                         &mut succeeded,
@@ -981,6 +1045,7 @@ pub(super) async fn run(
                 }
                 Err((message, kind)) => {
                     rejections.note_after_admission(&provider_name, safe_backend_reason(kind));
+                    remember_refusal(&provider_name, safe_backend_reason(kind));
                     note_pool_attempt(
                         &mut attempted,
                         &provider_name,
@@ -1010,6 +1075,11 @@ pub(super) async fn run(
         // provider that already refused it looks available but is skipped,
         // which made the pool spin 1 s at a time until the budget ran out
         // instead of waiting for the real cooldown (#1938).
+        let pool_deadline = if rejections.refused.is_empty() {
+            availability_deadline
+        } else {
+            refusal_deadline
+        };
         let admissible: Vec<String> = candidates
             .iter()
             .filter(|name| !rejections.contains(name))
@@ -1021,7 +1091,7 @@ pub(super) async fn run(
                 // (permit race, pacing, worker flap). Back off briefly so a
                 // tight loop cannot hot-spin inside the budget.
                 const ADMIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
-                let remaining = availability_deadline.saturating_duration_since(Instant::now());
+                let remaining = pool_deadline.saturating_duration_since(Instant::now());
                 if remaining < ADMIT_BACKOFF {
                     break 'pool all_busy;
                 }
@@ -1041,7 +1111,7 @@ pub(super) async fn run(
                 tokio::time::sleep(step).await;
             }
             chat_service::AvailabilityDecision::Wait(wait) => {
-                let remaining = availability_deadline.saturating_duration_since(Instant::now());
+                let remaining = pool_deadline.saturating_duration_since(Instant::now());
                 let step = wait.min(remaining);
                 if step.is_zero() {
                     break 'pool all_busy;
