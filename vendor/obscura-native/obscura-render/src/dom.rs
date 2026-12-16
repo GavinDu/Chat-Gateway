@@ -5025,6 +5025,8 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     // Otherwise drop it and run the ordinary two-pass convergence.
     let mut retained = retained;
     let mut fast_path_missed = false;
+    // A missed one-pass result whose geometry seeds convergence (#1918).
+    let mut resume_from_miss = None;
     let stable_snapshot = retained
         .as_mut()
         .and_then(|retained| retained.container_snapshot.take());
@@ -5112,200 +5114,221 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         if timing {
             eprintln!("[timing] cq_fast_path=miss container geometry changed");
         }
+        // #1918: the missed pass already laid out the mutated document. Its
+        // geometry, not a fresh query-disabled pass, seeds convergence: the
+        // first full query pass is evaluated against it, and every exit still
+        // needs the loop's own fixed-point proof. Its partial-reuse signature
+        // is never compared. Documents whose containers or query subjects
+        // vanished keep the ordinary path and its one-pass inactive results.
+        if !next.boxes.is_empty()
+            && (!shadow_sheets.is_empty() || has_container_query_subject(tree, &sheet))
+        {
+            if let Some(seed) = query_seed.as_deref_mut() {
+                *seed = None;
+            }
+            resume_from_miss = Some((laid, next, query, cascade_time, retained_reused, retained_fresh));
+        }
     }
 
-    // Only the owning PreparedRender can supply an initial-pass cache. Its
-    // ordered stylesheet/media/viewport key and ordinary damage planner still
-    // govern reuse. Query-enabled final styles never enter this cache.
-    let initial_styles = query_seed.as_deref_mut().and_then(Option::take);
-    let retained_is_query_seed = initial_styles.is_some();
-    let retained = initial_styles.or(retained);
-    let retained_requested = retained
-        .as_ref()
-        .map_or(0, |retained| retained.styles.len());
-    let retained = retained.and_then(|mut retained| {
-        // The document cache key intentionally contains only document-scope
-        // sources. Until shadow sheets have their own retained cache keys and
-        // invalidation maps, reusing computed styles after DOM/style damage in
-        // a document with a native root could preserve stale shadow rules or
-        // inherited host custom properties. Resource-only damage cannot
-        // change either cascade, so its zero-dirty reuse remains sound.
-        let resource_only = !mutations.is_empty()
-            && mutations
+    let resumed = resume_from_miss.is_some();
+    let (mut laid, mut query, mut cascade_time, retained_reused, retained_fresh, retained_fallback, animation_before, mut snapshot) =
+        if let Some((laid, next, query, cascade_time, reused, fresh)) = resume_from_miss {
+            (laid, query, cascade_time, reused, fresh, 0, Some(animation_timeline.clone()), next)
+        } else {
+        // Only the owning PreparedRender can supply an initial-pass cache. Its
+        // ordered stylesheet/media/viewport key and ordinary damage planner still
+        // govern reuse. Query-enabled final styles never enter this cache.
+        let initial_styles = query_seed.as_deref_mut().and_then(Option::take);
+        let retained_is_query_seed = initial_styles.is_some();
+        let retained = initial_styles.or(retained);
+        let retained_requested = retained
+            .as_ref()
+            .map_or(0, |retained| retained.styles.len());
+        let retained = retained.and_then(|mut retained| {
+            // The document cache key intentionally contains only document-scope
+            // sources. Until shadow sheets have their own retained cache keys and
+            // invalidation maps, reusing computed styles after DOM/style damage in
+            // a document with a native root could preserve stale shadow rules or
+            // inherited host custom properties. Resource-only damage cannot
+            // change either cascade, so its zero-dirty reuse remains sound.
+            let resource_only = !mutations.is_empty()
+                && mutations
+                    .iter()
+                    .all(|mutation| matches!(mutation, RetainedStyleMutation::Resource));
+            if !shadow_sheets.is_empty() && !resource_only {
+                crate::telemetry::note_style_fallback("shadow_scope");
+                return None;
+            }
+            if !stylesheet_cache_hit {
+                crate::telemetry::note_style_fallback("stylesheet_changed");
+                return None;
+            }
+            let active_containers = retained
+                .styles
                 .iter()
-                .all(|mutation| matches!(mutation, RetainedStyleMutation::Resource));
-        if !shadow_sheets.is_empty() && !resource_only {
-            crate::telemetry::note_style_fallback("shadow_scope");
-            return None;
-        }
-        if !stylesheet_cache_hit {
-            crate::telemetry::note_style_fallback("stylesheet_changed");
-            return None;
-        }
-        let active_containers = retained
-            .styles
-            .iter()
-            .filter_map(|(node, style)| {
-                (style.container_type != crate::ContainerType::Normal).then_some(*node)
-            })
-            .collect::<HashSet<_>>();
-        let connected = std::iter::once(tree.document())
-            .chain(rendered_descendants(tree, tree.document()))
-            .collect::<HashSet<_>>();
-        retained.styles.retain(|node, _| connected.contains(node));
-        retained
-            .custom_properties
-            .retain(|node, _| connected.contains(node));
-        match retained_style_plan(tree, &sheet, mutations) {
-            RetainedStylePlan::Reuse {
-                mut dirty,
-                has_animation_damage,
-            } => {
-                if !retained_is_query_seed && !active_containers.is_empty() && sheet.has_container_queries() {
-                    let mut matcher = tree.matcher();
-                    add_container_query_reset_scopes(
-                        tree,
-                        tree.document(),
-                        &sheet,
-                        &mut matcher,
-                        &active_containers,
-                        false,
-                        false,
-                        &mut dirty,
-                    );
-                }
-                // Once animation damage reaches at least half of the retained
-                // style graph, sparse HashMap reuse no longer offsets dirty-set
-                // bookkeeping and branch checks. This is a document-relative
-                // coverage threshold, not a site- or node-count heuristic.
-                if has_animation_damage
-                    && dirty.len().saturating_mul(2) >= retained.styles.len()
-                {
-                    crate::telemetry::note_style_fallback("animation_coverage");
-                    if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
-                        eprintln!(
-                            "[timing] retained-style fallback reason=animation-dirty-coverage dirty={} retained={}",
-                            dirty.len(),
-                            retained.styles.len(),
+                .filter_map(|(node, style)| {
+                    (style.container_type != crate::ContainerType::Normal).then_some(*node)
+                })
+                .collect::<HashSet<_>>();
+            let connected = std::iter::once(tree.document())
+                .chain(rendered_descendants(tree, tree.document()))
+                .collect::<HashSet<_>>();
+            retained.styles.retain(|node, _| connected.contains(node));
+            retained
+                .custom_properties
+                .retain(|node, _| connected.contains(node));
+            match retained_style_plan(tree, &sheet, mutations) {
+                RetainedStylePlan::Reuse {
+                    mut dirty,
+                    has_animation_damage,
+                } => {
+                    if !retained_is_query_seed && !active_containers.is_empty() && sheet.has_container_queries() {
+                        let mut matcher = tree.matcher();
+                        add_container_query_reset_scopes(
+                            tree,
+                            tree.document(),
+                            &sheet,
+                            &mut matcher,
+                            &active_containers,
+                            false,
+                            false,
+                            &mut dirty,
                         );
                     }
-                    return None;
+                    // Once animation damage reaches at least half of the retained
+                    // style graph, sparse HashMap reuse no longer offsets dirty-set
+                    // bookkeeping and branch checks. This is a document-relative
+                    // coverage threshold, not a site- or node-count heuristic.
+                    if has_animation_damage
+                        && dirty.len().saturating_mul(2) >= retained.styles.len()
+                    {
+                        crate::telemetry::note_style_fallback("animation_coverage");
+                        if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
+                            eprintln!(
+                                "[timing] retained-style fallback reason=animation-dirty-coverage dirty={} retained={}",
+                                dirty.len(),
+                                retained.styles.len(),
+                            );
+                        }
+                        return None;
+                    }
+                    Some((retained, dirty))
                 }
-                Some((retained, dirty))
+                RetainedStylePlan::Full => None,
             }
-            RetainedStylePlan::Full => None,
-        }
-    });
-    let retained_fresh = retained.as_ref().map_or(0, |(retained, fresh)| {
-        retained
-            .styles
-            .keys()
-            .filter(|node| fresh.contains(node))
-            .count()
-    });
-    let retained_reused = retained
-        .as_ref()
-        .map_or(0, |(retained, _)| retained.styles.len() - retained_fresh);
-    let retained_fallback = usize::from(retained_requested != 0 && retained.is_none());
-    // Query passes are speculative. Only the chosen layout may commit CSS
-    // animation start/stop history; provisional display:none must not restart
-    // an animation that is visible in the final container-query cascade.
-    let animation_before = sheet.has_container_queries().then(|| animation_timeline.clone());
-    let (mut laid, _, mut query, mut cascade_time) = layout_dom_once(
-            tree,
-            viewport,
-            intrinsic,
-            fonts,
-            &sheet,
-            &shadow_sheets,
-            None,
-            retained,
-            animation_sample,
-            animation_timeline,
-        );
-    if !sheet.has_container_queries() {
-        if timing {
-            let (r, i, c, a, l, u) = sheet.debug_stats();
-            eprintln!(
-                "[timing] parse+index={:?} stylesheet_cache_hit={} cascade={:?} rules={} id_keys={} class_keys={} attr_keys={} local_keys={} universal={} cq_passes=1 cq_termination=no-queries retained_reused={} retained_fresh={} retained_fallback={}",
-                t_parse,
-                stylesheet_cache_hit,
-                cascade_time,
-                r,
-                i,
-                c,
-                a,
-                l,
-                u,
-                retained_reused,
-                retained_fresh,
-                retained_fallback
+        });
+        let retained_fresh = retained.as_ref().map_or(0, |(retained, fresh)| {
+            retained
+                .styles
+                .keys()
+                .filter(|node| fresh.contains(node))
+                .count()
+        });
+        let retained_reused = retained
+            .as_ref()
+            .map_or(0, |(retained, _)| retained.styles.len() - retained_fresh);
+        let retained_fallback = usize::from(retained_requested != 0 && retained.is_none());
+        // Query passes are speculative. Only the chosen layout may commit CSS
+        // animation start/stop history; provisional display:none must not restart
+        // an animation that is visible in the final container-query cascade.
+        let animation_before = sheet.has_container_queries().then(|| animation_timeline.clone());
+        let (laid, _, query, cascade_time) = layout_dom_once(
+                tree,
+                viewport,
+                intrinsic,
+                fonts,
+                &sheet,
+                &shadow_sheets,
+                None,
+                retained,
+                animation_sample,
+                animation_timeline,
+            );
+        if !sheet.has_container_queries() {
+            if timing {
+                let (r, i, c, a, l, u) = sheet.debug_stats();
+                eprintln!(
+                    "[timing] parse+index={:?} stylesheet_cache_hit={} cascade={:?} rules={} id_keys={} class_keys={} attr_keys={} local_keys={} universal={} cq_passes=1 cq_termination=no-queries retained_reused={} retained_fresh={} retained_fallback={}",
+                    t_parse,
+                    stylesheet_cache_hit,
+                    cascade_time,
+                    r,
+                    i,
+                    c,
+                    a,
+                    l,
+                    u,
+                    retained_reused,
+                    retained_fresh,
+                    retained_fallback
+                );
+            }
+            crate::telemetry::record_layout(crate::telemetry::LayoutPath::NoQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
+            return (
+                laid,
+                ContainerLayoutTelemetry {
+                    passes: 1,
+                    termination: ContainerLayoutTermination::NoQueries,
+                    query,
+                    retained_reused,
+                    retained_fresh,
+                    retained_fallback,
+                },
             );
         }
-        crate::telemetry::record_layout(crate::telemetry::LayoutPath::NoQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
-        return (
-            laid,
-            ContainerLayoutTelemetry {
-                passes: 1,
-                termination: ContainerLayoutTermination::NoQueries,
-                query,
-                retained_reused,
-                retained_fresh,
-                retained_fallback,
-            },
-        );
-    }
 
-    let mut snapshot = container_snapshot(tree, &laid);
-    // A container condition has no matching query container when the initial
-    // cascade produced neither container-type nor container-name. Re-running
-    // the entire cascade cannot create the first container because conditional
-    // rules are inactive until a container already exists. Large framework
-    // stylesheets commonly ship dormant @container blocks; keeping them on the
-    // one-pass path avoids a redundant whole-document layout.
-    let inactive = if snapshot.boxes.is_empty() {
-        Some(ContainerLayoutTermination::NoContainers)
-    } else if shadow_sheets.is_empty() && !has_container_query_subject(tree, &sheet) {
-        // Geometry cannot activate an unmatched selector. Recheck on every
-        // flush so DOM/state changes can activate normal and pseudo rules.
-        // Shadow scopes keep their existing convergence path.
-        Some(ContainerLayoutTermination::NoMatchingRules)
-    } else {
-        None
-    };
-    if let Some(termination) = inactive {
-        if timing {
-            let (r, i, c, a, l, u) = sheet.debug_stats();
-            eprintln!(
-                "[timing] parse+index={:?} stylesheet_cache_hit={} cascade={:?} rules={} id_keys={} class_keys={} attr_keys={} local_keys={} universal={} cq_passes=1 cq_termination={:?} retained_reused={} retained_fresh={} retained_fallback={}",
-                t_parse,
-                stylesheet_cache_hit,
-                cascade_time,
-                r,
-                i,
-                c,
-                a,
-                l,
-                u,
-                termination,
-                retained_reused,
-                retained_fresh,
-                retained_fallback
+        let snapshot = container_snapshot(tree, &laid);
+        // A container condition has no matching query container when the initial
+        // cascade produced neither container-type nor container-name. Re-running
+        // the entire cascade cannot create the first container because conditional
+        // rules are inactive until a container already exists. Large framework
+        // stylesheets commonly ship dormant @container blocks; keeping them on the
+        // one-pass path avoids a redundant whole-document layout.
+        let inactive = if snapshot.boxes.is_empty() {
+            Some(ContainerLayoutTermination::NoContainers)
+        } else if shadow_sheets.is_empty() && !has_container_query_subject(tree, &sheet) {
+            // Geometry cannot activate an unmatched selector. Recheck on every
+            // flush so DOM/state changes can activate normal and pseudo rules.
+            // Shadow scopes keep their existing convergence path.
+            Some(ContainerLayoutTermination::NoMatchingRules)
+        } else {
+            None
+        };
+        if let Some(termination) = inactive {
+            if timing {
+                let (r, i, c, a, l, u) = sheet.debug_stats();
+                eprintln!(
+                    "[timing] parse+index={:?} stylesheet_cache_hit={} cascade={:?} rules={} id_keys={} class_keys={} attr_keys={} local_keys={} universal={} cq_passes=1 cq_termination={:?} retained_reused={} retained_fresh={} retained_fallback={}",
+                    t_parse,
+                    stylesheet_cache_hit,
+                    cascade_time,
+                    r,
+                    i,
+                    c,
+                    a,
+                    l,
+                    u,
+                    termination,
+                    retained_reused,
+                    retained_fresh,
+                    retained_fallback
+                );
+            }
+            crate::telemetry::record_layout(crate::telemetry::LayoutPath::InactiveQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
+            return (
+                laid,
+                ContainerLayoutTelemetry {
+                    passes: 1,
+                    termination,
+                    query,
+                    retained_reused,
+                    retained_fresh,
+                    retained_fallback,
+                },
             );
         }
-        crate::telemetry::record_layout(crate::telemetry::LayoutPath::InactiveQueries, retained_reused, retained_fresh, stylesheet_cache_hit);
-        return (
-            laid,
-            ContainerLayoutTelemetry {
-                passes: 1,
-                termination,
-                query,
-                retained_reused,
-                retained_fresh,
-                retained_fallback,
-            },
-        );
-    }
+        (laid, query, cascade_time, retained_reused, retained_fresh, retained_fallback, animation_before, snapshot)
+    };
     let mut previous_candidate: Option<(DomLayout, crate::css::ContainerDecisionSignature, crate::AnimationTimelineState)> = None;
     let mut seen_signatures = Vec::new();
     let mut passes = 1;
@@ -5366,7 +5389,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         // values can change seed geometry and require another convergence pass.
         // This caps entries, not author-controlled heap payload bytes. Dormant
         // queries, shadow scopes and larger documents keep the existing path.
-        if pass == 2 && shadow_sheets.is_empty() && laid.styles.len() <= 8192 {
+        if pass == 2 && !resumed && shadow_sheets.is_empty() && laid.styles.len() <= 8192 {
             if let Some(query_seed) = query_seed.as_deref_mut() {
                 *query_seed = Some(RetainedStyleMaps {
                     container_snapshot: None,
@@ -5487,6 +5510,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whole-document cascade+layout passes run on this thread (#1918 tests).
+    static LAYOUT_ONCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn layout_dom_once(
     tree: &DomTree,
     viewport: (f32, f32),
@@ -5504,6 +5533,8 @@ fn layout_dom_once(
     crate::css::ContainerQueryStats,
     std::time::Duration,
 ) {
+    #[cfg(test)]
+    LAYOUT_ONCE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let t1 = std::time::Instant::now();
     let mut matcher = tree.matcher();
     let (mut styles, mut custom_properties, fresh_styles) = match retained {
@@ -15892,6 +15923,56 @@ fn build_children_with_float_zone(
 
 #[cfg(test)]
 mod tests {
+    /// #1918: a container-geometry miss on the one-pass fast path seeds
+    /// convergence with the missed pass's geometry instead of starting over
+    /// from a query-disabled pass, and still equals a fresh layout.
+    #[test]
+    fn fast_path_miss_resumes_convergence_from_the_missed_geometry() {
+        use super::*;
+        let tree = parse_html(r#"<style>
+            #outer {container-type:inline-size;width:220px}
+            .item {width:20px;height:10px}
+            @container (min-width:100px) {.item {width:100px}}
+            </style><div id=outer><div class=item id=a></div></div>"#);
+        let outer = tree.get_element_by_id("outer").unwrap();
+        let item = tree.get_element_by_id("a").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let (mut initial, _) = layout_dom_with_web_fonts_pass_limit(
+            &tree, (400.0, 300.0), &HashMap::new(), &[], None, Some(&mut cache), None, &[],
+        );
+        assert_eq!(initial.styles[&item].width, crate::Dimension::Px(100.0));
+        let snapshot = initial.stable_container_snapshot.take();
+        assert!(snapshot.is_some(), "initial layout must be GeometryStable");
+
+        tree.with_node_mut(outer, |node| node.set_attribute("style", "width:90px".into()));
+        let mutations = [AttributeStyleMutation {
+            node: outer, name: "style".into(), old_value: None,
+            new_value: Some("width:90px".into()),
+        }.into()];
+        let retained = RetainedStyleMaps {
+            container_snapshot: snapshot,
+            styles: std::mem::take(&mut initial.styles),
+            custom_properties: std::mem::take(&mut initial.custom_properties),
+        };
+        let before = LAYOUT_ONCE_CALLS.with(std::cell::Cell::get);
+        let (resized, telemetry) = layout_dom_with_web_fonts_pass_limit(
+            &tree, (400.0, 300.0), &HashMap::new(), &[], None, Some(&mut cache),
+            Some(retained), &mutations,
+        );
+        let layouts = LAYOUT_ONCE_CALLS.with(std::cell::Cell::get) - before;
+        // Missed fast-path pass + one query pass against its geometry; the
+        // old path added a query-disabled restart pass in between.
+        assert_eq!(layouts, 2, "{telemetry:?}");
+        assert_eq!(telemetry.termination, ContainerLayoutTermination::GeometryStable);
+        assert!(resized.stable_container_snapshot.is_some());
+        assert_eq!(resized.styles[&item].width, crate::Dimension::Px(20.0));
+        let full = layout_dom(&tree, (400.0, 300.0));
+        for (id, style) in &resized.styles {
+            assert_eq!(format!("{style:?}"), format!("{:?}", full.styles[id]), "style {id:?}");
+        }
+        assert_eq!(resized.rects, full.rects);
+    }
+
     use super::*;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
