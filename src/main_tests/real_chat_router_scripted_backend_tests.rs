@@ -108,6 +108,31 @@ pub(super) fn fixture_with_audit(
     server: config::ServerConfig,
     audit: crate::audit::AuditStore,
 ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+    // The existing suite asserts exact answer text; response-reference
+    // coverage opts in through fixture_with_response_reference.
+    fixture_with_audit_and_reference(
+        providers,
+        scripted,
+        allowed,
+        memory,
+        chat_store,
+        config::ServerConfig {
+            response_reference: false,
+            ..server
+        },
+        audit,
+    )
+}
+
+pub(super) fn fixture_with_audit_and_reference(
+    providers: &[&str],
+    scripted: Vec<ScriptedSend>,
+    allowed: Option<Vec<String>>,
+    memory: Arc<UnifiedMemory>,
+    chat_store: Arc<dyn crate::memory::ChatConversationStore>,
+    server: config::ServerConfig,
+    audit: crate::audit::AuditStore,
+) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
     let audited = audit.enabled();
     let cfg = Arc::new(AppConfig {
         server,
@@ -5548,4 +5573,155 @@ async fn real_router_refusal_waits_for_cooldown_instead_of_spinning() {
         .count();
     assert_eq!(spins, 0, "{:#?}", record["spans"]);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+mod response_reference {
+    use super::*;
+
+    fn reference_fixture(
+        scripted: Vec<ScriptedSend>,
+    ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        fixture_with_audit_and_reference(
+            &["chatgpt"],
+            scripted,
+            None,
+            memory.clone(),
+            memory,
+            config::ServerConfig {
+                availability_wait_seconds: 0,
+                ..config::ServerConfig::default()
+            },
+            crate::audit::AuditStore::disabled(),
+        )
+    }
+
+    fn sse_content(body: &[u8]) -> (String, serde_json::Value) {
+        let text = std::str::from_utf8(body).unwrap();
+        let mut content = String::new();
+        let mut finish = serde_json::Value::Null;
+        for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let event: serde_json::Value = serde_json::from_str(data).unwrap();
+            if let Some(delta) = event["choices"][0]["delta"]["content"].as_str() {
+                content.push_str(delta);
+            }
+            if event["choices"][0]["finish_reason"] == "stop" {
+                finish = event;
+            }
+        }
+        (content, finish)
+    }
+
+    #[tokio::test]
+    async fn json_and_sse_answers_end_with_the_reference_and_memory_stays_plain() {
+        for stream in [false, true] {
+            let conversation = if stream {
+                "reference_sse_01"
+            } else {
+                "reference_json_01"
+            };
+            let (app, state, _) = reference_fixture(vec![response_events("synthetic answer")]);
+            let response = send(app, stream, "chatgpt/fake-model", conversation).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let (content, reference) = if stream {
+                let (content, finish) = sse_content(&body);
+                (
+                    content,
+                    finish["x_response_ref"].as_str().unwrap().to_owned(),
+                )
+            } else {
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                (
+                    payload["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    payload["x_response_ref"].as_str().unwrap().to_owned(),
+                )
+            };
+            // No provider thread was opened: the session token falls back to
+            // the gateway conversation id.
+            assert!(reference.starts_with("chatgpt-sreferenc-r"), "{reference}");
+            assert_eq!(content, format!("synthetic answer\n\n`{reference}`"));
+            let messages = state
+                .memory
+                .conversation_messages_for_owner("local", conversation)
+                .unwrap();
+            assert_eq!(messages.last().unwrap().content, "synthetic answer");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_thread_id_is_the_session_token() {
+        let (app, _, _) = reference_fixture(vec![ScriptedSend::ObservedEvents(
+            vec![
+                Ok(ChatEvent {
+                    content: "threaded answer".to_owned(),
+                    done: false,
+                }),
+                Ok(ChatEvent {
+                    content: String::new(),
+                    done: true,
+                }),
+            ],
+            crate::chat_backend::RemoteThreadObservation::new(
+                "chatgpt".to_owned(),
+                "https://chatgpt.com/c/6761c3a2-0b1e-800d-9e3f-1a2b3c4d5e6f".to_owned(),
+            ),
+        )]);
+        let response = send(app, false, "chatgpt/fake-model", "reference_thread_01").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reference = payload["x_response_ref"].as_str().unwrap();
+        assert!(reference.starts_with("chatgpt-s6761c3a2-r"), "{reference}");
+    }
+
+    #[tokio::test]
+    async fn returned_history_reaches_the_provider_without_the_reference() {
+        let (app, _, backend) = reference_fixture(vec![response_events("second answer")]);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "chatgpt/fake-model",
+                            "messages": [
+                                {"role":"user","content":"first synthetic question"},
+                                {"role":"assistant","content":"first synthetic answer\n\n`chatgpt-s6761c3a2-r53889bc0`"},
+                                {"role":"user","content":"second synthetic question"}
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let prompts = backend.observed_requests().await;
+        let prompt = &prompts.last().unwrap().prompt;
+        assert!(prompt.contains("first synthetic answer"));
+        assert!(!prompt.contains("chatgpt-s6761c3a2"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn pool_failure_message_carries_the_reference() {
+        let (app, _, _) = reference_fixture(vec![ScriptedSend::Reject(
+            crate::chat_backend::GatewayError::provider_failure("synthetic failure"),
+        )]);
+        let response = send(app, false, "chatgpt/fake-model", "reference_fail_01").await;
+        assert!(!response.status().is_success());
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = payload["error"]["message"].as_str().unwrap();
+        assert!(message.contains("[ref chatgpt-sreferenc-r"), "{message}");
+    }
 }

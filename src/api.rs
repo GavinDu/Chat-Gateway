@@ -100,10 +100,18 @@ where
         .into_iter()
         .enumerate()
         .map(|(index, message)| {
+            let content =
+                wire_content_to_text(index, message.content).map_err(serde::de::Error::custom)?;
+            // Earlier answers come back with the gateway's response reference
+            // appended; providers and conversation snapshots never see it.
+            let content = if message.role == "assistant" {
+                crate::response_ref::strip_footer(&content).to_owned()
+            } else {
+                content
+            };
             Ok(ChatMessage {
                 role: message.role,
-                content: wire_content_to_text(index, message.content)
-                    .map_err(serde::de::Error::custom)?,
+                content,
             })
         })
         .collect()

@@ -61,6 +61,10 @@ pub struct ServerConfig {
     pub pool_strategy: String,
     #[serde(default)]
     pub chrome_profile_dir: String,
+    /// Append the response reference `<provider>-s<session>-r<request>` to
+    /// every delivered answer for tracing and audit lookup.
+    #[serde(default = "default_true")]
+    pub response_reference: bool,
 }
 
 impl Default for ServerConfig {
@@ -71,6 +75,7 @@ impl Default for ServerConfig {
             availability_wait_seconds: default_availability_wait_seconds(),
             pool_strategy: default_pool_strategy(),
             chrome_profile_dir: String::new(),
+            response_reference: true,
         }
     }
 }

@@ -24,9 +24,13 @@ OpenCode's default `build` agent sends a ~13 KB agent-harness system prompt
 with a tool catalog:
 
 - **Meta AI** blocks it at once with "Your request was blocked by our
-  security system." The gateway returns a final HTTP 400 `provider_refused`
-  (#1873, #1854/#1855). The gateway does not reshape prompts to get past a
-  provider's security filter.
+  security system." With `chat-gateway/auto` the gateway fails over to
+  ChatGPT; only when no other provider can take it does it return a final
+  HTTP 400 `provider_refused` (#1873, #1854/#1855). The gateway does not
+  reshape prompts to get past a provider's security filter. ChatGPT must
+  therefore be healthy for `build` turns: a ChatGPT page whose login was
+  rejected is now retired so the next attempt restores the newest synced
+  session instead of failing every turn (#1948).
 - **ChatGPT** answers it, but treats it as a task (see the next section).
 
 Sessions keep the agent they were created with. Resuming an old `build`
@@ -105,6 +109,10 @@ CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
 
 ## Where to look when something fails
 
+- Every answer ends with a reference such as `chatgpt-s6761c3a2-r53889bc0`
+  (provider, provider conversation, gateway request); errors end with
+  `[ref …]`. `GET /v1/audit/requests/<reference>` opens that request's audit
+  record. An answer without a reference did not come through the gateway.
 - `docker logs chat-gateway`: each request ends with `chat request lifecycle
   completed … outcome=… trail=tried: provider[reason@stage]`.
 - `V8 watchdog overrun inside a native op op=…` and `V8 watchdog overrun

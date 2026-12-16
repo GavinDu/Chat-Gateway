@@ -164,6 +164,10 @@ impl RemoteThreadObservation {
         Self { provider, url }
     }
 
+    pub(crate) fn url_for(&self, provider: &str) -> Option<&str> {
+        (self.provider == provider).then_some(self.url.as_str())
+    }
+
     pub(crate) fn into_url_for(self, provider: &str) -> Option<String> {
         (self.provider == provider).then_some(self.url)
     }

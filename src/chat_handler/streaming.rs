@@ -146,6 +146,17 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         });
 
         let provider_work_ms = provider_started_c.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let thread_observation = thread_observation.and_then(|mut rx| rx.try_recv().ok());
+        let reference = state_c.cfg.server.response_reference.then(|| {
+            crate::response_ref::reference(
+                &provider_c,
+                thread_observation
+                    .as_ref()
+                    .and_then(|observation| observation.url_for(&provider_c)),
+                &conv_stream,
+                &request_id_c,
+            )
+        });
         let persist_error = chat_service::finalize_provider_attempt(
             &state_c,
             &owner_key_id_c,
@@ -165,7 +176,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 provider_work_ms,
                 request_started: request_started_c,
                 stream_failed: stream_error.is_some(),
-                thread_observation: thread_observation.and_then(|mut rx| rx.try_recv().ok()),
+                thread_observation,
             },
         )
         .await;
@@ -219,6 +230,15 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 yield Ok(Event::default().data("[DONE]"));
                 return;
             }
+            if let Some(reference) = reference.as_deref() {
+                let data = sse_completion_chunk(
+                    &identity,
+                    &response_model_c,
+                    serde_json::json!({ "content": crate::response_ref::footer(reference) }),
+                    None,
+                );
+                yield Ok(Event::default().data(data.to_string()));
+            }
             let completion_tokens = estimate_tokens(&full);
             let mut finish = sse_completion_chunk(
                 &identity,
@@ -233,6 +253,9 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             });
             finish["x_usage_estimated"] = serde_json::json!(true);
             finish["x_request_id"] = serde_json::json!(request_id_c);
+            if let Some(reference) = reference {
+                finish["x_response_ref"] = serde_json::json!(reference);
+            }
             yield Ok(Event::default().data(finish.to_string()));
         }
         yield Ok(Event::default().data("[DONE]"));

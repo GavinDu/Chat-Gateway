@@ -16,6 +16,19 @@ pub(crate) async fn verify_credentials(page: &mut Page) -> Result<()> {
     session_readiness::wait(page).await
 }
 
+/// The page's live session was rejected by ChatGPT itself: an explicit
+/// sign-out or an error reported by its session endpoint. Keeping that page
+/// preserves nothing, so the worker retires it and the next attempt restores
+/// the newest saved session instead.
+pub(crate) fn live_session_rejected(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<session_readiness::SessionRejectedError>()
+        .is_some()
+        || error
+            .downcast_ref::<crate::browser::pool::ProviderSessionExpiredError>()
+            .is_some()
+}
+
 /// ChatGPT - chatgpt.com. Contenteditable #prompt-textarea; markdown response divs.
 pub struct ChatGPTAdapter {
     pub cfg: ProviderConfig,
