@@ -121,3 +121,19 @@ Root causes, from the audit records and the owner-private raw capture:
 Post-fix synthetic check (gateway `9141c679`): a 37.7 KB ChatGPT answer
 streamed for 50 s and was delivered (HTTP 200). The render-failure fallback
 is covered by unit tests and awaits a live occurrence (#1933 stays open).
+
+## Pass 4 (synthetic, gateway `b6258b80`, 2026-12-16)
+
+A two-turn OpenCode v2.5.1 Build session on `chat-gateway/auto`, with a
+UUID-tagged, question-only prompt (no tools, no actions):
+
+| Request | Duration | Served by | Result |
+|---|---|---|---|
+| `3100c64a` | 27.4 s | ChatGPT (21 KB Build prompt) | correct answer and tag, reference `chatgpt-sb298d49d-r3100c64a` |
+| `95406cea` | 9.8 s | Meta AI | correct recall of turn 1 across providers, reference `metaai-s5d27a1ea-r95406cea` |
+
+Both turns returned HTTP 200 with no retries. Neither provider refused or
+broke off, so the refusal-aware routing, the longer refusal wait and the
+follow-up from #1951 / PR #1952 were not needed. They are covered by
+router tests and wait for a live occurrence (audit spans `refusal_routing`
+and `follow_up`).
