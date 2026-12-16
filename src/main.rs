@@ -42,6 +42,7 @@ mod metrics;
 mod provider_guard;
 mod provider_state;
 mod providers;
+mod refusal_memory;
 mod relay;
 mod request_security;
 mod response_ref;
@@ -319,6 +320,7 @@ async fn main() -> anyhow::Result<()> {
         provider_sessions: pool.provider_sessions(),
         metrics: pool.metrics(),
         audit: audit::AuditStore::open(&cfg.audit, &audit::default_path())?,
+        refusal_memory: refusal_memory::RefusalMemory::new(cfg.server.refusal_memory_seconds),
     });
 
     app::start_background_workers(&state);

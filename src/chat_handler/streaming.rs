@@ -29,6 +29,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         diagnostic_epoch,
         idle_timeout: idle_timeout_c,
         response_model: response_model_c,
+        follow_up,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
@@ -45,13 +46,6 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
     let sse_stream = async_stream::stream! {
         let mut diagnostics = diagnostics;
         let _permit = permit;
-        let mut accumulator = chat_service::ResponseAccumulator::new(provider_started_c);
-        let completion_deadline =
-            chat_service::completion_deadline(provider_started_c, completion_timeout_c);
-        // Stall cutoff: absolute cap, tightening to last-content + idle once
-        // the response starts flowing, so a silent provider stops holding its
-        // exclusive slot long before the full provider timeout burns.
-        let mut progress = chat_service::ProgressDeadline::new(completion_deadline, idle_timeout_c);
         // OpenAI-compatible clients expect the assistant role on the
         // first stream chunk, before content deltas.
         let role = sse_completion_chunk(
@@ -63,48 +57,105 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         yield Ok::<_, anyhow::Error>(Event::default().data(role.to_string()));
         // The same terminal-aware reducer drives both SSE and JSON
         // responses, including TTFT, partial errors, and channel closure.
+        let mut accumulator = chat_service::ResponseAccumulator::new(provider_started_c);
+        let completion_deadline =
+            chat_service::completion_deadline(provider_started_c, completion_timeout_c);
+        // Stall cutoff: absolute cap, tightening to last-content + idle once
+        // the response starts flowing, so a silent provider stops holding its
+        // exclusive slot long before the full provider timeout burns.
+        let mut progress = chat_service::ProgressDeadline::new(completion_deadline, idle_timeout_c);
         let mut pending: Option<Result<chat_backend::ChatEvent, chat_backend::GatewayError>> = Some(Ok(first_chunk));
-        while let Some(item) = match pending.take() {
-            Some(item) => Some(item),
-            None => chat_service::recv_with_deadline(
-                &mut rx,
-                progress.deadline(),
-                Some(&mut diagnostics),
-            ).await,
-        } {
-            let update = accumulator.push(item);
-            let done_after_delta =
-                matches!(&update, chat_service::StreamUpdate::CompleteWithDelta(_));
-            match update {
-                chat_service::StreamUpdate::Delta(content)
-                | chat_service::StreamUpdate::CompleteWithDelta(content) => {
-                    if content.is_empty() {
-                        // Provider keepalive: page text changed with
-                        // nothing safe to emit yet. Activity for the
-                        // stall cutoff, never client-visible noise.
+        // Answer text of earlier segments when a follow-up continued an
+        // interrupted answer (#1951), and the separator still to emit
+        // before the continuation's first text.
+        let mut answered_before = String::new();
+        let mut pending_separator: &'static str = "";
+        let mut first_content_elapsed = None;
+        let mut follow_ups_sent = 0u32;
+        let collected = loop {
+            while let Some(item) = match pending.take() {
+                Some(item) => Some(item),
+                None => chat_service::recv_with_deadline(
+                    &mut rx,
+                    progress.deadline(),
+                    Some(&mut diagnostics),
+                ).await,
+            } {
+                let update = accumulator.push(item);
+                let done_after_delta =
+                    matches!(&update, chat_service::StreamUpdate::CompleteWithDelta(_));
+                match update {
+                    chat_service::StreamUpdate::Delta(content)
+                    | chat_service::StreamUpdate::CompleteWithDelta(content) => {
+                        if content.is_empty() {
+                            // Provider keepalive: page text changed with
+                            // nothing safe to emit yet. Activity for the
+                            // stall cutoff, never client-visible noise.
+                            progress.note_progress();
+                            continue;
+                        }
                         progress.note_progress();
-                        continue;
+                        let content = if pending_separator.is_empty() {
+                            content
+                        } else {
+                            format!("{}{content}", std::mem::take(&mut pending_separator))
+                        };
+                        let data = sse_completion_chunk(
+                            &identity,
+                            &response_model_c,
+                            serde_json::json!({ "content": content }),
+                            None,
+                        );
+                        yield Ok::<_, anyhow::Error>(Event::default().data(data.to_string()));
+                        if done_after_delta {
+                            break;
+                        }
                     }
-                    progress.note_progress();
-                    let data = sse_completion_chunk(
-                        &identity,
-                        &response_model_c,
-                        serde_json::json!({ "content": content }),
-                        None,
-                    );
-                    yield Ok::<_, anyhow::Error>(Event::default().data(data.to_string()));
-                    if done_after_delta {
+                    chat_service::StreamUpdate::Complete => break,
+                    chat_service::StreamUpdate::Failed => {
+                        tracing::warn!(request_id = %request_id_c, idempotency_key = ?idempotency_key_c, provider = %provider_c, "provider stream failed; partial response not committed");
                         break;
                     }
                 }
-                chat_service::StreamUpdate::Complete => break,
-                chat_service::StreamUpdate::Failed => {
-                    tracing::warn!(request_id = %request_id_c, idempotency_key = ?idempotency_key_c, provider = %provider_c, "provider stream failed; partial response not committed");
-                    break;
+            }
+            let mut segment = accumulator.finish();
+            if first_content_elapsed.is_none() {
+                first_content_elapsed = segment.first_event_elapsed;
+            }
+            // Earlier segments' text plus this one's, joined as emitted.
+            let mut answered = std::mem::take(&mut answered_before);
+            if !segment.content.is_empty() {
+                answered.push_str(follow_up::separator(&answered));
+                answered.push_str(&segment.content);
+            }
+            // An answer that stopped partway gets the configured follow-up;
+            // its continuation streams on after the text already sent.
+            if let (Some(error), Some(plan)) = (segment.error.as_ref(), follow_up.as_ref()) {
+                if plan.applies(error, &answered, follow_ups_sent) {
+                    follow_ups_sent += 1;
+                    follow_up::record(&state_c, &request_id_c, &provider_c, follow_ups_sent, error, &answered);
+                    match follow_up::send(&state_c, &provider_c, plan, &answered, diagnostics.correlation()).await {
+                        Ok(events) => {
+                            rx = events;
+                            let started = Instant::now();
+                            accumulator = chat_service::ResponseAccumulator::new(started);
+                            progress = chat_service::ProgressDeadline::new(
+                                chat_service::completion_deadline(started, plan.timeout),
+                                idle_timeout_c,
+                            );
+                            pending_separator = follow_up::separator(&answered);
+                            answered_before = answered;
+                            continue;
+                        }
+                        Err(error) => segment.error = Some(error),
+                    }
                 }
             }
-        }
-        let collected = accumulator.finish();
+            segment.content = answered;
+            segment.first_event_elapsed = first_content_elapsed;
+            break segment;
+        };
+        let followed_up = follow_ups_sent > 0;
         diagnostics.reducer_finished();
         let full = collected.content;
         let ttft_ms = collected
@@ -146,7 +197,13 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         });
 
         let provider_work_ms = provider_started_c.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let thread_observation = thread_observation.and_then(|mut rx| rx.try_recv().ok());
+        // A follow-up answered in a new provider chat: neither thread holds
+        // this exact turn, so none is recorded for reuse.
+        let thread_observation = if followed_up {
+            None
+        } else {
+            thread_observation.and_then(|mut rx| rx.try_recv().ok())
+        };
         let reference = state_c.cfg.server.response_reference.then(|| {
             crate::response_ref::reference(
                 &provider_c,

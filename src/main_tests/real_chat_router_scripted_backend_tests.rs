@@ -108,8 +108,10 @@ pub(super) fn fixture_with_audit(
     server: config::ServerConfig,
     audit: crate::audit::AuditStore,
 ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
-    // The existing suite asserts exact answer text; response-reference
-    // coverage opts in through fixture_with_response_reference.
+    // The existing suite asserts exact answer text, single-pass refusal
+    // outcomes and uncommitted partial answers; response-reference,
+    // refusal-routing and follow-up coverage opts in through
+    // fixture_with_audit_and_reference.
     fixture_with_audit_and_reference(
         providers,
         scripted,
@@ -118,6 +120,12 @@ pub(super) fn fixture_with_audit(
         chat_store,
         config::ServerConfig {
             response_reference: false,
+            refusal_wait_seconds: 0,
+            refusal_memory_seconds: 0,
+            follow_up: config::FollowUpConfig {
+                enabled: false,
+                ..config::FollowUpConfig::default()
+            },
             ..server
         },
         audit,
@@ -152,6 +160,8 @@ pub(super) fn fixture_with_audit_and_reference(
     assert!(crate::chat_backend::ChatBackend::capabilities(pool.as_ref()).addressable_threads);
     let (relay, _) = relay::RelayState::new().unwrap();
     let backend = Arc::new(ScriptedBackend::new(scripted));
+    let refusal_memory =
+        crate::refusal_memory::RefusalMemory::new(cfg.server.refusal_memory_seconds);
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool: pool.clone(),
@@ -166,6 +176,7 @@ pub(super) fn fixture_with_audit_and_reference(
         provider_sessions: pool.provider_sessions(),
         metrics: pool.metrics(),
         audit,
+        refusal_memory,
     });
     // Use the same handler and State extraction as production: no copied
     // validation_endpoint or fake HTTP handler implementation.
@@ -5723,5 +5734,252 @@ mod response_reference {
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let message = payload["error"]["message"].as_str().unwrap();
         assert!(message.contains("[ref chatgpt-sreferenc-r"), "{message}");
+    }
+}
+
+/// Refusal-aware routing, the longer wait after a refusal, and the
+/// configurable follow-up for answers that stop partway (#1951).
+mod refusal_routing_and_follow_up {
+    use super::*;
+
+    fn fixture(
+        providers: &[&str],
+        scripted: Vec<ScriptedSend>,
+        server: config::ServerConfig,
+    ) -> (Router, Arc<AppState>, Arc<ScriptedBackend>) {
+        let memory = Arc::new(UnifiedMemory::new(8_000));
+        fixture_with_audit_and_reference(
+            providers,
+            scripted,
+            None,
+            memory.clone(),
+            memory,
+            config::ServerConfig {
+                response_reference: false,
+                ..server
+            },
+            crate::audit::AuditStore::disabled(),
+        )
+    }
+
+    fn partial_then(error: GatewayError) -> ScriptedSend {
+        ScriptedSend::Events(vec![
+            Ok(ChatEvent {
+                content: "first half".to_owned(),
+                done: false,
+            }),
+            Err(error),
+        ])
+    }
+
+    fn sse_text(body: &[u8]) -> String {
+        std::str::from_utf8(body)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .filter_map(|data| {
+                let event: serde_json::Value = serde_json::from_str(data).unwrap();
+                event["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn later_turns_of_a_refused_session_go_to_the_other_provider_first() {
+        for remember in [true, false] {
+            let (app, _, backend) = fixture(
+                &["metaai", "chatgpt"],
+                vec![
+                    refusal(),
+                    response_events("first turn"),
+                    response_events("second turn"),
+                ],
+                config::ServerConfig {
+                    availability_wait_seconds: 0,
+                    refusal_memory_seconds: if remember { 600 } else { 0 },
+                    ..config::ServerConfig::default()
+                },
+            );
+            // Distinct gateway conversations of one client session (same
+            // first message), like OpenCode turns without a conversation id.
+            let first = send(app.clone(), false, "fake-model", "refusal_memory_001").await;
+            assert_eq!(first.status(), StatusCode::OK);
+            let second = send(app, false, "fake-model", "refusal_memory_002").await;
+            assert_eq!(second.status(), StatusCode::OK);
+            let providers: Vec<String> = backend
+                .observed_requests()
+                .await
+                .into_iter()
+                .map(|request| request.provider.as_str().to_owned())
+                .collect();
+            let expected_second = if remember { "chatgpt" } else { "metaai" };
+            assert_eq!(
+                providers,
+                vec!["metaai", "chatgpt", expected_second],
+                "remember={remember}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_turn_waits_for_the_cooling_provider_instead_of_failing() {
+        // Live 888ac2bf: Meta AI refused while ChatGPT cooled down and the
+        // turn failed with a 400 after the 30 s availability budget.
+        let (app, state, backend) = fixture(
+            &["metaai", "chatgpt"],
+            vec![refusal(), response_events("served after the cooldown")],
+            config::ServerConfig {
+                availability_wait_seconds: 2,
+                refusal_wait_seconds: 30,
+                refusal_memory_seconds: 0,
+                ..config::ServerConfig::default()
+            },
+        );
+        state.provider_sessions.record_probe_failure("chatgpt");
+        let started = std::time::Instant::now();
+        let response = send(app, false, "fake-model", "refusal_wait_001").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(started.elapsed() > std::time::Duration::from_secs(2));
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("served after the cooldown"));
+        assert_eq!(backend.observed_requests().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_answer_is_continued_and_committed_whole() {
+        for stream in [false, true] {
+            let conversation = if stream {
+                "follow_up_sse_001"
+            } else {
+                "follow_up_json_001"
+            };
+            let (app, state, backend) = fixture(
+                &["chatgpt"],
+                vec![
+                    partial_then(GatewayError::timeout("provider stalled")),
+                    response_events("second half"),
+                ],
+                config::ServerConfig {
+                    availability_wait_seconds: 0,
+                    follow_up: config::FollowUpConfig {
+                        prompt: "go on".to_owned(),
+                        ..config::FollowUpConfig::default()
+                    },
+                    ..config::ServerConfig::default()
+                },
+            );
+            let response = send(app, stream, "chatgpt/fake-model", conversation).await;
+            assert_eq!(response.status(), StatusCode::OK, "stream={stream}");
+            let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let content = if stream {
+                assert!(!String::from_utf8_lossy(&body).contains("stream_failed"));
+                sse_text(&body)
+            } else {
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                payload["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(content, "first half\n\nsecond half", "stream={stream}");
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 2, "stream={stream}");
+            let follow_up = &requests[1];
+            assert_eq!(follow_up.provider.as_str(), "chatgpt");
+            assert!(follow_up.thread_url.is_none());
+            assert!(follow_up.prompt.starts_with(&requests[0].prompt));
+            assert!(follow_up.prompt.contains("first half"));
+            assert!(follow_up
+                .prompt
+                .ends_with("go on\n</conversation_message>\n</current_user_request>"));
+            let history = state
+                .memory
+                .conversation_messages_for_owner("local", conversation)
+                .unwrap();
+            assert_eq!(history.last().unwrap().content, "first half\n\nsecond half");
+        }
+    }
+
+    #[tokio::test]
+    async fn refusals_and_disabled_follow_ups_are_never_followed_up() {
+        let refused_midway = || {
+            partial_then(GatewayError::typed(
+                crate::chat_backend::GatewayErrorKind::ProviderRefused,
+                "provider declined to answer this request",
+                false,
+            ))
+        };
+        let disabled = config::FollowUpConfig {
+            enabled: false,
+            ..config::FollowUpConfig::default()
+        };
+        let other_provider_only = config::FollowUpConfig {
+            providers: vec!["metaai".to_owned()],
+            ..config::FollowUpConfig::default()
+        };
+        for (case, script, follow_up) in [
+            (
+                "refused",
+                refused_midway(),
+                config::FollowUpConfig::default(),
+            ),
+            (
+                "disabled",
+                partial_then(GatewayError::timeout("provider stalled")),
+                disabled,
+            ),
+            (
+                "not listed",
+                partial_then(GatewayError::timeout("provider stalled")),
+                other_provider_only,
+            ),
+        ] {
+            for stream in [false, true] {
+                let (app, _, backend) = fixture(
+                    &["chatgpt"],
+                    vec![script_clone(&script), response_events("must not be sent")],
+                    config::ServerConfig {
+                        availability_wait_seconds: 0,
+                        follow_up: follow_up.clone(),
+                        ..config::ServerConfig::default()
+                    },
+                );
+                let response = send(app, stream, "chatgpt/fake-model", "no_follow_up_001").await;
+                let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+                assert!(
+                    !String::from_utf8_lossy(&body).contains("must not be sent"),
+                    "{case} stream={stream}"
+                );
+                assert_eq!(
+                    backend.observed_requests().await.len(),
+                    1,
+                    "{case} stream={stream}"
+                );
+            }
+        }
+    }
+
+    /// `ScriptedSend` holds channels and is not `Clone`; rebuild the
+    /// event-only scripts this module uses.
+    fn script_clone(script: &ScriptedSend) -> ScriptedSend {
+        match script {
+            ScriptedSend::Events(events) => ScriptedSend::Events(
+                events
+                    .iter()
+                    .map(|event| match event {
+                        Ok(event) => Ok(event.clone()),
+                        Err(error) => Err(GatewayError::typed(
+                            error.kind,
+                            error.message.clone(),
+                            error.retryable,
+                        )),
+                    })
+                    .collect(),
+            ),
+            _ => unreachable!("only event scripts are used here"),
+        }
     }
 }

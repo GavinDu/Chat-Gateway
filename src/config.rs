@@ -65,6 +65,61 @@ pub struct ServerConfig {
     /// every delivered answer for tracing and audit lookup.
     #[serde(default = "default_true")]
     pub response_reference: bool,
+    /// Wait budget in seconds (0-600) once a provider has refused the
+    /// request: the pool waits this long for another candidate's cooldown
+    /// instead of `availability_wait_seconds`, so a refused turn is answered
+    /// by the next provider rather than failing. Never shorter than the
+    /// availability budget; ignored when `availability_wait_seconds` is 0.
+    #[serde(default = "default_refusal_wait_seconds")]
+    pub refusal_wait_seconds: u64,
+    /// How long (seconds, 0-86400) the gateway remembers that a provider
+    /// refused a conversation or prompt shape, and tries other providers
+    /// first for later turns. Only content-free hashes are kept, in memory.
+    /// Zero disables refusal-aware routing.
+    #[serde(default = "default_refusal_memory_seconds")]
+    pub refusal_memory_seconds: u64,
+    /// Follow-up request sent when an answer stops partway.
+    #[serde(default)]
+    pub follow_up: FollowUpConfig,
+}
+
+/// Follow-up for an answer that stopped after partial output (stall, idle
+/// timeout, incomplete stream). The gateway sends the conversation context,
+/// the partial answer and `prompt` to the same provider, appends the
+/// continuation to the answer and commits the whole answer. A provider
+/// refusal is never followed up.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FollowUpConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Text of the follow-up user message (1-500 characters).
+    #[serde(default = "default_follow_up_prompt")]
+    pub prompt: String,
+    /// Follow-ups per answer (1-3).
+    #[serde(default = "default_follow_up_max_attempts")]
+    pub max_attempts: u32,
+    /// Providers that get follow-ups; empty means every provider.
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
+
+impl Default for FollowUpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prompt: default_follow_up_prompt(),
+            max_attempts: default_follow_up_max_attempts(),
+            providers: Vec::new(),
+        }
+    }
+}
+
+impl FollowUpConfig {
+    /// Whether a follow-up may be sent to `provider`.
+    pub fn applies_to(&self, provider: &str) -> bool {
+        self.enabled
+            && (self.providers.is_empty() || self.providers.iter().any(|name| name == provider))
+    }
 }
 
 impl Default for ServerConfig {
@@ -76,6 +131,9 @@ impl Default for ServerConfig {
             pool_strategy: default_pool_strategy(),
             chrome_profile_dir: String::new(),
             response_reference: true,
+            refusal_wait_seconds: default_refusal_wait_seconds(),
+            refusal_memory_seconds: default_refusal_memory_seconds(),
+            follow_up: FollowUpConfig::default(),
         }
     }
 }
@@ -241,6 +299,19 @@ impl AppConfig {
         }
         if self.server.availability_wait_seconds > 600 {
             anyhow::bail!("server.availability_wait_seconds must be between 0 and 600 seconds");
+        }
+        if self.server.refusal_wait_seconds > 600 {
+            anyhow::bail!("server.refusal_wait_seconds must be between 0 and 600 seconds");
+        }
+        if self.server.refusal_memory_seconds > 86_400 {
+            anyhow::bail!("server.refusal_memory_seconds must be between 0 and 86400 seconds");
+        }
+        let follow_up = &self.server.follow_up;
+        if follow_up.prompt.trim().is_empty() || follow_up.prompt.chars().count() > 500 {
+            anyhow::bail!("server.follow_up.prompt must be 1 to 500 characters");
+        }
+        if !(1..=3).contains(&follow_up.max_attempts) {
+            anyhow::bail!("server.follow_up.max_attempts must be between 1 and 3");
         }
         if !["priority", "round_robin"].contains(&self.server.pool_strategy.as_str()) {
             anyhow::bail!("server.pool_strategy must be \"priority\" or \"round_robin\"");
@@ -428,6 +499,18 @@ fn default_gateway_poll_tick_ms() -> u64 {
 fn default_availability_wait_seconds() -> u64 {
     30
 }
+fn default_refusal_wait_seconds() -> u64 {
+    120
+}
+fn default_refusal_memory_seconds() -> u64 {
+    1800
+}
+fn default_follow_up_prompt() -> String {
+    "continue".to_owned()
+}
+fn default_follow_up_max_attempts() -> u32 {
+    1
+}
 fn default_pool_strategy() -> String {
     "priority".to_owned()
 }
@@ -513,6 +596,11 @@ mod tests {
     fn availability_wait_has_safe_default_and_validates_bounds() {
         let defaults = config("providers: []\n");
         assert_eq!(defaults.server.availability_wait_seconds, 30);
+        assert_eq!(defaults.server.refusal_wait_seconds, 120);
+        assert_eq!(defaults.server.refusal_memory_seconds, 1800);
+        assert!(defaults.server.follow_up.applies_to("chatgpt"));
+        assert_eq!(defaults.server.follow_up.prompt, "continue");
+        assert_eq!(defaults.server.follow_up.max_attempts, 1);
         assert!(defaults.validate().is_ok());
 
         let legacy = config("server:\n  availability_wait_seconds: 0\nproviders: []\n");
@@ -523,6 +611,28 @@ mod tests {
         assert!(configured.validate().is_ok());
         let too_long = config("server:\n  availability_wait_seconds: 601\nproviders: []\n");
         assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    fn follow_up_and_refusal_settings_validate_bounds() {
+        let configured = config(
+            "server:\n  refusal_wait_seconds: 300\n  refusal_memory_seconds: 0\n  follow_up:\n    prompt: go on\n    max_attempts: 2\n    providers: [metaai]\nproviders: []\n",
+        );
+        assert!(configured.validate().is_ok());
+        assert_eq!(configured.server.follow_up.prompt, "go on");
+        assert!(configured.server.follow_up.applies_to("metaai"));
+        assert!(!configured.server.follow_up.applies_to("chatgpt"));
+        let disabled = config("server:\n  follow_up:\n    enabled: false\nproviders: []\n");
+        assert!(!disabled.server.follow_up.applies_to("metaai"));
+        for bad in [
+            "server:\n  refusal_wait_seconds: 601\nproviders: []\n",
+            "server:\n  refusal_memory_seconds: 86401\nproviders: []\n",
+            "server:\n  follow_up:\n    prompt: '  '\nproviders: []\n",
+            "server:\n  follow_up:\n    max_attempts: 0\nproviders: []\n",
+            "server:\n  follow_up:\n    max_attempts: 4\nproviders: []\n",
+        ] {
+            assert!(config(bad).validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

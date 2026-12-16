@@ -28,6 +28,7 @@ pub(super) async fn json_provider_response(
         diagnostic_epoch,
         idle_timeout,
         response_model,
+        follow_up,
     } = attempt;
     let collected = state
         .chat_service
@@ -50,8 +51,37 @@ pub(super) async fn json_provider_response(
             request_ttft.as_millis().min(u64::MAX as u128) as u64,
         );
     }
-    let full = collected.content;
-    let failed = collected.error;
+    let mut full = collected.content;
+    let mut failed = collected.error;
+    // An answer that stopped partway gets the configured follow-up (#1951);
+    // the continuation is appended and the whole answer committed.
+    let mut follow_ups_sent = 0u32;
+    let mut followed_up = false;
+    while let (Some(error), Some(plan)) = (failed.as_ref(), follow_up.as_ref()) {
+        if !plan.applies(error, &full, follow_ups_sent) {
+            break;
+        }
+        follow_ups_sent += 1;
+        follow_up::record(state, request_id, provider, follow_ups_sent, error, &full);
+        let stream = follow_up::send(state, provider, plan, &full, diagnostics.correlation()).await;
+        let events = match stream {
+            Ok(events) => events,
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        };
+        let continued = state
+            .chat_service
+            .collect_with_idle_timeout(events, Instant::now(), plan.timeout, idle_timeout)
+            .await;
+        failed = continued.error;
+        if !continued.content.is_empty() {
+            full.push_str(follow_up::separator(&full));
+            full.push_str(&continued.content);
+        }
+        followed_up = true;
+    }
     let ttft_ms = collected
         .first_event_elapsed
         .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64);
@@ -105,7 +135,13 @@ pub(super) async fn json_provider_response(
         ));
     }
 
-    let thread_observation = thread_observation.and_then(|mut rx| rx.try_recv().ok());
+    // A follow-up answered in a new provider chat: neither thread holds
+    // this exact turn, so none is recorded for reuse.
+    let thread_observation = if followed_up {
+        None
+    } else {
+        thread_observation.and_then(|mut rx| rx.try_recv().ok())
+    };
     let reference = state.cfg.server.response_reference.then(|| {
         crate::response_ref::reference(
             provider,

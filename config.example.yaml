@@ -25,6 +25,22 @@ server:
   # gateway request id. GET /v1/audit/requests/<reference> opens that request.
   # Removed from assistant history before prompts are built. Default true.
   response_reference: true
+  # After a provider refuses a request (e.g. a security filter), wait up to
+  # this long for another provider's cooldown instead of
+  # availability_wait_seconds (never shorter; ignored when that is 0).
+  refusal_wait_seconds: 120
+  # Remember for this long that a provider refused a conversation or system
+  # prompt, and try other providers first on later turns. Only content-free
+  # hashes are kept, in memory. 0 disables.
+  refusal_memory_seconds: 1800
+  # Follow-up for an answer that stopped partway (stall, timeout, incomplete
+  # stream): the context, the partial answer and `prompt` go to the same
+  # provider; the continuation is appended. Refusals are never followed up.
+  follow_up:
+    enabled: true
+    prompt: "continue"     # 1-500 characters
+    max_attempts: 1        # 1-3 follow-ups per answer
+    providers: []          # empty = every provider
 
 memory:
   max_tokens: 8000

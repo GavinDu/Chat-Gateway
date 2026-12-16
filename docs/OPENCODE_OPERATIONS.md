@@ -31,10 +31,30 @@ with a tool catalog:
   therefore be healthy for `build` turns: a ChatGPT page whose login was
   rejected is now retired so the next attempt restores the newest synced
   session instead of failing every turn (#1948).
+  After a refusal the gateway remembers it, keyed only by content-free
+  hashes, for `refusal_memory_seconds` (default 30 min). Later turns of the
+  same session, or with the same system prompt, go to ChatGPT first. A
+  refused turn also waits up to `refusal_wait_seconds` (default 120 s) for a
+  cooling ChatGPT instead of failing after the 30 s availability budget
+  (#1951). Refusals are never followed up or retried on Meta AI.
 - **ChatGPT** answers it, but treats it as a task (see the next section).
 
 Sessions keep the agent they were created with. Resuming an old `build`
 session keeps using `build`; start a new session or switch with shift+tab.
+
+## Answers that stop partway get a follow-up
+
+When a provider stalls, times out or ends its stream after part of an answer,
+the gateway sends the conversation context, the partial answer and the
+configured follow-up text (`server.follow_up.prompt`, default `continue`) to
+the same provider in a new chat. It streams the continuation after the text
+already sent and stores the whole answer. This works for every provider, or
+only for those listed in `server.follow_up.providers`. `max_attempts`
+(1–3, default 1) bounds it, and `enabled: false` turns it off. The audit
+shows each one as a `follow_up` span (#1951). The follow-up repeats the
+turn's context to the provider, so leave it off for providers whose
+connectors can act on that context, such as ChatGPT with the GitHub
+connector enabled.
 
 ## Declare a context limit so compaction fits the gateway
 

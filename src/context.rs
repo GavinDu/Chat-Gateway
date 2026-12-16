@@ -346,6 +346,23 @@ pub(crate) fn render_prompt_with_turn_instructions(
     rendered
 }
 
+/// Follow-up prompt for an answer that stopped partway (#1951): the context
+/// sent for the turn, the partial answer as an assistant entry, then the
+/// configured follow-up text as the new current user request. Both added
+/// fields are escaped like every other transcript field.
+pub(crate) fn render_follow_up_prompt(base: &str, partial: &str, follow_up: &str) -> String {
+    let mut rendered = String::with_capacity(base.len() + partial.len() + follow_up.len() + 256);
+    rendered.push_str(base);
+    rendered.push_str("\n<conversation_message role=\"assistant\">\n");
+    rendered.push_str(&escape_context_field(partial));
+    rendered.push_str(
+        "\n</conversation_message>\n<current_user_request>\n<conversation_message role=\"user\">\n",
+    );
+    rendered.push_str(&escape_context_field(follow_up));
+    rendered.push_str("\n</conversation_message>\n</current_user_request>");
+    rendered
+}
+
 /// Conservative, dependency-free estimate for browser-backed providers without
 /// authoritative tokenizer usage. Count multibyte characters separately.
 pub(crate) fn estimate_message_tokens(content: &str) -> usize {
@@ -445,6 +462,17 @@ mod tests {
     }
 
     use crate::memory::message_fingerprint;
+
+    #[test]
+    fn follow_up_prompt_appends_escaped_partial_and_new_request() {
+        let base = super::render_prompt(&[m("user", "question")]);
+        let rendered = super::render_follow_up_prompt(&base, "half <answer>", "continue");
+        assert!(rendered.starts_with(&base));
+        assert!(rendered.contains("half &lt;answer&gt;"));
+        assert!(rendered.ends_with(
+            "<current_user_request>\n<conversation_message role=\"user\">\ncontinue\n</conversation_message>\n</current_user_request>"
+        ));
+    }
 
     fn fingerprint_overlap(
         stored: &[ChatMessage],
