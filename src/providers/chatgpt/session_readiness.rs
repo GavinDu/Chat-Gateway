@@ -10,7 +10,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// (for example a failed token refresh). The page's jar holds a session the
 /// provider no longer accepts; nothing on it is worth preserving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SessionRejectedError;
+pub(crate) struct SessionRejectedError {
+    /// Fixed readiness subclass (#1956), never the provider's error value.
+    pub(crate) reason: &'static str,
+}
 
 impl std::fmt::Display for SessionRejectedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,6 +38,14 @@ pub(super) async fn wait(page: &mut Page) -> Result<()> {
     wait_on_origin(page, ORIGIN, TIMEOUT).await
 }
 
+/// Readiness reasons that mean `/api/auth/session` returned `session.error`.
+fn session_error_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "session_reported_error" | "session_refresh_failed" | "session_error_with_token"
+    )
+}
+
 fn safe_reason(value: Option<&str>) -> &'static str {
     match value {
         Some("pending") => "pending",
@@ -50,6 +61,8 @@ fn safe_reason(value: Option<&str>) -> &'static str {
         Some("invalid_json_or_body") => "invalid_json_or_body",
         Some("invalid_session_schema") => "invalid_session_schema",
         Some("session_reported_error") => "session_reported_error",
+        Some("session_refresh_failed") => "session_refresh_failed",
+        Some("session_error_with_token") => "session_error_with_token",
         Some("user_missing") => "user_missing",
         Some("access_token_missing") => "access_token_missing",
         Some("access_token_invalid") => "access_token_invalid",
@@ -66,6 +79,15 @@ fn test_safe_reason() {
     assert_eq!(safe_reason(Some("verified")), "verified");
     assert_eq!(safe_reason(Some("request_failed")), "request_failed");
     assert_eq!(safe_reason(None), "unknown");
+    for reason in [
+        "session_reported_error",
+        "session_refresh_failed",
+        "session_error_with_token",
+    ] {
+        assert_eq!(safe_reason(Some(reason)), reason);
+        assert!(session_error_reason(reason));
+    }
+    assert!(!session_error_reason("deadline"));
     assert_eq!(safe_reason(Some("sk-live-123")), "unknown");
     assert_eq!(
         safe_reason(Some("https://example.com/?token=abc")),
@@ -148,8 +170,11 @@ async fn wait_on_origin(page: &mut Page, origin: &str, timeout: Duration) -> Res
                     http = value["http"].as_u64(),
                     "provider readiness check completed"
                 );
-                if reason == "session_reported_error" {
-                    break Err(anyhow::Error::new(SessionRejectedError));
+                // Every session.error subclass keeps the #1948 recovery; the
+                // subclass is logged so #1956 can tell refresh failures from
+                // transient errors before narrowing it.
+                if session_error_reason(reason) {
+                    break Err(anyhow::Error::new(SessionRejectedError { reason }));
                 }
                 break Err(anyhow!(
                     "ChatGPT authenticated session readiness unavailable"
@@ -261,14 +286,55 @@ mod tests {
                 // Only the provider-reported session error is a rejection of
                 // the live session; an expired claim stays a generic failure.
                 assert_eq!(
-                    error.downcast_ref::<SessionRejectedError>().is_some(),
-                    session.get("error").is_some()
+                    error
+                        .downcast_ref::<SessionRejectedError>()
+                        .map(|e| e.reason),
+                    session
+                        .get("error")
+                        .is_some()
+                        .then_some("session_refresh_failed")
                 );
                 assert!(!error.to_string().contains("RefreshAccessTokenError"));
                 assert!(!error.to_string().contains("synthetic-signature"));
             }
         }
     }
+    /// #1956: session.error is reported only as a fixed subclass.
+    #[tokio::test]
+    async fn session_errors_are_subclassed_without_their_values() {
+        let future = (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339();
+        for (session, expected) in [
+            (
+                serde_json::json!({"error": "SyntheticThrottle", "user": {"fixture": true},
+                    "accessToken": "synthetic-opaque", "expires": future}),
+                "session_error_with_token",
+            ),
+            (
+                serde_json::json!({"error": "SyntheticOther", "expires": future}),
+                "session_reported_error",
+            ),
+            (
+                serde_json::json!({"error": "RefreshAccessTokenError"}),
+                "session_refresh_failed",
+            ),
+        ] {
+            let body = serde_json::to_string(&session).unwrap();
+            let mut page = page_with_fetch(&format!(
+                "globalThis.fetch=async()=>new Response({});",
+                serde_json::to_string(&body).unwrap()
+            ))
+            .await;
+            let error = wait_on_origin(&mut page, "null", Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            let rejected = error.downcast_ref::<SessionRejectedError>().unwrap();
+            assert_eq!(rejected.reason, expected);
+            assert!(crate::providers::chatgpt::live_session_rejected(&error));
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains("Synthetic") && !text.contains("RefreshAccessTokenError"));
+        }
+    }
+
     #[tokio::test]
     async fn only_explicit_unauthenticated_results_require_login() {
         for source in [
