@@ -1,4 +1,7 @@
-FROM rust:1.99.1 AS builder
+# CI pulls the same official image through Google's Docker Hub mirror so a
+# Docker Hub auth outage cannot fail the build (#1953).
+ARG RUST_IMAGE=rust:1.99.1
+FROM ${RUST_IMAGE} AS builder
 WORKDIR /app
 # Keep system libraries and Rust dependencies independent of source edits.
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake clang lld libclang-dev llvm-dev \

@@ -66,8 +66,14 @@ jobs:
       # The original `docker build --pull` recompiled a release binary for
       # 5-7 minutes on every fresh runner. Persist BuildKit dependency layers
       # across jobs while still loading and smoke-testing the exact image.
+      # BuildKit and the Rust builder image come from Google's Docker Hub
+      # mirror (same official images): runner logins to Docker Hub failed
+      # with 429 / "incorrect username or password" and blocked CI (#1953).
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - name: Capture UTC build timestamp
         id: provenance
         run: echo "utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
@@ -84,6 +90,7 @@ jobs:
           # Checkout matches the workflow SHA; image label and Rust compile
           # receive exactly the same provenance values.
           build-args: |
+            RUST_IMAGE=mirror.gcr.io/library/rust:1.99.1
             CHAT_GATEWAY_SOURCE_SHA=${{ github.sha }}
             CHAT_GATEWAY_BUILD_TIMESTAMP=${{ steps.provenance.outputs.utc }}
           cache-from: type=gha,scope=chat-gateway-rs
@@ -207,11 +214,14 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Audit dependencies, licenses, and sources
-        uses: EmbarkStudios/cargo-deny-action@v2
+      # Prebuilt cargo-deny binary instead of the container action, whose
+      # image build pulls from Docker Hub (#1953).
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
         with:
-          command: check
-          arguments: --all-features
+          tool: cargo-deny
+      - name: Audit dependencies, licenses, and sources
+        run: cargo deny --all-features check
 
       # Formatting is a required check now that main has been normalized.
       - name: Check formatting
