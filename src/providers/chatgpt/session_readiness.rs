@@ -6,6 +6,20 @@ use std::time::Duration;
 const ORIGIN: &str = "https://chatgpt.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// ChatGPT's own session endpoint reported an error for this page's session
+/// (for example a failed token refresh). The page's jar holds a session the
+/// provider no longer accepts; nothing on it is worth preserving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionRejectedError;
+
+impl std::fmt::Display for SessionRejectedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChatGPT authenticated session readiness unavailable")
+    }
+}
+
+impl std::error::Error for SessionRejectedError {}
+
 pub(super) async fn wait(page: &mut Page) -> Result<()> {
     #[cfg(test)]
     if page.url().starts_with("data:text/html,")
@@ -134,6 +148,9 @@ async fn wait_on_origin(page: &mut Page, origin: &str, timeout: Duration) -> Res
                     http = value["http"].as_u64(),
                     "provider readiness check completed"
                 );
+                if reason == "session_reported_error" {
+                    break Err(anyhow::Error::new(SessionRejectedError));
+                }
                 break Err(anyhow!(
                     "ChatGPT authenticated session readiness unavailable"
                 ));
@@ -241,6 +258,12 @@ mod tests {
                 assert!(error
                     .downcast_ref::<crate::browser::pool::ProviderSessionExpiredError>()
                     .is_none());
+                // Only the provider-reported session error is a rejection of
+                // the live session; an expired claim stays a generic failure.
+                assert_eq!(
+                    error.downcast_ref::<SessionRejectedError>().is_some(),
+                    session.get("error").is_some()
+                );
                 assert!(!error.to_string().contains("RefreshAccessTokenError"));
                 assert!(!error.to_string().contains("synthetic-signature"));
             }

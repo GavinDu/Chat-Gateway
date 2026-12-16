@@ -1891,6 +1891,29 @@ mod isolated_interactive_login_guard_tests {
     }
 }
 
+/// The provider rejected the session on this page, so the live-page replay
+/// guard has nothing left to protect. Retire the page (its cache entry is
+/// removed when the lease drops) and forget the applied snapshot digest. The
+/// provider's dead cookies are cleared unless an interactive login page shares
+/// the jar. The next send takes the cold path and restores the saved session.
+fn retire_rejected_live_session(
+    page: &mut PageLease,
+    browser: &obscura_core::Browser,
+    applied_imports: &RefCell<HashMap<Provider, String>>,
+    provider: Provider,
+    login_page_open: bool,
+) {
+    page.retire_on_drop();
+    applied_imports.borrow_mut().remove(&provider);
+    let cookies_cleared =
+        !login_page_open && session::clear_provider_cookies(browser, provider.name()).is_ok();
+    tracing::info!(
+        provider = provider.name(),
+        cookies_cleared,
+        "provider rejected the live session; page retired so the saved session is restored"
+    );
+}
+
 pub(super) async fn ensure_provider_page(
     browser: &obscura_core::Browser,
     pages: &SharedPages,
@@ -2424,6 +2447,18 @@ pub(super) fn browser_thread(
                                     };
                                     if let Err(error) = account {
                                         trace.record("account_check_failed", page_id);
+                                        if providers::chatgpt::live_session_rejected(&error) {
+                                            // ChatGPT rejected this page's session; a newer
+                                            // saved session may be waiting behind the
+                                            // live-page replay guard. Retire the page and its
+                                            // dead cookies so the next attempt restores the
+                                            // newest saved session on a fresh page.
+                                            retire_rejected_live_session(
+                                                &mut page, &browser_for_save, &applied_imports,
+                                                provider, !execution_login_pages.borrow().is_empty(),
+                                            );
+                                            trace.record("rejected_live_session_retired", page_id);
+                                        }
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
