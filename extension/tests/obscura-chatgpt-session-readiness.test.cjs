@@ -145,7 +145,10 @@ test("fixed reasons distinguish HTTP 200 failures without returning session data
     [{responseUrl:"https://private.invalid/secret"}, "unavailable", "response_endpoint_mismatch"],
     [{jsonRejected:true}, "unavailable", "invalid_json_or_body"],
     [{session:[]}, "unavailable", "invalid_session_schema"],
-    [{session:{...validSession(),error:"private-refresh-error"}}, "unavailable", "session_reported_error"],
+    // #1956: fixed session.error subclasses; the error value never leaves the page.
+    [{session:{...validSession(),error:"private-refresh-error"}}, "unavailable", "session_error_with_token"],
+    [{session:{...validSession(),error:"RefreshAccessTokenError"}}, "unavailable", "session_refresh_failed"],
+    [{session:{error:"private-refresh-error",expires:validSession().expires}}, "unavailable", "session_reported_error"],
     [{session:{...validSession(),user:{}}}, "unavailable", "user_missing"],
     [{session:{...validSession(),accessToken:" "}}, "unavailable", "access_token_missing"],
     [{session:{...validSession(),accessToken:"a.invalid.signature"}}, "unavailable", "access_token_invalid"],
