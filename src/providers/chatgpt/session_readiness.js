@@ -48,7 +48,16 @@
         }
         // Refresh errors and expired claims reject evidence; JWT claims never
         // establish account proof. Preserve support for nonempty opaque tokens.
-        if (session.error) { finish('unavailable', 'session_reported_error'); return; }
+        // Fixed subclasses only (#1956): NextAuth's refresh failure, other
+        // errors that still carry a user and token (e.g. throttling), and the
+        // rest. The error value itself never leaves the page.
+        if (session.error) {
+          const withToken = typeof session.accessToken === 'string' && session.accessToken.length > 0 &&
+                            !!session.user && typeof session.user === 'object';
+          finish('unavailable', session.error === 'RefreshAccessTokenError' ? 'session_refresh_failed'
+            : withToken ? 'session_error_with_token' : 'session_reported_error');
+          return;
+        }
         if (Object.keys(session).length === 0) { finish('needs_login', 'explicit_unauthenticated'); return; }
         const token = typeof session.accessToken === 'string' && session.accessToken.trim().length > 0;
         const tokenFailure = (() => {

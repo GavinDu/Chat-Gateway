@@ -1902,6 +1902,7 @@ fn retire_rejected_live_session(
     applied_imports: &RefCell<HashMap<Provider, String>>,
     provider: Provider,
     login_page_open: bool,
+    reason: &'static str,
 ) {
     page.retire_on_drop();
     applied_imports.borrow_mut().remove(&provider);
@@ -1910,6 +1911,7 @@ fn retire_rejected_live_session(
     tracing::info!(
         provider = provider.name(),
         cookies_cleared,
+        reason,
         "provider rejected the live session; page retired so the saved session is restored"
     );
 }
@@ -2456,6 +2458,7 @@ pub(super) fn browser_thread(
                                             retire_rejected_live_session(
                                                 &mut page, &browser_for_save, &applied_imports,
                                                 provider, !execution_login_pages.borrow().is_empty(),
+                                                providers::chatgpt::live_session_rejection_reason(&error),
                                             );
                                             trace.record("rejected_live_session_retired", page_id);
                                         }

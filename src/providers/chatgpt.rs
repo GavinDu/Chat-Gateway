@@ -29,6 +29,14 @@ pub(crate) fn live_session_rejected(error: &anyhow::Error) -> bool {
             .is_some()
 }
 
+/// Fixed label of why the live session was rejected, for content-free logs.
+pub(crate) fn live_session_rejection_reason(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<session_readiness::SessionRejectedError>()
+        .map(|rejected| rejected.reason)
+        .unwrap_or("needs_login")
+}
+
 /// ChatGPT - chatgpt.com. Contenteditable #prompt-textarea; markdown response divs.
 pub struct ChatGPTAdapter {
     pub cfg: ProviderConfig,
