@@ -36,8 +36,8 @@ server:
   # Follow-up for an answer that stopped partway (stall, timeout, incomplete
   # stream): the context, the partial answer and `prompt` go to the same
   # provider; the continuation is appended. Refusals are never followed up.
+  # Set follow_up.enabled to false to turn it off (default on).
   follow_up:
-    enabled: true
     prompt: "continue"     # 1-500 characters
     max_attempts: 1        # 1-3 follow-ups per answer
     providers: []          # empty = every provider
