@@ -114,8 +114,12 @@ served (#1918). The gateway drains it about once a second, labelled `shard`:
   previous cascade or recomputed (`fresh`).
 - `gateway_render_style_fallbacks_total{shard,reason}`: why the previous styles
   could not be reused (`stylesheet_changed`, `shadow_scope`,
-  `animation_coverage`, `style_element_changed`, `attribute_full`,
-  `conservative_selector`, `relational_unrepresentable`).
+  `animation_coverage`, `animation_with_broad_damage`, `style_element_changed`,
+  `attribute_full`, `conservative_selector`, `relational_unrepresentable`).
+  Both animation reasons mean animation damage was present and the dirty set
+  reached half the retained styles: `animation_coverage` when the animated
+  subtrees alone reach it, `animation_with_broad_damage` when other mutations
+  made it broad.
 - `gateway_render_stylesheet_reparses_total{shard}`: layouts that re-parsed the
   author stylesheet because it changed.
 

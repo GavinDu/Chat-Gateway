@@ -3171,7 +3171,7 @@ index 81d5235..cd99196 100644
      fn invalidation_map_distinguishes_keyed_and_unkeyed_relational_subjects() {
          let keyed = test_invalidation_map(
 diff --git a/obscura-render/src/dom.rs b/obscura-render/src/dom.rs
-index 16279c1..fd4b05d 100644
+index 16279c1..99d2bd8 100644
 --- a/obscura-render/src/dom.rs
 +++ b/obscura-render/src/dom.rs
 @@ -305,6 +305,10 @@ impl OverflowClip {
@@ -3388,7 +3388,7 @@ index 16279c1..fd4b05d 100644
                  if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
                      eprintln!(
                          "[timing] retained-style fallback reason=relational-unrepresentable rule_order={} anchor={} mutation={mutation:?}",
-@@ -3603,6 +3766,88 @@ fn add_relational_tree_invalidation(
+@@ -3603,6 +3766,117 @@ fn add_relational_tree_invalidation(
      true
  }
  
@@ -3474,10 +3474,39 @@ index 16279c1..fd4b05d 100644
 +    true
 +}
 +
++/// Name a coverage fallback by what made the dirty set broad (#1918). The
++/// threshold fires on any animation damage once the whole dirty set reaches
++/// half the retained styles; `animation_coverage` means the animated subtrees
++/// alone reach it, `animation_with_broad_damage` that other mutations did
++/// while some animation was running. Only computed when the fallback fires.
++fn note_animation_coverage_fallback(
++    tree: &DomTree,
++    mutations: &[RetainedStyleMutation],
++    retained_styles: usize,
++) {
++    let mut animated = HashSet::new();
++    for mutation in mutations {
++        match mutation {
++            RetainedStyleMutation::Animation { node } => add_style_subtree(tree, *node, &mut animated),
++            RetainedStyleMutation::WaapiAnimation { node } => {
++                animated.insert(*node);
++            }
++            _ => {}
++        }
++    }
++    crate::telemetry::note_style_fallback(
++        if animated.len().saturating_mul(2) >= retained_styles {
++            "animation_coverage"
++        } else {
++            "animation_with_broad_damage"
++        },
++    );
++}
++
  fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
      dirty.insert(node);
      dirty.extend(tree.ancestors(node));
-@@ -4000,6 +4245,7 @@ fn retained_style_plan(
+@@ -4000,6 +4274,7 @@ fn retained_style_plan(
                                  new_parent.index(),
                              );
                          }
@@ -3485,7 +3514,7 @@ index 16279c1..fd4b05d 100644
                          return RetainedStylePlan::Full;
                      }
                      if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
-@@ -4038,6 +4284,7 @@ fn retained_style_plan(
+@@ -4038,6 +4313,7 @@ fn retained_style_plan(
                                  old_parent.index(),
                              );
                          }
@@ -3493,7 +3522,7 @@ index 16279c1..fd4b05d 100644
                          return RetainedStylePlan::Full;
                      }
                      if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
-@@ -4059,6 +4306,7 @@ fn retained_style_plan(
+@@ -4059,6 +4335,7 @@ fn retained_style_plan(
                                  node.index(),
                              );
                          }
@@ -3501,7 +3530,7 @@ index 16279c1..fd4b05d 100644
                          return RetainedStylePlan::Full;
                      }
                      if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
-@@ -4087,7 +4335,10 @@ fn retained_style_plan(
+@@ -4087,7 +4364,10 @@ fn retained_style_plan(
          }
          let name = mutation.name.to_ascii_lowercase();
          match retained_attribute_mutation_kind(tree, mutation.node, &name) {
@@ -3513,7 +3542,7 @@ index 16279c1..fd4b05d 100644
              RetainedAttributeMutationKind::Subtree => {
                  // Mapped hints and native-control sizing enter the mutable
                  // LayoutStyle graph. Re-cascade from specified values before
-@@ -4138,11 +4389,16 @@ fn retained_style_plan(
+@@ -4138,11 +4418,16 @@ fn retained_style_plan(
              dependencies.extend_from_slice(map.state_dependencies(state));
          }
  
@@ -3530,7 +3559,7 @@ index 16279c1..fd4b05d 100644
              if reaches.contains(crate::css::InvalidationReaches::SELF)
                  || reaches.contains(crate::css::InvalidationReaches::DESCENDANTS)
              {
-@@ -4152,6 +4408,17 @@ fn retained_style_plan(
+@@ -4152,6 +4437,17 @@ fn retained_style_plan(
                  add_following_sibling_subtrees(tree, mutation.node, &mut dirty);
              }
          }
@@ -3548,7 +3577,7 @@ index 16279c1..fd4b05d 100644
      }
      RetainedStylePlan::Reuse {
          dirty,
-@@ -4848,193 +5115,317 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -4848,193 +5144,317 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
      let shadow_sheets = collect_shadow_stylesheets(tree, viewport, media_type);
      let t_parse = t0.elapsed();
  
@@ -3660,12 +3689,12 @@ index 16279c1..fd4b05d 100644
 -                    }
 -                    return None;
 +                    reuse = Some((maps, dirty));
-+                }
-+                RetainedStylePlan::Reuse { .. } => {
-+                    crate::telemetry::note_style_fallback("animation_coverage");
-+                    retained = Some(maps);
                  }
 -                Some((retained, dirty))
++                RetainedStylePlan::Reuse { .. } => {
++                    note_animation_coverage_fallback(tree, mutations, maps.styles.len());
++                    retained = Some(maps);
++                }
 +                RetainedStylePlan::Full => retained = Some(maps),
              }
 -            RetainedStylePlan::Full => None,
@@ -3892,7 +3921,7 @@ index 16279c1..fd4b05d 100644
 +                    if has_animation_damage
 +                        && dirty.len().saturating_mul(2) >= retained.styles.len()
 +                    {
-+                        crate::telemetry::note_style_fallback("animation_coverage");
++                        note_animation_coverage_fallback(tree, mutations, retained.styles.len());
 +                        if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
 +                            eprintln!(
 +                                "[timing] retained-style fallback reason=animation-dirty-coverage dirty={} retained={}",
@@ -4034,7 +4063,7 @@ index 16279c1..fd4b05d 100644
      let mut previous_candidate: Option<(DomLayout, crate::css::ContainerDecisionSignature, crate::AnimationTimelineState)> = None;
      let mut seen_signatures = Vec::new();
      let mut passes = 1;
-@@ -5095,9 +5486,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5095,9 +5515,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          // values can change seed geometry and require another convergence pass.
          // This caps entries, not author-controlled heap payload bytes. Dormant
          // queries, shadow scopes and larger documents keep the existing path.
@@ -4046,7 +4075,7 @@ index 16279c1..fd4b05d 100644
                      styles: std::mem::take(&mut laid.styles),
                      custom_properties: std::mem::take(&mut laid.custom_properties),
                  });
-@@ -5164,6 +5556,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5164,6 +5585,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          cascade_time += fallback_cascade;
      }
  
@@ -4058,7 +4087,7 @@ index 16279c1..fd4b05d 100644
      if timing {
          let (r, i, c, a, l, u) = sheet.debug_stats();
          eprintln!(
-@@ -5187,6 +5584,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5187,6 +5613,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
              retained_fallback
          );
      }
@@ -4075,7 +4104,7 @@ index 16279c1..fd4b05d 100644
      (
          laid,
          ContainerLayoutTelemetry {
-@@ -5200,6 +5607,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5200,6 +5636,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
      )
  }
  
@@ -4088,7 +4117,7 @@ index 16279c1..fd4b05d 100644
  fn layout_dom_once(
      tree: &DomTree,
      viewport: (f32, f32),
-@@ -5217,6 +5630,8 @@ fn layout_dom_once(
+@@ -5217,6 +5659,8 @@ fn layout_dom_once(
      crate::css::ContainerQueryStats,
      std::time::Duration,
  ) {
@@ -4097,7 +4126,7 @@ index 16279c1..fd4b05d 100644
      let t1 = std::time::Instant::now();
      let mut matcher = tree.matcher();
      let (mut styles, mut custom_properties, fresh_styles) = match retained {
-@@ -7895,6 +8310,7 @@ fn layout_dom_once(
+@@ -7895,6 +8339,7 @@ fn layout_dom_once(
  
      (
          DomLayout {
@@ -4105,7 +4134,7 @@ index 16279c1..fd4b05d 100644
              rects,
              grid_overflow,
              inline_fragments,
-@@ -15604,6 +16020,56 @@ fn build_children_with_float_zone(
+@@ -15604,6 +16049,56 @@ fn build_children_with_float_zone(
  
  #[cfg(test)]
  mod tests {
@@ -4162,7 +4191,7 @@ index 16279c1..fd4b05d 100644
      use super::*;
      use obscura_dom::tree::ShadowRootMode;
      use obscura_dom::tree_sink::parse_html;
-@@ -17749,6 +18215,7 @@ mod tests {
+@@ -17749,6 +18244,7 @@ mod tests {
                  new_value: Some("armed".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -4170,7 +4199,7 @@ index 16279c1..fd4b05d 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -17776,6 +18243,7 @@ mod tests {
+@@ -17776,6 +18272,7 @@ mod tests {
                  new_value: Some("".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -4178,7 +4207,7 @@ index 16279c1..fd4b05d 100644
                  styles: std::mem::take(&mut active.styles),
                  custom_properties: std::mem::take(&mut active.custom_properties),
              };
-@@ -17864,6 +18332,7 @@ mod tests {
+@@ -17864,6 +18361,7 @@ mod tests {
              .into(),
          ];
          let retained = RetainedStyleMaps {
@@ -4186,7 +4215,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -17985,6 +18454,7 @@ mod tests {
+@@ -17985,6 +18483,7 @@ mod tests {
              &mut timeline,
          );
          let retained = RetainedStyleMaps {
@@ -4194,7 +4223,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18066,6 +18536,7 @@ mod tests {
+@@ -18066,6 +18565,7 @@ mod tests {
          tree.append_child(popup, first);
          tree.append_child(popup, second);
          let retained = RetainedStyleMaps {
@@ -4202,7 +4231,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18136,6 +18607,7 @@ mod tests {
+@@ -18136,6 +18636,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -4210,7 +4239,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18356,6 +18828,7 @@ mod tests {
+@@ -18356,6 +18857,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -4218,7 +4247,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18455,6 +18928,7 @@ mod tests {
+@@ -18455,6 +18957,7 @@ mod tests {
              node.set_attribute(case.attribute, case.new_value.into())
          });
          let retained = RetainedStyleMaps {
@@ -4226,7 +4255,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18649,8 +19123,74 @@ mod tests {
+@@ -18649,8 +19152,74 @@ mod tests {
                  target: "subject",
                  attribute: "data-state",
                  new_value: "on",
@@ -4301,7 +4330,7 @@ index 16279c1..fd4b05d 100644
              RetainedDifferentialCase {
                  name: "nth of selector structural traversal",
                  css: ".subject:nth-child(1 of [data-state=on]){width:97px}",
-@@ -18724,12 +19264,12 @@ mod tests {
+@@ -18724,12 +19293,12 @@ mod tests {
                  expectation: Incremental,
              },
              RetainedDifferentialCase {
@@ -4316,7 +4345,7 @@ index 16279c1..fd4b05d 100644
              },
              RetainedDifferentialCase {
                  name: "inherited language semantic mutation",
-@@ -18793,6 +19333,7 @@ mod tests {
+@@ -18793,6 +19362,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -4324,7 +4353,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18841,6 +19382,7 @@ mod tests {
+@@ -18841,6 +19411,7 @@ mod tests {
          expectation: RetainedDifferentialExpectation,
      ) -> DomLayout {
          let retained = RetainedStyleMaps {
@@ -4332,10 +4361,36 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19102,6 +19644,108 @@ mod tests {
+@@ -19102,6 +19673,134 @@ mod tests {
          );
      }
  
++    /// #1918: a coverage fallback is labelled by whether the animated subtrees
++    /// alone reach half the retained styles, or other damage made it broad.
++    #[test]
++    fn animation_coverage_fallback_names_its_cause() {
++        let tree = parse_html(
++            "<main id=big><p></p><p></p><p></p><p></p><p></p><p></p></main><i id=small></i>",
++        );
++        let big = tree.get_element_by_id("big").unwrap();
++        let small = tree.get_element_by_id("small").unwrap();
++        let reason = |mutations: &[RetainedStyleMutation]| {
++            let _ = crate::telemetry::take();
++            let nodes = std::iter::once(tree.document()).chain(tree.descendants(tree.document())).count();
++            note_animation_coverage_fallback(&tree, mutations, nodes);
++            crate::telemetry::record_layout(crate::telemetry::LayoutPath::QueryFastPathFull, 0, 0, false);
++            crate::telemetry::take().style_fallbacks.into_keys().collect::<Vec<_>>()
++        };
++        assert_eq!(reason(&[RetainedStyleMutation::Animation { node: big }]), ["animation_coverage"]);
++        assert_eq!(
++            reason(&[
++                RetainedStyleMutation::Animation { node: small },
++                RetainedStyleMutation::WaapiAnimation { node: big },
++            ]),
++            ["animation_with_broad_damage"]
++        );
++    }
++
 +    /// #1918: the narrowed `:has()` invalidation (structural keys, child
 +    /// chains, `:is()`/`:where()` anchor keys, focus-only subjects, sibling-led
 +    /// paths) must still equal a forced full cascade, both when the anchor's
@@ -4441,7 +4496,7 @@ index 16279c1..fd4b05d 100644
      #[test]
      fn retained_relational_styles_match_forced_full_direction_matrix() {
          use RetainedDifferentialExpectation::Incremental;
-@@ -19452,6 +20096,7 @@ mod tests {
+@@ -19452,6 +20151,7 @@ mod tests {
                  }
              };
              let retained = RetainedStyleMaps {
@@ -4449,7 +4504,7 @@ index 16279c1..fd4b05d 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19620,6 +20265,7 @@ mod tests {
+@@ -19620,6 +20320,7 @@ mod tests {
                  }.into());
              }
              let retained = RetainedStyleMaps {
@@ -4457,7 +4512,7 @@ index 16279c1..fd4b05d 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19766,6 +20412,7 @@ mod tests {
+@@ -19766,6 +20467,7 @@ mod tests {
          );
          tree.append_child(host, signal);
          let retained = RetainedStyleMaps {
@@ -4465,7 +4520,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19815,6 +20462,7 @@ mod tests {
+@@ -19815,6 +20517,7 @@ mod tests {
          );
          tree.append_child(list, insert);
          let retained = RetainedStyleMaps {
@@ -4473,7 +4528,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19870,6 +20518,7 @@ mod tests {
+@@ -19870,6 +20573,7 @@ mod tests {
          );
          tree.insert_before(stable, watcher);
          let retained = RetainedStyleMaps {
@@ -4481,7 +4536,7 @@ index 16279c1..fd4b05d 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -20376,6 +21025,7 @@ mod tests {
+@@ -20376,6 +21080,7 @@ mod tests {
                  else { node.remove_attribute_ns("", "size"); }
              });
              let retained = RetainedStyleMaps {
