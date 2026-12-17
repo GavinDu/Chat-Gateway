@@ -587,6 +587,12 @@ pub enum RetainedStyleMutation {
     /// DOM, stylesheet, and computed declarations are unchanged, so no style
     /// node is dirty.
     Resource,
+    /// The author style sources or the DOM changed in a way the embedder does
+    /// not describe node by node (a replaced stylesheet, a CSSOM edit, a
+    /// subtree swap). Every style is recomputed, but the previous container
+    /// geometry still seeds the query-enabled cascade, whose fixed-point
+    /// check keeps that sound (#1918).
+    Restyle,
 }
 
 impl From<AttributeStyleMutation> for RetainedStyleMutation {
@@ -4304,6 +4310,7 @@ fn empty_state_may_have_changed(
             RetainedStyleMutation::Animation { .. } => false,
             RetainedStyleMutation::WaapiAnimation { .. } => false,
             RetainedStyleMutation::Resource => false,
+            RetainedStyleMutation::Restyle => true,
             RetainedStyleMutation::Tree(TreeStyleMutation::Insert {
                 old_parent,
                 new_parent,
@@ -4376,6 +4383,13 @@ fn retained_style_plan(
                 *insertion_counts.entry(*new_parent).or_insert(0) += 1;
             }
         }
+    }
+    if mutations
+        .iter()
+        .any(|mutation| matches!(mutation, RetainedStyleMutation::Restyle))
+    {
+        crate::telemetry::note_style_fallback("restyle_all");
+        return RetainedStylePlan::Full;
     }
     let mut has_animation_damage = false;
     for mutation in mutations {
@@ -19611,6 +19625,63 @@ mod tests {
             "{name}: custom properties"
         );
         incremental
+    }
+
+    /// #1918: `Restyle` recomputes every style after an undescribed change
+    /// (here a replaced stylesheet) and matches a full cascade.
+    #[test]
+    fn restyle_mutation_recomputes_every_style_like_a_full_cascade() {
+        let tree = parse_html(
+            r#"<!doctype html><html><body style="margin:0">
+                <link id=sheet rel=stylesheet href="a.css">
+                <main style="container-type:inline-size;width:120px"><div id=box></div><p>text</p></main>
+              </body></html>"#,
+        );
+        let sheet = tree.get_element_by_id("sheet").unwrap();
+        assert!(tree.replace_external_stylesheet(
+            sheet,
+            "#box{width:20px;height:5px} @container (min-width:100px){#box{height:7px}}".into(),
+            true,
+        ));
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree,
+            (360.0, 260.0),
+            &HashMap::new(),
+            &[],
+            &mut cache,
+        );
+        assert!(tree.replace_external_stylesheet(
+            sheet,
+            "#box{width:44px;height:5px} @container (min-width:100px){#box{height:11px}}".into(),
+            true,
+        ));
+        let plan_sheet = crate::css::Stylesheet::parse(&tree, &[]);
+        assert!(matches!(
+            retained_style_plan(&tree, &plan_sheet, &[RetainedStyleMutation::Restyle]),
+            RetainedStylePlan::Full
+        ));
+        let retained = RetainedStyleMaps {
+            container_snapshot: None,
+            styles: std::mem::take(&mut initial.styles),
+            custom_properties: std::mem::take(&mut initial.custom_properties),
+        };
+        let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
+            &tree,
+            (360.0, 260.0),
+            &HashMap::new(),
+            &[],
+            None,
+            Some(&mut cache),
+            Some(retained),
+            &[RetainedStyleMutation::Restyle],
+        );
+        let full = layout_dom(&tree, (360.0, 260.0));
+        assert_eq!(telemetry.retained_reused, 0, "{telemetry:?}");
+        assert_computed_styles_match("restyle after a stylesheet swap", &incremental, &full);
+        assert_eq!(incremental.rects, full.rects);
+        let boxed = tree.get_element_by_id("box").unwrap();
+        assert_eq!((incremental.rects[&boxed].width, incremental.rects[&boxed].height), (44.0, 11.0));
     }
 
     /// #1918: a document with a native shadow root keeps retained reuse; every

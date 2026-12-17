@@ -846,7 +846,7 @@ index ae47e5c..3976cf8 100644
  pub use obscura_render::{
      configure_font_directories, screenshot_png, screenshot_png_scrolled,
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..52a5622 100644
+index 866027d..809c5b5 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -467,6 +467,9 @@ pub struct ObscuraState {
@@ -867,7 +867,7 @@ index 866027d..52a5622 100644
              #[cfg(feature = "render")]
              pending_style_mutations: Vec::new(),
              #[cfg(feature = "render")]
-@@ -744,12 +748,21 @@ impl ObscuraState {
+@@ -744,12 +748,38 @@ impl ObscuraState {
              document_write_inserted_script: Cell::new(false),
          }
      }
@@ -877,6 +877,23 @@ index 866027d..52a5622 100644
 +    pub(crate) fn reset_prepared_render(&mut self, reason: &'static str) {
 +        if self.prepared_render.take().is_some() {
 +            obscura_render::telemetry::note_render_reset(reason);
++        }
++    }
++
++    /// Keep the retained scene for a change the planner cannot localize: the
++    /// next layout recomputes every style but still starts from the previous
++    /// container geometry instead of a cold convergence (#1918). Without a
++    /// scene (or if the queue refuses) the scene is reset for `reason`.
++    #[cfg(feature = "render")]
++    pub(crate) fn restyle_or_reset(&mut self, reason: &'static str) {
++        let kept = self.prepared_render.is_some()
++            && queue_retained_style_mutation(
++                &mut self.pending_style_mutations,
++                obscura_render::RetainedStyleMutation::Restyle,
++            );
++        if !kept {
++            self.reset_prepared_render(reason);
++            self.pending_style_mutations.clear();
 +        }
 +    }
 +
@@ -890,7 +907,7 @@ index 866027d..52a5622 100644
              self.pending_style_mutations.clear();
              self.resolved_scroll = None;
          }
-@@ -1065,6 +1078,536 @@ async fn op_fetch_body(
+@@ -1065,6 +1095,536 @@ async fn op_fetch_body(
      result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
  }
  
@@ -1427,7 +1444,7 @@ index 866027d..52a5622 100644
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -1586,7 +2129,19 @@ fn retained_style_mutation(
+@@ -1586,7 +2146,19 @@ fn retained_style_mutation(
          }
          "remove_child" => {
              let old_parent = dom.with_node(node, |node| node.parent)??;
@@ -1448,7 +1465,26 @@ index 866027d..52a5622 100644
          }
          "insert_before" => {
              let reference = NodeId::new(arg2.parse::<u32>().ok()?);
-@@ -1780,7 +2335,7 @@ pub(crate) fn invalidate_render_resource_geometry(state: &mut ObscuraState) {
+@@ -1644,6 +2216,18 @@ pub(crate) fn queue_retained_style_mutation(
+     pending: &mut Vec<obscura_render::RetainedStyleMutation>,
+     mutation: obscura_render::RetainedStyleMutation,
+ ) -> bool {
++    // A queued full restyle already covers every later damage kind.
++    if pending
++        .iter()
++        .any(|queued| matches!(queued, obscura_render::RetainedStyleMutation::Restyle))
++    {
++        return true;
++    }
++    if matches!(mutation, obscura_render::RetainedStyleMutation::Restyle) {
++        pending.clear();
++        pending.push(mutation);
++        return true;
++    }
+     let is_resource = matches!(mutation, obscura_render::RetainedStyleMutation::Resource);
+     let has_resource = pending
+         .iter()
+@@ -1780,7 +2364,7 @@ pub(crate) fn invalidate_render_resource_geometry(state: &mut ObscuraState) {
              obscura_render::RetainedStyleMutation::Resource,
          )
      {
@@ -1457,7 +1493,7 @@ index 866027d..52a5622 100644
          state.pending_style_mutations.clear();
      }
      state.resolved_scroll = None;
-@@ -1793,6 +2348,23 @@ fn render_timing_enabled() -> bool {
+@@ -1793,6 +2377,23 @@ fn render_timing_enabled() -> bool {
  }
  
  #[cfg(feature = "render")]
@@ -1481,34 +1517,37 @@ index 866027d..52a5622 100644
  fn is_render_mutation_command(cmd: &str) -> bool {
      matches!(
          cmd,
-@@ -1969,7 +2541,7 @@ fn op_external_stylesheet_set(
+@@ -1969,8 +2570,7 @@ fn op_external_stylesheet_set(
          state.activity_generation = state.activity_generation.wrapping_add(1);
          #[cfg(feature = "render")]
          {
 -            state.prepared_render = None;
-+            state.reset_prepared_render("stylesheet_replaced");
-             state.pending_style_mutations.clear();
+-            state.pending_style_mutations.clear();
++            state.restyle_or_reset("stylesheet_replaced");
              state.resolved_scroll = None;
          }
-@@ -1994,7 +2566,7 @@ fn op_external_stylesheet_remove(state: &OpState, owner_nid: u32, frame_id: u32)
+     }
+@@ -1994,8 +2594,7 @@ fn op_external_stylesheet_remove(state: &OpState, owner_nid: u32, frame_id: u32)
          state.activity_generation = state.activity_generation.wrapping_add(1);
          #[cfg(feature = "render")]
          {
 -            state.prepared_render = None;
-+            state.reset_prepared_render("stylesheet_removed");
-             state.pending_style_mutations.clear();
+-            state.pending_style_mutations.clear();
++            state.restyle_or_reset("stylesheet_removed");
              state.resolved_scroll = None;
          }
-@@ -2026,7 +2598,7 @@ fn invalidate_cssom_render(state: &mut ObscuraState) {
+     }
+@@ -2026,8 +2625,7 @@ fn invalidate_cssom_render(state: &mut ObscuraState) {
      state.activity_generation = state.activity_generation.wrapping_add(1);
      #[cfg(feature = "render")]
      {
 -        state.prepared_render = None;
-+        state.reset_prepared_render("cssom");
-         state.pending_style_mutations.clear();
+-        state.pending_style_mutations.clear();
++        state.restyle_or_reset("cssom");
          state.resolved_scroll = None;
      }
-@@ -2320,11 +2892,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
+ }
+@@ -2320,12 +2918,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                  let retained = state.prepared_render.is_some()
                      && queue_retained_style_mutation(&mut state.pending_style_mutations, mutation);
                  if !retained {
@@ -1518,11 +1557,12 @@ index 866027d..52a5622 100644
                  }
              } else {
 -                state.prepared_render = None;
-+                state.reset_prepared_render(render_mutation_reset_reason(&cmd));
-                 state.pending_style_mutations.clear();
+-                state.pending_style_mutations.clear();
++                state.restyle_or_reset(render_mutation_reset_reason(&cmd));
              }
              state.resolved_scroll = None;
-@@ -3512,6 +4084,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
+         }
+@@ -3512,6 +4109,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
      cross_origin || !matches!(method, "GET" | "HEAD")
  }
  
@@ -1565,7 +1605,7 @@ index 866027d..52a5622 100644
  /// Strip headers that must not survive a redirect. On a redirect that changes
  /// origin, credential headers (`Authorization`, `Proxy-Authorization`, an
  /// explicit `Cookie`) are removed so they are not forwarded to a different
-@@ -3927,6 +4535,10 @@ async fn fetch_url_inner(
+@@ -3927,6 +4560,10 @@ async fn fetch_url_inner(
          url
      );
  
@@ -1576,7 +1616,7 @@ index 866027d..52a5622 100644
      let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
          let state_borrow = state.borrow();
          let gs = state_borrow.borrow::<SharedState>().clone();
-@@ -4188,7 +4800,20 @@ async fn fetch_url_inner(
+@@ -4188,7 +4825,20 @@ async fn fetch_url_inner(
                      headers: custom_headers.clone(),
                      resource_type,
                  };
@@ -1598,7 +1638,7 @@ index 866027d..52a5622 100644
              }
          }
      }
-@@ -4306,6 +4931,7 @@ async fn fetch_url_inner(
+@@ -4306,6 +4956,7 @@ async fn fetch_url_inner(
                  cancel,
                  network_guard,
                  resource_type,
@@ -1606,7 +1646,7 @@ index 866027d..52a5622 100644
              )
              .await;
          }
-@@ -4325,6 +4951,7 @@ async fn fetch_url_inner(
+@@ -4325,6 +4976,7 @@ async fn fetch_url_inner(
      let mut redirected_from = Vec::new();
      let mut crossed_origin = is_cross_origin;
      let cookie_initiator = url::Url::parse(&page_origin).ok();
@@ -1614,7 +1654,7 @@ index 866027d..52a5622 100644
      let response = loop {
          let mut req = client
              .request(current_method.clone(), &current_url)
-@@ -4337,6 +4964,18 @@ async fn fetch_url_inner(
+@@ -4337,6 +4989,18 @@ async fn fetch_url_inner(
          if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
              req = req.header("Origin", &page_origin);
          }
@@ -1633,7 +1673,7 @@ index 866027d..52a5622 100644
  
          let credentials_allowed = credentials.allows(&page_origin, &current_url);
          if credentials_allowed {
-@@ -4542,7 +5181,7 @@ async fn fetch_url_inner(
+@@ -4542,7 +5206,7 @@ async fn fetch_url_inner(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1642,7 +1682,7 @@ index 866027d..52a5622 100644
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +5189,85 @@ async fn fetch_url_inner(
+@@ -4550,39 +5214,85 @@ async fn fetch_url_inner(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1757,7 +1797,7 @@ index 866027d..52a5622 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5314,7 @@ async fn stealth_fetch_all(
+@@ -4629,6 +5339,7 @@ async fn stealth_fetch_all(
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -1765,7 +1805,7 @@ index 866027d..52a5622 100644
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4642,6 +5328,7 @@ async fn stealth_fetch_all(
+@@ -4642,6 +5353,7 @@ async fn stealth_fetch_all(
          .map(|request_origin| request_origin != page_origin)
          .unwrap_or(false);
      let cookie_initiator = url::Url::parse(&page_origin).ok();
@@ -1773,7 +1813,7 @@ index 866027d..52a5622 100644
  
      let response = loop {
          let parsed_current = match url::Url::parse(&current_url) {
-@@ -4660,6 +5347,18 @@ async fn stealth_fetch_all(
+@@ -4660,6 +5372,18 @@ async fn stealth_fetch_all(
          if sends_origin_header(&current_method, current_is_cross_origin) {
              req_headers.insert("origin".to_string(), page_origin.clone());
          }
@@ -1792,7 +1832,7 @@ index 866027d..52a5622 100644
          for (k, v) in &current_headers {
              req_headers.insert(k.to_lowercase(), v.clone());
          }
-@@ -4676,7 +5375,7 @@ async fn stealth_fetch_all(
+@@ -4676,7 +5400,7 @@ async fn stealth_fetch_all(
              }
          });
          let r = stealth
@@ -1801,7 +1841,7 @@ index 866027d..52a5622 100644
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5495,7 @@ async fn stealth_fetch_all(
+@@ -4796,7 +5520,7 @@ async fn stealth_fetch_all(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1810,7 +1850,7 @@ index 866027d..52a5622 100644
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5503,72 @@ async fn stealth_fetch_all(
+@@ -4804,37 +5528,72 @@ async fn stealth_fetch_all(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1911,7 +1951,7 @@ index 866027d..52a5622 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -5549,8 +6283,19 @@ mod tests {
+@@ -5549,8 +6308,19 @@ mod tests {
          let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
          let addr = listener.local_addr().unwrap();
          tokio::spawn(async move {
@@ -1932,7 +1972,7 @@ index 866027d..52a5622 100644
              let mut header = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
              if with_content_length {
                  header.push_str(&format!("Content-Length: {body_len}\r\n"));
-@@ -7781,6 +8526,9 @@ pub fn build_extension() -> Extension {
+@@ -7781,6 +8551,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
@@ -1942,7 +1982,7 @@ index 866027d..52a5622 100644
          op_get_cookies(),
          op_set_cookie(),
          op_storage_access(),
-@@ -7901,7 +8649,7 @@ fn invalidate_waapi_render(state: &mut ObscuraState, node: NodeId) {
+@@ -7901,7 +8674,7 @@ fn invalidate_waapi_render(state: &mut ObscuraState, node: NodeId) {
              obscura_render::RetainedStyleMutation::WaapiAnimation { node },
          )
      {
@@ -1951,7 +1991,7 @@ index 866027d..52a5622 100644
          state.pending_style_mutations.clear();
      }
      state.resolved_scroll = None;
-@@ -8130,6 +8878,8 @@ fn ensure_prepared_render_with_base_url(
+@@ -8130,6 +8903,8 @@ fn ensure_prepared_render_with_base_url(
          incompatible || prepared.animation_sample() != animation_sample
      }) || !state.pending_style_mutations.is_empty();
      if needs_rebuild {
@@ -1960,7 +2000,7 @@ index 866027d..52a5622 100644
          if let Some(dom) = state.dom.as_ref() {
              state.animation_timeline.materialize_start_candidates(dom);
          }
-@@ -8200,6 +8950,9 @@ fn ensure_prepared_render_with_base_url(
+@@ -8200,6 +8975,9 @@ fn ensure_prepared_render_with_base_url(
          }
          state.prepared_render = Some(prepared);
          state.resolved_scroll = None;
@@ -1970,7 +2010,7 @@ index 866027d..52a5622 100644
      }
      state.prepared_render.as_ref()
  }
-@@ -8232,6 +8985,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
+@@ -8232,6 +9010,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
                      || prepared.can_reuse_geometry_for_animation_sample(state.animation_sample))
          });
      if reusable {
@@ -1978,7 +2018,7 @@ index 866027d..52a5622 100644
          return state.prepared_render.as_ref();
      }
      ensure_prepared_render_with_base_url(state, base_url)
-@@ -8275,21 +9029,33 @@ fn ensure_prepared_box_metrics(
+@@ -8275,21 +9054,33 @@ fn ensure_prepared_box_metrics(
          })
          && (state.pending_style_mutations.is_empty() || paint_only_inline_styles);
      if reusable {
@@ -2016,7 +2056,7 @@ index 866027d..52a5622 100644
      if state.animation_sample == sample {
          return;
      }
-@@ -8309,7 +9075,7 @@ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
+@@ -8309,7 +9100,7 @@ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
          && sample.time.milliseconds > state.animation_sample.time.milliseconds;
      state.animation_sample = sample;
      if !forward_document_sample {
@@ -2025,7 +2065,7 @@ index 866027d..52a5622 100644
          state.pending_style_mutations.clear();
      }
      state.resolved_scroll = None;
-@@ -9173,7 +9939,7 @@ fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
+@@ -9173,7 +9964,7 @@ fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
      });
      if changed {
          state.activity_generation = state.activity_generation.wrapping_add(1);
@@ -2035,7 +2075,7 @@ index 866027d..52a5622 100644
          state.resolved_scroll = None;
      }
 diff --git a/obscura-js/src/runtime.rs b/obscura-js/src/runtime.rs
-index e9398b1..95fea33 100644
+index e9398b1..f6b765e 100644
 --- a/obscura-js/src/runtime.rs
 +++ b/obscura-js/src/runtime.rs
 @@ -431,7 +431,14 @@ impl Drop for WatchdogToken {
@@ -2343,10 +2383,34 @@ index e9398b1..95fea33 100644
      #[tokio::test(flavor = "current_thread")]
      async fn worker_initializes_once_and_retains_message_state() {
          let mut rt = setup_runtime("<html><body></body></html>");
-@@ -10056,6 +10245,29 @@ mod tests {
+@@ -10056,6 +10245,53 @@ mod tests {
          assert_eq!(state.prepared_render.as_ref().unwrap().animation_sample(), state.animation_sample);
      }
  
++    /// #1918: a CSSOM edit keeps the retained scene and queues one full
++    /// restyle that absorbs later damage; the next read sees the new rule.
++    #[cfg(feature = "render")]
++    #[tokio::test(flavor = "current_thread")]
++    async fn cssom_edits_keep_the_retained_scene_for_a_full_restyle() {
++        let mut rt = setup_runtime(r#"<!doctype html><style>
++            main { container-type:inline-size; width:80px }
++            #box { width:20px; height:5px }
++            @container (min-width: 50px) { #box { height:9px } }
++        </style><main><div id=box></div><p id=other>x</p></main>"#);
++        rt.set_viewport(200.0, 100.0);
++        let read = "(() => { const r = document.getElementById('box').getBoundingClientRect(); return [r.width, r.height]; })()";
++        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([20, 9]));
++        assert!(rt.state.borrow().prepared_render.is_some());
++        rt.evaluate("document.querySelector('style').sheet.insertRule('#box { width:73px }', 3)").unwrap();
++        rt.evaluate("document.getElementById('other').setAttribute('data-x', '1')").unwrap();
++        {
++            let state = rt.state.borrow();
++            assert!(state.prepared_render.is_some(), "the scene is kept");
++            assert_eq!(state.pending_style_mutations, vec![obscura_render::RetainedStyleMutation::Restyle]);
++        }
++        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([73, 9]));
++    }
++
 +    /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (#1918): page reads see each
 +    /// CSS animation's resting state, and time passing never changes it.
 +    #[cfg(feature = "render")]
@@ -2373,6 +2437,28 @@ index e9398b1..95fea33 100644
      #[cfg(feature = "render")]
      #[tokio::test(flavor = "current_thread")]
      async fn computed_style_sibling_reads_do_not_repeat_the_ancestor_cascade() {
+@@ -14765,10 +15001,17 @@ mod tests {
+             "document.getElementById('box').setAttributeNS(null, 'style', 'height:70px;width:40px')",
+         )
+         .unwrap();
+-        assert!(
+-            rt.state.borrow().prepared_render.is_none(),
+-            "a connected namespace-aware style mutation must invalidate layout"
+-        );
++        {
++            // #1918: either the scene is dropped or a full restyle is queued.
++            let state = rt.state.borrow();
++            assert!(
++                state.prepared_render.is_none()
++                    || state
++                        .pending_style_mutations
++                        .contains(&obscura_render::RetainedStyleMutation::Restyle),
++                "a connected namespace-aware style mutation must invalidate layout"
++            );
++        }
+         assert_eq!(
+             rt.evaluate("document.getElementById('box').getBoundingClientRect().height")
+                 .unwrap()
 diff --git a/obscura-net/Cargo.toml b/obscura-net/Cargo.toml
 index 3bc5119..e7dae7c 100644
 --- a/obscura-net/Cargo.toml
@@ -3820,7 +3906,7 @@ index 81d5235..dfe00dd 100644
      fn invalidation_map_distinguishes_keyed_and_unkeyed_relational_subjects() {
          let keyed = test_invalidation_map(
 diff --git a/obscura-render/src/dom.rs b/obscura-render/src/dom.rs
-index 16279c1..657faf2 100644
+index 16279c1..248b8ab 100644
 --- a/obscura-render/src/dom.rs
 +++ b/obscura-render/src/dom.rs
 @@ -305,6 +305,10 @@ impl OverflowClip {
@@ -3863,7 +3949,20 @@ index 16279c1..657faf2 100644
  /// Damage input for a retained-style rebuild. Attribute invalidation uses
  /// selector-key dependencies; tree invalidation uses parent/sibling scopes.
  #[derive(Clone, Debug, PartialEq, Eq)]
-@@ -588,6 +607,9 @@ impl From<TreeStyleMutation> for RetainedStyleMutation {
+@@ -568,6 +587,12 @@ pub enum RetainedStyleMutation {
+     /// DOM, stylesheet, and computed declarations are unchanged, so no style
+     /// node is dirty.
+     Resource,
++    /// The author style sources or the DOM changed in a way the embedder does
++    /// not describe node by node (a replaced stylesheet, a CSSOM edit, a
++    /// subtree swap). Every style is recomputed, but the previous container
++    /// geometry still seeds the query-enabled cascade, whose fixed-point
++    /// check keeps that sound (#1918).
++    Restyle,
+ }
+ 
+ impl From<AttributeStyleMutation> for RetainedStyleMutation {
+@@ -588,6 +613,9 @@ impl From<TreeStyleMutation> for RetainedStyleMutation {
  pub(crate) struct RetainedStyleMaps {
      pub styles: HashMap<NodeId, crate::LayoutStyle>,
      pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
@@ -3873,7 +3972,7 @@ index 16279c1..657faf2 100644
  }
  
  /// Dense identifier for one scrolling area in a prepared render. Index zero
-@@ -3359,6 +3381,27 @@ fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>)
+@@ -3359,6 +3387,27 @@ fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>)
      dirty.extend(tree.ancestors(root));
  }
  
@@ -3901,7 +4000,7 @@ index 16279c1..657faf2 100644
  fn add_container_query_reset_scopes(
      tree: &DomTree,
      id: NodeId,
-@@ -3520,12 +3563,59 @@ fn add_removed_relational_anchor_candidates(
+@@ -3520,12 +3569,59 @@ fn add_removed_relational_anchor_candidates(
      }
  }
  
@@ -3962,7 +4061,7 @@ index 16279c1..657faf2 100644
      // Re-cascading the anchor subtree covers anchor-self changes, inheritance,
      // and every descendant subject. It is intentionally broader than the
      // dependency's exact reach but keeps the retained-style implementation
-@@ -3536,6 +3626,35 @@ fn add_relational_anchor_scope(
+@@ -3536,6 +3632,35 @@ fn add_relational_anchor_scope(
      }
  }
  
@@ -3998,7 +4097,7 @@ index 16279c1..657faf2 100644
  /// Apply Gecko-style upward `:has()` invalidation for one child-list or text
  /// mutation. Returns false only when the path outside the anchor combines
  /// traversals which the renderer's flat reach bits cannot represent soundly.
-@@ -3543,11 +3662,19 @@ fn add_relational_tree_invalidation(
+@@ -3543,11 +3668,19 @@ fn add_relational_tree_invalidation(
      tree: &DomTree,
      map: &crate::css::InvalidationMap,
      mutation: &TreeStyleMutation,
@@ -4018,7 +4117,7 @@ index 16279c1..657faf2 100644
      let mut candidates = HashSet::new();
      match *mutation {
          TreeStyleMutation::Insert {
-@@ -3569,16 +3696,111 @@ fn add_relational_tree_invalidation(
+@@ -3569,16 +3702,111 @@ fn add_relational_tree_invalidation(
          }
      }
  
@@ -4135,7 +4234,7 @@ index 16279c1..657faf2 100644
              };
          if !triggered {
              continue;
-@@ -3587,7 +3809,48 @@ fn add_relational_tree_invalidation(
+@@ -3587,7 +3815,48 @@ fn add_relational_tree_invalidation(
              if !invalidation.anchor_may_match(tree, anchor) {
                  continue;
              }
@@ -4184,7 +4283,7 @@ index 16279c1..657faf2 100644
                  if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
                      eprintln!(
                          "[timing] retained-style fallback reason=relational-unrepresentable rule_order={} anchor={} mutation={mutation:?}",
-@@ -3597,12 +3860,123 @@ fn add_relational_tree_invalidation(
+@@ -3597,12 +3866,123 @@ fn add_relational_tree_invalidation(
                  }
                  return false;
              }
@@ -4309,7 +4408,7 @@ index 16279c1..657faf2 100644
  fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
      dirty.insert(node);
      dirty.extend(tree.ancestors(node));
-@@ -3843,21 +4217,67 @@ fn add_inserted_sibling_scopes(
+@@ -3843,21 +4223,67 @@ fn add_inserted_sibling_scopes(
      }
  }
  
@@ -4383,7 +4482,29 @@ index 16279c1..657faf2 100644
      }
  }
  
-@@ -4000,9 +4420,10 @@ fn retained_style_plan(
+@@ -3884,6 +4310,7 @@ fn empty_state_may_have_changed(
+             RetainedStyleMutation::Animation { .. } => false,
+             RetainedStyleMutation::WaapiAnimation { .. } => false,
+             RetainedStyleMutation::Resource => false,
++            RetainedStyleMutation::Restyle => true,
+             RetainedStyleMutation::Tree(TreeStyleMutation::Insert {
+                 old_parent,
+                 new_parent,
+@@ -3957,6 +4384,13 @@ fn retained_style_plan(
+             }
+         }
+     }
++    if mutations
++        .iter()
++        .any(|mutation| matches!(mutation, RetainedStyleMutation::Restyle))
++    {
++        crate::telemetry::note_style_fallback("restyle_all");
++        return RetainedStylePlan::Full;
++    }
+     let mut has_animation_damage = false;
+     for mutation in mutations {
+         if matches!(mutation, RetainedStyleMutation::Resource) {
+@@ -4000,9 +4434,10 @@ fn retained_style_plan(
                                  new_parent.index(),
                              );
                          }
@@ -4395,7 +4516,7 @@ index 16279c1..657faf2 100644
                          return RetainedStylePlan::Full;
                      }
                      add_style_subtree(tree, node, &mut dirty);
-@@ -4010,7 +4431,8 @@ fn retained_style_plan(
+@@ -4010,7 +4445,8 @@ fn retained_style_plan(
                          add_style_context_chain(tree, parent, &mut dirty);
                          add_table_row_child_scope(tree, parent, &mut dirty);
                          add_removed_structural_scopes(tree, map, node, parent, &mut dirty);
@@ -4405,7 +4526,7 @@ index 16279c1..657faf2 100644
                          add_empty_parent_scope(
                              tree, map, parent, mutations, &mut dirty, &mut checked_empty_parents,
                          );
-@@ -4027,7 +4449,7 @@ fn retained_style_plan(
+@@ -4027,7 +4463,7 @@ fn retained_style_plan(
                          tree, map, new_parent, mutations, &mut dirty, &mut checked_empty_parents,
                      );
                  }
@@ -4414,7 +4535,7 @@ index 16279c1..657faf2 100644
                      if subtree_contains_style_element(tree, node)
                          || node_is_style_text(tree, node, Some(old_parent))
                      {
-@@ -4038,15 +4460,24 @@ fn retained_style_plan(
+@@ -4038,15 +4474,24 @@ fn retained_style_plan(
                                  old_parent.index(),
                              );
                          }
@@ -4441,7 +4562,7 @@ index 16279c1..657faf2 100644
                      add_empty_parent_scope(
                          tree, map, old_parent, mutations, &mut dirty, &mut checked_empty_parents,
                      );
-@@ -4059,9 +4490,10 @@ fn retained_style_plan(
+@@ -4059,9 +4504,10 @@ fn retained_style_plan(
                                  node.index(),
                              );
                          }
@@ -4453,7 +4574,7 @@ index 16279c1..657faf2 100644
                          return RetainedStylePlan::Full;
                      }
                      if let Some(parent) = parent {
-@@ -4087,7 +4519,10 @@ fn retained_style_plan(
+@@ -4087,7 +4533,10 @@ fn retained_style_plan(
          }
          let name = mutation.name.to_ascii_lowercase();
          match retained_attribute_mutation_kind(tree, mutation.node, &name) {
@@ -4465,7 +4586,7 @@ index 16279c1..657faf2 100644
              RetainedAttributeMutationKind::Subtree => {
                  // Mapped hints and native-control sizing enter the mutable
                  // LayoutStyle graph. Re-cascade from specified values before
-@@ -4138,11 +4573,16 @@ fn retained_style_plan(
+@@ -4138,11 +4587,16 @@ fn retained_style_plan(
              dependencies.extend_from_slice(map.state_dependencies(state));
          }
  
@@ -4482,7 +4603,7 @@ index 16279c1..657faf2 100644
              if reaches.contains(crate::css::InvalidationReaches::SELF)
                  || reaches.contains(crate::css::InvalidationReaches::DESCENDANTS)
              {
-@@ -4152,6 +4592,17 @@ fn retained_style_plan(
+@@ -4152,6 +4606,17 @@ fn retained_style_plan(
                  add_following_sibling_subtrees(tree, mutation.node, &mut dirty);
              }
          }
@@ -4500,7 +4621,7 @@ index 16279c1..657faf2 100644
      }
      RetainedStylePlan::Reuse {
          dirty,
-@@ -4848,193 +5299,314 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -4848,201 +5313,322 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
      let shadow_sheets = collect_shadow_stylesheets(tree, viewport, media_type);
      let t_parse = t0.elapsed();
  
@@ -4610,12 +4731,12 @@ index 16279c1..657faf2 100644
 -                    return None;
 +                    add_shadow_scopes(tree, &shadow_sheets, &mut dirty);
 +                    reuse = Some((maps, dirty));
-+                }
+                 }
+-                Some((retained, dirty))
 +                RetainedStylePlan::Reuse { .. } => {
 +                    note_animation_coverage_fallback(tree, mutations, maps.styles.len());
 +                    retained = Some(maps);
-                 }
--                Some((retained, dirty))
++                }
 +                RetainedStylePlan::Full => retained = Some(maps),
              }
 -            RetainedStylePlan::Full => None,
@@ -4926,6 +5047,14 @@ index 16279c1..657faf2 100644
 -            },
 -        );
 -    }
+-    let mut previous_candidate: Option<(DomLayout, crate::css::ContainerDecisionSignature, crate::AnimationTimelineState)> = None;
+-    let mut seen_signatures = Vec::new();
+-    let mut passes = 1;
+-    let mut termination = ContainerLayoutTermination::PassCapFallback;
+-    // Gecko permits at most one CQ-triggered update per container element in
+-    // one flush and processes ancestors before descendants. Our whole-tree
+-    // passes need the same order of growth: a chain can legitimately reveal
+-    // one deeper query container per pass. Scale the useful bound with DOM
 +
 +        let snapshot = container_snapshot(tree, &laid);
 +        // A container condition has no matching query container when the initial
@@ -4979,10 +5108,18 @@ index 16279c1..657faf2 100644
 +        }
 +        (laid, query, cascade_time, retained_reused, retained_fresh, retained_fallback, animation_before, snapshot)
 +    };
-     let mut previous_candidate: Option<(DomLayout, crate::css::ContainerDecisionSignature, crate::AnimationTimelineState)> = None;
-     let mut seen_signatures = Vec::new();
-     let mut passes = 1;
-@@ -5095,9 +5667,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
++    let mut previous_candidate: Option<(DomLayout, crate::css::ContainerDecisionSignature, crate::AnimationTimelineState)> = None;
++    let mut seen_signatures = Vec::new();
++    let mut passes = 1;
++    let mut termination = ContainerLayoutTermination::PassCapFallback;
++    // Gecko permits at most one CQ-triggered update per container element in
++    // one flush and processes ancestors before descendants. Our whole-tree
++    // passes need the same order of growth: a chain can legitimately reveal
++    // one deeper query container per pass. Scale the useful bound with DOM
+     // ancestry and nested conditional depth, retaining a high safety limit
+     // against adversarial non-convergence. Hitting it is visible telemetry and
+     // uses the conservative fallback below, never a silently stale layout.
+@@ -5095,9 +5681,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          // values can change seed geometry and require another convergence pass.
          // This caps entries, not author-controlled heap payload bytes. Dormant
          // queries, shadow scopes and larger documents keep the existing path.
@@ -4994,7 +5131,7 @@ index 16279c1..657faf2 100644
                      styles: std::mem::take(&mut laid.styles),
                      custom_properties: std::mem::take(&mut laid.custom_properties),
                  });
-@@ -5164,6 +5737,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5164,6 +5751,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          cascade_time += fallback_cascade;
      }
  
@@ -5006,7 +5143,7 @@ index 16279c1..657faf2 100644
      if timing {
          let (r, i, c, a, l, u) = sheet.debug_stats();
          eprintln!(
-@@ -5187,6 +5765,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5187,6 +5779,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
              retained_fallback
          );
      }
@@ -5023,7 +5160,7 @@ index 16279c1..657faf2 100644
      (
          laid,
          ContainerLayoutTelemetry {
-@@ -5200,6 +5788,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5200,6 +5802,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
      )
  }
  
@@ -5036,7 +5173,7 @@ index 16279c1..657faf2 100644
  fn layout_dom_once(
      tree: &DomTree,
      viewport: (f32, f32),
-@@ -5217,6 +5811,8 @@ fn layout_dom_once(
+@@ -5217,6 +5825,8 @@ fn layout_dom_once(
      crate::css::ContainerQueryStats,
      std::time::Duration,
  ) {
@@ -5045,7 +5182,7 @@ index 16279c1..657faf2 100644
      let t1 = std::time::Instant::now();
      let mut matcher = tree.matcher();
      let (mut styles, mut custom_properties, fresh_styles) = match retained {
-@@ -7895,6 +8491,7 @@ fn layout_dom_once(
+@@ -7895,6 +8505,7 @@ fn layout_dom_once(
  
      (
          DomLayout {
@@ -5053,7 +5190,7 @@ index 16279c1..657faf2 100644
              rects,
              grid_overflow,
              inline_fragments,
-@@ -15604,6 +16201,56 @@ fn build_children_with_float_zone(
+@@ -15604,6 +16215,56 @@ fn build_children_with_float_zone(
  
  #[cfg(test)]
  mod tests {
@@ -5110,7 +5247,7 @@ index 16279c1..657faf2 100644
      use super::*;
      use obscura_dom::tree::ShadowRootMode;
      use obscura_dom::tree_sink::parse_html;
-@@ -17749,6 +18396,7 @@ mod tests {
+@@ -17749,6 +18410,7 @@ mod tests {
                  new_value: Some("armed".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -5118,7 +5255,7 @@ index 16279c1..657faf2 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -17776,6 +18424,7 @@ mod tests {
+@@ -17776,6 +18438,7 @@ mod tests {
                  new_value: Some("".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -5126,7 +5263,7 @@ index 16279c1..657faf2 100644
                  styles: std::mem::take(&mut active.styles),
                  custom_properties: std::mem::take(&mut active.custom_properties),
              };
-@@ -17864,6 +18513,7 @@ mod tests {
+@@ -17864,6 +18527,7 @@ mod tests {
              .into(),
          ];
          let retained = RetainedStyleMaps {
@@ -5134,7 +5271,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -17985,6 +18635,7 @@ mod tests {
+@@ -17985,6 +18649,7 @@ mod tests {
              &mut timeline,
          );
          let retained = RetainedStyleMaps {
@@ -5142,7 +5279,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18066,6 +18717,7 @@ mod tests {
+@@ -18066,6 +18731,7 @@ mod tests {
          tree.append_child(popup, first);
          tree.append_child(popup, second);
          let retained = RetainedStyleMaps {
@@ -5150,7 +5287,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18136,6 +18788,7 @@ mod tests {
+@@ -18136,6 +18802,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -5158,7 +5295,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18356,6 +19009,7 @@ mod tests {
+@@ -18356,6 +19023,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -5166,7 +5303,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18455,6 +19109,7 @@ mod tests {
+@@ -18455,6 +19123,7 @@ mod tests {
              node.set_attribute(case.attribute, case.new_value.into())
          });
          let retained = RetainedStyleMaps {
@@ -5174,7 +5311,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18649,8 +19304,74 @@ mod tests {
+@@ -18649,8 +19318,74 @@ mod tests {
                  target: "subject",
                  attribute: "data-state",
                  new_value: "on",
@@ -5249,7 +5386,7 @@ index 16279c1..657faf2 100644
              RetainedDifferentialCase {
                  name: "nth of selector structural traversal",
                  css: ".subject:nth-child(1 of [data-state=on]){width:97px}",
-@@ -18724,12 +19445,12 @@ mod tests {
+@@ -18724,12 +19459,12 @@ mod tests {
                  expectation: Incremental,
              },
              RetainedDifferentialCase {
@@ -5264,7 +5401,7 @@ index 16279c1..657faf2 100644
              },
              RetainedDifferentialCase {
                  name: "inherited language semantic mutation",
-@@ -18793,6 +19514,7 @@ mod tests {
+@@ -18793,6 +19528,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -5272,7 +5409,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18841,6 +19563,7 @@ mod tests {
+@@ -18841,6 +19577,7 @@ mod tests {
          expectation: RetainedDifferentialExpectation,
      ) -> DomLayout {
          let retained = RetainedStyleMaps {
@@ -5280,10 +5417,67 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18890,6 +19613,141 @@ mod tests {
+@@ -18890,6 +19627,198 @@ mod tests {
          incremental
      }
  
++    /// #1918: `Restyle` recomputes every style after an undescribed change
++    /// (here a replaced stylesheet) and matches a full cascade.
++    #[test]
++    fn restyle_mutation_recomputes_every_style_like_a_full_cascade() {
++        let tree = parse_html(
++            r#"<!doctype html><html><body style="margin:0">
++                <link id=sheet rel=stylesheet href="a.css">
++                <main style="container-type:inline-size;width:120px"><div id=box></div><p>text</p></main>
++              </body></html>"#,
++        );
++        let sheet = tree.get_element_by_id("sheet").unwrap();
++        assert!(tree.replace_external_stylesheet(
++            sheet,
++            "#box{width:20px;height:5px} @container (min-width:100px){#box{height:7px}}".into(),
++            true,
++        ));
++        let mut cache = crate::css::StylesheetCache::default();
++        let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
++            &tree,
++            (360.0, 260.0),
++            &HashMap::new(),
++            &[],
++            &mut cache,
++        );
++        assert!(tree.replace_external_stylesheet(
++            sheet,
++            "#box{width:44px;height:5px} @container (min-width:100px){#box{height:11px}}".into(),
++            true,
++        ));
++        let plan_sheet = crate::css::Stylesheet::parse(&tree, &[]);
++        assert!(matches!(
++            retained_style_plan(&tree, &plan_sheet, &[RetainedStyleMutation::Restyle]),
++            RetainedStylePlan::Full
++        ));
++        let retained = RetainedStyleMaps {
++            container_snapshot: None,
++            styles: std::mem::take(&mut initial.styles),
++            custom_properties: std::mem::take(&mut initial.custom_properties),
++        };
++        let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
++            &tree,
++            (360.0, 260.0),
++            &HashMap::new(),
++            &[],
++            None,
++            Some(&mut cache),
++            Some(retained),
++            &[RetainedStyleMutation::Restyle],
++        );
++        let full = layout_dom(&tree, (360.0, 260.0));
++        assert_eq!(telemetry.retained_reused, 0, "{telemetry:?}");
++        assert_computed_styles_match("restyle after a stylesheet swap", &incremental, &full);
++        assert_eq!(incremental.rects, full.rects);
++        let boxed = tree.get_element_by_id("box").unwrap();
++        assert_eq!((incremental.rects[&boxed].width, incremental.rects[&boxed].height), (44.0, 11.0));
++    }
++
 +    /// #1918: a document with a native shadow root keeps retained reuse; every
 +    /// style a shadow sheet can reach is recomputed and must equal a full
 +    /// cascade, while unrelated light subtrees stay reusable.
@@ -5422,7 +5616,7 @@ index 16279c1..657faf2 100644
      #[test]
      fn retained_tree_styles_match_forced_full_mutation_matrix() {
          use RetainedDifferentialExpectation::{ConservativeFallback, Incremental};
-@@ -18958,6 +19816,7 @@ mod tests {
+@@ -18958,6 +19887,7 @@ mod tests {
              TreeStyleMutation::Remove {
                  node: removed,
                  old_parent: rows,
@@ -5430,7 +5624,7 @@ index 16279c1..657faf2 100644
              },
              Incremental,
          );
-@@ -19102,6 +19961,429 @@ mod tests {
+@@ -19102,6 +20032,429 @@ mod tests {
          );
      }
  
@@ -5860,7 +6054,7 @@ index 16279c1..657faf2 100644
      #[test]
      fn retained_relational_styles_match_forced_full_direction_matrix() {
          use RetainedDifferentialExpectation::Incremental;
-@@ -19315,6 +20597,7 @@ mod tests {
+@@ -19315,6 +20668,7 @@ mod tests {
                  TreeStyleMutation::Remove {
                      node: removed,
                      old_parent: host,
@@ -5868,7 +6062,7 @@ index 16279c1..657faf2 100644
                  },
                  Incremental,
              );
-@@ -19348,6 +20631,7 @@ mod tests {
+@@ -19348,6 +20702,7 @@ mod tests {
              TreeStyleMutation::Remove {
                  node: signal,
                  old_parent: host,
@@ -5876,7 +6070,7 @@ index 16279c1..657faf2 100644
              },
              Incremental,
          );
-@@ -19444,7 +20728,7 @@ mod tests {
+@@ -19444,7 +20799,7 @@ mod tests {
                  }
                  "remove" => {
                      tree.remove_child(signal);
@@ -5885,7 +6079,7 @@ index 16279c1..657faf2 100644
                  }
                  _ => {
                      tree.append_child(destination, signal);
-@@ -19452,6 +20736,7 @@ mod tests {
+@@ -19452,6 +20807,7 @@ mod tests {
                  }
              };
              let retained = RetainedStyleMaps {
@@ -5893,7 +6087,7 @@ index 16279c1..657faf2 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19611,7 +20896,7 @@ mod tests {
+@@ -19611,7 +20967,7 @@ mod tests {
                  TreeStyleMutation::Insert {
                      node: child, old_parent: Some(wrapper), new_parent: answer,
                  }.into(),
@@ -5902,7 +6096,7 @@ index 16279c1..657faf2 100644
              ];
              if reinsert {
                  tree.append_child(answer, wrapper);
-@@ -19620,6 +20905,7 @@ mod tests {
+@@ -19620,6 +20976,7 @@ mod tests {
                  }.into());
              }
              let retained = RetainedStyleMaps {
@@ -5910,7 +6104,7 @@ index 16279c1..657faf2 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19766,6 +21052,7 @@ mod tests {
+@@ -19766,6 +21123,7 @@ mod tests {
          );
          tree.append_child(host, signal);
          let retained = RetainedStyleMaps {
@@ -5918,7 +6112,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19815,6 +21102,7 @@ mod tests {
+@@ -19815,6 +21173,7 @@ mod tests {
          );
          tree.append_child(list, insert);
          let retained = RetainedStyleMaps {
@@ -5926,7 +6120,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19870,6 +21158,7 @@ mod tests {
+@@ -19870,6 +21229,7 @@ mod tests {
          );
          tree.insert_before(stable, watcher);
          let retained = RetainedStyleMaps {
@@ -5934,7 +6128,7 @@ index 16279c1..657faf2 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -20376,6 +21665,7 @@ mod tests {
+@@ -20376,6 +21736,7 @@ mod tests {
                  else { node.remove_attribute_ns("", "size"); }
              });
              let retained = RetainedStyleMaps {

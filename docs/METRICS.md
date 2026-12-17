@@ -115,7 +115,10 @@ served (#1918). The gateway drains it about once a second, labelled `shard`:
 - `gateway_render_style_fallbacks_total{shard,reason}`: why the previous styles
   could not be reused (`stylesheet_changed`, `animation_coverage`,
   `animation_with_broad_damage`, `style_element_changed`, `attribute_full`,
-  `conservative_selector`, `relational_unrepresentable`). Builds before #1918's
+  `conservative_selector`, `relational_unrepresentable`, `restyle_all`).
+  `restyle_all` is a change the page runtime could not describe node by node
+  (a replaced stylesheet, a CSSOM edit, an unrepresentable DOM mutation): every
+  style is recomputed, but the previous container geometry is kept. Builds before #1918's
   shadow-scope change also reported `shadow_scope` for any document with a
   shadow root; now only shadow trees, their hosts and host subtrees are
   recomputed.
@@ -127,11 +130,14 @@ served (#1918). The gateway drains it about once a second, labelled `shard`:
   author stylesheet because it changed.
 - `gateway_render_resets_total{shard,reason}`: times the page runtime dropped
   its whole retained scene, so the next layout had no styles or container
-  geometry to start from (a `query_converged` rebuild). Reasons: `cssom`,
-  `stylesheet_replaced`, `stylesheet_removed`, `mutation_queue`,
-  `mutation_<command>` (a DOM change the planner cannot represent),
-  `resource_queue`, `waapi_queue`, `animation_sample`, `animation_reset`,
-  `viewport`, `media`, `hover`, `url_changed`, `navigation`, `dom_taken`.
+  geometry to start from (a `query_converged` rebuild). Reasons:
+  `mutation_queue`, `resource_queue`, `waapi_queue`, `animation_sample`,
+  `animation_reset`, `viewport`, `media`, `hover`, `url_changed`,
+  `navigation`, `dom_taken`. Replaced or removed stylesheets, CSSOM edits and
+  DOM changes the planner cannot represent keep the scene and are counted as
+  the `restyle_all` style fallback instead; builds before that change reported
+  them here as `stylesheet_replaced`, `stylesheet_removed`, `cssom` and
+  `mutation_<command>`.
 
 `CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (the Docker image default) draws every
 CSS animation at its resting state: a finite animation at its end (fill-mode
