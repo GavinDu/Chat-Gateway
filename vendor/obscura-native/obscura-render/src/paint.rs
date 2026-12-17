@@ -13543,7 +13543,7 @@ mod tests {
         }.into()], 1.0);
         assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(40.0));
         tree.remove_child(item);
-        case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right}.into()], 2.0);
+        case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right, old_position: crate::dom::RemovedPosition::Unknown}.into()], 2.0);
         let current = case.previous.as_ref().unwrap();
         assert_query_reuse_state(current);
         if let Some(seed) = current.query_seed.as_ref() {
@@ -13568,8 +13568,8 @@ mod tests {
         tree.remove_child(kept);
         tree.remove_child(item);
         case.flush(&tree, &[
-            crate::dom::TreeStyleMutation::Remove {node:kept, old_parent:right}.into(),
-            crate::dom::TreeStyleMutation::Remove {node:item, old_parent:left}.into(),
+            crate::dom::TreeStyleMutation::Remove {node:kept, old_parent:right, old_position: crate::dom::RemovedPosition::Unknown}.into(),
+            crate::dom::TreeStyleMutation::Remove {node:item, old_parent:left, old_position: crate::dom::RemovedPosition::Unknown}.into(),
         ], 4.0);
         assert!(case.previous.as_ref().unwrap().query_seed.is_none());
         tree.append_child(right, item);

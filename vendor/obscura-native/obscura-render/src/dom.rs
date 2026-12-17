@@ -540,11 +540,26 @@ pub enum TreeStyleMutation {
     Remove {
         node: NodeId,
         old_parent: NodeId,
+        /// Where the node sat among its old parent's element children.
+        old_position: RemovedPosition,
     },
     Text {
         node: NodeId,
         parent: Option<NodeId>,
     },
+}
+
+/// A removed node's old place among its parent's element children, recorded
+/// before detaching. Only siblings from that place on can change through a
+/// sibling selector; `Unknown` re-cascades every sibling (#1918).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemovedPosition {
+    #[default]
+    Unknown,
+    /// Directly before this element sibling.
+    Before(NodeId),
+    /// After every element sibling.
+    Last,
 }
 
 /// Damage input for a retained-style rebuild. Attribute invalidation uses
@@ -3562,9 +3577,24 @@ fn anchor_within_child_chain(
 fn add_relational_anchor_scope(
     tree: &DomTree,
     anchor: NodeId,
-    reaches: crate::css::InvalidationReaches,
+    invalidation: &crate::css::RelationalInvalidation,
     dirty: &mut HashSet<NodeId>,
 ) {
+    let reaches = invalidation.anchor_reaches;
+    if reaches == crate::css::InvalidationReaches::SIBLINGS {
+        // The `:has()` compound sits only left of `+`/`~`: its match styles
+        // the anchor's following siblings and their subtrees, never the anchor
+        // or its descendants. With a keyed subject right of the combinator,
+        // only siblings carrying that key (#1918).
+        let mut sibling = tree.borrow_node(anchor).and_then(|node| node.next_sibling);
+        while let Some(id) = sibling {
+            if invalidation.sibling_subject_may_match(tree, id) {
+                add_style_subtree(tree, id, dirty);
+            }
+            sibling = tree.borrow_node(id).and_then(|node| node.next_sibling);
+        }
+        return;
+    }
     // Re-cascading the anchor subtree covers anchor-self changes, inheritance,
     // and every descendant subject. It is intentionally broader than the
     // dependency's exact reach but keeps the retained-style implementation
@@ -3575,6 +3605,35 @@ fn add_relational_anchor_scope(
     }
 }
 
+/// Whether a removed (detached) subtree still carries the state it had when it
+/// was removed: no other mutation of this batch touched it (#1918).
+fn removed_subtree_unchanged(
+    tree: &DomTree,
+    node: NodeId,
+    mutations: &[RetainedStyleMutation],
+) -> bool {
+    let inside = |id: NodeId| {
+        let mut current = Some(id);
+        while let Some(candidate) = current {
+            if candidate == node {
+                return true;
+            }
+            current = tree.borrow_node(candidate).and_then(|n| n.parent);
+        }
+        false
+    };
+    !mutations.iter().any(|other| match other {
+        RetainedStyleMutation::Attribute(attribute) => inside(attribute.node),
+        RetainedStyleMutation::Tree(TreeStyleMutation::Insert { node: moved, old_parent, new_parent }) => {
+            inside(*moved) || old_parent.is_some_and(inside) || inside(*new_parent)
+        }
+        RetainedStyleMutation::Tree(TreeStyleMutation::Remove { node: removed, old_parent, .. }) => {
+            *removed != node && (inside(*removed) || inside(*old_parent))
+        }
+        _ => false,
+    })
+}
+
 /// Apply Gecko-style upward `:has()` invalidation for one child-list or text
 /// mutation. Returns false only when the path outside the anchor combines
 /// traversals which the renderer's flat reach bits cannot represent soundly.
@@ -3582,11 +3641,19 @@ fn add_relational_tree_invalidation(
     tree: &DomTree,
     map: &crate::css::InvalidationMap,
     mutation: &TreeStyleMutation,
+    mutations: &[RetainedStyleMutation],
     dirty: &mut HashSet<NodeId>,
 ) -> bool {
     if map.relational_invalidations().is_empty() {
         return true;
     }
+    // A removed subtree is still readable at the flush boundary. Its keys are
+    // the ones it carried when removed unless another mutation of this batch
+    // touched it afterwards; then keep the conservative trigger (#1918).
+    let removed_subtree_unchanged = match *mutation {
+        TreeStyleMutation::Remove { node, .. } => removed_subtree_unchanged(tree, node, mutations),
+        _ => false,
+    };
     let mut candidates = HashSet::new();
     match *mutation {
         TreeStyleMutation::Insert {
@@ -3660,7 +3727,18 @@ fn add_relational_tree_invalidation(
         let mut sibling_only_anchors = None;
         let mut structural_trigger = false;
         let triggered = match mutation {
-                TreeStyleMutation::Remove { .. } => true,
+                // Like a fresh insertion in reverse: the path must have run
+                // through the removed subtree, or the removal changed
+                // adjacency or structural state at the old parent.
+                TreeStyleMutation::Remove { node, .. } => {
+                    !removed_subtree_unchanged
+                        || subtree_may_match_relational_path(tree, invalidation, *node)
+                        || invalidation.unkeyed_subject
+                        || invalidation.sibling_side_effect
+                        || invalidation.unkeyed_general_sibling_step
+                        || (invalidation.structural_side_effect
+                            && structural_scope_may_match(invalidation))
+                }
                 TreeStyleMutation::Insert { node, old_parent, .. } => {
                     // A fresh subtree holds no focus: it cannot newly match a
                     // focus-only subject. A move keeps the conservative path.
@@ -3688,6 +3766,7 @@ fn add_relational_tree_invalidation(
                     }
                     path_or_subject
                         || invalidation.sibling_side_effect
+                        || invalidation.unkeyed_general_sibling_step
                         || (invalidation.structural_side_effect
                             && (structural_scope_may_match(invalidation)
                                 || old_parent.is_some_and(|old| {
@@ -3760,7 +3839,7 @@ fn add_relational_tree_invalidation(
                 }
                 return false;
             }
-            add_relational_anchor_scope(tree, anchor, invalidation.anchor_reaches, dirty);
+            add_relational_anchor_scope(tree, anchor, invalidation, dirty);
         }
     }
     true
@@ -3829,7 +3908,7 @@ fn add_relational_attribute_invalidation(
                 crate::telemetry::note_style_fallback("relational_unrepresentable");
                 return false;
             }
-            add_relational_anchor_scope(tree, anchor, invalidation.anchor_reaches, dirty);
+            add_relational_anchor_scope(tree, anchor, invalidation, dirty);
         }
         if !invalidation.sibling_path {
             continue;
@@ -3842,7 +3921,7 @@ fn add_relational_attribute_invalidation(
                 crate::telemetry::note_style_fallback("relational_unrepresentable");
                 return false;
             }
-            add_relational_anchor_scope(tree, anchor, invalidation.anchor_reaches, dirty);
+            add_relational_anchor_scope(tree, anchor, invalidation, dirty);
         }
     }
     true
@@ -4117,21 +4196,67 @@ fn add_inserted_sibling_scopes(
     }
 }
 
+/// The index in `parent`'s current element children from which a removal can
+/// change sibling-selector matches, when its recorded place still holds: no
+/// other mutation of the batch reordered `parent`'s children (#1918).
+fn removal_start(
+    tree: &DomTree,
+    parent: NodeId,
+    position: RemovedPosition,
+    mutations: &[RetainedStyleMutation],
+) -> Option<usize> {
+    let mut parent_tree_mutations = mutations.iter().filter(|mutation| match mutation {
+        RetainedStyleMutation::Tree(TreeStyleMutation::Insert { old_parent, new_parent, .. }) => {
+            *new_parent == parent || *old_parent == Some(parent)
+        }
+        RetainedStyleMutation::Tree(TreeStyleMutation::Remove { old_parent, .. }) => *old_parent == parent,
+        _ => false,
+    });
+    // Exactly this removal touched the parent's child list.
+    if parent_tree_mutations.next().is_none() || parent_tree_mutations.next().is_some() {
+        return None;
+    }
+    let siblings = element_children(tree, parent);
+    match position {
+        RemovedPosition::Unknown => None,
+        RemovedPosition::Last => Some(siblings.len()),
+        RemovedPosition::Before(next) => siblings.iter().position(|sibling| *sibling == next),
+    }
+}
+
+/// `removed` is the removed element when its detached state is unchanged
+/// (`None` for moves or a touched subtree); `from` is where the removal sat
+/// when known (`removal_start`).
 fn add_removed_sibling_scopes(
     tree: &DomTree,
     map: &crate::css::InvalidationMap,
     parent: NodeId,
+    removed: Option<NodeId>,
+    from: Option<usize>,
     dirty: &mut HashSet<NodeId>,
 ) {
     if !map.has_adjacent_sibling_selectors() && !map.has_general_sibling_selectors() {
         return;
     }
-    // Removal records intentionally do not retain old sibling pointers. All
-    // direct element siblings are the bounded sound recovery set; their clean
-    // descendant subtrees remain reusable when no sibling selector reaches
-    // through them.
-    for sibling in element_children(tree, parent) {
-        add_style_subtree(tree, sibling, dirty);
+    let siblings = element_children(tree, parent);
+    // Without a recorded position, if the removed element could start a
+    // sibling selector, all direct element siblings are the bounded sound
+    // recovery set. Otherwise only a `+` gap
+    // it closed can change a match, and that gap's left element must itself
+    // start a selector: re-cascade from the first possible starter on (#1918).
+    let start = if removed.is_some_and(|node| !map.node_may_start_sibling_selector(tree, node)) {
+        siblings
+            .iter()
+            .position(|sibling| map.node_may_start_sibling_selector(tree, *sibling))
+            .map_or(siblings.len(), |index| index + 1)
+    } else {
+        0
+    };
+    // Sibling selectors look only at preceding siblings, so siblings before
+    // the removed node's old place keep their matches.
+    let start = start.max(from.unwrap_or(0)).min(siblings.len());
+    for sibling in &siblings[start..] {
+        add_style_subtree(tree, *sibling, dirty);
     }
 }
 
@@ -4277,7 +4402,7 @@ fn retained_style_plan(
                         crate::telemetry::note_style_fallback("style_element_changed");
                         return RetainedStylePlan::Full;
                     }
-                    if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+                    if !add_relational_tree_invalidation(tree, map, mutation, mutations, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
                     add_style_subtree(tree, node, &mut dirty);
@@ -4285,7 +4410,8 @@ fn retained_style_plan(
                         add_style_context_chain(tree, parent, &mut dirty);
                         add_table_row_child_scope(tree, parent, &mut dirty);
                         add_removed_structural_scopes(tree, map, node, parent, &mut dirty);
-                        add_removed_sibling_scopes(tree, map, parent, &mut dirty);
+                        // A move keeps the conservative recovery set.
+                        add_removed_sibling_scopes(tree, map, parent, None, None, &mut dirty);
                         add_empty_parent_scope(
                             tree, map, parent, mutations, &mut dirty, &mut checked_empty_parents,
                         );
@@ -4302,7 +4428,7 @@ fn retained_style_plan(
                         tree, map, new_parent, mutations, &mut dirty, &mut checked_empty_parents,
                     );
                 }
-                TreeStyleMutation::Remove { node, old_parent } => {
+                TreeStyleMutation::Remove { node, old_parent, old_position } => {
                     if subtree_contains_style_element(tree, node)
                         || node_is_style_text(tree, node, Some(old_parent))
                     {
@@ -4316,13 +4442,21 @@ fn retained_style_plan(
                         crate::telemetry::note_style_fallback("style_element_changed");
                         return RetainedStylePlan::Full;
                     }
-                    if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+                    if !add_relational_tree_invalidation(tree, map, mutation, mutations, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
                     add_style_context_chain(tree, old_parent, &mut dirty);
                     add_table_row_child_scope(tree, old_parent, &mut dirty);
                     add_removed_structural_scopes(tree, map, node, old_parent, &mut dirty);
-                    add_removed_sibling_scopes(tree, map, old_parent, &mut dirty);
+                    let unchanged = removed_subtree_unchanged(tree, node, mutations);
+                    add_removed_sibling_scopes(
+                        tree,
+                        map,
+                        old_parent,
+                        unchanged.then_some(node),
+                        removal_start(tree, old_parent, old_position, mutations),
+                        &mut dirty,
+                    );
                     add_empty_parent_scope(
                         tree, map, old_parent, mutations, &mut dirty, &mut checked_empty_parents,
                     );
@@ -4338,7 +4472,7 @@ fn retained_style_plan(
                         crate::telemetry::note_style_fallback("style_element_changed");
                         return RetainedStylePlan::Full;
                     }
-                    if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+                    if !add_relational_tree_invalidation(tree, map, mutation, mutations, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
                     if let Some(parent) = parent {
@@ -19529,6 +19663,7 @@ mod tests {
             TreeStyleMutation::Remove {
                 node: removed,
                 old_parent: rows,
+                old_position: RemovedPosition::Unknown,
             },
             Incremental,
         );
@@ -19697,6 +19832,301 @@ mod tests {
             ]),
             ["animation_with_broad_damage"]
         );
+    }
+
+    /// #1918: an unkeyed `:has()` anchor left of `~` must not re-cascade every
+    /// ancestor's subtree on a child-list change: only following siblings
+    /// carrying the subject's key, and the result must equal a full cascade.
+    #[test]
+    fn sibling_only_has_anchor_dirties_only_keyed_following_siblings() {
+        use RetainedDifferentialExpectation::Incremental;
+        let html = r#"<style>:has(i.sig) ~ .tip{width:77px}.clean{height:9px}</style>
+            <main id=m><section id=s><div id=t><i id=sig class=sig></i></div><div id=u><b></b></div></section><p id=tip class=tip></p><p id=other class=other></p></main><aside class=clean></aside>"#;
+        let tree = parse_html(html);
+        let target = tree.get_element_by_id("t").unwrap();
+        let signal = tree.get_element_by_id("sig").unwrap();
+        tree.remove_child(signal);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree,
+            (360.0, 260.0),
+            &HashMap::new(),
+            &[],
+            &mut cache,
+        );
+        tree.append_child(target, signal);
+        let mutation = TreeStyleMutation::Insert { node: signal, old_parent: None, new_parent: target };
+        let sheet = crate::css::Stylesheet::parse(&tree, &[":has(i.sig) ~ .tip{width:77px}".into()]);
+        let RetainedStylePlan::Reuse { dirty, .. } =
+            retained_style_plan(&tree, &sheet, &[RetainedStyleMutation::from(mutation.clone())])
+        else {
+            panic!("expected retained plan");
+        };
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        assert!(dirty.contains(&id("tip")), "keyed following sibling");
+        assert!(!dirty.contains(&id("other")), "unkeyed following sibling stays clean");
+        assert!(!dirty.contains(&id("u")), "anchor subtree stays clean");
+        finish_retained_tree_case("sibling-only has anchor", &tree, &mut cache, initial, mutation, Incremental);
+    }
+
+    /// #1918: appending after a large subtree flips its `:last-child` state,
+    /// but a structural rule whose subject needs a keyed class or ancestor the
+    /// old last child lacks must not re-cascade that subtree.
+    #[test]
+    fn structural_scope_skips_subjects_without_their_keys_or_context() {
+        use RetainedDifferentialExpectation::Incremental;
+        let css = ".ctx > :last-child{width:91px}.k:not(:last-child){height:7px}";
+        let html = format!(
+            r#"<style>{css}</style><main id=m><div id=root><p></p><p></p></div><i id=portal></i></main><section class=ctx><b id=a></b><b id=z></b></section>"#
+        );
+        let tree = parse_html(&html);
+        let main = tree.get_element_by_id("m").unwrap();
+        let portal = tree.get_element_by_id("portal").unwrap();
+        tree.remove_child(portal);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree,
+            (360.0, 260.0),
+            &HashMap::new(),
+            &[],
+            &mut cache,
+        );
+        tree.append_child(main, portal);
+        let mutation = TreeStyleMutation::Insert { node: portal, old_parent: None, new_parent: main };
+        let sheet = crate::css::Stylesheet::parse(&tree, &[css.into()]);
+        let RetainedStylePlan::Reuse { dirty, .. } =
+            retained_style_plan(&tree, &sheet, &[RetainedStyleMutation::from(mutation.clone())])
+        else {
+            panic!("expected retained plan");
+        };
+        let root = tree.get_element_by_id("root").unwrap();
+        assert!(!dirty.contains(&root), "old last child lacks .ctx parent and .k");
+        assert!(tree.children(root).iter().all(|child| !dirty.contains(child)));
+        finish_retained_tree_case("structural context", &tree, &mut cache, initial, mutation, Incremental);
+
+        // A preceding-sibling context: `.g ~ :nth-child(...)` cannot match
+        // the siblings before the first `.g`.
+        let css = ".g ~ :nth-child(1 of :not(.w)){width:92px}.g ~ :nth-child(2){height:5px}";
+        for (name, html) in [
+            ("sibling context absent", r#"<!doctype html><main id=m><div id=early><p></p><p></p></div><i id=portal></i><b class=g></b><b></b><b></b></main>"#),
+            ("sibling context present", r#"<!doctype html><main id=m><b class=g></b><div id=early><p></p></div><i id=portal></i><b></b><b></b></main>"#),
+        ] {
+            let tree = parse_html(&format!("<!doctype html><style>{css}</style>{}", &html[15..]));
+            let portal = tree.get_element_by_id("portal").unwrap();
+            let main = tree.get_element_by_id("m").unwrap();
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree,
+                (360.0, 260.0),
+                &HashMap::new(),
+                &[],
+                &mut cache,
+            );
+            tree.remove_child(portal);
+            let mutation = TreeStyleMutation::Remove { node: portal, old_parent: main, old_position: RemovedPosition::Unknown };
+            if name == "sibling context absent" {
+                let sheet = crate::css::Stylesheet::parse(&tree, &[css.into()]);
+                let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(
+                    &tree,
+                    &sheet,
+                    &[RetainedStyleMutation::from(mutation.clone())],
+                ) else {
+                    panic!("expected retained plan");
+                };
+                assert!(!dirty.contains(&tree.get_element_by_id("early").unwrap()));
+            }
+            finish_retained_tree_case(name, &tree, &mut cache, initial, mutation, Incremental);
+        }
+
+        // Inside the required ancestor the old last child must still update.
+        let tree = parse_html(&html);
+        let section = tree.query_selector("section").unwrap().unwrap();
+        let z = tree.get_element_by_id("z").unwrap();
+        tree.remove_child(z);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree,
+            (360.0, 260.0),
+            &HashMap::new(),
+            &[],
+            &mut cache,
+        );
+        tree.append_child(section, z);
+        finish_retained_tree_case(
+            "structural context present",
+            &tree,
+            &mut cache,
+            initial,
+            TreeStyleMutation::Insert { node: z, old_parent: None, new_parent: section },
+            Incremental,
+        );
+    }
+
+    /// #1918: removals trigger a `:has()` only through the removed subtree's
+    /// keys or adjacency/structure; an unkeyed compound left of `~` keeps
+    /// key-free insertions and removals triggering; an anchor without its
+    /// required ancestor is skipped. Every case must equal a full cascade.
+    #[test]
+    fn relational_removal_and_context_narrowing_match_forced_full() {
+        use RetainedDifferentialExpectation::Incremental;
+        // (name, css, html, removed id)
+        let removals = [
+            ("removed subtree carried the key",
+             ".host:has(.sig) .dependent{width:121px}",
+             r#"<section class=host><div><i id=gone class=sig></i></div><span class=dependent></span></section>"#,
+             "gone"),
+            ("removed subtree without the key",
+             "body:has(.sig) .dependent{width:122px}",
+             r#"<section><i class=sig></i><b id=gone></b><span class=dependent></span></section>"#,
+             "gone"),
+            ("key-free removal breaks an unkeyed general-sibling step",
+             ".host:has(:not(.z) ~ .b) .dependent{width:123px}",
+             r#"<section class=host><p class=z></p><em id=gone></em><i class=b></i><span class=dependent></span></section>"#,
+             "gone"),
+            ("removal breaks adjacency",
+             ".host:has(.a + .b) .dependent{width:124px}",
+             r#"<section class=host><i class=a></i><em id=gone></em><i class=b></i><span class=dependent></span></section>"#,
+             "gone"),
+            ("non-starter removal closes an adjacency gap",
+             ".a + .b{width:128px}",
+             r#"<section><div><p></p></div><i class=a></i><em id=gone></em><i class=b></i></section>"#,
+             "gone"),
+            ("starter removal releases a general sibling",
+             ".a ~ .b{width:129px}",
+             r#"<section><i id=gone class=a></i><em></em><i class=b></i></section>"#,
+             "gone"),
+        ];
+        // A recorded position limits even a starter removal under unkeyed
+        // sibling selectors to the siblings from its old place on; a batch
+        // that also reorders the parent falls back to every sibling.
+        {
+            let css = ":not(.n) ~ .b{width:131px}* + .c{height:6px}";
+            for (name, batch_insert) in [("recorded position", false), ("recorded position with reorder", true)] {
+                let tree = parse_html(&format!(
+                    "<!doctype html><style>{css}</style><section id=s><div id=big><p></p><p></p></div><em id=gone></em><i id=b class=b></i><i class=c></i><i id=moved></i></section><aside class=clean></aside>"
+                ));
+                let gone = tree.get_element_by_id("gone").unwrap();
+                let next = tree.get_element_by_id("b").unwrap();
+                let parent = tree.get_element_by_id("s").unwrap();
+                let big = tree.get_element_by_id("big").unwrap();
+                let moved = tree.get_element_by_id("moved").unwrap();
+                let mut cache = crate::css::StylesheetCache::default();
+                let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+                    &tree,
+                    (360.0, 260.0),
+                    &HashMap::new(),
+                    &[],
+                    &mut cache,
+                );
+                tree.remove_child(gone);
+                let mut mutations = vec![TreeStyleMutation::Remove {
+                    node: gone,
+                    old_parent: parent,
+                    old_position: RemovedPosition::Before(next),
+                }];
+                if batch_insert {
+                    tree.insert_before(big, moved);
+                    mutations.push(TreeStyleMutation::Insert {
+                        node: moved,
+                        old_parent: Some(parent),
+                        new_parent: parent,
+                    });
+                }
+                let sheet = crate::css::Stylesheet::parse(&tree, &[css.into()]);
+                let planned = mutations.iter().cloned().map(RetainedStyleMutation::from).collect::<Vec<_>>();
+                let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &planned) else {
+                    panic!("expected retained plan");
+                };
+                assert_eq!(dirty.contains(&big), batch_insert, "{name}");
+                assert!(dirty.contains(&next), "{name}");
+                finish_retained_tree_batch_case(name, &tree, &mut cache, initial, &mutations, Incremental);
+            }
+        }
+        // A removal that cannot start a sibling selector leaves the siblings
+        // before the first possible starter clean.
+        {
+            let css = ".a + .b{width:128px}";
+            let tree = parse_html(&format!(
+                "<!doctype html><style>{css}</style><section id=s><div id=big><p></p><p></p></div><i class=a></i><em id=gone></em><i id=b class=b></i></section>"
+            ));
+            let gone = tree.get_element_by_id("gone").unwrap();
+            let parent = tree.get_element_by_id("s").unwrap();
+            tree.remove_child(gone);
+            let sheet = crate::css::Stylesheet::parse(&tree, &[css.into()]);
+            let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(
+                &tree,
+                &sheet,
+                &[RetainedStyleMutation::from(TreeStyleMutation::Remove { node: gone, old_parent: parent, old_position: RemovedPosition::Unknown })],
+            ) else {
+                panic!("expected retained plan");
+            };
+            assert!(!dirty.contains(&tree.get_element_by_id("big").unwrap()));
+            assert!(dirty.contains(&tree.get_element_by_id("b").unwrap()));
+        }
+        for (name, css, html, removed) in removals {
+            let tree = parse_html(&format!("<style>{css}.clean{{height:9px}}</style>{html}<aside class=clean></aside>"));
+            let node = tree.get_element_by_id(removed).unwrap();
+            let parent = tree.borrow_node(node).and_then(|node| node.parent).unwrap();
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree,
+                (360.0, 260.0),
+                &HashMap::new(),
+                &[],
+                &mut cache,
+            );
+            tree.remove_child(node);
+            finish_retained_tree_case(
+                name,
+                &tree,
+                &mut cache,
+                initial,
+                TreeStyleMutation::Remove { node, old_parent: parent, old_position: RemovedPosition::Unknown },
+                Incremental,
+            );
+        }
+        // (name, css, html, parent id, inserted id)
+        let insertions = [
+            ("key-free insertion completes an unkeyed general-sibling step",
+             ".host:has(:not(.z) ~ .b) .dependent{width:125px}",
+             r#"<section id=host class=host><em id=ins></em><i class=b></i><span class=dependent></span></section>"#,
+             "host", "ins"),
+            ("anchor inside its required ancestor",
+             ".ctx > :has(+ .a) .dependent{width:126px}",
+             r#"<main id=m class=ctx><section><span class=dependent></span></section><i id=ins class=a></i></main>"#,
+             "m", "ins"),
+            ("anchor outside its required ancestor",
+             ".ctx > :has(+ .a) .dependent{width:127px}",
+             r#"<main id=m><section><span class=dependent></span></section><i id=ins class=a></i></main>"#,
+             "m", "ins"),
+        ];
+        for (name, css, html, parent, inserted) in insertions {
+            let tree = parse_html(&format!("<style>{css}.clean{{height:9px}}</style>{html}<aside class=clean></aside>"));
+            let parent = tree.get_element_by_id(parent).unwrap();
+            let node = tree.get_element_by_id(inserted).unwrap();
+            let next = tree.borrow_node(node).and_then(|node| node.next_sibling);
+            tree.remove_child(node);
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree,
+                (360.0, 260.0),
+                &HashMap::new(),
+                &[],
+                &mut cache,
+            );
+            match next {
+                Some(next) => tree.insert_before(next, node),
+                None => tree.append_child(parent, node),
+            }
+            finish_retained_tree_case(
+                name,
+                &tree,
+                &mut cache,
+                initial,
+                TreeStyleMutation::Insert { node, old_parent: None, new_parent: parent },
+                Incremental,
+            );
+        }
     }
 
     /// #1918: the narrowed `:has()` invalidation (structural keys, child
@@ -20014,6 +20444,7 @@ mod tests {
                 TreeStyleMutation::Remove {
                     node: removed,
                     old_parent: host,
+                old_position: RemovedPosition::Unknown,
                 },
                 Incremental,
             );
@@ -20047,6 +20478,7 @@ mod tests {
             TreeStyleMutation::Remove {
                 node: signal,
                 old_parent: host,
+                old_position: RemovedPosition::Unknown,
             },
             Incremental,
         );
@@ -20143,7 +20575,7 @@ mod tests {
                 }
                 "remove" => {
                     tree.remove_child(signal);
-                    TreeStyleMutation::Remove { node: signal, old_parent: host }
+                    TreeStyleMutation::Remove { node: signal, old_parent: host, old_position: RemovedPosition::Unknown }
                 }
                 _ => {
                     tree.append_child(destination, signal);
@@ -20311,7 +20743,7 @@ mod tests {
                 TreeStyleMutation::Insert {
                     node: child, old_parent: Some(wrapper), new_parent: answer,
                 }.into(),
-                TreeStyleMutation::Remove { node: wrapper, old_parent: answer }.into(),
+                TreeStyleMutation::Remove { node: wrapper, old_parent: answer, old_position: RemovedPosition::Unknown }.into(),
             ];
             if reinsert {
                 tree.append_child(answer, wrapper);
