@@ -3848,6 +3848,35 @@ fn add_relational_attribute_invalidation(
     true
 }
 
+/// Name a coverage fallback by what made the dirty set broad (#1918). The
+/// threshold fires on any animation damage once the whole dirty set reaches
+/// half the retained styles; `animation_coverage` means the animated subtrees
+/// alone reach it, `animation_with_broad_damage` that other mutations did
+/// while some animation was running. Only computed when the fallback fires.
+fn note_animation_coverage_fallback(
+    tree: &DomTree,
+    mutations: &[RetainedStyleMutation],
+    retained_styles: usize,
+) {
+    let mut animated = HashSet::new();
+    for mutation in mutations {
+        match mutation {
+            RetainedStyleMutation::Animation { node } => add_style_subtree(tree, *node, &mut animated),
+            RetainedStyleMutation::WaapiAnimation { node } => {
+                animated.insert(*node);
+            }
+            _ => {}
+        }
+    }
+    crate::telemetry::note_style_fallback(
+        if animated.len().saturating_mul(2) >= retained_styles {
+            "animation_coverage"
+        } else {
+            "animation_with_broad_damage"
+        },
+    );
+}
+
 fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
     dirty.insert(node);
     dirty.extend(tree.ancestors(node));
@@ -5153,7 +5182,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                     reuse = Some((maps, dirty));
                 }
                 RetainedStylePlan::Reuse { .. } => {
-                    crate::telemetry::note_style_fallback("animation_coverage");
+                    note_animation_coverage_fallback(tree, mutations, maps.styles.len());
                     retained = Some(maps);
                 }
                 RetainedStylePlan::Full => retained = Some(maps),
@@ -5299,7 +5328,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                     if has_animation_damage
                         && dirty.len().saturating_mul(2) >= retained.styles.len()
                     {
-                        crate::telemetry::note_style_fallback("animation_coverage");
+                        note_animation_coverage_fallback(tree, mutations, retained.styles.len());
                         if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
                             eprintln!(
                                 "[timing] retained-style fallback reason=animation-dirty-coverage dirty={} retained={}",
@@ -19641,6 +19670,32 @@ mod tests {
                 parent: Some(style),
             },
             ConservativeFallback,
+        );
+    }
+
+    /// #1918: a coverage fallback is labelled by whether the animated subtrees
+    /// alone reach half the retained styles, or other damage made it broad.
+    #[test]
+    fn animation_coverage_fallback_names_its_cause() {
+        let tree = parse_html(
+            "<main id=big><p></p><p></p><p></p><p></p><p></p><p></p></main><i id=small></i>",
+        );
+        let big = tree.get_element_by_id("big").unwrap();
+        let small = tree.get_element_by_id("small").unwrap();
+        let reason = |mutations: &[RetainedStyleMutation]| {
+            let _ = crate::telemetry::take();
+            let nodes = std::iter::once(tree.document()).chain(tree.descendants(tree.document())).count();
+            note_animation_coverage_fallback(&tree, mutations, nodes);
+            crate::telemetry::record_layout(crate::telemetry::LayoutPath::QueryFastPathFull, 0, 0, false);
+            crate::telemetry::take().style_fallbacks.into_keys().collect::<Vec<_>>()
+        };
+        assert_eq!(reason(&[RetainedStyleMutation::Animation { node: big }]), ["animation_coverage"]);
+        assert_eq!(
+            reason(&[
+                RetainedStyleMutation::Animation { node: small },
+                RetainedStyleMutation::WaapiAnimation { node: big },
+            ]),
+            ["animation_with_broad_damage"]
         );
     }
 
