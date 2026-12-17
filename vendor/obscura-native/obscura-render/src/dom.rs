@@ -3766,6 +3766,88 @@ fn add_relational_tree_invalidation(
     true
 }
 
+/// Upward `:has()` invalidation for a selector-key change (attribute, class,
+/// id or attribute-backed state) on `node`, where the key appears inside the
+/// relative selector of the rules in `rule_orders` (#1918).
+///
+/// Only `node`'s own selector state changed, and every element on a relative
+/// path is a descendant of its anchor or of the anchor's following siblings.
+/// So the anchors whose match can flip are `node`'s ancestors and, for paths
+/// with a sibling step, the previous siblings of its inclusive ancestors: the
+/// same candidates as a fresh insertion of `node`, without its structural
+/// side effects. Returns false (full cascade) when a rule has no relational
+/// metadata or its path outside the anchor is unrepresentable.
+fn add_relational_attribute_invalidation(
+    tree: &DomTree,
+    map: &crate::css::InvalidationMap,
+    node: NodeId,
+    rule_orders: &HashSet<usize>,
+    dirty: &mut HashSet<NodeId>,
+) -> bool {
+    let invalidations = map
+        .relational_invalidations()
+        .iter()
+        .filter(|invalidation| rule_orders.contains(&invalidation.rule_order))
+        .collect::<Vec<_>>();
+    if rule_orders.iter().any(|rule_order| {
+        !invalidations
+            .iter()
+            .any(|invalidation| invalidation.rule_order == *rule_order)
+    }) {
+        crate::telemetry::note_style_fallback("conservative_selector");
+        return false;
+    }
+    // Ancestors nearest first; `ancestors[i]` is `i + 1` levels above `node`.
+    let mut ancestors = Vec::new();
+    let mut current = tree.borrow_node(node).and_then(|node| node.parent);
+    while let Some(id) = current {
+        ancestors.push(id);
+        current = tree.borrow_node(id).and_then(|node| node.parent);
+    }
+    let mut siblings = Vec::new();
+    for id in std::iter::once(node).chain(ancestors.iter().copied()) {
+        let mut sibling = tree.borrow_node(id).and_then(|node| node.prev_sibling);
+        while let Some(previous) = sibling {
+            siblings.push(previous);
+            sibling = tree.borrow_node(previous).and_then(|node| node.prev_sibling);
+        }
+    }
+    for invalidation in invalidations {
+        for (level, anchor) in ancestors.iter().copied().enumerate() {
+            // A sibling-led path never looks into the anchor's own subtree.
+            if invalidation.sibling_led || !invalidation.anchor_may_match(tree, anchor) {
+                continue;
+            }
+            // A pure child chain reaches the anchor only through the existing
+            // elements between them, each fitting its step's key.
+            let mut intermediates = ancestors[..level].to_vec();
+            intermediates.reverse();
+            if !invalidation.child_chain_admits(tree, &intermediates) {
+                continue;
+            }
+            if invalidation.unrepresentable_outer_path {
+                crate::telemetry::note_style_fallback("relational_unrepresentable");
+                return false;
+            }
+            add_relational_anchor_scope(tree, anchor, invalidation.anchor_reaches, dirty);
+        }
+        if !invalidation.sibling_path {
+            continue;
+        }
+        for anchor in siblings.iter().copied() {
+            if !invalidation.anchor_may_match(tree, anchor) {
+                continue;
+            }
+            if invalidation.unrepresentable_outer_path {
+                crate::telemetry::note_style_fallback("relational_unrepresentable");
+                return false;
+            }
+            add_relational_anchor_scope(tree, anchor, invalidation.anchor_reaches, dirty);
+        }
+    }
+    true
+}
+
 fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
     dirty.insert(node);
     dirty.extend(tree.ancestors(node));
@@ -4307,11 +4389,15 @@ fn retained_style_plan(
             dependencies.extend_from_slice(map.state_dependencies(state));
         }
 
+        let mut relative_rules = HashSet::new();
         for dependency in dependencies {
             let reaches = dependency.reaches;
             if reaches.contains(crate::css::InvalidationReaches::CONSERVATIVE) {
                 crate::telemetry::note_style_fallback("conservative_selector");
                 return RetainedStylePlan::Full;
+            }
+            if reaches.contains(crate::css::InvalidationReaches::RELATIVE) {
+                relative_rules.insert(dependency.rule_order);
             }
             if reaches.contains(crate::css::InvalidationReaches::SELF)
                 || reaches.contains(crate::css::InvalidationReaches::DESCENDANTS)
@@ -4321,6 +4407,17 @@ fn retained_style_plan(
             if reaches.contains(crate::css::InvalidationReaches::SIBLINGS) {
                 add_following_sibling_subtrees(tree, mutation.node, &mut dirty);
             }
+        }
+        if !relative_rules.is_empty()
+            && !add_relational_attribute_invalidation(
+                tree,
+                map,
+                mutation.node,
+                &relative_rules,
+                &mut dirty,
+            )
+        {
+            return RetainedStylePlan::Full;
         }
     }
     RetainedStylePlan::Reuse {
@@ -19026,7 +19123,73 @@ mod tests {
                 target: "subject",
                 attribute: "data-state",
                 new_value: "on",
+                expectation: Incremental,
+            },
+            // #1918: keys inside `:has()` invalidate only the anchors which
+            // the changed element's ancestors and previous siblings can be.
+            RetainedDifferentialCase {
+                name: "relative adjacent sibling anchor",
+                css: ".subject:has(+ .panel[data-mode=on]) .child{width:91px}",
+                target: "adjacent",
+                attribute: "data-mode",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative sibling then descendant anchor",
+                css: ".subject:has(~ .panel .leaf[data-k=on]){width:92px}",
+                target: "following-child",
+                attribute: "data-k",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative child chain anchor",
+                css: ".scope:has(> .subject > .child[data-k=on]) .panel{width:93px}",
+                target: "child",
+                attribute: "data-k",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative child chain through a non-matching step",
+                css: ".scope:has(> .panel > .child[data-k=on]) .panel{width:94px}",
+                target: "child",
+                attribute: "data-k",
+                new_value: "on",
+                expectation: ReuseAll,
+            },
+            RetainedDifferentialCase {
+                name: "relative class toggle under single-compound not",
+                css: ".scope:has(.child:not(.child-off)) .leaf{width:95px}",
+                target: "child",
+                attribute: "class",
+                new_value: "child child-off",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative nested complex selector keeps full fallback",
+                css: ".child:has(:is(.theme-on .leaf)){width:96px}",
+                target: "scope",
+                attribute: "class",
+                new_value: "scope theme-on",
                 expectation: ConservativeFallback,
+            },
+            RetainedDifferentialCase {
+                name: "relative key under a negated has keeps its anchor",
+                css: ".scope:not(:has(.child[data-k=on])) .panel{width:98px}",
+                target: "child",
+                attribute: "data-k",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative key also used by the anchor itself",
+                css: ".subject[data-state=on]:has(.grand){width:97px}.scope:has(> [data-state=on]) .panel{height:21px}",
+                target: "subject",
+                attribute: "data-state",
+                new_value: "on",
+                expectation: Incremental,
             },
             RetainedDifferentialCase {
                 name: "nth of selector structural traversal",
@@ -19101,12 +19264,12 @@ mod tests {
                 expectation: Incremental,
             },
             RetainedDifferentialCase {
-                name: "image source relational selector retains full fallback",
+                name: "image source relational selector re-cascades its anchor",
                 css: "body:has(img[src='replacement.png']){color:#123456}",
                 target: "image",
                 attribute: "src",
                 new_value: "replacement.png",
-                expectation: ConservativeFallback,
+                expectation: Incremental,
             },
             RetainedDifferentialCase {
                 name: "inherited language semantic mutation",
