@@ -73,6 +73,9 @@ pub mod telemetry {
         pub style_fallbacks: BTreeMap<&'static str, u64>,
         /// Layouts whose author stylesheet was re-parsed (cache miss).
         pub stylesheet_cache_misses: u64,
+        /// Why an embedder dropped the whole retained scene, by fixed reason.
+        /// The next layout then has no styles or container geometry to reuse.
+        pub render_resets: BTreeMap<&'static str, u64>,
     }
 
     #[derive(Default)]
@@ -137,6 +140,11 @@ pub mod telemetry {
         with(|state| state.data.reuses += 1);
     }
 
+    /// The embedder discarded its retained scene for `reason`.
+    pub fn note_render_reset(reason: &'static str) {
+        with(|state| *state.data.render_resets.entry(reason).or_default() += 1);
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -149,6 +157,7 @@ pub mod telemetry {
             record_layout(LayoutPath::QueryFastPath, 10, 2, false);
             record_rebuild(Duration::from_millis(7));
             record_reuse();
+            note_render_reset("cssom");
             record_rebuild(Duration::from_millis(1));
             let other = std::thread::spawn(take).join().unwrap();
             assert!(other.rebuilds.is_empty(), "telemetry is per thread");
@@ -161,6 +170,7 @@ pub mod telemetry {
             assert_eq!(data.stylesheet_cache_misses, 1);
             assert_eq!(data.style_fallbacks.get("stylesheet_changed"), Some(&1));
             assert_eq!(data.style_fallbacks.len(), 1);
+            assert_eq!(data.render_resets.get("cssom"), Some(&1));
             assert!(take().rebuilds.is_empty(), "take resets");
         }
     }

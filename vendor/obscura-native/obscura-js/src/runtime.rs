@@ -1330,7 +1330,7 @@ impl ObscuraJsRuntime {
         // A new document owns a fresh retained scene and resource cache.
         #[cfg(feature = "render")]
         {
-            gs.prepared_render = None;
+            gs.reset_prepared_render("navigation");
             gs.style_query_cache = None;
             gs.animation_sample = obscura_render::AnimationSample::default();
             gs.animation_timeline = obscura_render::AnimationTimelineState::default();
@@ -1374,7 +1374,7 @@ impl ObscuraJsRuntime {
                 // Relative resources use the document URL when no <base> is
                 // present. Keep already-fetched absolute bytes, but rebuild
                 // candidate selection/layout against the new base.
-                state.prepared_render = None;
+                state.reset_prepared_render("url_changed");
                 state.pending_style_mutations.clear();
                 state.resolved_scroll = None;
             }
@@ -1634,7 +1634,7 @@ impl ObscuraJsRuntime {
                 let media = state.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
                 if state.render_media != media {
                     state.render_media = media;
-                    state.prepared_render = None;
+                    state.reset_prepared_render("media");
                     state.resolved_scroll = None;
                 }
             }
@@ -1712,7 +1712,7 @@ impl ObscuraJsRuntime {
             }
             state.animation_sample = sample;
             if !forward_document_sample {
-                state.prepared_render = None;
+                state.reset_prepared_render("animation_sample");
                 state.pending_style_mutations.clear();
             }
             state.resolved_scroll = None;
@@ -1737,7 +1737,7 @@ impl ObscuraJsRuntime {
         let previous = state.render_media;
         if previous != media {
             state.render_media = media;
-            state.prepared_render = None;
+            state.reset_prepared_render("media");
             state.resolved_scroll = None;
         }
         previous
@@ -1766,7 +1766,7 @@ impl ObscuraJsRuntime {
         state.animation_timeline_origin = std::time::Instant::now();
         state.animation_timeline = obscura_render::AnimationTimelineState::default();
         state.animation_sample = obscura_render::AnimationSample::default();
-        state.prepared_render = None;
+        state.reset_prepared_render("animation_reset");
         state.pending_style_mutations.clear();
         state.resolved_scroll = None;
     }
@@ -4092,7 +4092,7 @@ impl ObscuraJsRuntime {
         state.base_url_cache.get_mut().take();
         #[cfg(feature = "render")]
         {
-            state.prepared_render = None;
+            state.reset_prepared_render("dom_taken");
             state.style_query_cache = None;
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);

@@ -846,7 +846,7 @@ index ae47e5c..3976cf8 100644
  pub use obscura_render::{
      configure_font_directories, screenshot_png, screenshot_png_scrolled,
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..816be1a 100644
+index 866027d..52a5622 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
 @@ -467,6 +467,9 @@ pub struct ObscuraState {
@@ -867,7 +867,30 @@ index 866027d..816be1a 100644
              #[cfg(feature = "render")]
              pending_style_mutations: Vec::new(),
              #[cfg(feature = "render")]
-@@ -1065,6 +1069,536 @@ async fn op_fetch_body(
+@@ -744,12 +748,21 @@ impl ObscuraState {
+             document_write_inserted_script: Cell::new(false),
+         }
+     }
++    /// Drop the retained scene (and with it the container-geometry snapshot
++    /// the next layout could start from), counting why (#1918).
++    #[cfg(feature = "render")]
++    pub(crate) fn reset_prepared_render(&mut self, reason: &'static str) {
++        if self.prepared_render.take().is_some() {
++            obscura_render::telemetry::note_render_reset(reason);
++        }
++    }
++
+     #[cfg(feature = "render")]
+     pub(crate) fn set_viewport(&mut self, width: f64, height: f64) {
+         let viewport = (width as f32, height as f32);
+         if self.viewport != viewport {
+             self.viewport = viewport;
+-            self.prepared_render = None;
++            self.reset_prepared_render("viewport");
+             self.pending_style_mutations.clear();
+             self.resolved_scroll = None;
+         }
+@@ -1065,6 +1078,536 @@ async fn op_fetch_body(
      result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
  }
  
@@ -1404,7 +1427,7 @@ index 866027d..816be1a 100644
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -1586,7 +2120,19 @@ fn retained_style_mutation(
+@@ -1586,7 +2129,19 @@ fn retained_style_mutation(
          }
          "remove_child" => {
              let old_parent = dom.with_node(node, |node| node.parent)??;
@@ -1425,7 +1448,81 @@ index 866027d..816be1a 100644
          }
          "insert_before" => {
              let reference = NodeId::new(arg2.parse::<u32>().ok()?);
-@@ -3512,6 +4058,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
+@@ -1780,7 +2335,7 @@ pub(crate) fn invalidate_render_resource_geometry(state: &mut ObscuraState) {
+             obscura_render::RetainedStyleMutation::Resource,
+         )
+     {
+-        state.prepared_render = None;
++        state.reset_prepared_render("resource_queue");
+         state.pending_style_mutations.clear();
+     }
+     state.resolved_scroll = None;
+@@ -1793,6 +2348,23 @@ fn render_timing_enabled() -> bool {
+ }
+ 
+ #[cfg(feature = "render")]
++/// Fixed telemetry label for a DOM command whose mutation the retained planner
++/// cannot represent.
++#[cfg(feature = "render")]
++fn render_mutation_reset_reason(cmd: &str) -> &'static str {
++    match cmd {
++        "set_attribute" | "set_attribute_ns" => "mutation_set_attribute",
++        "remove_attribute" | "remove_attribute_ns" => "mutation_remove_attribute",
++        "set_form_value" | "set_form_checked" | "set_form_indeterminate" => "mutation_form_state",
++        "append_child" => "mutation_append_child",
++        "remove_child" => "mutation_remove_child",
++        "insert_before" => "mutation_insert_before",
++        "set_inner_html" | "set_inner_html_context" => "mutation_inner_html",
++        "set_text_content" => "mutation_text_content",
++        _ => "mutation_other",
++    }
++}
++
+ fn is_render_mutation_command(cmd: &str) -> bool {
+     matches!(
+         cmd,
+@@ -1969,7 +2541,7 @@ fn op_external_stylesheet_set(
+         state.activity_generation = state.activity_generation.wrapping_add(1);
+         #[cfg(feature = "render")]
+         {
+-            state.prepared_render = None;
++            state.reset_prepared_render("stylesheet_replaced");
+             state.pending_style_mutations.clear();
+             state.resolved_scroll = None;
+         }
+@@ -1994,7 +2566,7 @@ fn op_external_stylesheet_remove(state: &OpState, owner_nid: u32, frame_id: u32)
+         state.activity_generation = state.activity_generation.wrapping_add(1);
+         #[cfg(feature = "render")]
+         {
+-            state.prepared_render = None;
++            state.reset_prepared_render("stylesheet_removed");
+             state.pending_style_mutations.clear();
+             state.resolved_scroll = None;
+         }
+@@ -2026,7 +2598,7 @@ fn invalidate_cssom_render(state: &mut ObscuraState) {
+     state.activity_generation = state.activity_generation.wrapping_add(1);
+     #[cfg(feature = "render")]
+     {
+-        state.prepared_render = None;
++        state.reset_prepared_render("cssom");
+         state.pending_style_mutations.clear();
+         state.resolved_scroll = None;
+     }
+@@ -2320,11 +2892,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
+                 let retained = state.prepared_render.is_some()
+                     && queue_retained_style_mutation(&mut state.pending_style_mutations, mutation);
+                 if !retained {
+-                    state.prepared_render = None;
++                    state.reset_prepared_render("mutation_queue");
+                     state.pending_style_mutations.clear();
+                 }
+             } else {
+-                state.prepared_render = None;
++                state.reset_prepared_render(render_mutation_reset_reason(&cmd));
+                 state.pending_style_mutations.clear();
+             }
+             state.resolved_scroll = None;
+@@ -3512,6 +4084,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
      cross_origin || !matches!(method, "GET" | "HEAD")
  }
  
@@ -1468,7 +1565,7 @@ index 866027d..816be1a 100644
  /// Strip headers that must not survive a redirect. On a redirect that changes
  /// origin, credential headers (`Authorization`, `Proxy-Authorization`, an
  /// explicit `Cookie`) are removed so they are not forwarded to a different
-@@ -3927,6 +4509,10 @@ async fn fetch_url_inner(
+@@ -3927,6 +4535,10 @@ async fn fetch_url_inner(
          url
      );
  
@@ -1479,7 +1576,7 @@ index 866027d..816be1a 100644
      let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
          let state_borrow = state.borrow();
          let gs = state_borrow.borrow::<SharedState>().clone();
-@@ -4188,7 +4774,20 @@ async fn fetch_url_inner(
+@@ -4188,7 +4800,20 @@ async fn fetch_url_inner(
                      headers: custom_headers.clone(),
                      resource_type,
                  };
@@ -1501,7 +1598,7 @@ index 866027d..816be1a 100644
              }
          }
      }
-@@ -4306,6 +4905,7 @@ async fn fetch_url_inner(
+@@ -4306,6 +4931,7 @@ async fn fetch_url_inner(
                  cancel,
                  network_guard,
                  resource_type,
@@ -1509,7 +1606,7 @@ index 866027d..816be1a 100644
              )
              .await;
          }
-@@ -4325,6 +4925,7 @@ async fn fetch_url_inner(
+@@ -4325,6 +4951,7 @@ async fn fetch_url_inner(
      let mut redirected_from = Vec::new();
      let mut crossed_origin = is_cross_origin;
      let cookie_initiator = url::Url::parse(&page_origin).ok();
@@ -1517,7 +1614,7 @@ index 866027d..816be1a 100644
      let response = loop {
          let mut req = client
              .request(current_method.clone(), &current_url)
-@@ -4337,6 +4938,18 @@ async fn fetch_url_inner(
+@@ -4337,6 +4964,18 @@ async fn fetch_url_inner(
          if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
              req = req.header("Origin", &page_origin);
          }
@@ -1536,7 +1633,7 @@ index 866027d..816be1a 100644
  
          let credentials_allowed = credentials.allows(&page_origin, &current_url);
          if credentials_allowed {
-@@ -4542,7 +5155,7 @@ async fn fetch_url_inner(
+@@ -4542,7 +5181,7 @@ async fn fetch_url_inner(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1545,7 +1642,7 @@ index 866027d..816be1a 100644
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +5163,85 @@ async fn fetch_url_inner(
+@@ -4550,39 +5189,85 @@ async fn fetch_url_inner(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1660,7 +1757,7 @@ index 866027d..816be1a 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5288,7 @@ async fn stealth_fetch_all(
+@@ -4629,6 +5314,7 @@ async fn stealth_fetch_all(
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -1668,7 +1765,7 @@ index 866027d..816be1a 100644
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4642,6 +5302,7 @@ async fn stealth_fetch_all(
+@@ -4642,6 +5328,7 @@ async fn stealth_fetch_all(
          .map(|request_origin| request_origin != page_origin)
          .unwrap_or(false);
      let cookie_initiator = url::Url::parse(&page_origin).ok();
@@ -1676,7 +1773,7 @@ index 866027d..816be1a 100644
  
      let response = loop {
          let parsed_current = match url::Url::parse(&current_url) {
-@@ -4660,6 +5321,18 @@ async fn stealth_fetch_all(
+@@ -4660,6 +5347,18 @@ async fn stealth_fetch_all(
          if sends_origin_header(&current_method, current_is_cross_origin) {
              req_headers.insert("origin".to_string(), page_origin.clone());
          }
@@ -1695,7 +1792,7 @@ index 866027d..816be1a 100644
          for (k, v) in &current_headers {
              req_headers.insert(k.to_lowercase(), v.clone());
          }
-@@ -4676,7 +5349,7 @@ async fn stealth_fetch_all(
+@@ -4676,7 +5375,7 @@ async fn stealth_fetch_all(
              }
          });
          let r = stealth
@@ -1704,7 +1801,7 @@ index 866027d..816be1a 100644
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5469,7 @@ async fn stealth_fetch_all(
+@@ -4796,7 +5495,7 @@ async fn stealth_fetch_all(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1713,7 +1810,7 @@ index 866027d..816be1a 100644
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5477,72 @@ async fn stealth_fetch_all(
+@@ -4804,37 +5503,72 @@ async fn stealth_fetch_all(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1814,7 +1911,7 @@ index 866027d..816be1a 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -5549,8 +6257,19 @@ mod tests {
+@@ -5549,8 +6283,19 @@ mod tests {
          let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
          let addr = listener.local_addr().unwrap();
          tokio::spawn(async move {
@@ -1835,7 +1932,7 @@ index 866027d..816be1a 100644
              let mut header = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
              if with_content_length {
                  header.push_str(&format!("Content-Length: {body_len}\r\n"));
-@@ -7781,6 +8500,9 @@ pub fn build_extension() -> Extension {
+@@ -7781,6 +8526,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
@@ -1845,7 +1942,16 @@ index 866027d..816be1a 100644
          op_get_cookies(),
          op_set_cookie(),
          op_storage_access(),
-@@ -8130,6 +8852,8 @@ fn ensure_prepared_render_with_base_url(
+@@ -7901,7 +8649,7 @@ fn invalidate_waapi_render(state: &mut ObscuraState, node: NodeId) {
+             obscura_render::RetainedStyleMutation::WaapiAnimation { node },
+         )
+     {
+-        state.prepared_render = None;
++        state.reset_prepared_render("waapi_queue");
+         state.pending_style_mutations.clear();
+     }
+     state.resolved_scroll = None;
+@@ -8130,6 +8878,8 @@ fn ensure_prepared_render_with_base_url(
          incompatible || prepared.animation_sample() != animation_sample
      }) || !state.pending_style_mutations.is_empty();
      if needs_rebuild {
@@ -1854,7 +1960,7 @@ index 866027d..816be1a 100644
          if let Some(dom) = state.dom.as_ref() {
              state.animation_timeline.materialize_start_candidates(dom);
          }
-@@ -8200,6 +8924,9 @@ fn ensure_prepared_render_with_base_url(
+@@ -8200,6 +8950,9 @@ fn ensure_prepared_render_with_base_url(
          }
          state.prepared_render = Some(prepared);
          state.resolved_scroll = None;
@@ -1864,7 +1970,7 @@ index 866027d..816be1a 100644
      }
      state.prepared_render.as_ref()
  }
-@@ -8232,6 +8959,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
+@@ -8232,6 +8985,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
                      || prepared.can_reuse_geometry_for_animation_sample(state.animation_sample))
          });
      if reusable {
@@ -1872,7 +1978,7 @@ index 866027d..816be1a 100644
          return state.prepared_render.as_ref();
      }
      ensure_prepared_render_with_base_url(state, base_url)
-@@ -8275,21 +9003,33 @@ fn ensure_prepared_box_metrics(
+@@ -8275,21 +9029,33 @@ fn ensure_prepared_box_metrics(
          })
          && (state.pending_style_mutations.is_empty() || paint_only_inline_styles);
      if reusable {
@@ -1910,8 +2016,26 @@ index 866027d..816be1a 100644
      if state.animation_sample == sample {
          return;
      }
+@@ -8309,7 +9075,7 @@ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
+         && sample.time.milliseconds > state.animation_sample.time.milliseconds;
+     state.animation_sample = sample;
+     if !forward_document_sample {
+-        state.prepared_render = None;
++        state.reset_prepared_render("animation_sample");
+         state.pending_style_mutations.clear();
+     }
+     state.resolved_scroll = None;
+@@ -9173,7 +9939,7 @@ fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
+     });
+     if changed {
+         state.activity_generation = state.activity_generation.wrapping_add(1);
+-        state.prepared_render = None;
++        state.reset_prepared_render("hover");
+         state.pending_style_mutations.clear();
+         state.resolved_scroll = None;
+     }
 diff --git a/obscura-js/src/runtime.rs b/obscura-js/src/runtime.rs
-index e9398b1..231cba4 100644
+index e9398b1..95fea33 100644
 --- a/obscura-js/src/runtime.rs
 +++ b/obscura-js/src/runtime.rs
 @@ -431,7 +431,14 @@ impl Drop for WatchdogToken {
@@ -1946,6 +2070,51 @@ index e9398b1..231cba4 100644
              let heap_limit_state = std::sync::Arc::new(HeapLimitState::default());
              install_heap_limit_guard(
                  &mut runtime,
+@@ -1321,7 +1330,7 @@ impl ObscuraJsRuntime {
+         // A new document owns a fresh retained scene and resource cache.
+         #[cfg(feature = "render")]
+         {
+-            gs.prepared_render = None;
++            gs.reset_prepared_render("navigation");
+             gs.style_query_cache = None;
+             gs.animation_sample = obscura_render::AnimationSample::default();
+             gs.animation_timeline = obscura_render::AnimationTimelineState::default();
+@@ -1365,7 +1374,7 @@ impl ObscuraJsRuntime {
+                 // Relative resources use the document URL when no <base> is
+                 // present. Keep already-fetched absolute bytes, but rebuild
+                 // candidate selection/layout against the new base.
+-                state.prepared_render = None;
++                state.reset_prepared_render("url_changed");
+                 state.pending_style_mutations.clear();
+                 state.resolved_scroll = None;
+             }
+@@ -1625,7 +1634,7 @@ impl ObscuraJsRuntime {
+                 let media = state.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
+                 if state.render_media != media {
+                     state.render_media = media;
+-                    state.prepared_render = None;
++                    state.reset_prepared_render("media");
+                     state.resolved_scroll = None;
+                 }
+             }
+@@ -1703,7 +1712,7 @@ impl ObscuraJsRuntime {
+             }
+             state.animation_sample = sample;
+             if !forward_document_sample {
+-                state.prepared_render = None;
++                state.reset_prepared_render("animation_sample");
+                 state.pending_style_mutations.clear();
+             }
+             state.resolved_scroll = None;
+@@ -1728,7 +1737,7 @@ impl ObscuraJsRuntime {
+         let previous = state.render_media;
+         if previous != media {
+             state.render_media = media;
+-            state.prepared_render = None;
++            state.reset_prepared_render("media");
+             state.resolved_scroll = None;
+         }
+         previous
 @@ -1742,6 +1751,9 @@ impl ObscuraJsRuntime {
      #[cfg(feature = "render")]
      pub fn live_animation_sample(&self) -> obscura_render::AnimationSample {
@@ -1956,6 +2125,15 @@ index e9398b1..231cba4 100644
          obscura_render::AnimationSample::document(
              (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
                  .min(f64::from(f32::MAX)) as f32,
+@@ -1754,7 +1766,7 @@ impl ObscuraJsRuntime {
+         state.animation_timeline_origin = std::time::Instant::now();
+         state.animation_timeline = obscura_render::AnimationTimelineState::default();
+         state.animation_sample = obscura_render::AnimationSample::default();
+-        state.prepared_render = None;
++        state.reset_prepared_render("animation_reset");
+         state.pending_style_mutations.clear();
+         state.resolved_scroll = None;
+     }
 @@ -3584,7 +3596,13 @@ impl ObscuraJsRuntime {
          let fired = token.stop();
          if fired {
@@ -1971,6 +2149,15 @@ index e9398b1..231cba4 100644
          }
          fired
      }
+@@ -4074,7 +4092,7 @@ impl ObscuraJsRuntime {
+         state.base_url_cache.get_mut().take();
+         #[cfg(feature = "render")]
+         {
+-            state.prepared_render = None;
++            state.reset_prepared_render("dom_taken");
+             state.style_query_cache = None;
+             state.pending_style_mutations.clear();
+             let render_resources = crate::ops::fresh_render_resources(&state);
 @@ -4587,6 +4605,23 @@ mod tests {
      #[cfg(obscura_external_bootstrap)]
      #[test]
@@ -5899,10 +6086,10 @@ index 125c1d6..9c01c7c 100644
          .filter(|event| {
              boundary_event_on_line(item, event, line_start, line_end)
 diff --git a/obscura-render/src/lib.rs b/obscura-render/src/lib.rs
-index bbddd9b..4a34a59 100644
+index bbddd9b..e45a8d5 100644
 --- a/obscura-render/src/lib.rs
 +++ b/obscura-render/src/lib.rs
-@@ -14,6 +14,157 @@
+@@ -14,6 +14,167 @@
  use taffy::prelude::*;
  
  pub mod css;
@@ -5965,6 +6152,9 @@ index bbddd9b..4a34a59 100644
 +        pub style_fallbacks: BTreeMap<&'static str, u64>,
 +        /// Layouts whose author stylesheet was re-parsed (cache miss).
 +        pub stylesheet_cache_misses: u64,
++        /// Why an embedder dropped the whole retained scene, by fixed reason.
++        /// The next layout then has no styles or container geometry to reuse.
++        pub render_resets: BTreeMap<&'static str, u64>,
 +    }
 +
 +    #[derive(Default)]
@@ -6029,6 +6219,11 @@ index bbddd9b..4a34a59 100644
 +        with(|state| state.data.reuses += 1);
 +    }
 +
++    /// The embedder discarded its retained scene for `reason`.
++    pub fn note_render_reset(reason: &'static str) {
++        with(|state| *state.data.render_resets.entry(reason).or_default() += 1);
++    }
++
 +    #[cfg(test)]
 +    mod tests {
 +        use super::*;
@@ -6041,6 +6236,7 @@ index bbddd9b..4a34a59 100644
 +            record_layout(LayoutPath::QueryFastPath, 10, 2, false);
 +            record_rebuild(Duration::from_millis(7));
 +            record_reuse();
++            note_render_reset("cssom");
 +            record_rebuild(Duration::from_millis(1));
 +            let other = std::thread::spawn(take).join().unwrap();
 +            assert!(other.rebuilds.is_empty(), "telemetry is per thread");
@@ -6053,6 +6249,7 @@ index bbddd9b..4a34a59 100644
 +            assert_eq!(data.stylesheet_cache_misses, 1);
 +            assert_eq!(data.style_fallbacks.get("stylesheet_changed"), Some(&1));
 +            assert_eq!(data.style_fallbacks.len(), 1);
++            assert_eq!(data.render_resets.get("cssom"), Some(&1));
 +            assert!(take().rebuilds.is_empty(), "take resets");
 +        }
 +    }
@@ -6060,7 +6257,7 @@ index bbddd9b..4a34a59 100644
  pub use css::{CssMediaType, Stylesheet, StylesheetCache};
  
  pub mod style;
-@@ -28,7 +179,7 @@ pub use border::{
+@@ -28,7 +189,7 @@ pub use border::{
  pub mod dom;
  pub use dom::{
      layout_dom, layout_dom_with_images, layout_dom_with_resources, AttributeStyleMutation,
@@ -6069,7 +6266,7 @@ index bbddd9b..4a34a59 100644
  };
  
  /// Whether an image MIME type names a format supported by the renderer build.
-@@ -1976,6 +2127,11 @@ pub enum AnimationSampleMode {
+@@ -1976,6 +2137,11 @@ pub enum AnimationSampleMode {
      #[default]
      DocumentTime,
      LocalOverride,
@@ -6081,7 +6278,7 @@ index bbddd9b..4a34a59 100644
  }
  
  #[derive(Debug, Clone, Copy, PartialEq, Default)]
-@@ -2011,6 +2167,13 @@ impl AnimationSample {
+@@ -2011,6 +2177,13 @@ impl AnimationSample {
              mode: AnimationSampleMode::LocalOverride,
          }
      }
