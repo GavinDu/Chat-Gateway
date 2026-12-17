@@ -4795,7 +4795,7 @@ index bbddd9b..26c89a6 100644
  
  pub mod style;
 diff --git a/obscura-render/src/paint.rs b/obscura-render/src/paint.rs
-index 76f8b46..fa37453 100644
+index 76f8b46..9623e24 100644
 --- a/obscura-render/src/paint.rs
 +++ b/obscura-render/src/paint.rs
 @@ -3048,6 +3048,8 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
@@ -4807,7 +4807,45 @@ index 76f8b46..fa37453 100644
      };
      drop(previous);
      prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
-@@ -13329,6 +13331,16 @@ mod tests {
+@@ -3076,9 +3078,7 @@ fn retained_animation_restyle_mutations(
+     };
+     let mut css_nodes = styles
+         .iter()
+-        .filter_map(|(node, style)| {
+-            (style.animation_name.is_some() && style.animation_has_render_effect).then_some(*node)
+-        })
++        .filter_map(|(node, style)| css_animation_sample_may_change(style).then_some(*node))
+         .collect::<std::collections::HashSet<_>>();
+     css_nodes.retain(|node| connected(*node));
+     let mut mutations = css_nodes
+@@ -3224,6 +3224,26 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
+     })
+ }
+ 
++/// Whether a forward document-time sample can change this element's CSS
++/// animation values (#1918). Retained preparation only runs for forward
++/// samples, so local time never decreases. Past a finite active end the value
++/// is fixed (forwards fill or none), and a paused animation holds its time; a
++/// restart or resume needs a style change, which dirties the element anyway.
++/// Unlike `css_animation_is_active`, a zero duration or iteration count still
++/// counts while local time precedes the delay: the fill side flips there.
++fn css_animation_sample_may_change(style: &crate::LayoutStyle) -> bool {
++    if style.animation_name.is_none()
++        || !style.animation_has_render_effect
++        || style.animation_timing.play_state == crate::AnimationPlayState::Paused
++    {
++        return false;
++    }
++    let timing = &style.animation_timing;
++    let end = timing.delay_ms
++        + timing.duration_ms.max(0.0) * timing.iteration_count.max(0.0);
++    !end.is_finite() || style.animation_local_time_ms < end.max(0.0)
++}
++
+ fn css_animation_is_active(style: &crate::LayoutStyle) -> bool {
+     if style.animation_name.is_none()
+         || !style.animation_has_render_effect
+@@ -13329,6 +13349,16 @@ mod tests {
          assert_eq!(pixels.data(), reference.data(), "{context}");
      }
  
@@ -4824,7 +4862,7 @@ index 76f8b46..fa37453 100644
      // Compare retained preparations with fresh layout using independent resource
      // caches and animation histories, including geometry and painted pixels.
      struct QuerySeedCase {
-@@ -13381,6 +13393,90 @@ mod tests {
+@@ -13381,6 +13411,90 @@ mod tests {
          }
      }
  
@@ -4915,7 +4953,7 @@ index 76f8b46..fa37453 100644
      #[test]
      fn query_seed_bounds_large_documents_without_changing_layout() {
          for count in [32, 8200] {
-@@ -13396,7 +13492,12 @@ mod tests {
+@@ -13396,7 +13510,12 @@ mod tests {
              assert_eq!(case.previous.as_ref().unwrap().query_seed.is_some(), count < 8192);
              let marker = tree.get_element_by_id("marker").unwrap();
              case.set_attribute(&tree, marker, "style", "height:20px;background:blue", 1.0);
@@ -4929,7 +4967,7 @@ index 76f8b46..fa37453 100644
          }
      }
  
-@@ -13425,16 +13526,24 @@ mod tests {
+@@ -13425,16 +13544,24 @@ mod tests {
          assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(40.0));
          tree.remove_child(item);
          case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right}.into()], 2.0);
@@ -4958,7 +4996,7 @@ index 76f8b46..fa37453 100644
  
          // With the last matching subject removed, upstream skips the query
          // passes entirely. No retained seed is needed on that path.
-@@ -13451,7 +13560,10 @@ mod tests {
+@@ -13451,7 +13578,10 @@ mod tests {
          }.into()], 5.0);
          let current = case.previous.as_ref().unwrap();
          assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(40.0));
@@ -4970,7 +5008,7 @@ index 76f8b46..fa37453 100644
      }
  
      #[test]
-@@ -13497,7 +13609,7 @@ mod tests {
+@@ -13497,7 +13627,7 @@ mod tests {
              assert!(case.resources.content_image_layout_retries > retries);
              assert!(current.query_seed.is_none());
              case.set_attribute(&tree, marker, "style", &format!("height:{}px", sample + 10.0), sample + 1.0);
@@ -4979,7 +5017,7 @@ index 76f8b46..fa37453 100644
          }
      }
  
-@@ -13532,7 +13644,13 @@ mod tests {
+@@ -13532,7 +13662,13 @@ mod tests {
          case.set_attribute(&tree, damage, "style", "height:10px", 600.0);
          let current = case.previous.as_ref().unwrap();
          assert_eq!(current.layout.styles[&target].opacity, Some(1.0));
@@ -4994,7 +5032,7 @@ index 76f8b46..fa37453 100644
      }
  
      #[test]
-@@ -13594,7 +13712,10 @@ mod tests {
+@@ -13594,7 +13730,10 @@ mod tests {
              crate::AnimationSample::document(0.0), &mut timeline,
          ).unwrap();
          assert_eq!(current.layout.styles[&item].width, crate::Dimension::Px(100.0));
@@ -5006,7 +5044,7 @@ index 76f8b46..fa37453 100644
          for (index, (node, name, value, viewport)) in [
              (item, "class", "item changed", (360.0, 260.0)),
              (container, "class", "narrow", (360.0, 260.0)),
-@@ -13616,7 +13737,7 @@ mod tests {
+@@ -13616,7 +13755,7 @@ mod tests {
                  &tree, viewport, None, &mut oracle_resources, &[], &mut oracle_cache,
                  crate::AnimationSample::document(index as f32 + 1.0), &mut oracle_timeline,
              ).unwrap();
@@ -5015,3 +5053,69 @@ index 76f8b46..fa37453 100644
              assert_query_seed_render_matches(&tree, &mut current, &mut oracle,
                  &mut resources, &mut oracle_resources, &format!("mutation {index}"));
          }
+@@ -13834,6 +13973,65 @@ mod tests {
+         }
+     }
+ 
++    /// #1918: a CSS animation past its finite active end, or paused, cannot
++    /// change on a forward sample, so it must not re-cascade its subtree every
++    /// frame. A zero-duration animation still waiting for its delay can.
++    #[test]
++    fn finished_css_animations_leave_forward_samples_clean() {
++        let tree = parse_html(r#"<style>
++            @keyframes grow { from { width:20px } to { width:80px } }
++            div { height:10px; background:blue }
++            #done { animation:grow 200ms linear forwards }
++            #zero { animation:grow 0s linear 600ms both }
++            #looping { animation:grow 1s linear infinite }
++            #paused { animation:grow 1s linear; animation-play-state:paused }
++            #waiting { animation:grow 1s linear 2s both }
++        </style><div id=done></div><div id=zero></div><div id=looping></div><div id=paused></div><div id=waiting></div>"#);
++        let id = |name| tree.get_element_by_id(name).unwrap();
++        let (done, zero, looping, paused, waiting) =
++            (id("done"), id("zero"), id("looping"), id("paused"), id("waiting"));
++        let viewport = (120.0, 80.0);
++        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
++        let mut oracle_resources = RenderResourceCache::with_loader(|_url: &str| None);
++        let mut cache = crate::css::StylesheetCache::default();
++        let mut oracle_cache = crate::css::StylesheetCache::default();
++        let mut timeline = crate::AnimationTimelineState::default();
++        let mut oracle_timeline = crate::AnimationTimelineState::default();
++        for node in [done, zero, looping, paused, waiting] {
++            timeline.note_start_candidate(node, 0.0);
++            oracle_timeline.note_start_candidate(node, 0.0);
++        }
++        let previous = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
++            &tree, viewport, None, &mut resources, &[], &mut cache,
++            crate::AnimationSample::document(500.0), &mut timeline,
++        ).unwrap();
++        let _ = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
++            &tree, viewport, None, &mut oracle_resources, &[], &mut oracle_cache,
++            crate::AnimationSample::document(500.0), &mut oracle_timeline,
++        ).unwrap();
++        let restyled = retained_animation_restyle_mutations(&tree, &previous.layout.styles, &timeline)
++            .into_iter()
++            .filter_map(|mutation| match mutation {
++                crate::dom::RetainedStyleMutation::Animation { node } => Some(node),
++                _ => None,
++            })
++            .collect::<std::collections::HashSet<_>>();
++        assert_eq!(restyled, std::collections::HashSet::from([zero, looping, waiting]));
++        let zero_before = previous.layout.rects[&zero];
++        let done_before = previous.layout.rects[&done];
++        let retained = prepare_dom_with_retained_styles_with_animation_state(
++            &tree, viewport, None, &mut resources, &[], &mut cache, previous, &[],
++            crate::AnimationSample::document(800.0), &mut timeline,
++        ).unwrap();
++        let oracle = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
++            &tree, viewport, None, &mut oracle_resources, &[], &mut oracle_cache,
++            crate::AnimationSample::document(800.0), &mut oracle_timeline,
++        ).unwrap();
++        assert_ne!(retained.layout.rects[&zero], zero_before, "the delayed fill must flip");
++        assert_eq!(retained.layout.rects[&done], done_before);
++        assert_eq!(retained.layout.rects, oracle.layout.rects);
++    }
++
+     #[test]
+     fn image_accept_advertises_exactly_decodable_mime_types() {
+         assert!(!IMAGE_ACCEPT.contains('*'));
