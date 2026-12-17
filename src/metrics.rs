@@ -1056,7 +1056,9 @@ mod fine_histogram_tests {
         assert!(text.contains("gateway_render_styles_total{shard=\"chatgpt\",kind=\"fresh\"} 34\n"));
         assert!(text.contains("gateway_render_style_fallbacks_total{shard=\"chatgpt\",reason=\"stylesheet_changed\"} 4\n"));
         assert!(text.contains("gateway_render_stylesheet_reparses_total{shard=\"chatgpt\"} 2\n"));
-        assert!(text.contains("gateway_render_resets_total{shard=\"chatgpt\",reason=\"cssom\"} 6\n"));
+        assert!(
+            text.contains("gateway_render_resets_total{shard=\"chatgpt\",reason=\"cssom\"} 6\n")
+        );
     }
 
     #[test]
