@@ -1330,7 +1330,7 @@ impl ObscuraJsRuntime {
         // A new document owns a fresh retained scene and resource cache.
         #[cfg(feature = "render")]
         {
-            gs.prepared_render = None;
+            gs.reset_prepared_render("navigation");
             gs.style_query_cache = None;
             gs.animation_sample = obscura_render::AnimationSample::default();
             gs.animation_timeline = obscura_render::AnimationTimelineState::default();
@@ -1374,7 +1374,7 @@ impl ObscuraJsRuntime {
                 // Relative resources use the document URL when no <base> is
                 // present. Keep already-fetched absolute bytes, but rebuild
                 // candidate selection/layout against the new base.
-                state.prepared_render = None;
+                state.reset_prepared_render("url_changed");
                 state.pending_style_mutations.clear();
                 state.resolved_scroll = None;
             }
@@ -1634,7 +1634,7 @@ impl ObscuraJsRuntime {
                 let media = state.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
                 if state.render_media != media {
                     state.render_media = media;
-                    state.prepared_render = None;
+                    state.reset_prepared_render("media");
                     state.resolved_scroll = None;
                 }
             }
@@ -1712,7 +1712,7 @@ impl ObscuraJsRuntime {
             }
             state.animation_sample = sample;
             if !forward_document_sample {
-                state.prepared_render = None;
+                state.reset_prepared_render("animation_sample");
                 state.pending_style_mutations.clear();
             }
             state.resolved_scroll = None;
@@ -1737,7 +1737,7 @@ impl ObscuraJsRuntime {
         let previous = state.render_media;
         if previous != media {
             state.render_media = media;
-            state.prepared_render = None;
+            state.reset_prepared_render("media");
             state.resolved_scroll = None;
         }
         previous
@@ -1751,6 +1751,9 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn live_animation_sample(&self) -> obscura_render::AnimationSample {
         let state = self.state.borrow();
+        if state.settled_animations {
+            return obscura_render::AnimationSample::settled();
+        }
         obscura_render::AnimationSample::document(
             (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
                 .min(f64::from(f32::MAX)) as f32,
@@ -1763,7 +1766,7 @@ impl ObscuraJsRuntime {
         state.animation_timeline_origin = std::time::Instant::now();
         state.animation_timeline = obscura_render::AnimationTimelineState::default();
         state.animation_sample = obscura_render::AnimationSample::default();
-        state.prepared_render = None;
+        state.reset_prepared_render("animation_reset");
         state.pending_style_mutations.clear();
         state.resolved_scroll = None;
     }
@@ -4089,7 +4092,7 @@ impl ObscuraJsRuntime {
         state.base_url_cache.get_mut().take();
         #[cfg(feature = "render")]
         {
-            state.prepared_render = None;
+            state.reset_prepared_render("dom_taken");
             state.style_query_cache = None;
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);
@@ -10240,6 +10243,29 @@ mod tests {
         assert!(state.style_query_cache.is_none(),
             "animation-only reads must not duplicate an existing retained style graph");
         assert_eq!(state.prepared_render.as_ref().unwrap().animation_sample(), state.animation_sample);
+    }
+
+    /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (#1918): page reads see each
+    /// CSS animation's resting state, and time passing never changes it.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn settled_animations_render_resting_states_as_time_passes() {
+        let mut rt = setup_runtime(r#"<!doctype html><style>
+            @keyframes grow { from { width:10px } to { width:60px } }
+            #ends { height:5px; width:30px; animation:grow 1s linear forwards }
+            #loops { height:5px; width:30px; animation:grow 1s linear infinite }
+        </style><div id=ends></div><div id=loops></div>"#);
+        rt.set_viewport(100.0, 100.0);
+        rt.state.borrow_mut().settled_animations = true;
+        assert_eq!(rt.live_animation_sample(), obscura_render::AnimationSample::settled());
+        let read = r#"['ends','loops'].map(id => document.getElementById(id).getBoundingClientRect().width)"#;
+        rt.evaluate("void 0").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([60, 30]));
+        rt.state.borrow_mut().animation_timeline_origin =
+            std::time::Instant::now() - std::time::Duration::from_millis(400);
+        rt.evaluate("void 0").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([60, 30]));
+        assert_eq!(rt.state.borrow().animation_sample, obscura_render::AnimationSample::settled());
     }
 
     #[cfg(feature = "render")]

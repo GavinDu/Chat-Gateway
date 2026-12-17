@@ -54,6 +54,10 @@ WORKDIR /app
 # Browser admission also checks for worker assets; overriding this cannot enable
 # an incomplete runtime.
 ENV CHAT_GATEWAY_EMBEDDED_BROWSER=disabled
+# Provider pages are rendered to drive chats, never shown: draw CSS animations
+# at their resting state so they never trigger restyles (#1918). Set `live` to
+# advance them with document time instead.
+ENV CHAT_GATEWAY_RENDER_ANIMATIONS=settled
 COPY --from=builder --chown=nonroot:nonroot /app/target/release/chat-gateway-rs /usr/local/bin/chat-gateway-rs
 COPY --from=builder --chown=nonroot:nonroot /app/data /app/data
 COPY --from=builder --chown=nonroot:nonroot /app/sessions /app/sessions

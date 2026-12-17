@@ -4657,7 +4657,15 @@ impl Stylesheet {
             if ancestor_display_none || animation_style.display == crate::Display::None {
                 animation_timeline.suppress_css_animation(nid, animation_sample);
             } else if let Some(name) = animation_style.animation_name.as_deref() {
-                if let Some(keyframes) = self.keyframes.get(name) {
+                let settled = animation_sample.mode == crate::AnimationSampleMode::Settled;
+                let timing = &animation_style.animation_timing;
+                let settled_end = timing.delay_ms
+                    + timing.duration_ms.max(0.0) * timing.iteration_count.max(0.0);
+                if settled && !settled_end.is_finite() {
+                    // An infinite animation has no settled state: keep the
+                    // base style and never restyle for it.
+                    animation_timeline.clear_animation(nid, animation_sample);
+                } else if let Some(keyframes) = self.keyframes.get(name) {
                     style.animation_has_render_effect = !keyframes.tracks.is_empty();
                     style.animation_effect_impact = keyframes
                         .tracks
@@ -4666,14 +4674,18 @@ impl Stylesheet {
                         .map(AnimatedProperty::effect_impact)
                         .max()
                         .unwrap_or_default();
-                    let local_sample = animation_timeline.sample_for(
-                        nid,
-                        crate::AnimationInstanceKey {
-                            name: name.to_string(),
-                        },
-                        animation_style.animation_timing.play_state,
-                        animation_sample,
-                    );
+                    let local_sample = if settled {
+                        crate::AnimationSampleTime { milliseconds: settled_end.max(0.0) }
+                    } else {
+                        animation_timeline.sample_for(
+                            nid,
+                            crate::AnimationInstanceKey {
+                                name: name.to_string(),
+                            },
+                            animation_style.animation_timing.play_state,
+                            animation_sample,
+                        )
+                    };
                     style.animation_local_time_ms = local_sample.milliseconds;
                     sample_animation_properties(
                         keyframes,

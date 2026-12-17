@@ -125,6 +125,21 @@ served (#1918). The gateway drains it about once a second, labelled `shard`:
   made it broad.
 - `gateway_render_stylesheet_reparses_total{shard}`: layouts that re-parsed the
   author stylesheet because it changed.
+- `gateway_render_resets_total{shard,reason}`: times the page runtime dropped
+  its whole retained scene, so the next layout had no styles or container
+  geometry to start from (a `query_converged` rebuild). Reasons: `cssom`,
+  `stylesheet_replaced`, `stylesheet_removed`, `mutation_queue`,
+  `mutation_<command>` (a DOM change the planner cannot represent),
+  `resource_queue`, `waapi_queue`, `animation_sample`, `animation_reset`,
+  `viewport`, `media`, `hover`, `url_changed`, `navigation`, `dom_taken`.
+
+`CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (the Docker image default) draws every
+CSS animation at its resting state: a finite animation at its end (fill-mode
+value or base style), an infinite one at its base style. Animations then never
+trigger restyles, which removes animation-driven rebuilds and the
+`animation_*` fallbacks. Provider pages are never displayed, and the embedded
+engine fires no animation events, so page scripts see only the resting
+styles. Unset or `live` advances animations with document time.
 
 All labels are fixed engine strings. No node ids, selectors, URLs or page text.
 

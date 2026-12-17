@@ -141,6 +141,7 @@ struct MetricData {
     render_reuses: BTreeMap<String, u64>,
     render_styles: BTreeMap<(String, &'static str), u64>,
     render_style_fallbacks: BTreeMap<(String, &'static str), u64>,
+    render_resets: BTreeMap<(String, &'static str), u64>,
     render_stylesheet_reparses: BTreeMap<String, u64>,
     requests: BTreeMap<(String, u16), u64>,
     chat_kinds: BTreeMap<(&'static str, &'static str), u64>,
@@ -332,6 +333,12 @@ impl MetricsRegistry {
             .render_stylesheet_reparses
             .entry(shard.to_owned())
             .or_default() += telemetry.stylesheet_cache_misses;
+        for (reason, count) in &telemetry.render_resets {
+            *data
+                .render_resets
+                .entry((shard.to_owned(), reason))
+                .or_default() += count;
+        }
     }
 
     /// Record one browser polling tick and the number of DOM evaluations used.
@@ -546,6 +553,14 @@ impl MetricsRegistry {
             let _ = writeln!(
                 out,
                 "gateway_render_style_fallbacks_total{{shard=\"{}\",reason=\"{reason}\"}} {count}",
+                escape_label(shard)
+            );
+        }
+        let _ = writeln!(out, "# TYPE gateway_render_resets_total counter");
+        for ((shard, reason), count) in &data.render_resets {
+            let _ = writeln!(
+                out,
+                "gateway_render_resets_total{{shard=\"{}\",reason=\"{reason}\"}} {count}",
                 escape_label(shard)
             );
         }
@@ -878,6 +893,7 @@ mod tests {
             "# TYPE gateway_render_layout_reads_reused_total counter\n",
             "# TYPE gateway_render_styles_total counter\n",
             "# TYPE gateway_render_style_fallbacks_total counter\n",
+            "# TYPE gateway_render_resets_total counter\n",
             "# TYPE gateway_render_stylesheet_reparses_total counter\n",
             "# TYPE gateway_browser_loop_stalls_total counter\n",
             "# TYPE gateway_http_requests_total counter\n",
@@ -1028,6 +1044,7 @@ mod fine_histogram_tests {
             ..Default::default()
         };
         telemetry.style_fallbacks.insert("stylesheet_changed", 2);
+        telemetry.render_resets.insert("cssom", 3);
         metrics.record_render_telemetry("chatgpt", &telemetry);
         metrics.record_render_telemetry("chatgpt", &telemetry);
         let text = metrics.render_with_provider_states(&[]);
@@ -1039,6 +1056,9 @@ mod fine_histogram_tests {
         assert!(text.contains("gateway_render_styles_total{shard=\"chatgpt\",kind=\"fresh\"} 34\n"));
         assert!(text.contains("gateway_render_style_fallbacks_total{shard=\"chatgpt\",reason=\"stylesheet_changed\"} 4\n"));
         assert!(text.contains("gateway_render_stylesheet_reparses_total{shard=\"chatgpt\"} 2\n"));
+        assert!(
+            text.contains("gateway_render_resets_total{shard=\"chatgpt\",reason=\"cssom\"} 6\n")
+        );
     }
 
     #[test]

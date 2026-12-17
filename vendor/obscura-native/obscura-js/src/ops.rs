@@ -467,6 +467,9 @@ pub struct ObscuraState {
     pub animation_task_generation: u64,
     #[cfg(feature = "render")]
     pub animation_sampled_task_generation: u64,
+    /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled`: render CSS animations at
+    /// their settled state instead of advancing them with document time.
+    pub settled_animations: bool,
     /// Connected mutations awaiting dependency-indexed retained style refresh.
     /// Tree changes carry stable node/parent ids so a later geometry read can
     /// coalesce framework DOM churn into one conservative local cascade.
@@ -694,6 +697,7 @@ impl ObscuraState {
             animation_task_generation: 0,
             #[cfg(feature = "render")]
             animation_sampled_task_generation: 0,
+            settled_animations: settled_animations_from_env(),
             #[cfg(feature = "render")]
             pending_style_mutations: Vec::new(),
             #[cfg(feature = "render")]
@@ -744,12 +748,21 @@ impl ObscuraState {
             document_write_inserted_script: Cell::new(false),
         }
     }
+    /// Drop the retained scene (and with it the container-geometry snapshot
+    /// the next layout could start from), counting why (#1918).
+    #[cfg(feature = "render")]
+    pub(crate) fn reset_prepared_render(&mut self, reason: &'static str) {
+        if self.prepared_render.take().is_some() {
+            obscura_render::telemetry::note_render_reset(reason);
+        }
+    }
+
     #[cfg(feature = "render")]
     pub(crate) fn set_viewport(&mut self, width: f64, height: f64) {
         let viewport = (width as f32, height as f32);
         if self.viewport != viewport {
             self.viewport = viewport;
-            self.prepared_render = None;
+            self.reset_prepared_render("viewport");
             self.pending_style_mutations.clear();
             self.resolved_scroll = None;
         }
@@ -2322,7 +2335,7 @@ pub(crate) fn invalidate_render_resource_geometry(state: &mut ObscuraState) {
             obscura_render::RetainedStyleMutation::Resource,
         )
     {
-        state.prepared_render = None;
+        state.reset_prepared_render("resource_queue");
         state.pending_style_mutations.clear();
     }
     state.resolved_scroll = None;
@@ -2335,6 +2348,23 @@ fn render_timing_enabled() -> bool {
 }
 
 #[cfg(feature = "render")]
+/// Fixed telemetry label for a DOM command whose mutation the retained planner
+/// cannot represent.
+#[cfg(feature = "render")]
+fn render_mutation_reset_reason(cmd: &str) -> &'static str {
+    match cmd {
+        "set_attribute" | "set_attribute_ns" => "mutation_set_attribute",
+        "remove_attribute" | "remove_attribute_ns" => "mutation_remove_attribute",
+        "set_form_value" | "set_form_checked" | "set_form_indeterminate" => "mutation_form_state",
+        "append_child" => "mutation_append_child",
+        "remove_child" => "mutation_remove_child",
+        "insert_before" => "mutation_insert_before",
+        "set_inner_html" | "set_inner_html_context" => "mutation_inner_html",
+        "set_text_content" => "mutation_text_content",
+        _ => "mutation_other",
+    }
+}
+
 fn is_render_mutation_command(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -2511,7 +2541,7 @@ fn op_external_stylesheet_set(
         state.activity_generation = state.activity_generation.wrapping_add(1);
         #[cfg(feature = "render")]
         {
-            state.prepared_render = None;
+            state.reset_prepared_render("stylesheet_replaced");
             state.pending_style_mutations.clear();
             state.resolved_scroll = None;
         }
@@ -2536,7 +2566,7 @@ fn op_external_stylesheet_remove(state: &OpState, owner_nid: u32, frame_id: u32)
         state.activity_generation = state.activity_generation.wrapping_add(1);
         #[cfg(feature = "render")]
         {
-            state.prepared_render = None;
+            state.reset_prepared_render("stylesheet_removed");
             state.pending_style_mutations.clear();
             state.resolved_scroll = None;
         }
@@ -2568,7 +2598,7 @@ fn invalidate_cssom_render(state: &mut ObscuraState) {
     state.activity_generation = state.activity_generation.wrapping_add(1);
     #[cfg(feature = "render")]
     {
-        state.prepared_render = None;
+        state.reset_prepared_render("cssom");
         state.pending_style_mutations.clear();
         state.resolved_scroll = None;
     }
@@ -2862,11 +2892,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 let retained = state.prepared_render.is_some()
                     && queue_retained_style_mutation(&mut state.pending_style_mutations, mutation);
                 if !retained {
-                    state.prepared_render = None;
+                    state.reset_prepared_render("mutation_queue");
                     state.pending_style_mutations.clear();
                 }
             } else {
-                state.prepared_render = None;
+                state.reset_prepared_render(render_mutation_reset_reason(&cmd));
                 state.pending_style_mutations.clear();
             }
             state.resolved_scroll = None;
@@ -8619,7 +8649,7 @@ fn invalidate_waapi_render(state: &mut ObscuraState, node: NodeId) {
             obscura_render::RetainedStyleMutation::WaapiAnimation { node },
         )
     {
-        state.prepared_render = None;
+        state.reset_prepared_render("waapi_queue");
         state.pending_style_mutations.clear();
     }
     state.resolved_scroll = None;
@@ -9005,16 +9035,27 @@ fn ensure_prepared_box_metrics(
     ensure_prepared_render_with_base_url(state, base_url)
 }
 
+/// Embedder choice read once per page state; unset or any other value keeps
+/// live document-time animations.
+fn settled_animations_from_env() -> bool {
+    std::env::var("CHAT_GATEWAY_RENDER_ANIMATIONS")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("settled"))
+}
+
 #[cfg(feature = "render")]
 pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
     if state.animation_sampled_task_generation == state.animation_task_generation {
         return;
     }
     state.animation_sampled_task_generation = state.animation_task_generation;
-    let sample = obscura_render::AnimationSample::document(
-        (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0).min(f64::from(f32::MAX))
-            as f32,
-    );
+    let sample = if state.settled_animations {
+        obscura_render::AnimationSample::settled()
+    } else {
+        obscura_render::AnimationSample::document(
+            (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
+                .min(f64::from(f32::MAX)) as f32,
+        )
+    };
     if state.animation_sample == sample {
         return;
     }
@@ -9034,7 +9075,7 @@ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
         && sample.time.milliseconds > state.animation_sample.time.milliseconds;
     state.animation_sample = sample;
     if !forward_document_sample {
-        state.prepared_render = None;
+        state.reset_prepared_render("animation_sample");
         state.pending_style_mutations.clear();
     }
     state.resolved_scroll = None;
@@ -9898,7 +9939,7 @@ fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
     });
     if changed {
         state.activity_generation = state.activity_generation.wrapping_add(1);
-        state.prepared_render = None;
+        state.reset_prepared_render("hover");
         state.pending_style_mutations.clear();
         state.resolved_scroll = None;
     }
