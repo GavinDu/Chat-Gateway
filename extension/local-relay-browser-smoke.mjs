@@ -18,6 +18,17 @@ const port = reservation.address().port;
 await new Promise(resolve => reservation.close(resolve));
 const base = "http://127.0.0.1:" + port;
 let context, gateway;
+// Chromium can abort the first navigation to a just-loaded extension page
+// (`net::ERR_ABORTED; maybe frame was detached?`, #1964). Retry only that.
+async function openExtensionPage(page, url) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await page.goto(url); }
+    catch (error) {
+      if (attempt >= 3 || !String(error?.message).includes("ERR_ABORTED")) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250 * attempt));
+    }
+  }
+}
 try {
   await writeFile(join(temp, "config.json"), JSON.stringify({providers:[]}));
   await cp(root, join(temp, "extension"), {recursive:true});
@@ -107,7 +118,7 @@ try {
   }
   assert.ok(worker, "Installed extension worker storage unavailable after bounded startup");
   const popup = await context.newPage();
-  await popup.goto("chrome-extension://" + id + "/popup.html");
+  await openExtensionPage(popup, "chrome-extension://" + id + "/popup.html");
   try {
     await popup.locator("#linked:not([hidden])").waitFor({timeout:20000});
   } catch (error) {

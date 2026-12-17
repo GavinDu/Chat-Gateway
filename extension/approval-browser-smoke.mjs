@@ -14,6 +14,17 @@ const server=net.createServer();await new Promise(r=>server.listen(0,'127.0.0.1'
 const port=server.address().port;await new Promise(r=>server.close(r));
 const base='http://127.0.0.1:'+port;
 let context,gateway;
+// Chromium can abort the first navigation to a just-loaded extension page
+// (`net::ERR_ABORTED; maybe frame was detached?`, #1964). Retry only that.
+async function openExtensionPage(page,url){
+ for(let attempt=1;;attempt++){
+  try {return await page.goto(url);}
+  catch(error){
+   if(attempt>=3||!String(error?.message).includes('ERR_ABORTED'))throw error;
+   await new Promise(r=>setTimeout(r,250*attempt));
+  }
+ }
+}
 try {
  await writeFile(join(temp,'config.json'),JSON.stringify({providers:[]}));
  await cp(root,join(temp,'extension'),{recursive:true});
@@ -42,7 +53,7 @@ try {
  context.on('response',async response=>{if(response.url()===base+'/relay/v1/status'){const headers=await response.request().allHeaders();console.log('Provider status HTTP:',response.status(),'Origin:',headers.origin||'(absent)');}});
  const worker=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker');
  const id=new URL(worker.url()).host;
- const popup=await context.newPage();await popup.goto('chrome-extension://'+id+'/popup.html');
+ const popup=await context.newPage();await openExtensionPage(popup,'chrome-extension://'+id+'/popup.html');
  assert.equal(await popup.locator('#code').isVisible(),false);
  await popup.locator('#gateway').fill(base);
  const approvalTab=context.waitForEvent('page');
@@ -60,7 +71,7 @@ try {
   globalThis.restoreConnectionWorker=()=>{chrome.runtime.sendMessage=sendMessage;};
   chrome.runtime.sendMessage=async message=>message?.type==='poll-connection'?undefined:sendMessage(message);
  });
- await reopened.goto('chrome-extension://'+id+'/popup.html');
+ await openExtensionPage(reopened,'chrome-extension://'+id+'/popup.html');
  await reopened.locator('#message').filter({hasText:'connection worker did not respond'}).waitFor();
  assert.equal(await reopened.locator('#pairing').isVisible(),true);
  console.log('PASS missing worker acknowledgement is actionable instead of showing endless approval waiting');
