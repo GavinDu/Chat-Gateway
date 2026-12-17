@@ -846,10 +846,28 @@ index ae47e5c..3976cf8 100644
  pub use obscura_render::{
      configure_font_directories, screenshot_png, screenshot_png_scrolled,
 diff --git a/obscura-js/src/ops.rs b/obscura-js/src/ops.rs
-index 866027d..3b63d5f 100644
+index 866027d..816be1a 100644
 --- a/obscura-js/src/ops.rs
 +++ b/obscura-js/src/ops.rs
-@@ -1065,6 +1065,536 @@ async fn op_fetch_body(
+@@ -467,6 +467,9 @@ pub struct ObscuraState {
+     pub animation_task_generation: u64,
+     #[cfg(feature = "render")]
+     pub animation_sampled_task_generation: u64,
++    /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled`: render CSS animations at
++    /// their settled state instead of advancing them with document time.
++    pub settled_animations: bool,
+     /// Connected mutations awaiting dependency-indexed retained style refresh.
+     /// Tree changes carry stable node/parent ids so a later geometry read can
+     /// coalesce framework DOM churn into one conservative local cascade.
+@@ -694,6 +697,7 @@ impl ObscuraState {
+             animation_task_generation: 0,
+             #[cfg(feature = "render")]
+             animation_sampled_task_generation: 0,
++            settled_animations: settled_animations_from_env(),
+             #[cfg(feature = "render")]
+             pending_style_mutations: Vec::new(),
+             #[cfg(feature = "render")]
+@@ -1065,6 +1069,536 @@ async fn op_fetch_body(
      result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
  }
  
@@ -1386,7 +1404,7 @@ index 866027d..3b63d5f 100644
  async fn fetch_body_result(
      state: &RefCell<OpState>,
      mut metadata: serde_json::Value,
-@@ -1586,7 +2116,19 @@ fn retained_style_mutation(
+@@ -1586,7 +2120,19 @@ fn retained_style_mutation(
          }
          "remove_child" => {
              let old_parent = dom.with_node(node, |node| node.parent)??;
@@ -1407,7 +1425,7 @@ index 866027d..3b63d5f 100644
          }
          "insert_before" => {
              let reference = NodeId::new(arg2.parse::<u32>().ok()?);
-@@ -3512,6 +4054,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
+@@ -3512,6 +4058,42 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
      cross_origin || !matches!(method, "GET" | "HEAD")
  }
  
@@ -1450,7 +1468,7 @@ index 866027d..3b63d5f 100644
  /// Strip headers that must not survive a redirect. On a redirect that changes
  /// origin, credential headers (`Authorization`, `Proxy-Authorization`, an
  /// explicit `Cookie`) are removed so they are not forwarded to a different
-@@ -3927,6 +4505,10 @@ async fn fetch_url_inner(
+@@ -3927,6 +4509,10 @@ async fn fetch_url_inner(
          url
      );
  
@@ -1461,7 +1479,7 @@ index 866027d..3b63d5f 100644
      let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
          let state_borrow = state.borrow();
          let gs = state_borrow.borrow::<SharedState>().clone();
-@@ -4188,7 +4770,20 @@ async fn fetch_url_inner(
+@@ -4188,7 +4774,20 @@ async fn fetch_url_inner(
                      headers: custom_headers.clone(),
                      resource_type,
                  };
@@ -1483,7 +1501,7 @@ index 866027d..3b63d5f 100644
              }
          }
      }
-@@ -4306,6 +4901,7 @@ async fn fetch_url_inner(
+@@ -4306,6 +4905,7 @@ async fn fetch_url_inner(
                  cancel,
                  network_guard,
                  resource_type,
@@ -1491,7 +1509,7 @@ index 866027d..3b63d5f 100644
              )
              .await;
          }
-@@ -4325,6 +4921,7 @@ async fn fetch_url_inner(
+@@ -4325,6 +4925,7 @@ async fn fetch_url_inner(
      let mut redirected_from = Vec::new();
      let mut crossed_origin = is_cross_origin;
      let cookie_initiator = url::Url::parse(&page_origin).ok();
@@ -1499,7 +1517,7 @@ index 866027d..3b63d5f 100644
      let response = loop {
          let mut req = client
              .request(current_method.clone(), &current_url)
-@@ -4337,6 +4934,18 @@ async fn fetch_url_inner(
+@@ -4337,6 +4938,18 @@ async fn fetch_url_inner(
          if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
              req = req.header("Origin", &page_origin);
          }
@@ -1518,7 +1536,7 @@ index 866027d..3b63d5f 100644
  
          let credentials_allowed = credentials.allows(&page_origin, &current_url);
          if credentials_allowed {
-@@ -4542,7 +5151,7 @@ async fn fetch_url_inner(
+@@ -4542,7 +5155,7 @@ async fn fetch_url_inner(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1527,7 +1545,7 @@ index 866027d..3b63d5f 100644
          "status": if opaque { 0 } else { status },
          "requestId": request_id,
          "url": current_url,
-@@ -4550,39 +5159,85 @@ async fn fetch_url_inner(
+@@ -4550,39 +5163,85 @@ async fn fetch_url_inner(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1642,7 +1660,7 @@ index 866027d..3b63d5f 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -4629,6 +5284,7 @@ async fn stealth_fetch_all(
+@@ -4629,6 +5288,7 @@ async fn stealth_fetch_all(
      cancel: Option<Rc<CancelHandle>>,
      network_guard: FetchNetworkGuard,
      resource_type: ResourceType,
@@ -1650,7 +1668,7 @@ index 866027d..3b63d5f 100644
  ) -> Result<String, deno_error::JsErrorBox> {
      let mut current_url = url.clone();
      let mut current_method = method;
-@@ -4642,6 +5298,7 @@ async fn stealth_fetch_all(
+@@ -4642,6 +5302,7 @@ async fn stealth_fetch_all(
          .map(|request_origin| request_origin != page_origin)
          .unwrap_or(false);
      let cookie_initiator = url::Url::parse(&page_origin).ok();
@@ -1658,7 +1676,7 @@ index 866027d..3b63d5f 100644
  
      let response = loop {
          let parsed_current = match url::Url::parse(&current_url) {
-@@ -4660,6 +5317,18 @@ async fn stealth_fetch_all(
+@@ -4660,6 +5321,18 @@ async fn stealth_fetch_all(
          if sends_origin_header(&current_method, current_is_cross_origin) {
              req_headers.insert("origin".to_string(), page_origin.clone());
          }
@@ -1677,7 +1695,7 @@ index 866027d..3b63d5f 100644
          for (k, v) in &current_headers {
              req_headers.insert(k.to_lowercase(), v.clone());
          }
-@@ -4676,7 +5345,7 @@ async fn stealth_fetch_all(
+@@ -4676,7 +5349,7 @@ async fn stealth_fetch_all(
              }
          });
          let r = stealth
@@ -1686,7 +1704,7 @@ index 866027d..3b63d5f 100644
                  &current_method,
                  &parsed_current,
                  &req_headers,
-@@ -4796,7 +5465,7 @@ async fn stealth_fetch_all(
+@@ -4796,7 +5469,7 @@ async fn stealth_fetch_all(
          visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
      };
  
@@ -1695,7 +1713,7 @@ index 866027d..3b63d5f 100644
          "status": if opaque { 0 } else { status },
          "requestId": network_guard.event.as_ref().unwrap().request_id,
          "url": current_url,
-@@ -4804,37 +5473,72 @@ async fn stealth_fetch_all(
+@@ -4804,37 +5477,72 @@ async fn stealth_fetch_all(
          "opaque": opaque,
          "headers": script_headers,
      });
@@ -1796,7 +1814,7 @@ index 866027d..3b63d5f 100644
      });
      fetch_body_result(&state, metadata, body, internal_load, cancel).await
  }
-@@ -5549,8 +6253,19 @@ mod tests {
+@@ -5549,8 +6257,19 @@ mod tests {
          let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
          let addr = listener.local_addr().unwrap();
          tokio::spawn(async move {
@@ -1817,7 +1835,7 @@ index 866027d..3b63d5f 100644
              let mut header = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
              if with_content_length {
                  header.push_str(&format!("Content-Length: {body_len}\r\n"));
-@@ -7781,6 +8496,9 @@ pub fn build_extension() -> Extension {
+@@ -7781,6 +8500,9 @@ pub fn build_extension() -> Extension {
          op_fetch_cancel_handle(),
          op_abort_signal_state(),
          op_fetch_body(),
@@ -1827,7 +1845,7 @@ index 866027d..3b63d5f 100644
          op_get_cookies(),
          op_set_cookie(),
          op_storage_access(),
-@@ -8130,6 +8848,8 @@ fn ensure_prepared_render_with_base_url(
+@@ -8130,6 +8852,8 @@ fn ensure_prepared_render_with_base_url(
          incompatible || prepared.animation_sample() != animation_sample
      }) || !state.pending_style_mutations.is_empty();
      if needs_rebuild {
@@ -1836,7 +1854,7 @@ index 866027d..3b63d5f 100644
          if let Some(dom) = state.dom.as_ref() {
              state.animation_timeline.materialize_start_candidates(dom);
          }
-@@ -8200,6 +8920,9 @@ fn ensure_prepared_render_with_base_url(
+@@ -8200,6 +8924,9 @@ fn ensure_prepared_render_with_base_url(
          }
          state.prepared_render = Some(prepared);
          state.resolved_scroll = None;
@@ -1846,7 +1864,7 @@ index 866027d..3b63d5f 100644
      }
      state.prepared_render.as_ref()
  }
-@@ -8232,6 +8955,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
+@@ -8232,6 +8959,7 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
                      || prepared.can_reuse_geometry_for_animation_sample(state.animation_sample))
          });
      if reusable {
@@ -1854,7 +1872,7 @@ index 866027d..3b63d5f 100644
          return state.prepared_render.as_ref();
      }
      ensure_prepared_render_with_base_url(state, base_url)
-@@ -8275,6 +8999,7 @@ fn ensure_prepared_box_metrics(
+@@ -8275,21 +9003,33 @@ fn ensure_prepared_box_metrics(
          })
          && (state.pending_style_mutations.is_empty() || paint_only_inline_styles);
      if reusable {
@@ -1862,8 +1880,38 @@ index 866027d..3b63d5f 100644
          return state.prepared_render.as_ref();
      }
      ensure_prepared_render_with_base_url(state, base_url)
+ }
+ 
++/// Embedder choice read once per page state; unset or any other value keeps
++/// live document-time animations.
++fn settled_animations_from_env() -> bool {
++    std::env::var("CHAT_GATEWAY_RENDER_ANIMATIONS")
++        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("settled"))
++}
++
+ #[cfg(feature = "render")]
+ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
+     if state.animation_sampled_task_generation == state.animation_task_generation {
+         return;
+     }
+     state.animation_sampled_task_generation = state.animation_task_generation;
+-    let sample = obscura_render::AnimationSample::document(
+-        (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0).min(f64::from(f32::MAX))
+-            as f32,
+-    );
++    let sample = if state.settled_animations {
++        obscura_render::AnimationSample::settled()
++    } else {
++        obscura_render::AnimationSample::document(
++            (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
++                .min(f64::from(f32::MAX)) as f32,
++        )
++    };
+     if state.animation_sample == sample {
+         return;
+     }
 diff --git a/obscura-js/src/runtime.rs b/obscura-js/src/runtime.rs
-index e9398b1..21758f9 100644
+index e9398b1..231cba4 100644
 --- a/obscura-js/src/runtime.rs
 +++ b/obscura-js/src/runtime.rs
 @@ -431,7 +431,14 @@ impl Drop for WatchdogToken {
@@ -1898,7 +1946,17 @@ index e9398b1..21758f9 100644
              let heap_limit_state = std::sync::Arc::new(HeapLimitState::default());
              install_heap_limit_guard(
                  &mut runtime,
-@@ -3584,7 +3593,13 @@ impl ObscuraJsRuntime {
+@@ -1742,6 +1751,9 @@ impl ObscuraJsRuntime {
+     #[cfg(feature = "render")]
+     pub fn live_animation_sample(&self) -> obscura_render::AnimationSample {
+         let state = self.state.borrow();
++        if state.settled_animations {
++            return obscura_render::AnimationSample::settled();
++        }
+         obscura_render::AnimationSample::document(
+             (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
+                 .min(f64::from(f32::MAX)) as f32,
+@@ -3584,7 +3596,13 @@ impl ObscuraJsRuntime {
          let fired = token.stop();
          if fired {
              self.runtime().v8_isolate().cancel_terminate_execution();
@@ -1913,7 +1971,7 @@ index e9398b1..21758f9 100644
          }
          fired
      }
-@@ -4587,6 +4602,23 @@ mod tests {
+@@ -4587,6 +4605,23 @@ mod tests {
      #[cfg(obscura_external_bootstrap)]
      #[test]
      fn snapshot_core_methods_have_bytecode_before_first_use() {
@@ -1937,7 +1995,7 @@ index e9398b1..21758f9 100644
          crate::v8_flags::set_v8_flags("--allow-natives-syntax");
          let mut rt = super::ObscuraJsRuntime::new();
          assert_eq!(rt.evaluate(r#"(() => {
-@@ -6046,6 +6078,160 @@ mod tests {
+@@ -6046,6 +6081,160 @@ mod tests {
          );
      }
  
@@ -2098,6 +2156,36 @@ index e9398b1..21758f9 100644
      #[tokio::test(flavor = "current_thread")]
      async fn worker_initializes_once_and_retains_message_state() {
          let mut rt = setup_runtime("<html><body></body></html>");
+@@ -10056,6 +10245,29 @@ mod tests {
+         assert_eq!(state.prepared_render.as_ref().unwrap().animation_sample(), state.animation_sample);
+     }
+ 
++    /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (#1918): page reads see each
++    /// CSS animation's resting state, and time passing never changes it.
++    #[cfg(feature = "render")]
++    #[tokio::test(flavor = "current_thread")]
++    async fn settled_animations_render_resting_states_as_time_passes() {
++        let mut rt = setup_runtime(r#"<!doctype html><style>
++            @keyframes grow { from { width:10px } to { width:60px } }
++            #ends { height:5px; width:30px; animation:grow 1s linear forwards }
++            #loops { height:5px; width:30px; animation:grow 1s linear infinite }
++        </style><div id=ends></div><div id=loops></div>"#);
++        rt.set_viewport(100.0, 100.0);
++        rt.state.borrow_mut().settled_animations = true;
++        assert_eq!(rt.live_animation_sample(), obscura_render::AnimationSample::settled());
++        let read = r#"['ends','loops'].map(id => document.getElementById(id).getBoundingClientRect().width)"#;
++        rt.evaluate("void 0").unwrap();
++        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([60, 30]));
++        rt.state.borrow_mut().animation_timeline_origin =
++            std::time::Instant::now() - std::time::Duration::from_millis(400);
++        rt.evaluate("void 0").unwrap();
++        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([60, 30]));
++        assert_eq!(rt.state.borrow().animation_sample, obscura_render::AnimationSample::settled());
++    }
++
+     #[cfg(feature = "render")]
+     #[tokio::test(flavor = "current_thread")]
+     async fn computed_style_sibling_reads_do_not_repeat_the_ancestor_cascade() {
 diff --git a/obscura-net/Cargo.toml b/obscura-net/Cargo.toml
 index 3bc5119..e7dae7c 100644
 --- a/obscura-net/Cargo.toml
@@ -2520,7 +2608,7 @@ index 2f67d18..b7c610a 100644
      async fn tracker_blocking_navigation_request() {
          assert_tracker_blocking_request(false).await;
 diff --git a/obscura-render/src/css.rs b/obscura-render/src/css.rs
-index 81d5235..472abab 100644
+index 81d5235..dfe00dd 100644
 --- a/obscura-render/src/css.rs
 +++ b/obscura-render/src/css.rs
 @@ -84,6 +84,11 @@ impl InvalidationReaches {
@@ -2545,7 +2633,7 @@ index 81d5235..472abab 100644
      relative_keys: Vec<RelationalSelectorKey>,
      pub anchor_reaches: InvalidationReaches,
      pub unkeyed_subject: bool,
-@@ -133,21 +139,110 @@ pub(crate) struct RelationalInvalidation {
+@@ -133,23 +139,112 @@ pub(crate) struct RelationalInvalidation {
      pub structural_side_effect: bool,
      pub text_side_effect: bool,
      pub unrepresentable_outer_path: bool,
@@ -2616,9 +2704,9 @@ index 81d5235..472abab 100644
 +                .any(|key| relational_key_may_match(Some(key), tree, node)),
 +        };
 +        own && has_context_ancestor(self.context_keys.as_ref(), tree, node)
-+    }
-+}
-+
+     }
+ }
+ 
 +/// The compound a subject requires through the step directly left of it:
 +/// an ancestor (descendant or child step) or a preceding sibling (`+`/`~`),
 +/// carrying one of `keys` (#1918). Whether that compound itself changes is
@@ -2653,11 +2741,13 @@ index 81d5235..472abab 100644
 +            return true;
 +        }
 +        current = step(id);
-     }
++    }
 +    false
- }
- 
++}
++
  fn relational_key_may_match(
+     key: Option<&RelationalSelectorKey>,
+     tree: &DomTree,
 @@ -186,8 +281,56 @@ fn relational_key_may_match(
  }
  
@@ -3280,7 +3370,51 @@ index 81d5235..472abab 100644
      );
  }
  
-@@ -7671,14 +8234,18 @@ mod tests {
+@@ -4094,7 +4657,15 @@ impl Stylesheet {
+             if ancestor_display_none || animation_style.display == crate::Display::None {
+                 animation_timeline.suppress_css_animation(nid, animation_sample);
+             } else if let Some(name) = animation_style.animation_name.as_deref() {
+-                if let Some(keyframes) = self.keyframes.get(name) {
++                let settled = animation_sample.mode == crate::AnimationSampleMode::Settled;
++                let timing = &animation_style.animation_timing;
++                let settled_end = timing.delay_ms
++                    + timing.duration_ms.max(0.0) * timing.iteration_count.max(0.0);
++                if settled && !settled_end.is_finite() {
++                    // An infinite animation has no settled state: keep the
++                    // base style and never restyle for it.
++                    animation_timeline.clear_animation(nid, animation_sample);
++                } else if let Some(keyframes) = self.keyframes.get(name) {
+                     style.animation_has_render_effect = !keyframes.tracks.is_empty();
+                     style.animation_effect_impact = keyframes
+                         .tracks
+@@ -4103,14 +4674,18 @@ impl Stylesheet {
+                         .map(AnimatedProperty::effect_impact)
+                         .max()
+                         .unwrap_or_default();
+-                    let local_sample = animation_timeline.sample_for(
+-                        nid,
+-                        crate::AnimationInstanceKey {
+-                            name: name.to_string(),
+-                        },
+-                        animation_style.animation_timing.play_state,
+-                        animation_sample,
+-                    );
++                    let local_sample = if settled {
++                        crate::AnimationSampleTime { milliseconds: settled_end.max(0.0) }
++                    } else {
++                        animation_timeline.sample_for(
++                            nid,
++                            crate::AnimationInstanceKey {
++                                name: name.to_string(),
++                            },
++                            animation_style.animation_timing.play_state,
++                            animation_sample,
++                        )
++                    };
+                     style.animation_local_time_ms = local_sample.milliseconds;
+                     sample_animation_properties(
+                         keyframes,
+@@ -7671,14 +8246,18 @@ mod tests {
          assert!(map.requires_conservative_invalidation());
          assert!(map.conservative_rule_orders().len() >= 3);
          assert!(!map.has_unkeyed_relational_rules());
@@ -3307,7 +3441,7 @@ index 81d5235..472abab 100644
          assert!(dependencies_reach(
              map.class_dependencies("eligible"),
              InvalidationReaches::CONSERVATIVE,
-@@ -7706,6 +8273,190 @@ mod tests {
+@@ -7706,6 +8285,190 @@ mod tests {
          }
      }
  
@@ -5765,7 +5899,7 @@ index 125c1d6..9c01c7c 100644
          .filter(|event| {
              boundary_event_on_line(item, event, line_start, line_end)
 diff --git a/obscura-render/src/lib.rs b/obscura-render/src/lib.rs
-index bbddd9b..c2c7156 100644
+index bbddd9b..4a34a59 100644
 --- a/obscura-render/src/lib.rs
 +++ b/obscura-render/src/lib.rs
 @@ -14,6 +14,157 @@
@@ -5935,8 +6069,34 @@ index bbddd9b..c2c7156 100644
  };
  
  /// Whether an image MIME type names a format supported by the renderer build.
+@@ -1976,6 +2127,11 @@ pub enum AnimationSampleMode {
+     #[default]
+     DocumentTime,
+     LocalOverride,
++    /// Every CSS animation shows its settled state: a finite animation its
++    /// after-phase (fill-mode end value or the base style), an infinite one
++    /// the base style. The sample never advances, so animations never
++    /// restyle. For embedders that need the page's resting state, not motion.
++    Settled,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Default)]
+@@ -2011,6 +2167,13 @@ impl AnimationSample {
+             mode: AnimationSampleMode::LocalOverride,
+         }
+     }
++
++    pub fn settled() -> Self {
++        Self {
++            time: AnimationSampleTime { milliseconds: 0.0 },
++            mode: AnimationSampleMode::Settled,
++        }
++    }
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 diff --git a/obscura-render/src/paint.rs b/obscura-render/src/paint.rs
-index 76f8b46..a6a011e 100644
+index 76f8b46..01a226e 100644
 --- a/obscura-render/src/paint.rs
 +++ b/obscura-render/src/paint.rs
 @@ -3048,6 +3048,8 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
@@ -6206,7 +6366,7 @@ index 76f8b46..a6a011e 100644
              assert_query_seed_render_matches(&tree, &mut current, &mut oracle,
                  &mut resources, &mut oracle_resources, &format!("mutation {index}"));
          }
-@@ -13834,6 +13973,65 @@ mod tests {
+@@ -13834,6 +13973,101 @@ mod tests {
          }
      }
  
@@ -6267,6 +6427,42 @@ index 76f8b46..a6a011e 100644
 +        assert_ne!(retained.layout.rects[&zero], zero_before, "the delayed fill must flip");
 +        assert_eq!(retained.layout.rects[&done], done_before);
 +        assert_eq!(retained.layout.rects, oracle.layout.rects);
++    }
++
++    /// A settled sample renders each CSS animation's resting state and never
++    /// asks for another animation restyle (#1918).
++    #[test]
++    fn settled_animation_sample_renders_resting_states_without_restyles() {
++        let tree = parse_html(r#"<style>
++            @keyframes grow { from { width:20px } to { width:80px } }
++            @keyframes fade { from { opacity:0 } to { opacity:1 } }
++            div { height:10px; width:40px; background:blue }
++            #forwards { animation:grow 200ms linear 50ms forwards }
++            #none { animation:grow 5s linear }
++            #looping { animation:grow 1s linear infinite }
++            #reveal { opacity:0; animation:fade 300ms ease-out both }
++            #paused { animation:grow 1s linear forwards; animation-play-state:paused }
++        </style><div id=forwards></div><div id=none></div><div id=looping></div><div id=reveal></div><div id=paused></div>"#);
++        let id = |name| tree.get_element_by_id(name).unwrap();
++        let viewport = (120.0, 80.0);
++        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
++        let mut cache = crate::css::StylesheetCache::default();
++        let mut timeline = crate::AnimationTimelineState::default();
++        let prepared = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
++            &tree, viewport, None, &mut resources, &[], &mut cache,
++            crate::AnimationSample::settled(), &mut timeline,
++        ).unwrap();
++        let width = |name| prepared.layout.rects[&id(name)].width;
++        assert_eq!(width("forwards"), 80.0, "fill forwards shows the end value");
++        assert_eq!(width("none"), 40.0, "no fill returns to the base style");
++        assert_eq!(width("looping"), 40.0, "an infinite animation keeps the base style");
++        assert_eq!(width("paused"), 80.0, "a paused animation still settles");
++        let reveal = &prepared.layout.styles[&id("reveal")];
++        assert_eq!(reveal.opacity, Some(1.0), "a fade-in ends visible");
++        assert!(
++            retained_animation_restyle_mutations(&tree, &prepared.layout.styles, &timeline).is_empty(),
++            "settled animations never restyle"
++        );
 +    }
 +
      #[test]

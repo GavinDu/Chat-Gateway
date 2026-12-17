@@ -2127,6 +2127,11 @@ pub enum AnimationSampleMode {
     #[default]
     DocumentTime,
     LocalOverride,
+    /// Every CSS animation shows its settled state: a finite animation its
+    /// after-phase (fill-mode end value or the base style), an infinite one
+    /// the base style. The sample never advances, so animations never
+    /// restyle. For embedders that need the page's resting state, not motion.
+    Settled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -2160,6 +2165,13 @@ impl AnimationSample {
         Self {
             time: AnimationSampleTime { milliseconds },
             mode: AnimationSampleMode::LocalOverride,
+        }
+    }
+
+    pub fn settled() -> Self {
+        Self {
+            time: AnimationSampleTime { milliseconds: 0.0 },
+            mode: AnimationSampleMode::Settled,
         }
     }
 }

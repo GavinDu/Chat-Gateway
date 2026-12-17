@@ -1751,6 +1751,9 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn live_animation_sample(&self) -> obscura_render::AnimationSample {
         let state = self.state.borrow();
+        if state.settled_animations {
+            return obscura_render::AnimationSample::settled();
+        }
         obscura_render::AnimationSample::document(
             (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
                 .min(f64::from(f32::MAX)) as f32,
@@ -10240,6 +10243,29 @@ mod tests {
         assert!(state.style_query_cache.is_none(),
             "animation-only reads must not duplicate an existing retained style graph");
         assert_eq!(state.prepared_render.as_ref().unwrap().animation_sample(), state.animation_sample);
+    }
+
+    /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (#1918): page reads see each
+    /// CSS animation's resting state, and time passing never changes it.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn settled_animations_render_resting_states_as_time_passes() {
+        let mut rt = setup_runtime(r#"<!doctype html><style>
+            @keyframes grow { from { width:10px } to { width:60px } }
+            #ends { height:5px; width:30px; animation:grow 1s linear forwards }
+            #loops { height:5px; width:30px; animation:grow 1s linear infinite }
+        </style><div id=ends></div><div id=loops></div>"#);
+        rt.set_viewport(100.0, 100.0);
+        rt.state.borrow_mut().settled_animations = true;
+        assert_eq!(rt.live_animation_sample(), obscura_render::AnimationSample::settled());
+        let read = r#"['ends','loops'].map(id => document.getElementById(id).getBoundingClientRect().width)"#;
+        rt.evaluate("void 0").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([60, 30]));
+        rt.state.borrow_mut().animation_timeline_origin =
+            std::time::Instant::now() - std::time::Duration::from_millis(400);
+        rt.evaluate("void 0").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([60, 30]));
+        assert_eq!(rt.state.borrow().animation_sample, obscura_render::AnimationSample::settled());
     }
 
     #[cfg(feature = "render")]

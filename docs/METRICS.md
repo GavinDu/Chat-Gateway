@@ -126,6 +126,14 @@ served (#1918). The gateway drains it about once a second, labelled `shard`:
 - `gateway_render_stylesheet_reparses_total{shard}`: layouts that re-parsed the
   author stylesheet because it changed.
 
+`CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (the Docker image default) draws every
+CSS animation at its resting state: a finite animation at its end (fill-mode
+value or base style), an infinite one at its base style. Animations then never
+trigger restyles, which removes animation-driven rebuilds and the
+`animation_*` fallbacks. Provider pages are never displayed, and the embedded
+engine fires no animation events, so page scripts see only the resting
+styles. Unset or `live` advances animations with document time.
+
 All labels are fixed engine strings. No node ids, selectors, URLs or page text.
 
 ## Performance measurement contract

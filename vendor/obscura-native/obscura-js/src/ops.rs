@@ -467,6 +467,9 @@ pub struct ObscuraState {
     pub animation_task_generation: u64,
     #[cfg(feature = "render")]
     pub animation_sampled_task_generation: u64,
+    /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled`: render CSS animations at
+    /// their settled state instead of advancing them with document time.
+    pub settled_animations: bool,
     /// Connected mutations awaiting dependency-indexed retained style refresh.
     /// Tree changes carry stable node/parent ids so a later geometry read can
     /// coalesce framework DOM churn into one conservative local cascade.
@@ -694,6 +697,7 @@ impl ObscuraState {
             animation_task_generation: 0,
             #[cfg(feature = "render")]
             animation_sampled_task_generation: 0,
+            settled_animations: settled_animations_from_env(),
             #[cfg(feature = "render")]
             pending_style_mutations: Vec::new(),
             #[cfg(feature = "render")]
@@ -9005,16 +9009,27 @@ fn ensure_prepared_box_metrics(
     ensure_prepared_render_with_base_url(state, base_url)
 }
 
+/// Embedder choice read once per page state; unset or any other value keeps
+/// live document-time animations.
+fn settled_animations_from_env() -> bool {
+    std::env::var("CHAT_GATEWAY_RENDER_ANIMATIONS")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("settled"))
+}
+
 #[cfg(feature = "render")]
 pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
     if state.animation_sampled_task_generation == state.animation_task_generation {
         return;
     }
     state.animation_sampled_task_generation = state.animation_task_generation;
-    let sample = obscura_render::AnimationSample::document(
-        (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0).min(f64::from(f32::MAX))
-            as f32,
-    );
+    let sample = if state.settled_animations {
+        obscura_render::AnimationSample::settled()
+    } else {
+        obscura_render::AnimationSample::document(
+            (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
+                .min(f64::from(f32::MAX)) as f32,
+        )
+    };
     if state.animation_sample == sample {
         return;
     }

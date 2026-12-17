@@ -14032,6 +14032,42 @@ mod tests {
         assert_eq!(retained.layout.rects, oracle.layout.rects);
     }
 
+    /// A settled sample renders each CSS animation's resting state and never
+    /// asks for another animation restyle (#1918).
+    #[test]
+    fn settled_animation_sample_renders_resting_states_without_restyles() {
+        let tree = parse_html(r#"<style>
+            @keyframes grow { from { width:20px } to { width:80px } }
+            @keyframes fade { from { opacity:0 } to { opacity:1 } }
+            div { height:10px; width:40px; background:blue }
+            #forwards { animation:grow 200ms linear 50ms forwards }
+            #none { animation:grow 5s linear }
+            #looping { animation:grow 1s linear infinite }
+            #reveal { opacity:0; animation:fade 300ms ease-out both }
+            #paused { animation:grow 1s linear forwards; animation-play-state:paused }
+        </style><div id=forwards></div><div id=none></div><div id=looping></div><div id=reveal></div><div id=paused></div>"#);
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let viewport = (120.0, 80.0);
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut timeline = crate::AnimationTimelineState::default();
+        let prepared = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+            &tree, viewport, None, &mut resources, &[], &mut cache,
+            crate::AnimationSample::settled(), &mut timeline,
+        ).unwrap();
+        let width = |name| prepared.layout.rects[&id(name)].width;
+        assert_eq!(width("forwards"), 80.0, "fill forwards shows the end value");
+        assert_eq!(width("none"), 40.0, "no fill returns to the base style");
+        assert_eq!(width("looping"), 40.0, "an infinite animation keeps the base style");
+        assert_eq!(width("paused"), 80.0, "a paused animation still settles");
+        let reveal = &prepared.layout.styles[&id("reveal")];
+        assert_eq!(reveal.opacity, Some(1.0), "a fade-in ends visible");
+        assert!(
+            retained_animation_restyle_mutations(&tree, &prepared.layout.styles, &timeline).is_empty(),
+            "settled animations never restyle"
+        );
+    }
+
     #[test]
     fn image_accept_advertises_exactly_decodable_mime_types() {
         assert!(!IMAGE_ACCEPT.contains('*'));
