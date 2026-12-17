@@ -3499,7 +3499,7 @@ index 81d5235..472abab 100644
      fn invalidation_map_distinguishes_keyed_and_unkeyed_relational_subjects() {
          let keyed = test_invalidation_map(
 diff --git a/obscura-render/src/dom.rs b/obscura-render/src/dom.rs
-index 16279c1..3f13288 100644
+index 16279c1..657faf2 100644
 --- a/obscura-render/src/dom.rs
 +++ b/obscura-render/src/dom.rs
 @@ -305,6 +305,10 @@ impl OverflowClip {
@@ -3552,7 +3552,35 @@ index 16279c1..3f13288 100644
  }
  
  /// Dense identifier for one scrolling area in a prepared render. Index zero
-@@ -3520,12 +3542,59 @@ fn add_removed_relational_anchor_candidates(
+@@ -3359,6 +3381,27 @@ fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>)
+     dirty.extend(tree.ancestors(root));
+ }
+ 
++/// Shadow sheets have no retained cache key or invalidation map, so every
++/// style they can reach is recomputed on each retained rebuild (#1918): the
++/// shadow tree itself (its rules, inherited host properties), the host
++/// (`:host`), and the host's light subtree (`::slotted`, inheritance from the
++/// slot). Document rules cannot match inside a shadow tree, so everything
++/// outside these scopes keeps the ordinary planner's dirty set.
++fn add_shadow_scopes(
++    tree: &DomTree,
++    shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
++    dirty: &mut HashSet<NodeId>,
++) {
++    for root in shadow_sheets.keys().copied() {
++        let Some(host) = tree.shadow_root_info(root).map(|root| root.host) else {
++            continue;
++        };
++        add_style_subtree(tree, host, dirty);
++        dirty.insert(root);
++        dirty.extend(tree.descendants(root));
++    }
++}
++
+ fn add_container_query_reset_scopes(
+     tree: &DomTree,
+     id: NodeId,
+@@ -3520,12 +3563,59 @@ fn add_removed_relational_anchor_candidates(
      }
  }
  
@@ -3613,7 +3641,7 @@ index 16279c1..3f13288 100644
      // Re-cascading the anchor subtree covers anchor-self changes, inheritance,
      // and every descendant subject. It is intentionally broader than the
      // dependency's exact reach but keeps the retained-style implementation
-@@ -3536,6 +3605,35 @@ fn add_relational_anchor_scope(
+@@ -3536,6 +3626,35 @@ fn add_relational_anchor_scope(
      }
  }
  
@@ -3649,7 +3677,7 @@ index 16279c1..3f13288 100644
  /// Apply Gecko-style upward `:has()` invalidation for one child-list or text
  /// mutation. Returns false only when the path outside the anchor combines
  /// traversals which the renderer's flat reach bits cannot represent soundly.
-@@ -3543,11 +3641,19 @@ fn add_relational_tree_invalidation(
+@@ -3543,11 +3662,19 @@ fn add_relational_tree_invalidation(
      tree: &DomTree,
      map: &crate::css::InvalidationMap,
      mutation: &TreeStyleMutation,
@@ -3669,7 +3697,7 @@ index 16279c1..3f13288 100644
      let mut candidates = HashSet::new();
      match *mutation {
          TreeStyleMutation::Insert {
-@@ -3569,16 +3675,111 @@ fn add_relational_tree_invalidation(
+@@ -3569,16 +3696,111 @@ fn add_relational_tree_invalidation(
          }
      }
  
@@ -3786,7 +3814,7 @@ index 16279c1..3f13288 100644
              };
          if !triggered {
              continue;
-@@ -3587,7 +3788,48 @@ fn add_relational_tree_invalidation(
+@@ -3587,7 +3809,48 @@ fn add_relational_tree_invalidation(
              if !invalidation.anchor_may_match(tree, anchor) {
                  continue;
              }
@@ -3835,7 +3863,7 @@ index 16279c1..3f13288 100644
                  if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
                      eprintln!(
                          "[timing] retained-style fallback reason=relational-unrepresentable rule_order={} anchor={} mutation={mutation:?}",
-@@ -3597,12 +3839,123 @@ fn add_relational_tree_invalidation(
+@@ -3597,12 +3860,123 @@ fn add_relational_tree_invalidation(
                  }
                  return false;
              }
@@ -3960,7 +3988,7 @@ index 16279c1..3f13288 100644
  fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
      dirty.insert(node);
      dirty.extend(tree.ancestors(node));
-@@ -3843,21 +4196,67 @@ fn add_inserted_sibling_scopes(
+@@ -3843,21 +4217,67 @@ fn add_inserted_sibling_scopes(
      }
  }
  
@@ -4034,7 +4062,7 @@ index 16279c1..3f13288 100644
      }
  }
  
-@@ -4000,9 +4399,10 @@ fn retained_style_plan(
+@@ -4000,9 +4420,10 @@ fn retained_style_plan(
                                  new_parent.index(),
                              );
                          }
@@ -4046,7 +4074,7 @@ index 16279c1..3f13288 100644
                          return RetainedStylePlan::Full;
                      }
                      add_style_subtree(tree, node, &mut dirty);
-@@ -4010,7 +4410,8 @@ fn retained_style_plan(
+@@ -4010,7 +4431,8 @@ fn retained_style_plan(
                          add_style_context_chain(tree, parent, &mut dirty);
                          add_table_row_child_scope(tree, parent, &mut dirty);
                          add_removed_structural_scopes(tree, map, node, parent, &mut dirty);
@@ -4056,7 +4084,7 @@ index 16279c1..3f13288 100644
                          add_empty_parent_scope(
                              tree, map, parent, mutations, &mut dirty, &mut checked_empty_parents,
                          );
-@@ -4027,7 +4428,7 @@ fn retained_style_plan(
+@@ -4027,7 +4449,7 @@ fn retained_style_plan(
                          tree, map, new_parent, mutations, &mut dirty, &mut checked_empty_parents,
                      );
                  }
@@ -4065,7 +4093,7 @@ index 16279c1..3f13288 100644
                      if subtree_contains_style_element(tree, node)
                          || node_is_style_text(tree, node, Some(old_parent))
                      {
-@@ -4038,15 +4439,24 @@ fn retained_style_plan(
+@@ -4038,15 +4460,24 @@ fn retained_style_plan(
                                  old_parent.index(),
                              );
                          }
@@ -4092,7 +4120,7 @@ index 16279c1..3f13288 100644
                      add_empty_parent_scope(
                          tree, map, old_parent, mutations, &mut dirty, &mut checked_empty_parents,
                      );
-@@ -4059,9 +4469,10 @@ fn retained_style_plan(
+@@ -4059,9 +4490,10 @@ fn retained_style_plan(
                                  node.index(),
                              );
                          }
@@ -4104,7 +4132,7 @@ index 16279c1..3f13288 100644
                          return RetainedStylePlan::Full;
                      }
                      if let Some(parent) = parent {
-@@ -4087,7 +4498,10 @@ fn retained_style_plan(
+@@ -4087,7 +4519,10 @@ fn retained_style_plan(
          }
          let name = mutation.name.to_ascii_lowercase();
          match retained_attribute_mutation_kind(tree, mutation.node, &name) {
@@ -4116,7 +4144,7 @@ index 16279c1..3f13288 100644
              RetainedAttributeMutationKind::Subtree => {
                  // Mapped hints and native-control sizing enter the mutable
                  // LayoutStyle graph. Re-cascade from specified values before
-@@ -4138,11 +4552,16 @@ fn retained_style_plan(
+@@ -4138,11 +4573,16 @@ fn retained_style_plan(
              dependencies.extend_from_slice(map.state_dependencies(state));
          }
  
@@ -4133,7 +4161,7 @@ index 16279c1..3f13288 100644
              if reaches.contains(crate::css::InvalidationReaches::SELF)
                  || reaches.contains(crate::css::InvalidationReaches::DESCENDANTS)
              {
-@@ -4152,6 +4571,17 @@ fn retained_style_plan(
+@@ -4152,6 +4592,17 @@ fn retained_style_plan(
                  add_following_sibling_subtrees(tree, mutation.node, &mut dirty);
              }
          }
@@ -4151,7 +4179,7 @@ index 16279c1..3f13288 100644
      }
      RetainedStylePlan::Reuse {
          dirty,
-@@ -4848,193 +5278,317 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -4848,193 +5299,314 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
      let shadow_sheets = collect_shadow_stylesheets(tree, viewport, media_type);
      let t_parse = t0.elapsed();
  
@@ -4178,7 +4206,27 @@ index 16279c1..3f13288 100644
 -        if !shadow_sheets.is_empty() && !resource_only {
 -            return None;
 -        }
--        if !stylesheet_cache_hit {
++    // #1918: like a browser, start a query-enabled cascade from the previous
++    // final styles and the container geometry they were evaluated against.
++    // Undirtied styles stay valid under that same geometry; if the new layout
++    // reproduces it, this single pass is already the GeometryStable result.
++    // Otherwise drop it and run the ordinary two-pass convergence.
++    let mut retained = retained;
++    let mut fast_path_missed = false;
++    // A missed one-pass result whose geometry seeds convergence (#1918).
++    let mut resume_from_miss = None;
++    let stable_snapshot = retained
++        .as_mut()
++        .and_then(|retained| retained.container_snapshot.take());
++    if let Some(snapshot) = stable_snapshot.filter(|_| sheet.has_container_queries()) {
++        // Prefer reusing undirtied final styles. When they cannot be reused
++        // (stylesheet change, shadow scope, conservative selector, broad
++        // animation damage), the stable geometry still can: one full
++        // query-enabled cascade against it replaces 2+ convergence passes
++        // whenever it reproduces that geometry (#1918). Soundness rests only
++        // on that fixed-point check, exactly as in the convergence loop.
++        let mut reuse = None;
+         if !stylesheet_cache_hit {
 -            return None;
 -        }
 -        let active_containers = retained
@@ -4219,29 +4267,6 @@ index 16279c1..3f13288 100644
 -                // coverage threshold, not a site- or node-count heuristic.
 -                if has_animation_damage
 -                    && dirty.len().saturating_mul(2) >= retained.styles.len()
-+    // #1918: like a browser, start a query-enabled cascade from the previous
-+    // final styles and the container geometry they were evaluated against.
-+    // Undirtied styles stay valid under that same geometry; if the new layout
-+    // reproduces it, this single pass is already the GeometryStable result.
-+    // Otherwise drop it and run the ordinary two-pass convergence.
-+    let mut retained = retained;
-+    let mut fast_path_missed = false;
-+    // A missed one-pass result whose geometry seeds convergence (#1918).
-+    let mut resume_from_miss = None;
-+    let stable_snapshot = retained
-+        .as_mut()
-+        .and_then(|retained| retained.container_snapshot.take());
-+    if let Some(snapshot) = stable_snapshot.filter(|_| sheet.has_container_queries()) {
-+        // Prefer reusing undirtied final styles. When they cannot be reused
-+        // (stylesheet change, shadow scope, conservative selector, broad
-+        // animation damage), the stable geometry still can: one full
-+        // query-enabled cascade against it replaces 2+ convergence passes
-+        // whenever it reproduces that geometry (#1918). Soundness rests only
-+        // on that fixed-point check, exactly as in the convergence loop.
-+        let mut reuse = None;
-+        if !shadow_sheets.is_empty() {
-+            crate::telemetry::note_style_fallback("shadow_scope");
-+        } else if !stylesheet_cache_hit {
 +            crate::telemetry::note_style_fallback("stylesheet_changed");
 +        } else if let Some(mut maps) = retained.take() {
 +            let connected = std::iter::once(tree.document())
@@ -4250,7 +4275,7 @@ index 16279c1..3f13288 100644
 +            maps.styles.retain(|node, _| connected.contains(node));
 +            maps.custom_properties.retain(|node, _| connected.contains(node));
 +            match retained_style_plan(tree, &sheet, mutations) {
-+                RetainedStylePlan::Reuse { dirty, has_animation_damage }
++                RetainedStylePlan::Reuse { mut dirty, has_animation_damage }
 +                    if !(has_animation_damage
 +                        && dirty.len().saturating_mul(2) >= maps.styles.len()) =>
                  {
@@ -4262,6 +4287,7 @@ index 16279c1..3f13288 100644
 -                        );
 -                    }
 -                    return None;
++                    add_shadow_scopes(tree, &shadow_sheets, &mut dirty);
 +                    reuse = Some((maps, dirty));
 +                }
 +                RetainedStylePlan::Reuse { .. } => {
@@ -4439,19 +4465,14 @@ index 16279c1..3f13288 100644
 +            .map_or(0, |retained| retained.styles.len());
 +        let retained = retained.and_then(|mut retained| {
 +            // The document cache key intentionally contains only document-scope
-+            // sources. Until shadow sheets have their own retained cache keys and
-+            // invalidation maps, reusing computed styles after DOM/style damage in
-+            // a document with a native root could preserve stale shadow rules or
-+            // inherited host custom properties. Resource-only damage cannot
++            // sources; shadow sheets have no retained key or invalidation map.
++            // After DOM/style damage every style a shadow sheet can reach is
++            // recomputed (`add_shadow_scopes`). Resource-only damage cannot
 +            // change either cascade, so its zero-dirty reuse remains sound.
 +            let resource_only = !mutations.is_empty()
 +                && mutations
 +                    .iter()
 +                    .all(|mutation| matches!(mutation, RetainedStyleMutation::Resource));
-+            if !shadow_sheets.is_empty() && !resource_only {
-+                crate::telemetry::note_style_fallback("shadow_scope");
-+                return None;
-+            }
 +            if !stylesheet_cache_hit {
 +                crate::telemetry::note_style_fallback("stylesheet_changed");
 +                return None;
@@ -4475,6 +4496,9 @@ index 16279c1..3f13288 100644
 +                    mut dirty,
 +                    has_animation_damage,
 +                } => {
++                    if !resource_only {
++                        add_shadow_scopes(tree, &shadow_sheets, &mut dirty);
++                    }
 +                    if !retained_is_query_seed && !active_containers.is_empty() && sheet.has_container_queries() {
 +                        let mut matcher = tree.matcher();
 +                        add_container_query_reset_scopes(
@@ -4637,7 +4661,7 @@ index 16279c1..3f13288 100644
      let mut previous_candidate: Option<(DomLayout, crate::css::ContainerDecisionSignature, crate::AnimationTimelineState)> = None;
      let mut seen_signatures = Vec::new();
      let mut passes = 1;
-@@ -5095,9 +5649,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5095,9 +5667,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          // values can change seed geometry and require another convergence pass.
          // This caps entries, not author-controlled heap payload bytes. Dormant
          // queries, shadow scopes and larger documents keep the existing path.
@@ -4649,7 +4673,7 @@ index 16279c1..3f13288 100644
                      styles: std::mem::take(&mut laid.styles),
                      custom_properties: std::mem::take(&mut laid.custom_properties),
                  });
-@@ -5164,6 +5719,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5164,6 +5737,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
          cascade_time += fallback_cascade;
      }
  
@@ -4661,7 +4685,7 @@ index 16279c1..3f13288 100644
      if timing {
          let (r, i, c, a, l, u) = sheet.debug_stats();
          eprintln!(
-@@ -5187,6 +5747,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5187,6 +5765,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
              retained_fallback
          );
      }
@@ -4678,7 +4702,7 @@ index 16279c1..3f13288 100644
      (
          laid,
          ContainerLayoutTelemetry {
-@@ -5200,6 +5770,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
+@@ -5200,6 +5788,12 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
      )
  }
  
@@ -4691,7 +4715,7 @@ index 16279c1..3f13288 100644
  fn layout_dom_once(
      tree: &DomTree,
      viewport: (f32, f32),
-@@ -5217,6 +5793,8 @@ fn layout_dom_once(
+@@ -5217,6 +5811,8 @@ fn layout_dom_once(
      crate::css::ContainerQueryStats,
      std::time::Duration,
  ) {
@@ -4700,7 +4724,7 @@ index 16279c1..3f13288 100644
      let t1 = std::time::Instant::now();
      let mut matcher = tree.matcher();
      let (mut styles, mut custom_properties, fresh_styles) = match retained {
-@@ -7895,6 +8473,7 @@ fn layout_dom_once(
+@@ -7895,6 +8491,7 @@ fn layout_dom_once(
  
      (
          DomLayout {
@@ -4708,7 +4732,7 @@ index 16279c1..3f13288 100644
              rects,
              grid_overflow,
              inline_fragments,
-@@ -15604,6 +16183,56 @@ fn build_children_with_float_zone(
+@@ -15604,6 +16201,56 @@ fn build_children_with_float_zone(
  
  #[cfg(test)]
  mod tests {
@@ -4765,7 +4789,7 @@ index 16279c1..3f13288 100644
      use super::*;
      use obscura_dom::tree::ShadowRootMode;
      use obscura_dom::tree_sink::parse_html;
-@@ -17749,6 +18378,7 @@ mod tests {
+@@ -17749,6 +18396,7 @@ mod tests {
                  new_value: Some("armed".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -4773,7 +4797,7 @@ index 16279c1..3f13288 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -17776,6 +18406,7 @@ mod tests {
+@@ -17776,6 +18424,7 @@ mod tests {
                  new_value: Some("".into()),
              }.into()];
              let retained = RetainedStyleMaps {
@@ -4781,7 +4805,7 @@ index 16279c1..3f13288 100644
                  styles: std::mem::take(&mut active.styles),
                  custom_properties: std::mem::take(&mut active.custom_properties),
              };
-@@ -17864,6 +18495,7 @@ mod tests {
+@@ -17864,6 +18513,7 @@ mod tests {
              .into(),
          ];
          let retained = RetainedStyleMaps {
@@ -4789,7 +4813,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -17985,6 +18617,7 @@ mod tests {
+@@ -17985,6 +18635,7 @@ mod tests {
              &mut timeline,
          );
          let retained = RetainedStyleMaps {
@@ -4797,7 +4821,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18066,6 +18699,7 @@ mod tests {
+@@ -18066,6 +18717,7 @@ mod tests {
          tree.append_child(popup, first);
          tree.append_child(popup, second);
          let retained = RetainedStyleMaps {
@@ -4805,7 +4829,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18136,6 +18770,7 @@ mod tests {
+@@ -18136,6 +18788,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -4813,7 +4837,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18356,6 +18991,7 @@ mod tests {
+@@ -18356,6 +19009,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -4821,7 +4845,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18455,6 +19091,7 @@ mod tests {
+@@ -18455,6 +19109,7 @@ mod tests {
              node.set_attribute(case.attribute, case.new_value.into())
          });
          let retained = RetainedStyleMaps {
@@ -4829,7 +4853,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18649,8 +19286,74 @@ mod tests {
+@@ -18649,8 +19304,74 @@ mod tests {
                  target: "subject",
                  attribute: "data-state",
                  new_value: "on",
@@ -4904,7 +4928,7 @@ index 16279c1..3f13288 100644
              RetainedDifferentialCase {
                  name: "nth of selector structural traversal",
                  css: ".subject:nth-child(1 of [data-state=on]){width:97px}",
-@@ -18724,12 +19427,12 @@ mod tests {
+@@ -18724,12 +19445,12 @@ mod tests {
                  expectation: Incremental,
              },
              RetainedDifferentialCase {
@@ -4919,7 +4943,7 @@ index 16279c1..3f13288 100644
              },
              RetainedDifferentialCase {
                  name: "inherited language semantic mutation",
-@@ -18793,6 +19496,7 @@ mod tests {
+@@ -18793,6 +19514,7 @@ mod tests {
              node.set_attribute("autocomplete", "off".into())
          });
          let retained = RetainedStyleMaps {
@@ -4927,7 +4951,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18841,6 +19545,7 @@ mod tests {
+@@ -18841,6 +19563,7 @@ mod tests {
          expectation: RetainedDifferentialExpectation,
      ) -> DomLayout {
          let retained = RetainedStyleMaps {
@@ -4935,7 +4959,149 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -18958,6 +19663,7 @@ mod tests {
+@@ -18890,6 +19613,141 @@ mod tests {
+         incremental
+     }
+ 
++    /// #1918: a document with a native shadow root keeps retained reuse; every
++    /// style a shadow sheet can reach is recomputed and must equal a full
++    /// cascade, while unrelated light subtrees stay reusable.
++    #[test]
++    fn shadow_documents_reuse_styles_outside_shadow_scopes() {
++        use RetainedDifferentialExpectation::Incremental;
++        let html = r#"<!doctype html><html><body style="margin:0">
++            <style>
++              .far.on { width:31px }
++              #wrap.red { color:#ff0000; --tone:9px }
++              .light.big { height:12px }
++            </style>
++            <div id="far" class="far"><p></p><p></p><p></p></div>
++            <div id="wrap">
++              <x-card id="host" style="display:block">
++                <span id="slotted" class="light" slot="title"></span>
++              </x-card>
++            </div>
++            <div id="source">
++              <style>
++                :host(.on) .in { width:55px }
++                .in { display:block; height:var(--tone, 3px) }
++                .a + .b { width:66px }
++                ::slotted(.light.pick) { display:block; width:44px }
++              </style>
++              <div class="in" id="in"><span class="a"></span><i class="b" id="bnew"></i></div>
++              <slot name="title"></slot>
++            </div>
++          </body></html>"#;
++        let setup = || {
++            let tree = parse_html(html);
++            let host = tree.get_element_by_id("host").unwrap();
++            let source = tree.get_element_by_id("source").unwrap();
++            let root = attach_programmatic_shadow(&tree, host, source);
++            (tree, host, root)
++        };
++        let attribute_cases: [(&str, &str, &str, &str); 5] = [
++            ("unrelated light attribute", "far", "class", "far on"),
++            ("host attribute reaches :host()", "host", "class", "on"),
++            ("ancestor inherited and custom properties", "wrap", "class", "red"),
++            ("slotted light attribute", "slotted", "class", "light pick"),
++            ("slotted light document rule", "slotted", "class", "light big"),
++        ];
++        for (name, target, attribute, value) in attribute_cases {
++            let (tree, _, _) = setup();
++            let node = tree.get_element_by_id(target).unwrap();
++            let old = tree
++                .with_node(node, |node| node.get_attribute(attribute).map(str::to_owned))
++                .flatten();
++            let mut cache = crate::css::StylesheetCache::default();
++            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
++                &tree,
++                (360.0, 260.0),
++                &HashMap::new(),
++                &[],
++                &mut cache,
++            );
++            tree.with_node_mut(node, |node| node.set_attribute(attribute, value.into()));
++            let retained = RetainedStyleMaps {
++                container_snapshot: None,
++                styles: std::mem::take(&mut initial.styles),
++                custom_properties: std::mem::take(&mut initial.custom_properties),
++            };
++            let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
++                &tree,
++                (360.0, 260.0),
++                &HashMap::new(),
++                &[],
++                None,
++                Some(&mut cache),
++                Some(retained),
++                &[AttributeStyleMutation {
++                    node,
++                    name: attribute.into(),
++                    old_value: old,
++                    new_value: Some(value.into()),
++                }
++                .into()],
++            );
++            let full = layout_dom(&tree, (360.0, 260.0));
++            assert_eq!(telemetry.retained_fallback, 0, "{name}: {telemetry:?}");
++            assert!(telemetry.retained_reused > 0, "{name}: {telemetry:?}");
++            assert_computed_styles_match(name, &incremental, &full);
++            assert_eq!(incremental.rects, full.rects, "{name}: border boxes");
++            assert_eq!(
++                incremental.custom_properties, full.custom_properties,
++                "{name}: custom properties"
++            );
++        }
++
++        // A tree mutation inside the shadow tree.
++        let (tree, _, root) = setup();
++        let shadow_id = |id: &str| {
++            tree.descendants(root)
++                .into_iter()
++                .find(|node| {
++                    tree.with_node(*node, |node| node.get_attribute("id") == Some(id))
++                        .unwrap_or(false)
++                })
++                .unwrap()
++        };
++        let inner = shadow_id("in");
++        let b = shadow_id("bnew");
++        tree.remove_child(b);
++        let mut cache = crate::css::StylesheetCache::default();
++        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
++            &tree,
++            (360.0, 260.0),
++            &HashMap::new(),
++            &[],
++            &mut cache,
++        );
++        tree.append_child(inner, b);
++        finish_retained_tree_case(
++            "insertion inside the shadow tree",
++            &tree,
++            &mut cache,
++            initial,
++            TreeStyleMutation::Insert { node: b, old_parent: None, new_parent: inner },
++            Incremental,
++        );
++
++        // The plan keeps unrelated light subtrees clean.
++        let (tree, host, root) = setup();
++        let far = tree.get_element_by_id("far").unwrap();
++        let mut shadow_sheets = HashMap::new();
++        shadow_sheets.insert(root, std::sync::Arc::new(crate::css::Stylesheet::parse(&tree, &[])));
++        let mut dirty = HashSet::new();
++        add_shadow_scopes(&tree, &shadow_sheets, &mut dirty);
++        assert!(dirty.contains(&host));
++        assert!(tree.descendants(root).iter().all(|node| dirty.contains(node)));
++        assert!(!dirty.contains(&far));
++        assert!(tree.children(far).iter().all(|child| !dirty.contains(child)));
++    }
++
+     #[test]
+     fn retained_tree_styles_match_forced_full_mutation_matrix() {
+         use RetainedDifferentialExpectation::{ConservativeFallback, Incremental};
+@@ -18958,6 +19816,7 @@ mod tests {
              TreeStyleMutation::Remove {
                  node: removed,
                  old_parent: rows,
@@ -4943,7 +5109,7 @@ index 16279c1..3f13288 100644
              },
              Incremental,
          );
-@@ -19102,6 +19808,429 @@ mod tests {
+@@ -19102,6 +19961,429 @@ mod tests {
          );
      }
  
@@ -5373,7 +5539,7 @@ index 16279c1..3f13288 100644
      #[test]
      fn retained_relational_styles_match_forced_full_direction_matrix() {
          use RetainedDifferentialExpectation::Incremental;
-@@ -19315,6 +20444,7 @@ mod tests {
+@@ -19315,6 +20597,7 @@ mod tests {
                  TreeStyleMutation::Remove {
                      node: removed,
                      old_parent: host,
@@ -5381,7 +5547,7 @@ index 16279c1..3f13288 100644
                  },
                  Incremental,
              );
-@@ -19348,6 +20478,7 @@ mod tests {
+@@ -19348,6 +20631,7 @@ mod tests {
              TreeStyleMutation::Remove {
                  node: signal,
                  old_parent: host,
@@ -5389,7 +5555,7 @@ index 16279c1..3f13288 100644
              },
              Incremental,
          );
-@@ -19444,7 +20575,7 @@ mod tests {
+@@ -19444,7 +20728,7 @@ mod tests {
                  }
                  "remove" => {
                      tree.remove_child(signal);
@@ -5398,7 +5564,7 @@ index 16279c1..3f13288 100644
                  }
                  _ => {
                      tree.append_child(destination, signal);
-@@ -19452,6 +20583,7 @@ mod tests {
+@@ -19452,6 +20736,7 @@ mod tests {
                  }
              };
              let retained = RetainedStyleMaps {
@@ -5406,7 +5572,7 @@ index 16279c1..3f13288 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19611,7 +20743,7 @@ mod tests {
+@@ -19611,7 +20896,7 @@ mod tests {
                  TreeStyleMutation::Insert {
                      node: child, old_parent: Some(wrapper), new_parent: answer,
                  }.into(),
@@ -5415,7 +5581,7 @@ index 16279c1..3f13288 100644
              ];
              if reinsert {
                  tree.append_child(answer, wrapper);
-@@ -19620,6 +20752,7 @@ mod tests {
+@@ -19620,6 +20905,7 @@ mod tests {
                  }.into());
              }
              let retained = RetainedStyleMaps {
@@ -5423,7 +5589,7 @@ index 16279c1..3f13288 100644
                  styles: std::mem::take(&mut initial.styles),
                  custom_properties: std::mem::take(&mut initial.custom_properties),
              };
-@@ -19766,6 +20899,7 @@ mod tests {
+@@ -19766,6 +21052,7 @@ mod tests {
          );
          tree.append_child(host, signal);
          let retained = RetainedStyleMaps {
@@ -5431,7 +5597,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19815,6 +20949,7 @@ mod tests {
+@@ -19815,6 +21102,7 @@ mod tests {
          );
          tree.append_child(list, insert);
          let retained = RetainedStyleMaps {
@@ -5439,7 +5605,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -19870,6 +21005,7 @@ mod tests {
+@@ -19870,6 +21158,7 @@ mod tests {
          );
          tree.insert_before(stable, watcher);
          let retained = RetainedStyleMaps {
@@ -5447,7 +5613,7 @@ index 16279c1..3f13288 100644
              styles: std::mem::take(&mut initial.styles),
              custom_properties: std::mem::take(&mut initial.custom_properties),
          };
-@@ -20376,6 +21512,7 @@ mod tests {
+@@ -20376,6 +21665,7 @@ mod tests {
                  else { node.remove_attribute_ns("", "size"); }
              });
              let retained = RetainedStyleMaps {

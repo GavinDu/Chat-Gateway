@@ -3381,6 +3381,27 @@ fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>) 
     dirty.extend(tree.ancestors(root));
 }
 
+/// Shadow sheets have no retained cache key or invalidation map, so every
+/// style they can reach is recomputed on each retained rebuild (#1918): the
+/// shadow tree itself (its rules, inherited host properties), the host
+/// (`:host`), and the host's light subtree (`::slotted`, inheritance from the
+/// slot). Document rules cannot match inside a shadow tree, so everything
+/// outside these scopes keeps the ordinary planner's dirty set.
+fn add_shadow_scopes(
+    tree: &DomTree,
+    shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
+    dirty: &mut HashSet<NodeId>,
+) {
+    for root in shadow_sheets.keys().copied() {
+        let Some(host) = tree.shadow_root_info(root).map(|root| root.host) else {
+            continue;
+        };
+        add_style_subtree(tree, host, dirty);
+        dirty.insert(root);
+        dirty.extend(tree.descendants(root));
+    }
+}
+
 fn add_container_query_reset_scopes(
     tree: &DomTree,
     id: NodeId,
@@ -5298,9 +5319,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         // whenever it reproduces that geometry (#1918). Soundness rests only
         // on that fixed-point check, exactly as in the convergence loop.
         let mut reuse = None;
-        if !shadow_sheets.is_empty() {
-            crate::telemetry::note_style_fallback("shadow_scope");
-        } else if !stylesheet_cache_hit {
+        if !stylesheet_cache_hit {
             crate::telemetry::note_style_fallback("stylesheet_changed");
         } else if let Some(mut maps) = retained.take() {
             let connected = std::iter::once(tree.document())
@@ -5309,10 +5328,11 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             maps.styles.retain(|node, _| connected.contains(node));
             maps.custom_properties.retain(|node, _| connected.contains(node));
             match retained_style_plan(tree, &sheet, mutations) {
-                RetainedStylePlan::Reuse { dirty, has_animation_damage }
+                RetainedStylePlan::Reuse { mut dirty, has_animation_damage }
                     if !(has_animation_damage
                         && dirty.len().saturating_mul(2) >= maps.styles.len()) =>
                 {
+                    add_shadow_scopes(tree, &shadow_sheets, &mut dirty);
                     reuse = Some((maps, dirty));
                 }
                 RetainedStylePlan::Reuse { .. } => {
@@ -5406,19 +5426,14 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             .map_or(0, |retained| retained.styles.len());
         let retained = retained.and_then(|mut retained| {
             // The document cache key intentionally contains only document-scope
-            // sources. Until shadow sheets have their own retained cache keys and
-            // invalidation maps, reusing computed styles after DOM/style damage in
-            // a document with a native root could preserve stale shadow rules or
-            // inherited host custom properties. Resource-only damage cannot
+            // sources; shadow sheets have no retained key or invalidation map.
+            // After DOM/style damage every style a shadow sheet can reach is
+            // recomputed (`add_shadow_scopes`). Resource-only damage cannot
             // change either cascade, so its zero-dirty reuse remains sound.
             let resource_only = !mutations.is_empty()
                 && mutations
                     .iter()
                     .all(|mutation| matches!(mutation, RetainedStyleMutation::Resource));
-            if !shadow_sheets.is_empty() && !resource_only {
-                crate::telemetry::note_style_fallback("shadow_scope");
-                return None;
-            }
             if !stylesheet_cache_hit {
                 crate::telemetry::note_style_fallback("stylesheet_changed");
                 return None;
@@ -5442,6 +5457,9 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                     mut dirty,
                     has_animation_damage,
                 } => {
+                    if !resource_only {
+                        add_shadow_scopes(tree, &shadow_sheets, &mut dirty);
+                    }
                     if !retained_is_query_seed && !active_containers.is_empty() && sheet.has_container_queries() {
                         let mut matcher = tree.matcher();
                         add_container_query_reset_scopes(
@@ -19593,6 +19611,141 @@ mod tests {
             "{name}: custom properties"
         );
         incremental
+    }
+
+    /// #1918: a document with a native shadow root keeps retained reuse; every
+    /// style a shadow sheet can reach is recomputed and must equal a full
+    /// cascade, while unrelated light subtrees stay reusable.
+    #[test]
+    fn shadow_documents_reuse_styles_outside_shadow_scopes() {
+        use RetainedDifferentialExpectation::Incremental;
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <style>
+              .far.on { width:31px }
+              #wrap.red { color:#ff0000; --tone:9px }
+              .light.big { height:12px }
+            </style>
+            <div id="far" class="far"><p></p><p></p><p></p></div>
+            <div id="wrap">
+              <x-card id="host" style="display:block">
+                <span id="slotted" class="light" slot="title"></span>
+              </x-card>
+            </div>
+            <div id="source">
+              <style>
+                :host(.on) .in { width:55px }
+                .in { display:block; height:var(--tone, 3px) }
+                .a + .b { width:66px }
+                ::slotted(.light.pick) { display:block; width:44px }
+              </style>
+              <div class="in" id="in"><span class="a"></span><i class="b" id="bnew"></i></div>
+              <slot name="title"></slot>
+            </div>
+          </body></html>"#;
+        let setup = || {
+            let tree = parse_html(html);
+            let host = tree.get_element_by_id("host").unwrap();
+            let source = tree.get_element_by_id("source").unwrap();
+            let root = attach_programmatic_shadow(&tree, host, source);
+            (tree, host, root)
+        };
+        let attribute_cases: [(&str, &str, &str, &str); 5] = [
+            ("unrelated light attribute", "far", "class", "far on"),
+            ("host attribute reaches :host()", "host", "class", "on"),
+            ("ancestor inherited and custom properties", "wrap", "class", "red"),
+            ("slotted light attribute", "slotted", "class", "light pick"),
+            ("slotted light document rule", "slotted", "class", "light big"),
+        ];
+        for (name, target, attribute, value) in attribute_cases {
+            let (tree, _, _) = setup();
+            let node = tree.get_element_by_id(target).unwrap();
+            let old = tree
+                .with_node(node, |node| node.get_attribute(attribute).map(str::to_owned))
+                .flatten();
+            let mut cache = crate::css::StylesheetCache::default();
+            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree,
+                (360.0, 260.0),
+                &HashMap::new(),
+                &[],
+                &mut cache,
+            );
+            tree.with_node_mut(node, |node| node.set_attribute(attribute, value.into()));
+            let retained = RetainedStyleMaps {
+                container_snapshot: None,
+                styles: std::mem::take(&mut initial.styles),
+                custom_properties: std::mem::take(&mut initial.custom_properties),
+            };
+            let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
+                &tree,
+                (360.0, 260.0),
+                &HashMap::new(),
+                &[],
+                None,
+                Some(&mut cache),
+                Some(retained),
+                &[AttributeStyleMutation {
+                    node,
+                    name: attribute.into(),
+                    old_value: old,
+                    new_value: Some(value.into()),
+                }
+                .into()],
+            );
+            let full = layout_dom(&tree, (360.0, 260.0));
+            assert_eq!(telemetry.retained_fallback, 0, "{name}: {telemetry:?}");
+            assert!(telemetry.retained_reused > 0, "{name}: {telemetry:?}");
+            assert_computed_styles_match(name, &incremental, &full);
+            assert_eq!(incremental.rects, full.rects, "{name}: border boxes");
+            assert_eq!(
+                incremental.custom_properties, full.custom_properties,
+                "{name}: custom properties"
+            );
+        }
+
+        // A tree mutation inside the shadow tree.
+        let (tree, _, root) = setup();
+        let shadow_id = |id: &str| {
+            tree.descendants(root)
+                .into_iter()
+                .find(|node| {
+                    tree.with_node(*node, |node| node.get_attribute("id") == Some(id))
+                        .unwrap_or(false)
+                })
+                .unwrap()
+        };
+        let inner = shadow_id("in");
+        let b = shadow_id("bnew");
+        tree.remove_child(b);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree,
+            (360.0, 260.0),
+            &HashMap::new(),
+            &[],
+            &mut cache,
+        );
+        tree.append_child(inner, b);
+        finish_retained_tree_case(
+            "insertion inside the shadow tree",
+            &tree,
+            &mut cache,
+            initial,
+            TreeStyleMutation::Insert { node: b, old_parent: None, new_parent: inner },
+            Incremental,
+        );
+
+        // The plan keeps unrelated light subtrees clean.
+        let (tree, host, root) = setup();
+        let far = tree.get_element_by_id("far").unwrap();
+        let mut shadow_sheets = HashMap::new();
+        shadow_sheets.insert(root, std::sync::Arc::new(crate::css::Stylesheet::parse(&tree, &[])));
+        let mut dirty = HashSet::new();
+        add_shadow_scopes(&tree, &shadow_sheets, &mut dirty);
+        assert!(dirty.contains(&host));
+        assert!(tree.descendants(root).iter().all(|node| dirty.contains(node)));
+        assert!(!dirty.contains(&far));
+        assert!(tree.children(far).iter().all(|child| !dirty.contains(child)));
     }
 
     #[test]
