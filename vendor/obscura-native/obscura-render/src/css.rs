@@ -160,6 +160,19 @@ pub(crate) struct RelationalInvalidation {
     /// the anchor's subtree for its following siblings. Without one, every
     /// element on the path is a descendant of the anchor (#1918).
     pub sibling_path: bool,
+    /// When the `:has()` compound sits directly left of `+`/`~` and the next
+    /// compound is the subject: that subject's any-of keys. Only following
+    /// siblings of the anchor matching them can change style (#1918).
+    sibling_subject_keys: Option<Vec<RelationalSelectorKey>>,
+    /// The compound directly left of the anchor (ancestor or preceding
+    /// sibling). The rule matches only with it, so an anchor without one
+    /// cannot affect style (#1918).
+    context_keys: Option<SelectorContext>,
+    /// Some alternative has an unkeyed compound directly left of a `~` step.
+    /// A key-free element that does not contain the subject can then sit on
+    /// the path, so inserting or removing any element may flip the match
+    /// (`+` is already covered by `sibling_side_effect`) (#1918).
+    pub unkeyed_general_sibling_step: bool,
     /// Every alternative with an unkeyed subject is one sibling step
     /// (`~X` / `+X`): an insertion can then newly match only the inserted
     /// node itself, so its previous siblings are the only anchors (#1918).
@@ -173,15 +186,63 @@ pub(crate) struct RelationalInvalidation {
 pub(crate) struct StructuralInvalidation {
     pub rule_order: usize,
     pub state: String,
-    subject_key: Option<RelationalSelectorKey>,
+    /// Any-of keys of the subject (including those of the compound enclosing
+    /// an `:is()`/`:where()`/`:not()` argument); `None` matches any element.
+    subject_keys: Option<Vec<RelationalSelectorKey>>,
+    /// The subject's required ancestor or preceding sibling.
+    context_keys: Option<SelectorContext>,
     pub reaches: InvalidationReaches,
     pub inside_relational: bool,
 }
 
 impl StructuralInvalidation {
     pub(crate) fn subject_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
-        relational_key_may_match(self.subject_key.as_ref(), tree, node)
+        let own = match &self.subject_keys {
+            None => relational_key_may_match(None, tree, node),
+            Some(keys) => keys
+                .iter()
+                .any(|key| relational_key_may_match(Some(key), tree, node)),
+        };
+        own && has_context_ancestor(self.context_keys.as_ref(), tree, node)
     }
+}
+
+/// The compound a subject requires through the step directly left of it:
+/// an ancestor (descendant or child step) or a preceding sibling (`+`/`~`),
+/// carrying one of `keys` (#1918). Whether that compound itself changes is
+/// handled by its own descendant/sibling invalidation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectorContext {
+    keys: Vec<RelationalSelectorKey>,
+    preceding_sibling: bool,
+}
+
+/// Whether `node` has its required context (true without one).
+fn has_context_ancestor(context: Option<&SelectorContext>, tree: &DomTree, node: NodeId) -> bool {
+    let Some(context) = context else {
+        return true;
+    };
+    let step = |id: NodeId| {
+        tree.borrow_node(id).and_then(|node| {
+            if context.preceding_sibling {
+                node.prev_sibling
+            } else {
+                node.parent
+            }
+        })
+    };
+    let mut current = step(node);
+    while let Some(id) = current {
+        if context
+            .keys
+            .iter()
+            .any(|key| relational_key_may_match(Some(key), tree, id))
+        {
+            return true;
+        }
+        current = step(id);
+    }
+    false
 }
 
 fn relational_key_may_match(
@@ -251,13 +312,25 @@ impl RelationalInvalidation {
         })
     }
 
-    pub(crate) fn anchor_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
-        match &self.anchor_keys {
-            None => relational_key_may_match(None, tree, node),
+    /// Whether `node`, a following sibling of an anchor whose reach is only
+    /// sibling, can be this rule's subject. Unknown shapes answer true.
+    pub(crate) fn sibling_subject_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
+        match &self.sibling_subject_keys {
+            None => true,
             Some(keys) => keys
                 .iter()
                 .any(|key| relational_key_may_match(Some(key), tree, node)),
         }
+    }
+
+    pub(crate) fn anchor_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
+        let own = match &self.anchor_keys {
+            None => relational_key_may_match(None, tree, node),
+            Some(keys) => keys
+                .iter()
+                .any(|key| relational_key_may_match(Some(key), tree, node)),
+        };
+        own && has_context_ancestor(self.context_keys.as_ref(), tree, node)
     }
 
     pub(crate) fn relative_path_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
@@ -622,6 +695,54 @@ fn matching_delimiter(chars: &[char], open: usize, opening: char, closing: char)
 /// Split one complex selector into compounds and the traversal generated by a
 /// dependency in each compound. Whitespace surrounding an explicit
 /// combinator is not misread as an extra descendant combinator.
+/// Whether a relative selector has an unkeyed compound directly left of `~`.
+fn has_unkeyed_general_sibling_step(relative: &str) -> bool {
+    let body = relative
+        .trim_start()
+        .strip_prefix(['>', '+', '~'])
+        .unwrap_or(relative)
+        .trim_start();
+    let (compounds, malformed) = invalidation_compounds(body);
+    if malformed {
+        return true;
+    }
+    // `invalidation_compounds` does not distinguish `+` from `~`; find the
+    // combinator text after each sibling-step compound.
+    let chars = body.chars().collect::<Vec<_>>();
+    let mut combinators = Vec::new();
+    let (mut paren, mut bracket, mut quote) = (0usize, 0usize, None);
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '\'' | '"' => quote = Some(ch),
+                '(' => paren += 1,
+                ')' => paren = paren.saturating_sub(1),
+                '[' => bracket += 1,
+                ']' => bracket = bracket.saturating_sub(1),
+                '+' | '~' if paren == 0 && bracket == 0 => combinators.push(ch),
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    let mut sibling_steps = combinators.into_iter();
+    compounds.iter().any(|(compound, reaches)| {
+        *reaches == InvalidationReaches::SIBLINGS
+            && sibling_steps.next() == Some('~')
+            && relational_anchor_keys(compound).is_none()
+    })
+}
+
 /// True for a selector made of exactly one compound (no combinator).
 fn is_single_compound(selector: &str) -> bool {
     let (compounds, malformed) = invalidation_compounds(selector);
@@ -1465,6 +1586,8 @@ fn note_compound_dependencies(
     rule_order: usize,
     inside_relational: bool,
     enclosing_anchor_keys: Option<&[RelationalSelectorKey]>,
+    sibling_subject_keys: Option<&[RelationalSelectorKey]>,
+    context_keys: Option<&SelectorContext>,
 ) {
     let anchor_keys = relational_anchor_keys(compound)
         .or_else(|| enclosing_anchor_keys.map(<[RelationalSelectorKey]>::to_vec));
@@ -1546,7 +1669,8 @@ fn note_compound_dependencies(
                         map.push_structural_invalidation(StructuralInvalidation {
                             rule_order,
                             state: name.clone(),
-                            subject_key: relational_anchor_key(compound),
+                            subject_keys: anchor_keys.clone(),
+                            context_keys: context_keys.cloned(),
                             reaches,
                             inside_relational,
                         });
@@ -1602,6 +1726,7 @@ fn note_compound_dependencies(
                                 rule_order,
                                 !inside_relational,
                                 anchor_keys.as_deref(),
+                                context_keys,
                             );
                         }
                     }
@@ -1688,6 +1813,13 @@ fn note_compound_dependencies(
                             sibling_led: alternatives
                                 .iter()
                                 .all(|alternative| alternative.trim().starts_with(['+', '~'])),
+                            context_keys: context_keys.cloned(),
+                            unkeyed_general_sibling_step: alternatives
+                                .iter()
+                                .any(|alternative| has_unkeyed_general_sibling_step(alternative.trim())),
+                            sibling_subject_keys: (reaches == InvalidationReaches::SIBLINGS)
+                                .then(|| sibling_subject_keys.map(<[RelationalSelectorKey]>::to_vec))
+                                .flatten(),
                             sibling_path: alternatives.iter().any(|alternative| {
                                 let (adjacent, general) =
                                     selector_sibling_combinators(alternative.trim());
@@ -1705,6 +1837,7 @@ fn note_compound_dependencies(
                                 rule_order,
                                 false,
                                 None,
+                                None,
                             );
                         }
                     }
@@ -1713,7 +1846,8 @@ fn note_compound_dependencies(
                         map.push_structural_invalidation(StructuralInvalidation {
                             rule_order,
                             state: name,
-                            subject_key: relational_anchor_key(compound),
+                            subject_keys: anchor_keys.clone(),
+                            context_keys: context_keys.cloned(),
                             reaches,
                             inside_relational,
                         });
@@ -1728,6 +1862,7 @@ fn note_compound_dependencies(
                                     InvalidationReaches::CONSERVATIVE,
                                     rule_order,
                                     !inside_relational,
+                                    None,
                                     None,
                                 );
                             }
@@ -1768,6 +1903,7 @@ fn note_selector_dependencies(
     rule_order: usize,
     record_tree_siblings: bool,
     enclosing_anchor_keys: Option<&[RelationalSelectorKey]>,
+    enclosing_context_keys: Option<&SelectorContext>,
 ) {
     if record_tree_siblings {
         let (adjacent, general) = selector_sibling_combinators(selector);
@@ -1779,6 +1915,28 @@ fn note_selector_dependencies(
         map.mark_conservative(rule_order);
     }
     let subject = compounds.len().saturating_sub(1);
+    // A compound directly left of `+`/`~` the subject styles only following
+    // siblings carrying the subject's keys (#1918).
+    let subject_keys = (outer_reaches == InvalidationReaches::SELF && compounds.len() >= 2)
+        .then(|| relational_anchor_keys(&compounds[subject].0))
+        .flatten();
+    // Each compound's required context: the previous compound, an ancestor
+    // through a descendant/child step or a preceding sibling through `+`/`~`
+    // (#1918).
+    let context_keys = compounds
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            let (previous, reaches) = (outer_reaches == InvalidationReaches::SELF && index > 0)
+                .then(|| &compounds[index - 1])?;
+            let preceding_sibling = match *reaches {
+                InvalidationReaches::DESCENDANTS => false,
+                InvalidationReaches::SIBLINGS => true,
+                _ => return None,
+            };
+            relational_anchor_keys(previous).map(|keys| SelectorContext { keys, preceding_sibling })
+        })
+        .collect::<Vec<_>>();
     for (index, (compound, local_reaches)) in compounds.into_iter().enumerate() {
         if record_tree_siblings
             && local_reaches.contains(InvalidationReaches::SIBLINGS)
@@ -1798,6 +1956,12 @@ fn note_selector_dependencies(
             rule_order,
             !record_tree_siblings,
             enclosing_anchor_keys.filter(|_| index == subject),
+            subject_keys
+                .as_deref()
+                .filter(|_| index + 1 == subject && local_reaches == InvalidationReaches::SIBLINGS),
+            context_keys[index]
+                .as_ref()
+                .or(enclosing_context_keys.filter(|_| index == subject)),
         );
     }
 }
@@ -1813,6 +1977,7 @@ fn note_selector_for_invalidation(
         InvalidationReaches::SELF,
         rule_order,
         true,
+        None,
         None,
     );
 }
@@ -8181,6 +8346,113 @@ mod tests {
                 // A non-subject compound is a different element: unkeyed.
                 None,
                 None,
+            ]
+        );
+    }
+
+    /// #1918: a `:has()` compound directly left of `+`/`~` the subject keeps
+    /// that subject's keys; any other position keeps none.
+    #[test]
+    fn sibling_only_has_anchor_records_the_subject_key() {
+        let map = test_invalidation_map(
+            r#"
+                :has(div:not([role=group])) ~ .tip { color:red }
+                .a:has(.x) + .b { color:red }
+                .a:has(.x) ~ .b .c { color:red }
+                .a:has(.x) .b { color:red }
+                .p :is(:has(.x) ~ .q) { color:red }
+                .r :is(:has(.x) ~ .s) .t { color:red }
+            "#,
+        );
+        let keys = map
+            .relational_invalidations()
+            .iter()
+            .map(|invalidation| invalidation.sibling_subject_keys.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                Some(vec![RelationalSelectorKey::Class("tip".into())]),
+                Some(vec![RelationalSelectorKey::Class("b".into())]),
+                None,
+                None,
+                // The `:is()` compound is the subject, so `.q` describes it.
+                Some(vec![RelationalSelectorKey::Class("q".into())]),
+                // Under a descendant step the `:is()` is not the subject; the
+                // mixed reach also keeps this path unrepresentable.
+                None,
+            ]
+        );
+    }
+
+    /// #1918: required-ancestor keys and the unkeyed `~` step flag.
+    #[test]
+    fn relational_context_keys_and_unkeyed_general_sibling_steps() {
+        let map = test_invalidation_map(
+            r#"
+                .ctx > :has(+ .a .b) .c { color:red }
+                :has(.x) .y { color:red }
+                .h:has(:not(.z) ~ .b) { color:red }
+                .h:has(> * ~ .b) { color:red }
+                .h:has(.a ~ .b) { color:red }
+                .h:has(:not(.z) + .b) { color:red }
+                .h:has(:not(.z) .b) { color:red }
+            "#,
+        );
+        let rows = map
+            .relational_invalidations()
+            .iter()
+            .map(|invalidation| (invalidation.context_keys.clone(), invalidation.unkeyed_general_sibling_step))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                (
+                    Some(SelectorContext {
+                        keys: vec![RelationalSelectorKey::Class("ctx".into())],
+                        preceding_sibling: false,
+                    }),
+                    false,
+                ),
+                (None, false),
+                (None, true),
+                (None, true),
+                (None, false),
+                (None, false),
+                (None, false),
+            ]
+        );
+    }
+
+    /// #1918: structural subjects keep the enclosing compound's keys inside
+    /// `:not()` and record their required ancestor.
+    #[test]
+    fn structural_invalidations_keep_enclosing_and_context_keys() {
+        let map = test_invalidation_map(
+            r#"
+                .k:not(:last-child) { color:red }
+                .ctx > :last-child { color:red }
+                :last-child { color:red }
+                .g ~ :nth-child(1 of :not(.w)) { color:red }
+            "#,
+        );
+        let rows = map
+            .structural_invalidations("last-child")
+            .into_iter()
+            .map(|invalidation| (invalidation.subject_keys.clone(), invalidation.context_keys.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                (Some(vec![RelationalSelectorKey::Class("k".into())]), None),
+                (
+                    None,
+                    Some(SelectorContext {
+                        keys: vec![RelationalSelectorKey::Class("ctx".into())],
+                        preceding_sibling: false,
+                    }),
+                ),
+                (None, None),
             ]
         );
     }

@@ -179,7 +179,7 @@ pub use border::{
 pub mod dom;
 pub use dom::{
     layout_dom, layout_dom_with_images, layout_dom_with_resources, AttributeStyleMutation,
-    DomLayout, RetainedStyleMutation, StickyLayout, TreeStyleMutation,
+    DomLayout, RemovedPosition, RetainedStyleMutation, StickyLayout, TreeStyleMutation,
 };
 
 /// Whether an image MIME type names a format supported by the renderer build.
