@@ -10245,6 +10245,30 @@ mod tests {
         assert_eq!(state.prepared_render.as_ref().unwrap().animation_sample(), state.animation_sample);
     }
 
+    /// #1918: a CSSOM edit keeps the retained scene and queues one full
+    /// restyle that absorbs later damage; the next read sees the new rule.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_edits_keep_the_retained_scene_for_a_full_restyle() {
+        let mut rt = setup_runtime(r#"<!doctype html><style>
+            main { container-type:inline-size; width:80px }
+            #box { width:20px; height:5px }
+            @container (min-width: 50px) { #box { height:9px } }
+        </style><main><div id=box></div><p id=other>x</p></main>"#);
+        rt.set_viewport(200.0, 100.0);
+        let read = "(() => { const r = document.getElementById('box').getBoundingClientRect(); return [r.width, r.height]; })()";
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([20, 9]));
+        assert!(rt.state.borrow().prepared_render.is_some());
+        rt.evaluate("document.querySelector('style').sheet.insertRule('#box { width:73px }', 3)").unwrap();
+        rt.evaluate("document.getElementById('other').setAttribute('data-x', '1')").unwrap();
+        {
+            let state = rt.state.borrow();
+            assert!(state.prepared_render.is_some(), "the scene is kept");
+            assert_eq!(state.pending_style_mutations, vec![obscura_render::RetainedStyleMutation::Restyle]);
+        }
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([73, 9]));
+    }
+
     /// `CHAT_GATEWAY_RENDER_ANIMATIONS=settled` (#1918): page reads see each
     /// CSS animation's resting state, and time passing never changes it.
     #[cfg(feature = "render")]
@@ -14977,10 +15001,17 @@ mod tests {
             "document.getElementById('box').setAttributeNS(null, 'style', 'height:70px;width:40px')",
         )
         .unwrap();
-        assert!(
-            rt.state.borrow().prepared_render.is_none(),
-            "a connected namespace-aware style mutation must invalidate layout"
-        );
+        {
+            // #1918: either the scene is dropped or a full restyle is queued.
+            let state = rt.state.borrow();
+            assert!(
+                state.prepared_render.is_none()
+                    || state
+                        .pending_style_mutations
+                        .contains(&obscura_render::RetainedStyleMutation::Restyle),
+                "a connected namespace-aware style mutation must invalidate layout"
+            );
+        }
         assert_eq!(
             rt.evaluate("document.getElementById('box').getBoundingClientRect().height")
                 .unwrap()

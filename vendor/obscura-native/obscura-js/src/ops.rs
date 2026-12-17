@@ -757,6 +757,23 @@ impl ObscuraState {
         }
     }
 
+    /// Keep the retained scene for a change the planner cannot localize: the
+    /// next layout recomputes every style but still starts from the previous
+    /// container geometry instead of a cold convergence (#1918). Without a
+    /// scene (or if the queue refuses) the scene is reset for `reason`.
+    #[cfg(feature = "render")]
+    pub(crate) fn restyle_or_reset(&mut self, reason: &'static str) {
+        let kept = self.prepared_render.is_some()
+            && queue_retained_style_mutation(
+                &mut self.pending_style_mutations,
+                obscura_render::RetainedStyleMutation::Restyle,
+            );
+        if !kept {
+            self.reset_prepared_render(reason);
+            self.pending_style_mutations.clear();
+        }
+    }
+
     #[cfg(feature = "render")]
     pub(crate) fn set_viewport(&mut self, width: f64, height: f64) {
         let viewport = (width as f32, height as f32);
@@ -2199,6 +2216,18 @@ pub(crate) fn queue_retained_style_mutation(
     pending: &mut Vec<obscura_render::RetainedStyleMutation>,
     mutation: obscura_render::RetainedStyleMutation,
 ) -> bool {
+    // A queued full restyle already covers every later damage kind.
+    if pending
+        .iter()
+        .any(|queued| matches!(queued, obscura_render::RetainedStyleMutation::Restyle))
+    {
+        return true;
+    }
+    if matches!(mutation, obscura_render::RetainedStyleMutation::Restyle) {
+        pending.clear();
+        pending.push(mutation);
+        return true;
+    }
     let is_resource = matches!(mutation, obscura_render::RetainedStyleMutation::Resource);
     let has_resource = pending
         .iter()
@@ -2541,8 +2570,7 @@ fn op_external_stylesheet_set(
         state.activity_generation = state.activity_generation.wrapping_add(1);
         #[cfg(feature = "render")]
         {
-            state.reset_prepared_render("stylesheet_replaced");
-            state.pending_style_mutations.clear();
+            state.restyle_or_reset("stylesheet_replaced");
             state.resolved_scroll = None;
         }
     }
@@ -2566,8 +2594,7 @@ fn op_external_stylesheet_remove(state: &OpState, owner_nid: u32, frame_id: u32)
         state.activity_generation = state.activity_generation.wrapping_add(1);
         #[cfg(feature = "render")]
         {
-            state.reset_prepared_render("stylesheet_removed");
-            state.pending_style_mutations.clear();
+            state.restyle_or_reset("stylesheet_removed");
             state.resolved_scroll = None;
         }
     }
@@ -2598,8 +2625,7 @@ fn invalidate_cssom_render(state: &mut ObscuraState) {
     state.activity_generation = state.activity_generation.wrapping_add(1);
     #[cfg(feature = "render")]
     {
-        state.reset_prepared_render("cssom");
-        state.pending_style_mutations.clear();
+        state.restyle_or_reset("cssom");
         state.resolved_scroll = None;
     }
 }
@@ -2896,8 +2922,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                     state.pending_style_mutations.clear();
                 }
             } else {
-                state.reset_prepared_render(render_mutation_reset_reason(&cmd));
-                state.pending_style_mutations.clear();
+                state.restyle_or_reset(render_mutation_reset_reason(&cmd));
             }
             state.resolved_scroll = None;
         }
