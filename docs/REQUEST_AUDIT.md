@@ -150,6 +150,11 @@ most 3 per run), the script:
      (#1872).
    - It is tagged with a fresh UUID, sent as request kind `audit_triage`,
      and paced 75 s apart (#1956).
+   - The model never sees free text (#1975). Every string that is not a
+     fixed-vocabulary token or id is replaced by its length, and URLs are
+     dropped. The model judges from structure, timings, stages, reasons and
+     metrics, so it can neither repeat nor infer the topic of a private
+     prompt.
 4. Leak-checks the diagnosis. The repository is public, so a diagnosis that
    shares a run of 6 words with any prompt, answer or capture in the evidence
    is withheld. Links, `@` mentions and code spans are stripped from what is

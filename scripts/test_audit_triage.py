@@ -87,6 +87,30 @@ class IssueTextTests(unittest.TestCase):
         body = triage.issue_body(FINDING, None, "", previous=1234)
         self.assertIn("Recurred after #1234 was closed.", body)
 
+    def test_analyst_sees_structure_but_no_free_text(self):
+        bundle = {
+            "samples": [
+                {
+                    "request": {"status": "completed", "http_status": 502, "request_body": {"messages": [{"content": "SECRET topic"}]}},
+                    "spans": [
+                        {"name": "attempt_failed", "attrs": {"stage": "first_stream_event", "reason": "provider_refused", "elapsed_ms": 812}},
+                        {"name": "attempt_dispatched", "attrs": {"prompt": "SECRET prompt about a private project"}},
+                    ],
+                    "raw_capture": {"metaai": [{"type": "http", "status": 200, "url": "https://example.test/c/abc", "body": "SECRET page"}]},
+                }
+            ],
+            "metrics": [
+                'gateway_provider_timeout_total{provider="metaai",phase="first_event"} 2',
+                'gateway_fake{label="SECRET free text"} 1',
+            ],
+        }
+        prompt = triage.analyst_prompt(FINDING, bundle, "tag-2")
+        self.assertNotIn("SECRET", prompt)
+        self.assertNotIn("example.test", prompt)
+        self.assertIn('gateway_provider_timeout_total{provider=\\"metaai\\",phase=\\"first_event\\"} 2', prompt)
+        for kept in ("first_stream_event", "provider_refused", "812", "attempt_dispatched", "<text: 37 chars>"):
+            self.assertIn(kept, prompt)
+
     def test_prompt_is_read_only_and_tagged(self):
         prompt = triage.analyst_prompt(FINDING, {"samples": [], "metrics": []}, "tag-1")
         self.assertIn("[audit-triage tag-1]", prompt)
