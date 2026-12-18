@@ -174,6 +174,12 @@ enum Event {
     Begin(Box<BeginRecord>),
     Span(Box<SpanRecord>),
     Finish(Box<FinishRecord>),
+    /// A telemetry detector raised a finding (#1971).
+    Finding {
+        signature: Value,
+        detail: Value,
+        at_ms: i64,
+    },
     /// Acknowledged after every earlier event is committed.
     Flush(mpsc::Sender<()>),
 }
@@ -367,6 +373,18 @@ impl AuditStore {
     pub(crate) fn sink(&self, request_id: &str) -> SpanSink {
         SpanSink {
             trace: self.trace(request_id).map(|trace| Arc::downgrade(&trace)),
+        }
+    }
+
+    /// Record a content-free telemetry finding (#1971). The signature is
+    /// sanitized to fixed-vocabulary tokens; detail keeps numbers only.
+    pub(crate) fn raise_finding(&self, signature: Value, detail: Value) {
+        if let Some(shared) = &self.shared {
+            shared.send(Event::Finding {
+                signature,
+                detail,
+                at_ms: now_ms(),
+            });
         }
     }
 
@@ -862,6 +880,7 @@ fn open_connection(path: &FsPath) -> anyhow::Result<Connection> {
     connection.execute_batch("PRAGMA synchronous=NORMAL;")?;
     connection.execute_batch(SCHEMA)?;
     connection.execute_batch(findings::SCHEMA)?;
+    findings::migrate(&connection)?;
     migrate_record_bytes(&connection)?;
     Ok(connection)
 }
@@ -920,7 +939,7 @@ struct RingStats {
     evicted_bytes: AtomicU64,
     stored_bytes: AtomicU64,
     /// Occurrences classified by the findings engine, per kind (#1971).
-    findings: [AtomicU64; 2],
+    findings: [AtomicU64; 3],
 }
 
 fn writer_loop(
@@ -1090,6 +1109,15 @@ fn apply(connection: &Connection, event: Event, stats: &RingStats) -> rusqlite::
                 Err(error) => tracing::warn!(%error, "audit: findings classification failed"),
             }
             bytes
+        }
+        Event::Finding {
+            signature,
+            detail,
+            at_ms,
+        } => {
+            findings::record_telemetry(connection, &signature, &detail, at_ms)?;
+            stats.findings[2].fetch_add(1, Ordering::Relaxed);
+            0
         }
         Event::Flush(_) => 0,
     };
@@ -2011,6 +2039,62 @@ mod tests {
             metrics.contains("gateway_audit_findings_total{kind=\"attempt\"} 4"),
             "{metrics}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn telemetry_findings_are_sanitized_and_counted_per_window() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        let audit = store(&dir);
+        for value in [3, 5] {
+            audit.raise_finding(
+                json!({"detector": "provider_timeouts", "provider": "chatgpt"}),
+                json!({"window_s": 300, "value": value, "note": "SECRET text"}),
+            );
+        }
+        audit.raise_finding(
+            json!({"detector": "SECRET Free Text", "provider": "metaai"}),
+            json!({"value": 1}),
+        );
+        audit.flush();
+        let findings = findings_of(&path);
+        let timeouts = findings
+            .iter()
+            .find(|f| f["signature"]["detector"] == "provider_timeouts")
+            .unwrap();
+        assert_eq!(timeouts["kind"], "telemetry");
+        assert_eq!(timeouts["occurrences"], 2);
+        assert_eq!(timeouts["detail"], json!({"window_s": 300, "value": 5}));
+        assert_eq!(timeouts["sample_request_ids"], json!([]));
+        assert!(findings
+            .iter()
+            .any(|f| f["signature"] == json!({"detector": "other", "provider": "metaai"})));
+        assert!(!serde_json::to_string(&findings).unwrap().contains("SECRET"));
+        assert!(audit
+            .render_metrics()
+            .contains("gateway_audit_findings_total{kind=\"telemetry\"} 3"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn findings_tables_without_detail_are_migrated() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            connection
+                .execute_batch(&findings::SCHEMA.replace(",\n    detail TEXT", ""))
+                .unwrap();
+        }
+        let audit = store(&dir);
+        audit.raise_finding(
+            json!({"detector": "browser_worker_restarts"}),
+            json!({"value": 1}),
+        );
+        audit.flush();
+        assert_eq!(findings_of(&path)[0]["detail"], json!({"value": 1}));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

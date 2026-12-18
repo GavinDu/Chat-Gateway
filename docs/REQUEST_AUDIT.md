@@ -69,6 +69,20 @@ problems (#1971). As each record closes, the writer classifies it:
   stage and reason. This includes attempts that failover hid from the client.
   A failure repeated within one request counts once.
 
+- **`telemetry` findings:** raised by detectors over the gateway's own
+  `/metrics`, comparing snapshots five minutes apart. A condition that
+  persists counts once per window. `detail` holds numbers only (window,
+  value, threshold).
+
+| Detector | Fires when (per 5-minute window) |
+|---|---|
+| `audit_events_dropped` | any audit event was lost to a full writer queue |
+| `unanswered_rate` | at least 3 requests closed and half or more got no answer |
+| `provider_timeouts` (per provider) | 2 or more provider timeouts |
+| `browser_loop_stalls` (per shard) | 3 or more browser event-loop stalls |
+| `browser_worker_restarts` | a browser worker was replaced |
+| `provider_session_unusable` (per provider, state) | an enabled provider is `needs_login` or `degraded` |
+
 A finding aggregates all occurrences of one fingerprint: count, first and
 last seen, and the five most recent request ids as evidence pointers.
 
