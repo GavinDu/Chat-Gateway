@@ -148,6 +148,31 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
         });
     }
 
+    // Telemetry detectors (#1971): compare the gateway's own metrics one
+    // window apart and record content-free findings in the audit store.
+    if state.audit.enabled() {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let window = Duration::from_secs(crate::telemetry_detectors::WINDOW_SECS);
+            let mut earlier =
+                crate::telemetry_detectors::Snapshot::parse(&crate::api::ops::metrics_text(&state));
+            loop {
+                tokio::time::sleep(window).await;
+                let now = crate::telemetry_detectors::Snapshot::parse(
+                    &crate::api::ops::metrics_text(&state),
+                );
+                for alert in crate::telemetry_detectors::evaluate(&earlier, &now) {
+                    tracing::warn!(
+                        signature = %alert.signature,
+                        "telemetry detector raised a finding"
+                    );
+                    state.audit.raise_finding(alert.signature, alert.detail);
+                }
+                earlier = now;
+            }
+        });
+    }
+
     // Retention is opt-in: a zero-day setting leaves conversation history untouched.
     let retention_days = state.cfg.memory.retention_days;
     if retention_days > 0 {

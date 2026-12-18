@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS findings (
     occurrences INTEGER NOT NULL,
     first_seen_ms INTEGER NOT NULL,
     last_seen_ms INTEGER NOT NULL,
-    samples TEXT NOT NULL
+    samples TEXT NOT NULL,
+    detail TEXT
 );
 CREATE INDEX IF NOT EXISTS findings_last_seen ON findings(last_seen_ms);
 ";
@@ -30,8 +31,67 @@ const MAX_SAMPLES: usize = 5;
 /// Distinct fingerprints kept; the least recently seen are dropped first.
 pub(super) const MAX_FINDINGS: i64 = 10_000;
 
-/// Finding kinds recorded by [`record_request`].
-pub(super) const KINDS: [&str; 2] = ["request", "attempt"];
+/// Finding kinds: [`record_request`] raises the first two, telemetry
+/// detectors the third.
+pub(super) const KINDS: [&str; 3] = ["request", "attempt", "telemetry"];
+
+/// Databases created before telemetry findings lack `detail`.
+pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
+    let has_detail = connection
+        .prepare("SELECT 1 FROM pragma_table_info('findings') WHERE name = 'detail'")?
+        .exists([])?;
+    if !has_detail {
+        connection.execute_batch("ALTER TABLE findings ADD COLUMN detail TEXT")?;
+    }
+    Ok(())
+}
+
+/// Replace every string in a signature with its fixed-vocabulary token, so
+/// callers outside this module cannot store content in a finding.
+pub(super) fn sanitize(signature: &Value) -> Value {
+    match signature {
+        Value::String(text) => token(Some(text)),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), sanitize(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(sanitize).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Numbers only: telemetry detail must not carry text either.
+fn numeric_detail(detail: &Value) -> Value {
+    match detail {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(_, value)| value.is_number())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        _ => Value::Null,
+    }
+}
+
+/// Record one telemetry finding raised by a detector.
+pub(super) fn record_telemetry(
+    connection: &Connection,
+    signature: &Value,
+    detail: &Value,
+    at_ms: i64,
+) -> rusqlite::Result<()> {
+    let signature = sanitize(signature);
+    upsert(connection, "telemetry", &signature, None, at_ms)?;
+    connection.execute(
+        "UPDATE findings SET detail = ?2 WHERE fingerprint = ?1",
+        params![
+            fingerprint("telemetry", &signature),
+            numeric_detail(detail).to_string()
+        ],
+    )?;
+    Ok(())
+}
 
 /// A fixed-vocabulary token, or `other` when the value could carry content.
 fn token(value: Option<&str>) -> Value {
@@ -102,7 +162,7 @@ fn upsert(
     connection: &Connection,
     kind: &str,
     signature: &Value,
-    request_id: &str,
+    request_id: Option<&str>,
     at_ms: i64,
 ) -> rusqlite::Result<()> {
     let fingerprint = fingerprint(kind, signature);
@@ -116,9 +176,11 @@ fn upsert(
     let mut samples: Vec<String> = samples
         .and_then(|samples| serde_json::from_str(&samples).ok())
         .unwrap_or_default();
-    samples.retain(|sample| sample != request_id);
-    samples.insert(0, request_id.to_owned());
-    samples.truncate(MAX_SAMPLES);
+    if let Some(request_id) = request_id {
+        samples.retain(|sample| sample != request_id);
+        samples.insert(0, request_id.to_owned());
+        samples.truncate(MAX_SAMPLES);
+    }
     let samples = Value::from(samples).to_string();
     connection.execute(
         "INSERT INTO findings (fingerprint, kind, signature, occurrences, first_seen_ms, \
@@ -167,7 +229,7 @@ pub(super) fn record_request(
             "http_status": http_status,
             "error_code": token(error_code(&errors).as_deref()),
         });
-        upsert(connection, "request", &signature, request_id, at_ms)?;
+        upsert(connection, "request", &signature, Some(request_id), at_ms)?;
         counts[0] = 1;
     }
     // Every failed attempt, including ones a later provider recovered from:
@@ -191,7 +253,7 @@ pub(super) fn record_request(
         });
         // One occurrence per request for each distinct attempt failure.
         if seen.insert(signature.to_string()) {
-            upsert(connection, "attempt", &signature, request_id, at_ms)?;
+            upsert(connection, "attempt", &signature, Some(request_id), at_ms)?;
             counts[1] += 1;
         }
     }
@@ -245,14 +307,15 @@ pub(crate) struct FindingsQuery {
 pub(super) fn list(connection: &Connection, query: &FindingsQuery) -> rusqlite::Result<Value> {
     let limit = i64::from(query.limit.unwrap_or(100).clamp(1, 1000));
     let mut statement = connection.prepare(
-        "SELECT fingerprint, kind, signature, occurrences, first_seen_ms, last_seen_ms, samples \
-         FROM findings WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR last_seen_ms >= ?2) \
+        "SELECT fingerprint, kind, signature, occurrences, first_seen_ms, last_seen_ms, samples, \
+         detail FROM findings WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR last_seen_ms >= ?2) \
          ORDER BY last_seen_ms DESC, fingerprint LIMIT ?3",
     )?;
     let findings = statement
         .query_map(params![query.kind, query.since_ms, limit], |row| {
             let signature: String = row.get(2)?;
             let samples: String = row.get(6)?;
+            let detail: Option<String> = row.get(7)?;
             Ok(json!({
                 "fingerprint": row.get::<_, String>(0)?,
                 "kind": row.get::<_, String>(1)?,
@@ -261,6 +324,9 @@ pub(super) fn list(connection: &Connection, query: &FindingsQuery) -> rusqlite::
                 "first_seen_ms": row.get::<_, i64>(4)?,
                 "last_seen_ms": row.get::<_, i64>(5)?,
                 "sample_request_ids": serde_json::from_str::<Value>(&samples).unwrap_or(Value::Null),
+                "detail": detail
+                    .and_then(|detail| serde_json::from_str::<Value>(&detail).ok())
+                    .unwrap_or(Value::Null),
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
