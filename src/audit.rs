@@ -24,6 +24,10 @@
 //! Content (request bodies, prompts sent to providers, provider error text,
 //! responses) is stored ONLY here, owner-private like conversation memory.
 //! Logs stay content-free. `audit.capture_content: false` keeps metadata.
+mod findings;
+
+pub(crate) use findings::FindingsQuery;
+
 use axum::{
     body::Body,
     extract::{Path, Query, State},
@@ -402,6 +406,14 @@ impl AuditStore {
                 let _ = writeln!(
                     out,
                     "gateway_audit_records_evicted_total{{reason=\"{reason}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                );
+            }
+            let _ = writeln!(out, "# TYPE gateway_audit_findings_total counter");
+            for (kind, count) in findings::KINDS.iter().zip(&stats.findings) {
+                let _ = writeln!(
+                    out,
+                    "gateway_audit_findings_total{{kind=\"{kind}\"}} {}",
                     count.load(Ordering::Relaxed)
                 );
             }
@@ -849,6 +861,7 @@ fn open_connection(path: &FsPath) -> anyhow::Result<Connection> {
     let _: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     connection.execute_batch("PRAGMA synchronous=NORMAL;")?;
     connection.execute_batch(SCHEMA)?;
+    connection.execute_batch(findings::SCHEMA)?;
     migrate_record_bytes(&connection)?;
     Ok(connection)
 }
@@ -906,6 +919,8 @@ struct RingStats {
     evicted_count: AtomicU64,
     evicted_bytes: AtomicU64,
     stored_bytes: AtomicU64,
+    /// Occurrences classified by the findings engine, per kind (#1971).
+    findings: [AtomicU64; 2],
 }
 
 fn writer_loop(
@@ -923,6 +938,14 @@ fn writer_loop(
         (retention.max_bytes / 32).max(1)
     };
     let mut written_since_sweep: u64 = 0;
+    match findings::backfill(&connection) {
+        Ok(0) => {}
+        Ok(classified) => tracing::info!(
+            classified,
+            "audit: existing records classified into findings"
+        ),
+        Err(error) => tracing::warn!(%error, "audit: findings backfill failed"),
+    }
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         while batch.len() < WRITE_BATCH {
@@ -937,7 +960,7 @@ fn writer_loop(
                 for event in batch {
                     match event {
                         Event::Flush(ack) => acks.push(ack),
-                        event => match apply(&transaction, event) {
+                        event => match apply(&transaction, event, &stats) {
                             Ok(bytes) => {
                                 written_since_sweep =
                                     written_since_sweep.saturating_add(bytes.max(0) as u64)
@@ -968,7 +991,7 @@ fn writer_loop(
 }
 
 /// Apply one event; returns the bytes it added to the ring.
-fn apply(connection: &Connection, event: Event) -> rusqlite::Result<i64> {
+fn apply(connection: &Connection, event: Event, stats: &RingStats) -> rusqlite::Result<i64> {
     let added = match event {
         Event::Begin(record) => {
             let bytes = REQUEST_ROW_OVERHEAD
@@ -1057,6 +1080,15 @@ fn apply(connection: &Connection, event: Event) -> rusqlite::Result<i64> {
                     bytes,
                 ],
             )?;
+            // Spans were queued before the close, so the record is complete.
+            match findings::record_request(connection, &record.request_id) {
+                Ok(counts) => {
+                    for (total, count) in stats.findings.iter().zip(counts) {
+                        total.fetch_add(count, Ordering::Relaxed);
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "audit: findings classification failed"),
+            }
             bytes
         }
         Event::Flush(_) => 0,
@@ -1159,6 +1191,7 @@ fn sweep(
     stats
         .stored_bytes
         .store(stored.max(0) as u64, Ordering::Relaxed);
+    findings::sweep(connection)?;
     Ok(())
 }
 
@@ -1456,6 +1489,28 @@ pub(crate) async fn list_handler(
     let result = tokio::task::spawn_blocking(move || {
         audit.flush();
         list_requests(&path, &query)
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        _ => query_failed(),
+    }
+}
+
+/// `GET /v1/audit/findings`: content-free failure fingerprints (#1971), most
+/// recently seen first. Filters: `kind=request|attempt`, `since_ms`, `limit`.
+pub(crate) async fn findings_handler(
+    State(state): State<Arc<crate::app_state::AppState>>,
+    Query(query): Query<FindingsQuery>,
+) -> Response {
+    let audit = state.audit.clone();
+    let Some(path) = audit.db_path() else {
+        return audit_unavailable();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        audit.flush();
+        let connection = read_connection(&path)?;
+        findings::list(&connection, &query)
     })
     .await;
     match result {
@@ -1849,6 +1904,150 @@ mod tests {
         assert!(config(0).validate().is_ok());
         assert!(config(MIN_MAX_BYTES).validate().is_ok());
         assert!(config(MIN_MAX_BYTES - 1).validate().is_err());
+    }
+
+    fn closed(
+        audit: &AuditStore,
+        id: &str,
+        status: u16,
+        outcome: &str,
+        failures: &[(&str, &str, &str)],
+        body: &[u8],
+    ) {
+        let trace = audit.begin(&request(id, None), b"{}").unwrap();
+        audit.annotate(id, |a| a.outcome = Some(outcome.into()));
+        for (provider, stage, reason) in failures {
+            audit.span(
+                id,
+                "attempt_failed",
+                Some(provider),
+                None,
+                json!({"stage": stage, "reason": reason}),
+            );
+        }
+        *trace.http_status.lock().unwrap() = Some(status);
+        trace.finish("completed", body, body.len(), false);
+    }
+
+    fn findings_of(path: &FsPath) -> Vec<Value> {
+        let connection = read_connection(path).unwrap();
+        findings::list(&connection, &FindingsQuery::default()).unwrap()["findings"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn failures_are_classified_into_content_free_findings() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        let audit = store(&dir);
+        let refused = ("metaai", "first_stream_event", "provider_refused");
+        let failed = ("chatgpt", "json_completion", "provider_failure");
+        // Unanswered after two providers failed; a duplicate failure counts once.
+        closed(
+            &audit,
+            "req-a",
+            502,
+            "error",
+            &[refused, failed, failed],
+            br#"{"error":{"code":"provider_unavailable","message":"SECRET provider text"}}"#,
+        );
+        // Answered after failover: the hidden attempt failure is still a finding.
+        closed(
+            &audit,
+            "req-b",
+            200,
+            "success",
+            &[refused],
+            br#"{"choices":[]}"#,
+        );
+        // Clean request: no finding.
+        closed(&audit, "req-c", 200, "success", &[], br#"{"choices":[]}"#);
+        // A reason outside the fixed vocabulary is never stored verbatim.
+        closed(
+            &audit,
+            "req-d",
+            502,
+            "error",
+            &[("chatgpt", "json_completion", "SECRET user words")],
+            br#"{"error":{"code":"provider_unavailable"}}"#,
+        );
+        audit.flush();
+
+        let findings = findings_of(&path);
+        let find = |kind: &str, field: &str, value: &str| {
+            findings
+                .iter()
+                .find(|f| f["kind"] == kind && f["signature"][field] == value)
+                .cloned()
+        };
+        let refusals = find("attempt", "reason", "provider_refused").unwrap();
+        assert_eq!(refusals["occurrences"], 2);
+        assert_eq!(refusals["signature"]["provider"], "metaai");
+        assert_eq!(refusals["sample_request_ids"], json!(["req-b", "req-a"]));
+        assert_eq!(
+            find("attempt", "reason", "provider_failure").unwrap()["occurrences"],
+            1
+        );
+        assert_eq!(
+            find("attempt", "reason", "other").unwrap()["occurrences"],
+            1
+        );
+        let unanswered = find("request", "error_code", "provider_unavailable").unwrap();
+        assert_eq!(unanswered["occurrences"], 2);
+        assert_eq!(unanswered["signature"]["http_status"], 502);
+        assert_eq!(unanswered["signature"]["outcome"], "error");
+        assert_eq!(unanswered["signature"]["path"], "/v1/chat/completions");
+        assert_eq!(findings.len(), 4, "{findings:#?}");
+        let all = serde_json::to_string(&findings).unwrap();
+        assert!(!all.contains("SECRET"), "{all}");
+        let metrics = audit.render_metrics();
+        assert!(
+            metrics.contains("gateway_audit_findings_total{kind=\"request\"} 2"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("gateway_audit_findings_total{kind=\"attempt\"} 4"),
+            "{metrics}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_written_before_findings_are_classified_once() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        {
+            let audit = store(&dir);
+            closed(
+                &audit,
+                "req-old",
+                429,
+                "error",
+                &[("chatgpt", "candidate_admission", "candidate_skipped")],
+                br#"{"error":{"code":"provider_unavailable"}}"#,
+            );
+            audit.flush();
+        }
+        // Simulate a database from before the findings engine.
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DELETE FROM findings; PRAGMA user_version = 0;")
+                .unwrap();
+        }
+        let reopened = store(&dir);
+        reopened.flush();
+        let findings = findings_of(&path);
+        assert_eq!(findings.len(), 2, "{findings:#?}");
+        assert!(findings.iter().all(|f| f["occurrences"] == 1));
+        drop(reopened);
+        // A second open does not count the same records again.
+        let again = store(&dir);
+        again.flush();
+        assert!(findings_of(&path).iter().all(|f| f["occurrences"] == 1));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

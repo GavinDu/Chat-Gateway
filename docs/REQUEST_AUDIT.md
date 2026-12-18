@@ -58,6 +58,43 @@ share the client trace or the idempotency key (OpenCode retries).
 Health in `/metrics`: `gateway_audit_requests_closed_total{status}` (including
 `status="unanswered"`) and `gateway_audit_events_dropped_total`.
 
+## Findings (automatic issue detection)
+
+The audit log and telemetry exist mainly so the gateway can detect its own
+problems (#1971). As each record closes, the writer classifies it:
+
+- **`request` findings:** every request that did not get an answer, keyed by
+  route, status, outcome, HTTP status and the error code the client received.
+- **`attempt` findings:** every failed provider attempt, keyed by provider,
+  stage and reason. This includes attempts that failover hid from the client.
+  A failure repeated within one request counts once.
+
+A finding aggregates all occurrences of one fingerprint: count, first and
+last seen, and the five most recent request ids as evidence pointers.
+
+Signatures are **content-free**:
+- They hold only fixed-vocabulary tokens (`[a-z0-9_.-]`, at most 64 bytes).
+- Any other value is stored as `other`.
+- Route segments that are not plain words become `:id`.
+
+So findings can be shown or filed publicly without exposing prompts,
+responses or provider text.
+
+Retention:
+- Findings outlive the ring-evicted records they point to.
+- The newest 10,000 fingerprints are kept.
+- Records written before findings existed are classified once when the
+  store opens.
+
+```sh
+# Most recently seen problems first; filter by kind or time
+curl -s 'http://127.0.0.1:8080/v1/audit/findings?kind=attempt&limit=20' | jq
+curl -s 'http://127.0.0.1:8080/v1/audit/findings?since_ms=<epoch ms>' | jq
+```
+
+`gateway_audit_findings_total{kind}` counts occurrences classified by this
+process.
+
 ## Storage and privacy
 
 - The database is `audit.sqlite3`, next to the conversation database
