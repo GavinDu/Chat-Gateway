@@ -5490,6 +5490,18 @@ mod request_audit {
         assert!(spans
             .iter()
             .any(|span| span["name"] == "attempt_failed" && span["provider"] == "chatgpt"));
+        // The provider's own output of the attempt that answered (#1967).
+        let responses: Vec<_> = spans
+            .iter()
+            .filter(|span| span["name"] == "attempt_response")
+            .collect();
+        assert_eq!(responses.len(), 1, "{spans:#?}");
+        assert_eq!(responses[0]["provider"], "claude");
+        assert_eq!(
+            responses[0]["attrs"]["content"],
+            "SYNTHETIC answer from claude"
+        );
+        assert_eq!(responses[0]["attrs"]["followed_up"], false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

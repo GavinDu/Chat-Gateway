@@ -183,6 +183,8 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 reason: safe_backend_reason(Some(error.kind)),
                 provider_started: provider_started_c,
             });
+        } else {
+            diagnostics.audit_response(&full, followed_up);
         }
         let stream_error = provider_gateway_error.as_ref().map(|error| {
             // Name the failed provider and its stable error category: the

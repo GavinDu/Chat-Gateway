@@ -57,6 +57,7 @@ audit:
   retention_days: 14      # 0 keeps records forever
   max_requests: 50000     # newest records kept; 0 is unbounded
   max_body_bytes: 4194304 # per captured body
+  max_bytes: 1073741824   # ring bound on stored content; oldest evicted first, 0 is unbounded
 
 obscura:
   stealth: true

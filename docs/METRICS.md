@@ -173,6 +173,10 @@ Additional measurements:
   `unanswered` for every record that did not deliver a successful answer.
   `gateway_audit_events_dropped_total` counts audit events lost to a full
   writer queue; it should stay 0 (see docs/REQUEST_AUDIT.md).
+  `gateway_audit_records_evicted_total{reason}` counts records removed by
+  each retention bound (`age`, `count`, `bytes`), and
+  `gateway_audit_stored_bytes` is the content the audit ring held at its
+  last sweep (bounded by `audit.max_bytes`).
 - `gateway_provider_completion_decisions_total{provider,reason}` distinguishes
   `idle_grace` from `explicit_signal`. A browser decision is not proof of durable
   API success; use the existing canonical provider outcome counter as well.

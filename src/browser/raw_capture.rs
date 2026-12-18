@@ -6,27 +6,101 @@
 //! frames to an owner-only (0600) JSONL file in that directory. This is
 //! deliberately raw: bodies can contain account details and conversation
 //! text. Credential-bearing header values are redacted; nothing is logged to
-//! stdout. Bodies are capped per record and the file is capped in total.
+//! stdout. Bodies are capped per record. The directory is a ring (#1967):
+//! each page writes 64 MiB segments, and once the directory holds more than
+//! `CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES` (default 1 GiB) the oldest
+//! segments are deleted.
 use crate::providers::Provider;
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::Write, path::PathBuf, sync::Arc};
 
 pub(crate) const RAW_CAPTURE_DIR_ENV: &str = "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_DIR";
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const RAW_CAPTURE_MAX_BYTES_ENV: &str = "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES";
+/// Default total size of the capture directory.
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// A page starts a new file after this many bytes, so the ring can delete
+/// whole closed segments instead of truncating a file still being written.
+const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+const FILE_PREFIX: &str = "provider-raw-";
 
 /// Page-owned capture file. Each provider page (and its WebSocket bridge)
 /// opens its own file, so no process-global state exists and a capture is
 /// naturally scoped to the page that produced it.
 pub(crate) struct RawCaptureSink {
     provider: &'static str,
+    scope: String,
+    ring: CaptureRing,
     inner: std::sync::Mutex<SinkFile>,
 }
 
 struct SinkFile {
     file: std::fs::File,
+    path: PathBuf,
     written: u64,
-    exhausted: bool,
+}
+
+/// Capture directory and its total size bound.
+#[derive(Clone)]
+struct CaptureRing {
+    dir: PathBuf,
+    max_total_bytes: u64,
+    segment_bytes: u64,
+}
+
+impl CaptureRing {
+    /// Delete the oldest capture segments (by modification time) until the
+    /// directory holds at most `max_total_bytes`. `current` is never deleted.
+    /// Returns the number of files removed.
+    fn prune(&self, current: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(FILE_PREFIX) && name.ends_with(".jsonl"))
+            })
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then(|| {
+                    (
+                        metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                        metadata.len(),
+                        entry.path(),
+                    )
+                })
+            })
+            .collect();
+        let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+        files.sort();
+        let mut removed = 0;
+        for (_, len, path) in files {
+            if total <= self.max_total_bytes {
+                break;
+            }
+            if path == current {
+                continue;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+                removed += 1;
+            }
+        }
+        removed
+    }
+}
+
+/// Requested total size of the capture directory.
+fn capture_max_total_bytes() -> u64 {
+    std::env::var(RAW_CAPTURE_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|bytes| *bytes > 0)
+        .unwrap_or(DEFAULT_MAX_TOTAL_BYTES)
 }
 
 /// Requested capture directory, read from immutable process configuration.
@@ -40,8 +114,19 @@ impl RawCaptureSink {
     /// Open a new owner-only capture file when capture is enabled.
     pub(crate) fn open(provider: &'static str, scope: &str) -> Option<Arc<Self>> {
         let dir = capture_dir()?;
-        match open_capture_file(&dir, provider, scope) {
+        let max_total_bytes = capture_max_total_bytes();
+        let ring = CaptureRing {
+            dir: dir.clone(),
+            max_total_bytes,
+            segment_bytes: SEGMENT_BYTES.min(max_total_bytes),
+        };
+        Self::open_in(provider, scope, ring)
+    }
+
+    fn open_in(provider: &'static str, scope: &str, ring: CaptureRing) -> Option<Arc<Self>> {
+        match open_capture_file(&ring.dir, provider, scope) {
             Ok((file, path)) => {
+                ring.prune(&path);
                 tracing::warn!(
                     provider,
                     scope,
@@ -50,10 +135,12 @@ impl RawCaptureSink {
                 );
                 Some(Arc::new(Self {
                     provider,
+                    scope: scope.to_owned(),
+                    ring,
                     inner: std::sync::Mutex::new(SinkFile {
                         file,
+                        path,
                         written: 0,
-                        exhausted: false,
                     }),
                 }))
             }
@@ -72,19 +159,24 @@ impl RawCaptureSink {
         let Ok(mut sink) = self.inner.lock() else {
             return;
         };
-        if sink.exhausted {
-            return;
-        }
-        if sink.written.saturating_add(line.len() as u64) > MAX_FILE_BYTES {
-            sink.exhausted = true;
-            let _ = sink
-                .file
-                .write_all(b"{\"type\":\"capture_limit_reached\"}\n");
-            tracing::warn!(
-                provider = self.provider,
-                "provider raw capture file limit reached; capture stopped"
-            );
-            return;
+        if sink.written > 0
+            && sink.written.saturating_add(line.len() as u64) > self.ring.segment_bytes
+        {
+            // Start the next segment, then trim the ring to its bound.
+            match open_capture_file(&self.ring.dir, self.provider, &self.scope) {
+                Ok((file, path)) => {
+                    *sink = SinkFile {
+                        file,
+                        path,
+                        written: 0,
+                    };
+                    self.ring.prune(&sink.path);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, provider = self.provider, "provider raw capture segment could not be opened");
+                    return;
+                }
+            }
         }
         if sink.file.write_all(&line).is_ok() {
             sink.written = sink.written.saturating_add(line.len() as u64);
@@ -381,6 +473,46 @@ mod tests {
         for skipped in [Script, Stylesheet, Image, Font] {
             assert!(!keeps_body(skipped));
         }
+    }
+
+    #[test]
+    fn capture_directory_is_a_ring_of_whole_segments() {
+        let dir = std::env::temp_dir().join(format!("cg-raw-ring-{}", uuid::Uuid::new_v4()));
+        let ring = CaptureRing {
+            dir: dir.clone(),
+            max_total_bytes: 4096,
+            segment_bytes: 1024,
+        };
+        // A segment some other page left behind, older than everything here.
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(format!("{FILE_PREFIX}chatgpt-http-0-stale.jsonl"));
+        std::fs::write(&stale, vec![b'x'; 3000]).unwrap();
+        let unrelated = dir.join("notes.txt");
+        std::fs::write(&unrelated, vec![b'n'; 9000]).unwrap();
+        let sink = RawCaptureSink::open_in("chatgpt", "http", ring).unwrap();
+        for index in 0..40 {
+            sink.write_record(&json!({ "seq": index, "pad": "p".repeat(200) }));
+        }
+        let segments: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(FILE_PREFIX))
+            .collect();
+        let total: u64 = segments
+            .iter()
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum();
+        assert!(!stale.exists(), "oldest segment is evicted first");
+        assert!(unrelated.exists(), "only capture segments are managed");
+        assert!(segments.len() > 1, "pages rotate into new segments");
+        assert!(
+            total <= 4096 + 1024,
+            "ring bound plus one open segment: {total}"
+        );
+        let current = sink.inner.lock().unwrap().path.clone();
+        let last = std::fs::read_to_string(current).unwrap();
+        assert!(last.contains("\"seq\":39"), "newest records are kept");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

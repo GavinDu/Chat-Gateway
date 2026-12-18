@@ -135,6 +135,8 @@ pub(super) async fn json_provider_response(
         ));
     }
 
+    diagnostics.audit_response(&full, followed_up);
+
     // A follow-up answered in a new provider chat: neither thread holds
     // this exact turn, so none is recorded for reuse.
     let thread_observation = if followed_up {
