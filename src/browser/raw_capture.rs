@@ -51,10 +51,9 @@ struct CaptureRing {
 impl CaptureRing {
     /// Delete the oldest capture segments (by modification time) until the
     /// directory holds at most `max_total_bytes`. `current` is never deleted.
-    /// Returns the number of files removed.
-    fn prune(&self, current: &std::path::Path) -> usize {
+    fn prune(&self, current: &std::path::Path) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return 0;
+            return;
         };
         let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
             .filter_map(Result::ok)
@@ -77,7 +76,6 @@ impl CaptureRing {
             .collect();
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
         files.sort();
-        let mut removed = 0;
         for (_, len, path) in files {
             if total <= self.max_total_bytes {
                 break;
@@ -85,12 +83,17 @@ impl CaptureRing {
             if path == current {
                 continue;
             }
-            if std::fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(len);
-                removed += 1;
+            match std::fs::remove_file(&path) {
+                // A file another page's pruner removed first is gone either
+                // way, so it counts toward the bound (#1969). Without this,
+                // concurrent pruners each delete a full excess.
+                Ok(()) => total = total.saturating_sub(len),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    total = total.saturating_sub(len)
+                }
+                Err(_) => {}
             }
         }
-        removed
     }
 }
 
@@ -512,6 +515,52 @@ mod tests {
         let current = sink.inner.lock().unwrap().path.clone();
         let last = std::fs::read_to_string(current).unwrap();
         assert!(last.contains("\"seq\":39"), "newest records are kept");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_pruners_remove_only_the_excess() {
+        let dir = std::env::temp_dir().join(format!("cg-raw-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 20 segments of 1000 bytes with distinct ages; the bound keeps 12.
+        for index in 0..20u64 {
+            let path = dir.join(format!("{FILE_PREFIX}chatgpt-http-{index:02}.jsonl"));
+            std::fs::write(&path, vec![b'x'; 1000]).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000 + index),
+            )
+            .unwrap();
+        }
+        let ring = CaptureRing {
+            dir: dir.clone(),
+            max_total_bytes: 12_000,
+            segment_bytes: 1000,
+        };
+        let current = dir.join("not-a-segment");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let ring = ring.clone();
+                let current = current.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ring.prune(&current)
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(remaining.len(), 12, "{remaining:?}");
+        for index in 8..20 {
+            assert!(remaining.contains(&format!("{FILE_PREFIX}chatgpt-http-{index:02}.jsonl")));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

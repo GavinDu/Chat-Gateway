@@ -143,4 +143,5 @@ CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
   for offline replay (#1881–#1883). These files contain private content: keep
   them local and never commit them. The directory is a ring: pages write
   64 MiB segments, and the oldest are deleted once it holds more than
-  `CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES` (default 1 GiB, #1967).
+  `CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES` (default 1 GiB, #1967;
+  `scripts/docker-run.sh` forwards it).
