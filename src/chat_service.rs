@@ -203,6 +203,26 @@ impl AttemptDiagnostics {
         );
     }
 
+    /// Owner-private audit of the provider's own output for an attempt that
+    /// completed (#1967): the text as the provider produced it, before the
+    /// gateway renders it for the client (tool-call parsing, response
+    /// reference). `followed_up` marks text joined across follow-up turns.
+    pub(crate) fn audit_response(&self, content: &str, followed_up: bool) {
+        let mut attrs = serde_json::json!({
+            "content_bytes": content.len(),
+            "followed_up": followed_up,
+        });
+        if let Some(text) = self.audit.content(content) {
+            attrs["content"] = serde_json::Value::String(text);
+        }
+        self.audit.span(
+            "attempt_response",
+            Some(&self.provider),
+            Some(&self.attempt_id.to_string()),
+            attrs,
+        );
+    }
+
     fn note_error(&mut self, error: &GatewayError) {
         self.last_error = self.audit.content(&error.message);
     }

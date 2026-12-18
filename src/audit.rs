@@ -98,6 +98,11 @@ pub struct AuditConfig {
     /// Per-body capture cap (request, response, prompt, partial output).
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    /// Ring bound on stored content: when records (bodies, headers, spans)
+    /// exceed this many bytes the oldest finished ones are evicted. Zero is
+    /// unbounded (only the age and count limits apply).
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: u64,
 }
 
 fn default_true() -> bool {
@@ -112,6 +117,11 @@ fn default_max_requests() -> u64 {
 fn default_max_body_bytes() -> usize {
     4 * 1024 * 1024
 }
+fn default_max_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
+/// Smallest non-zero `audit.max_bytes`: a few maximum-size bodies.
+const MIN_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 impl Default for AuditConfig {
     fn default() -> Self {
@@ -121,6 +131,7 @@ impl Default for AuditConfig {
             retention_days: default_retention_days(),
             max_requests: default_max_requests(),
             max_body_bytes: default_max_body_bytes(),
+            max_bytes: default_max_bytes(),
         }
     }
 }
@@ -132,6 +143,9 @@ impl AuditConfig {
         }
         if !(1024..=64 * 1024 * 1024).contains(&self.max_body_bytes) {
             anyhow::bail!("audit.max_body_bytes must be between 1024 and 67108864");
+        }
+        if self.max_bytes != 0 && self.max_bytes < MIN_MAX_BYTES {
+            anyhow::bail!("audit.max_bytes must be 0 (unbounded) or at least 16777216");
         }
         Ok(())
     }
@@ -219,6 +233,8 @@ struct Shared {
     /// Open requests by gateway request id. Weak: only the middleware and
     /// the response body own a record, so dropping both closes it.
     in_flight: Mutex<HashMap<String, Weak<TraceInner>>>,
+    /// Retention results published by the writer thread.
+    stats: Arc<RingStats>,
 }
 
 impl Shared {
@@ -279,10 +295,13 @@ impl AuditStore {
         let retention = Retention {
             days: config.retention_days,
             max_requests: config.max_requests,
+            max_bytes: config.max_bytes,
         };
+        let stats = Arc::new(RingStats::default());
+        let writer_stats = stats.clone();
         std::thread::Builder::new()
             .name("audit-writer".into())
-            .spawn(move || writer_loop(connection, rx, retention))?;
+            .spawn(move || writer_loop(connection, rx, retention, writer_stats))?;
         Ok(Self {
             shared: Some(Arc::new(Shared {
                 tx,
@@ -292,6 +311,7 @@ impl AuditStore {
                 dropped_events: AtomicU64::new(0),
                 closed: Mutex::new(HashMap::new()),
                 in_flight: Mutex::new(HashMap::new()),
+                stats,
             })),
         })
     }
@@ -372,6 +392,26 @@ impl AuditStore {
         }
         let _ = writeln!(out, "# TYPE gateway_audit_events_dropped_total counter");
         let _ = writeln!(out, "gateway_audit_events_dropped_total {dropped}");
+        if let Some(stats) = self.shared.as_ref().map(|shared| &shared.stats) {
+            let _ = writeln!(out, "# TYPE gateway_audit_records_evicted_total counter");
+            for (reason, count) in [
+                ("age", &stats.evicted_age),
+                ("count", &stats.evicted_count),
+                ("bytes", &stats.evicted_bytes),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "gateway_audit_records_evicted_total{{reason=\"{reason}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                );
+            }
+            let _ = writeln!(out, "# TYPE gateway_audit_stored_bytes gauge");
+            let _ = writeln!(
+                out,
+                "gateway_audit_stored_bytes {}",
+                stats.stored_bytes.load(Ordering::Relaxed)
+            );
+        }
         out
     }
 
@@ -763,7 +803,8 @@ CREATE TABLE IF NOT EXISTS requests (
     request_body BLOB,
     response_bytes INTEGER,
     response_body BLOB,
-    response_truncated INTEGER
+    response_truncated INTEGER,
+    record_bytes INTEGER
 );
 CREATE INDEX IF NOT EXISTS requests_started ON requests(started_at_ms);
 CREATE INDEX IF NOT EXISTS requests_trace ON requests(trace_id);
@@ -808,16 +849,80 @@ fn open_connection(path: &FsPath) -> anyhow::Result<Connection> {
     let _: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     connection.execute_batch("PRAGMA synchronous=NORMAL;")?;
     connection.execute_batch(SCHEMA)?;
+    migrate_record_bytes(&connection)?;
     Ok(connection)
+}
+
+/// Fixed per-row overhead charged to the byte ring besides content, so a
+/// store of many small records is still bounded.
+const REQUEST_ROW_OVERHEAD: i64 = 256;
+const SPAN_ROW_OVERHEAD: i64 = 64;
+/// SQL size of an existing record, matching what [`apply`] charges.
+const RECORD_BYTES_EXPR: &str = "256 \
+    + COALESCE(length(CAST(request_body AS BLOB)), 0) \
+    + COALESCE(length(CAST(response_body AS BLOB)), 0) \
+    + COALESCE(length(CAST(request_headers AS BLOB)), 0) \
+    + COALESCE(length(CAST(trail AS BLOB)), 0) \
+    + COALESCE((SELECT SUM(64 + length(CAST(attrs AS BLOB))) FROM spans \
+                WHERE spans.request_id = requests.request_id), 0)";
+
+/// Databases written before the byte ring (#1967) lack `record_bytes`: add it
+/// and size the existing records once.
+fn migrate_record_bytes(connection: &Connection) -> rusqlite::Result<()> {
+    let has_column = connection
+        .prepare("SELECT 1 FROM pragma_table_info('requests') WHERE name = 'record_bytes'")?
+        .exists([])?;
+    if !has_column {
+        connection.execute_batch("ALTER TABLE requests ADD COLUMN record_bytes INTEGER")?;
+    }
+    connection.execute(
+        &format!(
+            "UPDATE requests SET record_bytes = {RECORD_BYTES_EXPR} WHERE record_bytes IS NULL"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+fn text_len(text: &Option<String>) -> i64 {
+    text.as_ref().map_or(0, |text| text.len() as i64)
+}
+
+fn blob_len(bytes: &Option<Vec<u8>>) -> i64 {
+    bytes.as_ref().map_or(0, |bytes| bytes.len() as i64)
 }
 
 struct Retention {
     days: u32,
     max_requests: u64,
+    max_bytes: u64,
 }
 
-fn writer_loop(mut connection: Connection, rx: mpsc::Receiver<Event>, retention: Retention) {
+/// Writer-thread results shared with `/metrics`: records evicted by each
+/// retention bound and the content bytes currently stored.
+#[derive(Default)]
+struct RingStats {
+    evicted_age: AtomicU64,
+    evicted_count: AtomicU64,
+    evicted_bytes: AtomicU64,
+    stored_bytes: AtomicU64,
+}
+
+fn writer_loop(
+    mut connection: Connection,
+    rx: mpsc::Receiver<Event>,
+    retention: Retention,
+    stats: Arc<RingStats>,
+) {
     let mut last_sweep: Option<Instant> = None;
+    // Sweep early once this much was written since the last sweep, so a
+    // burst of large bodies cannot overshoot the ring for ten minutes.
+    let early_sweep_bytes = if retention.max_bytes == 0 {
+        u64::MAX
+    } else {
+        (retention.max_bytes / 32).max(1)
+    };
+    let mut written_since_sweep: u64 = 0;
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         while batch.len() < WRITE_BATCH {
@@ -832,11 +937,13 @@ fn writer_loop(mut connection: Connection, rx: mpsc::Receiver<Event>, retention:
                 for event in batch {
                     match event {
                         Event::Flush(ack) => acks.push(ack),
-                        event => {
-                            if let Err(error) = apply(&transaction, event) {
-                                tracing::warn!(%error, "audit: event write failed");
+                        event => match apply(&transaction, event) {
+                            Ok(bytes) => {
+                                written_since_sweep =
+                                    written_since_sweep.saturating_add(bytes.max(0) as u64)
                             }
-                        }
+                            Err(error) => tracing::warn!(%error, "audit: event write failed"),
+                        },
                     }
                 }
                 if let Err(error) = transaction.commit() {
@@ -848,18 +955,25 @@ fn writer_loop(mut connection: Connection, rx: mpsc::Receiver<Event>, retention:
         for ack in acks {
             let _ = ack.send(());
         }
-        if last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY) {
+        if last_sweep.is_none_or(|at| at.elapsed() >= SWEEP_EVERY)
+            || written_since_sweep >= early_sweep_bytes
+        {
             last_sweep = Some(Instant::now());
-            if let Err(error) = sweep(&connection, &retention) {
+            written_since_sweep = 0;
+            if let Err(error) = sweep(&connection, &retention, &stats) {
                 tracing::warn!(%error, "audit: retention sweep failed");
             }
         }
     }
 }
 
-fn apply(connection: &Connection, event: Event) -> rusqlite::Result<()> {
-    match event {
+/// Apply one event; returns the bytes it added to the ring.
+fn apply(connection: &Connection, event: Event) -> rusqlite::Result<i64> {
+    let added = match event {
         Event::Begin(record) => {
+            let bytes = REQUEST_ROW_OVERHEAD
+                + blob_len(&record.request_body)
+                + record.request_headers.len() as i64;
             let idempotency_key = serde_json::from_str::<Value>(&record.request_headers)
                 .ok()
                 .and_then(|headers| {
@@ -871,8 +985,8 @@ fn apply(connection: &Connection, event: Event) -> rusqlite::Result<()> {
             connection.execute(
                 "INSERT OR REPLACE INTO requests (request_id, trace_id, parent_span_id, \
                  started_at_ms, method, path, status, idempotency_key, request_headers, \
-                 request_bytes, request_body) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'in_flight', ?7, ?8, ?9, ?10)",
+                 request_bytes, request_body, record_bytes) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'in_flight', ?7, ?8, ?9, ?10, ?11)",
                 params![
                     record.request_id,
                     record.trace_id,
@@ -884,10 +998,13 @@ fn apply(connection: &Connection, event: Event) -> rusqlite::Result<()> {
                     record.request_headers,
                     record.request_bytes,
                     record.request_body,
+                    bytes,
                 ],
             )?;
+            bytes
         }
         Event::Span(record) => {
+            let bytes = SPAN_ROW_OVERHEAD + record.attrs.len() as i64;
             connection.execute(
                 "INSERT OR REPLACE INTO spans (request_id, seq, at_ms, offset_ms, name, \
                  provider, span_id, attrs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -902,14 +1019,22 @@ fn apply(connection: &Connection, event: Event) -> rusqlite::Result<()> {
                     record.attrs,
                 ],
             )?;
+            connection.execute(
+                "UPDATE requests SET record_bytes = COALESCE(record_bytes, 0) + ?2 \
+                 WHERE request_id = ?1",
+                params![record.request_id, bytes],
+            )?;
+            bytes
         }
         Event::Finish(record) => {
             let annotation = record.annotation;
+            let bytes = blob_len(&record.response_body) + text_len(&annotation.trail);
             connection.execute(
                 "UPDATE requests SET finished_at_ms = ?2, duration_ms = ?3, status = ?4, \
                  http_status = ?5, answered = ?6, outcome = ?7, owner_key_id = ?8, model = ?9, \
                  request_kind = ?10, stream = ?11, provider = ?12, attempts = ?13, trail = ?14, \
-                 response_bytes = ?15, response_body = ?16, response_truncated = ?17 \
+                 response_bytes = ?15, response_body = ?16, response_truncated = ?17, \
+                 record_bytes = COALESCE(record_bytes, 0) + ?18 \
                  WHERE request_id = ?1",
                 params![
                     record.request_id,
@@ -929,26 +1054,80 @@ fn apply(connection: &Connection, event: Event) -> rusqlite::Result<()> {
                     record.response_bytes,
                     record.response_body,
                     record.response_truncated,
+                    bytes,
                 ],
             )?;
+            bytes
         }
-        Event::Flush(_) => {}
-    }
-    Ok(())
+        Event::Flush(_) => 0,
+    };
+    Ok(added)
 }
 
-fn sweep(connection: &Connection, retention: &Retention) -> rusqlite::Result<()> {
+fn delete_requests_where(
+    connection: &Connection,
+    condition: &str,
+    value: i64,
+) -> rusqlite::Result<u64> {
+    connection.execute(
+        &format!("DELETE FROM spans WHERE request_id IN (SELECT request_id FROM requests WHERE {condition})"),
+        params![value],
+    )?;
+    Ok(connection.execute(
+        &format!("DELETE FROM requests WHERE {condition}"),
+        params![value],
+    )? as u64)
+}
+
+fn stored_bytes(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row(
+        "SELECT COALESCE(SUM(record_bytes), 0) FROM requests",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Evict the oldest finished records until the stored content is at most
+/// `target` bytes. Open records are never evicted: their writer still needs
+/// the row. Returns (records evicted, bytes stored afterwards).
+fn evict_to_bytes(connection: &Connection, target: i64) -> rusqlite::Result<(u64, i64)> {
+    let mut stored = stored_bytes(connection)?;
+    if stored <= target {
+        return Ok((0, stored));
+    }
+    let mut victims = Vec::new();
+    {
+        let mut oldest = connection.prepare(
+            "SELECT request_id, COALESCE(record_bytes, 0) FROM requests \
+             WHERE status != 'in_flight' ORDER BY started_at_ms, request_id",
+        )?;
+        let mut rows = oldest.query([])?;
+        while stored > target {
+            let Some(row) = rows.next()? else { break };
+            let id: String = row.get(0)?;
+            let bytes: i64 = row.get(1)?;
+            stored -= bytes;
+            victims.push(id);
+        }
+    }
+    let mut spans = connection.prepare("DELETE FROM spans WHERE request_id = ?1")?;
+    let mut requests = connection.prepare("DELETE FROM requests WHERE request_id = ?1")?;
+    for id in &victims {
+        spans.execute(params![id])?;
+        requests.execute(params![id])?;
+    }
+    Ok((victims.len() as u64, stored_bytes(connection)?))
+}
+
+fn sweep(
+    connection: &Connection,
+    retention: &Retention,
+    stats: &RingStats,
+) -> rusqlite::Result<()> {
     if retention.days > 0 {
         let cutoff = now_ms() - i64::from(retention.days) * 86_400_000;
-        connection.execute(
-            "DELETE FROM spans WHERE request_id IN \
-             (SELECT request_id FROM requests WHERE started_at_ms < ?1)",
-            params![cutoff],
-        )?;
-        connection.execute(
-            "DELETE FROM requests WHERE started_at_ms < ?1",
-            params![cutoff],
-        )?;
+        let evicted = delete_requests_where(connection, "started_at_ms < ?1", cutoff)?;
+        stats.evicted_age.fetch_add(evicted, Ordering::Relaxed);
     }
     if retention.max_requests > 0 {
         let keep = retention.max_requests.min(i64::MAX as u64) as i64;
@@ -960,17 +1139,26 @@ fn sweep(connection: &Connection, retention: &Retention) -> rusqlite::Result<()>
             )
             .optional()?;
         if let Some(boundary) = boundary {
-            connection.execute(
-                "DELETE FROM spans WHERE request_id IN \
-                 (SELECT request_id FROM requests WHERE started_at_ms <= ?1)",
-                params![boundary],
-            )?;
-            connection.execute(
-                "DELETE FROM requests WHERE started_at_ms <= ?1",
-                params![boundary],
-            )?;
+            let evicted = delete_requests_where(connection, "started_at_ms <= ?1", boundary)?;
+            stats.evicted_count.fetch_add(evicted, Ordering::Relaxed);
         }
     }
+    let stored = if retention.max_bytes > 0 {
+        let limit = retention.max_bytes.min(i64::MAX as u64) as i64;
+        if stored_bytes(connection)? > limit {
+            // Evict down to 90% so a full ring is not swept on every batch.
+            let (evicted, stored) = evict_to_bytes(connection, limit / 10 * 9)?;
+            stats.evicted_bytes.fetch_add(evicted, Ordering::Relaxed);
+            stored
+        } else {
+            stored_bytes(connection)?
+        }
+    } else {
+        stored_bytes(connection)?
+    };
+    stats
+        .stored_bytes
+        .store(stored.max(0) as u64, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1538,6 +1726,129 @@ mod tests {
         let by_trace = get_request(&path, "4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
         assert!(by_trace.is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn byte_ring_evicts_oldest_finished_records_and_keeps_open_ones() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        let config = AuditConfig {
+            max_bytes: 16 * 1024,
+            ..AuditConfig::default()
+        };
+        let audit = AuditStore::open(&config, &path).unwrap();
+        // The oldest record is still open: it must survive eviction.
+        let open = audit.begin(&request("req-open", None), b"{}").unwrap();
+        let body = vec![b'x'; 3000];
+        for index in 0..12 {
+            let trace = audit
+                .begin(&request(&format!("req-{index:02}"), None), &body)
+                .unwrap();
+            trace.span(
+                "attempt_response",
+                Some("chatgpt"),
+                None,
+                json!({"content": "y".repeat(500)}),
+            );
+            *trace.http_status.lock().unwrap() = Some(200);
+            trace.finish("completed", &body, body.len(), false);
+            // Flush twice: the writer sweeps after acknowledging a batch.
+            audit.flush();
+            audit.flush();
+        }
+        let connection = read_connection(&path).unwrap();
+        let ids: Vec<String> = connection
+            .prepare("SELECT request_id FROM requests ORDER BY started_at_ms, request_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(ids.contains(&"req-open".to_owned()), "{ids:?}");
+        assert!(ids.contains(&"req-11".to_owned()), "{ids:?}");
+        assert!(!ids.contains(&"req-00".to_owned()), "{ids:?}");
+        let stored = stored_bytes(&connection).unwrap();
+        assert!(stored <= 16 * 1024, "stored {stored}");
+        let orphan_spans: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM spans WHERE request_id NOT IN (SELECT request_id FROM requests)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_spans, 0);
+        let metrics = audit.render_metrics();
+        let evicted: u64 = metrics
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("gateway_audit_records_evicted_total{reason=\"bytes\"} ")
+            })
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            evicted > 0 && evicted as usize + ids.len() == 13,
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains(&format!("gateway_audit_stored_bytes {stored}")),
+            "{metrics}"
+        );
+        drop(open);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn databases_without_record_sizes_are_sized_on_open() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(&SCHEMA.replace(",\n    record_bytes INTEGER", ""))
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO requests (request_id, trace_id, started_at_ms, method, path, \
+                     status, request_body, response_body) \
+                     VALUES ('old', 't', ?3, 'POST', '/v1/x', 'completed', ?1, ?2)",
+                    params![vec![0u8; 100], vec![0u8; 50], now_ms()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO spans (request_id, seq, at_ms, offset_ms, name, attrs) \
+                     VALUES ('old', 0, 1, 0, 's', '0123456789')",
+                    [],
+                )
+                .unwrap();
+        }
+        let audit = store(&dir);
+        audit.flush();
+        let connection = read_connection(&path).unwrap();
+        let bytes: i64 = connection
+            .query_row(
+                "SELECT record_bytes FROM requests WHERE request_id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            bytes,
+            REQUEST_ROW_OVERHEAD + 100 + 50 + SPAN_ROW_OVERHEAD + 10
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn max_bytes_must_be_zero_or_hold_several_bodies() {
+        let config = |max_bytes| AuditConfig {
+            max_bytes,
+            ..AuditConfig::default()
+        };
+        assert!(config(0).validate().is_ok());
+        assert!(config(MIN_MAX_BYTES).validate().is_ok());
+        assert!(config(MIN_MAX_BYTES - 1).validate().is_err());
     }
 
     #[test]

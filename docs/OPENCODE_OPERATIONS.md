@@ -141,4 +141,6 @@ CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
 - Opt-in raw capture (`CHAT_GATEWAY_PROVIDER_RAW_CAPTURE=1`) records provider
   traffic and, for a ChatGPT turn that ended without a reply, a DOM snapshot
   for offline replay (#1881–#1883). These files contain private content: keep
-  them local and never commit them.
+  them local and never commit them. The directory is a ring: pages write
+  64 MiB segments, and the oldest are deleted once it holds more than
+  `CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES` (default 1 GiB, #1967).
