@@ -177,6 +177,9 @@ Additional measurements:
   each retention bound (`age`, `count`, `bytes`), and
   `gateway_audit_stored_bytes` is the content the audit ring held at its
   last sweep (bounded by `audit.max_bytes`).
+  `gateway_audit_findings_total{kind}` counts failure occurrences the
+  findings engine classified (`request`: unanswered requests; `attempt`:
+  failed provider attempts, including ones failover hid; #1971).
 - `gateway_provider_completion_decisions_total{provider,reason}` distinguishes
   `idle_grace` from `explicit_signal`. A browser decision is not proof of durable
   API success; use the existing canonical provider outcome counter as well.
