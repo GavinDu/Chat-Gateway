@@ -49,6 +49,7 @@ mod response_ref;
 mod router;
 mod session;
 mod telemetry_detectors;
+mod tool_calls;
 
 #[cfg(test)]
 use api::{add_gateway_headers, validate_chat_req, ChatReq};
@@ -2551,13 +2552,14 @@ mod api_contract_tests {
         let req = serde_json::from_value::<ChatReq>(serde_json::json!({
             "model": "auto",
             "messages": [{"role": "user", "content": "hello"}],
-            "tools": [],
+            "logit_bias": {},
             "top_p": 0.5
         }))
         .expect("unknown parameters should be captured for validation");
         let error = validate_chat_req(&req).unwrap_err();
         assert_eq!(error.0, "unsupported_parameter");
-        assert!(error.1.contains("tools"));
+        // `tools` is supported since #1980; other unknown fields still fail.
+        assert!(error.1.contains("logit_bias"));
         assert!(error.1.contains("top_p"));
     }
 
@@ -2855,7 +2857,7 @@ mod http_api_regression_tests {
                     .uri("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"tools":[]}"#,
+                        r#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"logit_bias":{}}"#,
                     ))
                     .unwrap(),
             )

@@ -223,6 +223,28 @@ impl AttemptDiagnostics {
         );
     }
 
+    /// Content-free outcome of a tool-enabled answer (#1980): whether it
+    /// called tools, how many, and why a tool block was not accepted.
+    pub(crate) fn audit_tool_reply(
+        &self,
+        offered: usize,
+        outcome: &'static str,
+        calls: usize,
+        reason: Option<&'static str>,
+    ) {
+        self.audit.span(
+            "tool_reply",
+            Some(&self.provider),
+            Some(&self.attempt_id.to_string()),
+            serde_json::json!({
+                "tools_offered": offered,
+                "outcome": outcome,
+                "calls": calls,
+                "reason": reason,
+            }),
+        );
+    }
+
     fn note_error(&mut self, error: &GatewayError) {
         self.last_error = self.audit.content(&error.message);
     }
@@ -1198,6 +1220,15 @@ pub(crate) struct CandidateAttempt {
     pub(crate) thread_url: Option<String>,
     pub(crate) timeout: Duration,
     pub(crate) idle_timeout: Duration,
+}
+
+impl CandidateAttempt {
+    /// Put the client's tool protocol (#1980) in front of whichever prompt
+    /// this provider is sent: the full replay or a thread delta.
+    pub(crate) fn with_tool_protocol(mut self, tools: Option<&crate::tool_calls::ToolSet>) -> Self {
+        self.prompt = crate::tool_calls::with_protocol(tools, self.prompt);
+        self
+    }
 }
 
 pub(crate) enum CandidateAttemptError {

@@ -59,6 +59,8 @@ struct StreamingAttempt {
     idle_timeout: std::time::Duration,
     /// Configured follow-up for an answer that stops partway (#1951).
     follow_up: Option<follow_up::FollowUpPlan>,
+    /// Client tools offered on this request (#1980).
+    tools: Option<crate::tool_calls::ToolSet>,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -94,6 +96,41 @@ struct JsonAttempt<'a> {
     idle_timeout: std::time::Duration,
     /// Configured follow-up for an answer that stops partway (#1951).
     follow_up: Option<follow_up::FollowUpPlan>,
+    /// Client tools offered on this request (#1980).
+    tools: Option<crate::tool_calls::ToolSet>,
+}
+
+/// A finished answer on a tool request (#1980). Returns the answer in its
+/// stored transcript form plus the text and calls to deliver; `None` calls
+/// means an ordinary text answer.
+fn resolve_tool_reply(
+    tools: Option<&crate::tool_calls::ToolSet>,
+    answer: String,
+    diagnostics: &chat_service::AttemptDiagnostics,
+) -> (String, Option<(String, Vec<crate::tool_calls::ToolCall>)>) {
+    use crate::tool_calls::ToolReply;
+    let Some(tools) = tools else {
+        return (answer, None);
+    };
+    match tools.parse_reply(&answer) {
+        ToolReply::Text => {
+            diagnostics.audit_tool_reply(tools.len(), "text", 0, None);
+            (answer, None)
+        }
+        ToolReply::Invalid { reason } => {
+            diagnostics.audit_tool_reply(tools.len(), "invalid", 0, Some(reason));
+            (answer, None)
+        }
+        ToolReply::Calls { text, calls } => {
+            diagnostics.audit_tool_reply(tools.len(), "calls", calls.len(), None);
+            let pairs: Vec<(String, String)> = calls
+                .iter()
+                .map(|call| (call.name.clone(), call.arguments.clone()))
+                .collect();
+            let stored = crate::tool_calls::render_assistant_turn(&text, &pairs);
+            (stored, Some((text, calls)))
+        }
+    }
 }
 
 /// One provider's last outcome in the pool loop, for the human-readable
@@ -694,7 +731,7 @@ pub(super) async fn run(
             )
             .await
             {
-                Ok(attempt) => attempt,
+                Ok(attempt) => attempt.with_tool_protocol(req.tool_set.as_ref()),
                 Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
                     if busy {
                         busy_count += 1;
@@ -784,7 +821,7 @@ pub(super) async fn run(
                 &state,
                 &provider_name,
                 if thread_url.is_some() {
-                    prompt.clone()
+                    crate::tool_calls::with_protocol(req.tool_set.as_ref(), prompt.clone())
                 } else {
                     provider_prompt.clone()
                 },
@@ -989,6 +1026,7 @@ pub(super) async fn run(
                     idle_timeout: provider_idle_timeout,
                     response_model: serving_model(&state, &provider_name, &req.model),
                     follow_up: follow_up_plan,
+                    tools: req.tool_set.clone(),
                 });
             }
 
@@ -1019,6 +1057,7 @@ pub(super) async fn run(
                 idle_timeout: provider_idle_timeout,
                 response_model: serving_model(&state, &provider_name, &req.model),
                 follow_up: follow_up_plan,
+                tools: req.tool_set.clone(),
             })
             .await;
             match response {

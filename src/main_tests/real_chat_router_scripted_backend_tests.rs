@@ -5995,3 +5995,182 @@ mod refusal_routing_and_follow_up {
         }
     }
 }
+
+/// OpenCode-shaped tool request (#1980).
+fn tool_request(stream: bool, messages: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Conversation-Id", "router_tools_001")
+        .body(Body::from(
+            serde_json::json!({
+                "model": "chatgpt/fake-model",
+                "stream": stream,
+                "tool_choice": "auto",
+                "tools": [{"type": "function", "function": {
+                    "name": "bash",
+                    "description": "Run a shell command.",
+                    "parameters": {"type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"]}
+                }}],
+                "messages": messages,
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+fn sse_payloads(body: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+const TOOL_ANSWER: &str =
+    "Listing.\n\n```tool_call\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n```";
+
+#[tokio::test]
+async fn real_router_tool_calls_round_trip_in_json_and_sse() {
+    for stream in [false, true] {
+        let (app, state, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                response_events(TOOL_ANSWER),
+                response_events("There is one file."),
+            ],
+            None,
+        );
+        let first = serde_json::json!([{"role": "user", "content": "list files"}]);
+        let response = app
+            .clone()
+            .oneshot(tool_request(stream, first))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let (text, calls, finish) = if stream {
+            let chunks = sse_payloads(&body);
+            let text: String = chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            let calls = chunks
+                .iter()
+                .find_map(|chunk| chunk["choices"][0]["delta"].get("tool_calls").cloned())
+                .expect("a tool_calls delta");
+            let finish = chunks
+                .iter()
+                .find_map(|chunk| {
+                    chunk["choices"][0]["finish_reason"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .unwrap();
+            assert_eq!(calls[0]["index"], 0);
+            (serde_json::json!(text), calls, finish)
+        } else {
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let message = payload["choices"][0]["message"].clone();
+            (
+                message["content"].clone(),
+                message["tool_calls"].clone(),
+                payload["choices"][0]["finish_reason"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(finish, "tool_calls", "stream={stream}");
+        assert_eq!(text, "Listing.", "stream={stream}");
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "bash");
+        assert_eq!(calls[0]["function"]["arguments"], r#"{"command":"ls"}"#);
+        let call_id = calls[0]["id"].as_str().unwrap().to_owned();
+        assert!(call_id.starts_with("call_"));
+
+        // The provider saw the protocol outside the escaped transcript.
+        let requests = backend.observed_requests().await;
+        assert!(requests[0].prompt.starts_with("TOOLS_BEGIN\n"));
+        assert!(requests[0]
+            .prompt
+            .contains("- bash(command: string): Run a shell command."));
+
+        // The stored answer is the canonical transcript form.
+        let stored = state
+            .memory
+            .conversation_messages_for_owner("local", "router_tools_001")
+            .unwrap();
+        let canonical =
+            "Listing.\n\n```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```";
+        assert_eq!(stored.last().unwrap().content, canonical);
+
+        // Next turn: the client replays the call and sends the result.
+        let second = serde_json::json!([
+            {"role": "user", "content": "list files"},
+            {"role": "assistant", "content": "Listing.", "tool_calls": [{
+                "id": call_id, "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": call_id, "content": "a.rs"}
+        ]);
+        let response = app.oneshot(tool_request(stream, second)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        if stream {
+            let chunks = sse_payloads(&body);
+            let text: String = chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert!(text.starts_with("There is one file."));
+            assert!(chunks
+                .iter()
+                .all(|chunk| chunk["choices"][0]["delta"].get("tool_calls").is_none()));
+        } else {
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["choices"][0]["finish_reason"], "stop");
+            assert!(payload["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("There is one file."));
+        }
+        let requests = backend.observed_requests().await;
+        let prompt = &requests[1].prompt;
+        assert!(prompt.starts_with("TOOLS_BEGIN\n"));
+        let (_, current) = prompt.split_once("<current_user_request>\n").unwrap();
+        assert!(
+            current
+                .starts_with("<conversation_message role=\"tool\">\nResult of tool `bash`:\na.rs"),
+            "{current}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_router_rejects_invalid_tools_before_dispatch() {
+    let (app, _, backend) = fixture_with_backend(&["chatgpt"], vec![], None);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "model": "chatgpt/fake-model",
+                "tools": [{"type": "function", "function": {"name": "bad name"}}],
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "invalid_tools");
+    assert!(backend.observed_requests().await.is_empty());
+}

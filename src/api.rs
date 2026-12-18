@@ -18,6 +18,16 @@ pub(crate) struct ChatReq {
     pub(crate) temperature: Option<f32>,
     #[serde(default)]
     pub(crate) conversation_mode: Option<ConversationMode>,
+    /// OpenAI function tools (#1980). The client runs them; see `tool_calls`.
+    #[serde(default)]
+    pub(crate) tools: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) parallel_tool_calls: Option<bool>,
+    /// Validated tools of this request, set by request preparation.
+    #[serde(skip)]
+    pub(crate) tool_set: Option<crate::tool_calls::ToolSet>,
     // Capture unknown OpenAI-style fields so validation can return a clear
     // unsupported_parameter error instead of misreporting them as malformed JSON.
     #[serde(flatten)]
@@ -30,16 +40,40 @@ pub(crate) enum ConversationMode {
     Canonical,
 }
 
-/// Only canonical text messages are supported by browser adapters. Parsing
-/// directly into the persistence type would silently discard unrecognized
-/// OpenAI message fields such as tool_calls, tool_call_id, name, or refusal.
-/// Reject them at the wire boundary rather than claim a successful send after
-/// dropping their semantics. The stored ChatMessage schema remains unchanged.
+/// Browser adapters carry text only. Parsing directly into the persistence
+/// type would silently discard OpenAI message fields, so every accepted field
+/// is turned into transcript text here and anything else (refusal, audio,
+/// function_call, ...) is rejected at the wire boundary. Tool calls and tool
+/// results (#1980) become the fenced form the tool protocol uses.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireTextMessage {
     role: String,
+    #[serde(default)]
     content: serde_json::Value,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireToolCall>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireToolCall {
+    id: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    function: WireFunctionCall,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireFunctionCall {
+    name: String,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 /// Separator placed between consecutive OpenAI text content parts. Clients
@@ -96,25 +130,89 @@ where
     D: serde::Deserializer<'de>,
 {
     let messages = <Vec<WireTextMessage> as serde::Deserialize>::deserialize(deserializer)?;
+    // Tool results name their call by id; the transcript names the tool.
+    let mut call_names: HashMap<String, String> = HashMap::new();
     messages
         .into_iter()
         .enumerate()
         .map(|(index, message)| {
-            let content =
-                wire_content_to_text(index, message.content).map_err(serde::de::Error::custom)?;
-            // Earlier answers come back with the gateway's response reference
-            // appended; providers and conversation snapshots never see it.
-            let content = if message.role == "assistant" {
-                crate::response_ref::strip_footer(&content).to_owned()
-            } else {
-                content
-            };
-            Ok(ChatMessage {
-                role: message.role,
-                content,
-            })
+            wire_message_to_text(index, message, &mut call_names).map_err(serde::de::Error::custom)
         })
         .collect()
+}
+
+fn wire_message_to_text(
+    index: usize,
+    message: WireTextMessage,
+    call_names: &mut HashMap<String, String>,
+) -> Result<ChatMessage, String> {
+    let WireTextMessage {
+        role,
+        content,
+        tool_calls,
+        tool_call_id,
+        name,
+    } = message;
+    let has_calls = tool_calls.as_ref().is_some_and(|calls| !calls.is_empty());
+    let content = match content {
+        // An assistant turn that only called tools has no content.
+        serde_json::Value::Null if has_calls => String::new(),
+        content => wire_content_to_text(index, content)?,
+    };
+    if tool_calls.is_some() && role != "assistant" {
+        return Err(format!(
+            "messages[{index}].tool_calls is only valid on assistant messages"
+        ));
+    }
+    if tool_call_id.is_some() && role != "tool" {
+        return Err(format!(
+            "messages[{index}].tool_call_id is only valid on tool messages"
+        ));
+    }
+    if let Some(name) = &name {
+        if !crate::tool_calls::valid_tool_name(name) {
+            return Err(format!(
+                "messages[{index}].name must be 1-64 letters, digits, '_', '-' or '.'"
+            ));
+        }
+    }
+    let content = match role.as_str() {
+        // Earlier answers come back with the gateway's response reference
+        // appended; providers and conversation snapshots never see it.
+        "assistant" => {
+            let text = crate::response_ref::strip_footer(&content).to_owned();
+            let mut calls = Vec::new();
+            for (call_index, call) in tool_calls.unwrap_or_default().into_iter().enumerate() {
+                let at = format!("messages[{index}].tool_calls[{call_index}]");
+                if call.kind.as_deref().is_some_and(|kind| kind != "function") {
+                    return Err(format!("{at}.type must be 'function'"));
+                }
+                if !crate::tool_calls::valid_tool_name(&call.function.name) {
+                    return Err(format!("{at}.function.name is not a valid tool name"));
+                }
+                call_names.insert(call.id, call.function.name.clone());
+                calls.push((
+                    call.function.name,
+                    call.function.arguments.unwrap_or_else(|| "{}".to_owned()),
+                ));
+            }
+            if calls.is_empty() {
+                text
+            } else {
+                crate::tool_calls::render_assistant_turn(&text, &calls)
+            }
+        }
+        "tool" => {
+            let tool = name.as_deref().or_else(|| {
+                tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_names.get(id).map(String::as_str))
+            });
+            crate::tool_calls::render_tool_result(tool, &content)
+        }
+        _ => content,
+    };
+    Ok(ChatMessage { role, content })
 }
 
 /// Validate request semantics separately from JSON decoding so the contract
@@ -288,9 +386,6 @@ mod wire_chat_message_contract_tests {
     #[test]
     fn rejects_message_metadata_that_cannot_be_preserved_by_browser_backend() {
         for (field, value) in [
-            ("tool_calls", serde_json::json!([])),
-            ("tool_call_id", serde_json::json!("call_123")),
-            ("name", serde_json::json!("tool_name")),
             ("refusal", serde_json::json!("no")),
             (
                 "function_call",

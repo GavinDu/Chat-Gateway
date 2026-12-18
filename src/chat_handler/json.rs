@@ -29,6 +29,7 @@ pub(super) async fn json_provider_response(
         idle_timeout,
         response_model,
         follow_up,
+        tools,
     } = attempt;
     let collected = state
         .chat_service
@@ -136,6 +137,9 @@ pub(super) async fn json_provider_response(
     }
 
     diagnostics.audit_response(&full, followed_up);
+    // A tool request's answer is stored in its canonical transcript form so
+    // the client's replayed history matches the stored conversation.
+    let (full, tool_reply) = resolve_tool_reply(tools.as_ref(), full, &diagnostics);
 
     // A follow-up answered in a new provider chat: neither thread holds
     // this exact turn, so none is recorded for reuse.
@@ -194,10 +198,11 @@ pub(super) async fn json_provider_response(
     }
 
     // Stored memory keeps the plain answer; only the delivered copy carries
-    // the reference.
-    let delivered = match &reference {
-        Some(reference) => format!("{full}{}", crate::response_ref::footer(reference)),
-        None => full,
+    // the reference. Tool calls carry it only in `x_response_ref`: their
+    // text goes back to the model as history.
+    let delivered = match (&reference, &tool_reply) {
+        (Some(reference), None) => format!("{full}{}", crate::response_ref::footer(reference)),
+        _ => full,
     };
     let mut body = json_completion_body(
         &CompletionIdentity::new(),
@@ -207,6 +212,9 @@ pub(super) async fn json_provider_response(
         &delivered,
         prompt_tokens,
     );
+    if let Some((text, calls)) = &tool_reply {
+        body = crate::chat_render::into_tool_calls_body(body, text, calls);
+    }
     if let Some(reference) = reference {
         body["x_response_ref"] = serde_json::json!(reference);
     }
