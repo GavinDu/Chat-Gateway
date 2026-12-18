@@ -97,6 +97,106 @@ impl CaptureRing {
     }
 }
 
+/// Shorten every string in a captured record to `max_bytes` (on a char
+/// boundary), so an excerpt stays small.
+fn truncate_strings(value: &mut Value, max_bytes: usize) {
+    match value {
+        Value::String(text) if text.len() > max_bytes => {
+            let mut end = max_bytes;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("…[truncated]");
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| truncate_strings(item, max_bytes)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| truncate_strings(item, max_bytes)),
+        _ => {}
+    }
+}
+
+fn record_ms(record: &Value) -> Option<i64> {
+    let ts = record.get("ts")?.as_str()?;
+    let (secs, millis) = ts.split_once('.').unwrap_or((ts, "0"));
+    Some(secs.parse::<i64>().ok()? * 1000 + millis.parse::<i64>().ok()?)
+}
+
+/// Raw-capture records one provider wrote within `[from_ms, to_ms]`, oldest
+/// first, at most `limit`, each string shortened to `max_field_bytes`
+/// (#1971 evidence bundles). Empty when raw capture is disabled.
+pub(crate) fn capture_excerpt(
+    provider: &str,
+    from_ms: i64,
+    to_ms: i64,
+    limit: usize,
+    max_field_bytes: usize,
+) -> Vec<Value> {
+    capture_dir()
+        .map(|dir| excerpt_in(&dir, provider, from_ms, to_ms, limit, max_field_bytes))
+        .unwrap_or_default()
+}
+
+fn excerpt_in(
+    dir: &std::path::Path,
+    provider: &str,
+    from_ms: i64,
+    to_ms: i64,
+    limit: usize,
+    max_field_bytes: usize,
+) -> Vec<Value> {
+    use std::io::BufRead;
+    let prefix = format!("{FILE_PREFIX}{provider}-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    // A segment is a candidate when it was still written after the window
+    // opened and was created before the window closed.
+    let mut files: Vec<(u64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let rest = name.strip_prefix(&prefix)?;
+            // <scope>-<created secs>-<uuid>.jsonl
+            let created: u64 = rest.split('-').nth(1)?.parse().ok()?;
+            let modified_ms = entry
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis() as i64;
+            (modified_ms >= from_ms && (created as i64) * 1000 <= to_ms)
+                .then(|| (created, entry.path()))
+        })
+        .collect();
+    files.sort();
+    let mut records = Vec::new();
+    for (_, path) in files {
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        for line in std::io::BufReader::new(file).lines() {
+            let Ok(line) = line else { break };
+            let Ok(mut record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if !record_ms(&record).is_some_and(|ms| (from_ms..=to_ms).contains(&ms)) {
+                continue;
+            }
+            truncate_strings(&mut record, max_field_bytes);
+            records.push(record);
+        }
+    }
+    records.sort_by_key(|record| record_ms(record).unwrap_or_default());
+    records.truncate(limit);
+    records
+}
+
 /// Requested total size of the capture directory.
 fn capture_max_total_bytes() -> u64 {
     std::env::var(RAW_CAPTURE_MAX_BYTES_ENV)
@@ -561,6 +661,46 @@ mod tests {
         for index in 8..20 {
             assert!(remaining.contains(&format!("{FILE_PREFIX}chatgpt-http-{index:02}.jsonl")));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn excerpts_select_one_provider_and_window_and_shorten_bodies() {
+        let dir = std::env::temp_dir().join(format!("cg-raw-excerpt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, records: &[Value]| {
+            let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+            std::fs::write(dir.join(name), lines.join("\n") + "\n").unwrap();
+        };
+        // Created at t=1000 s; records at 1000.5, 1002.0 and 1009.0 s.
+        write(
+            &format!("{FILE_PREFIX}chatgpt-http-1000-a.jsonl"),
+            &[
+                json!({"ts": "1000.500", "type": "http", "body": "early"}),
+                json!({"ts": "1002.000", "type": "http", "body": "x".repeat(100)}),
+                json!({"ts": "1009.000", "type": "http", "body": "late"}),
+            ],
+        );
+        write(
+            &format!("{FILE_PREFIX}chatgpt-websocket-1001-b.jsonl"),
+            &[json!({"ts": "1003.250", "type": "websocket", "text": "frame"})],
+        );
+        write(
+            &format!("{FILE_PREFIX}metaai-http-1001-c.jsonl"),
+            &[json!({"ts": "1002.500", "type": "http", "body": "other provider"})],
+        );
+        let excerpt = excerpt_in(&dir, "chatgpt", 1_001_000, 1_004_000, 10, 16);
+        let kinds: Vec<_> = excerpt.iter().map(|record| record["ts"].clone()).collect();
+        assert_eq!(kinds, vec![json!("1002.000"), json!("1003.250")]);
+        assert_eq!(
+            excerpt[0]["body"],
+            json!(format!("{}…[truncated]", "x".repeat(16)))
+        );
+        assert_eq!(
+            excerpt_in(&dir, "chatgpt", 1_001_000, 1_004_000, 1, 16).len(),
+            1
+        );
+        assert!(excerpt_in(&dir, "grok", 0, i64::MAX, 10, 16).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

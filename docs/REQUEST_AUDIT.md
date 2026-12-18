@@ -109,6 +109,25 @@ curl -s 'http://127.0.0.1:8080/v1/audit/findings?since_ms=<epoch ms>' | jq
 `gateway_audit_findings_total{kind}` counts occurrences classified by this
 process.
 
+### Evidence bundles
+
+`GET /v1/audit/findings/<fingerprint>` returns the finding plus an
+**owner-private** evidence bundle for diagnosis (#1971, phase 3):
+
+- `samples`: each sample request the ring still holds, with its record and
+  spans. That includes prompts sent, `attempt_response`, partial output and
+  provider error text. Strings are shortened to 16 KiB.
+- `samples[].raw_capture`: for each provider in the sample, up to 40 raw
+  capture records written from 2 s before its first span to 2 s after its
+  last. Strings are shortened to 4 KiB. It is empty when raw capture is off.
+- `evicted_sample_ids`: sample ids the ring has already evicted.
+- `metrics`: current `gateway_audit_*` series, plus every series labelled
+  with the finding's provider or shard.
+
+Unlike the finding itself, the bundle contains content. It stays behind the
+same admin auth as the rest of `/v1/audit/*` and must never be filed
+publicly.
+
 ## Storage and privacy
 
 - The database is `audit.sqlite3`, next to the conversation database

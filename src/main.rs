@@ -343,6 +343,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/audit/requests", get(audit::list_handler))
         .route("/v1/audit/requests/:id", get(audit::get_handler))
         .route("/v1/audit/findings", get(audit::findings_handler))
+        .route(
+            "/v1/audit/findings/:fingerprint",
+            get(audit::finding_handler),
+        )
         .route("/v1/conversations", get(list_conversations))
         .route(
             "/v1/memory/settings",

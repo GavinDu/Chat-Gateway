@@ -1547,6 +1547,137 @@ pub(crate) async fn findings_handler(
     }
 }
 
+/// Evidence limits for one finding bundle.
+const BUNDLE_FIELD_BYTES: usize = 16 * 1024;
+const BUNDLE_RAW_RECORDS: usize = 40;
+const BUNDLE_RAW_FIELD_BYTES: usize = 4 * 1024;
+/// Raw-capture records this long before the first or after the last span of
+/// a sample still belong to it.
+const BUNDLE_RAW_MARGIN_MS: i64 = 2_000;
+
+fn shorten(value: &mut Value, max_bytes: usize) {
+    match value {
+        Value::String(text) if text.len() > max_bytes => {
+            let mut end = max_bytes;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("…[truncated]");
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| shorten(item, max_bytes)),
+        Value::Object(map) => map.values_mut().for_each(|item| shorten(item, max_bytes)),
+        _ => {}
+    }
+}
+
+/// Owner-private evidence for one finding (#1971 phase 3): the finding, each
+/// sample request still retained by the ring (record, spans with prompts,
+/// provider responses and errors), and the raw provider traffic each
+/// provider captured while that request ran.
+fn finding_bundle(path: &FsPath, fingerprint: &str) -> rusqlite::Result<Option<Value>> {
+    let connection = read_connection(path)?;
+    let Some(finding) = findings::get(&connection, fingerprint)? else {
+        return Ok(None);
+    };
+    let mut samples = Vec::new();
+    let mut evicted = Vec::new();
+    for id in finding["sample_request_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let Some(mut record) = get_request(path, id)? else {
+            evicted.push(Value::from(id));
+            continue;
+        };
+        let spans = record["spans"].as_array().cloned().unwrap_or_default();
+        let times: Vec<i64> = spans
+            .iter()
+            .filter_map(|span| span["at_ms"].as_i64())
+            .collect();
+        let mut providers: Vec<&str> = spans
+            .iter()
+            .filter_map(|span| span["provider"].as_str())
+            .collect();
+        providers.sort_unstable();
+        providers.dedup();
+        let mut raw = serde_json::Map::new();
+        if let (Some(first), Some(last)) = (times.iter().min(), times.iter().max()) {
+            for provider in providers {
+                let records = crate::browser::capture_excerpt(
+                    provider,
+                    first - BUNDLE_RAW_MARGIN_MS,
+                    last + BUNDLE_RAW_MARGIN_MS,
+                    BUNDLE_RAW_RECORDS,
+                    BUNDLE_RAW_FIELD_BYTES,
+                );
+                if !records.is_empty() {
+                    raw.insert(provider.to_owned(), Value::from(records));
+                }
+            }
+        }
+        shorten(&mut record, BUNDLE_FIELD_BYTES);
+        record["raw_capture"] = Value::Object(raw);
+        samples.push(record);
+    }
+    Ok(Some(json!({
+        "finding": finding,
+        "samples": samples,
+        "evicted_sample_ids": evicted,
+    })))
+}
+
+/// `GET /v1/audit/findings/{fingerprint}`: the finding plus its owner-private
+/// evidence bundle and the current metric series for the finding's provider
+/// or shard. Contains content; the finding itself stays content-free.
+pub(crate) async fn finding_handler(
+    State(state): State<Arc<crate::app_state::AppState>>,
+    Path(fingerprint): Path<String>,
+) -> Response {
+    let audit = state.audit.clone();
+    let Some(path) = audit.db_path() else {
+        return audit_unavailable();
+    };
+    let metrics = crate::api::ops::metrics_text(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        audit.flush();
+        finding_bundle(&path, &fingerprint)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(mut bundle))) => {
+            let signature = &bundle["finding"]["signature"];
+            let scope: Vec<String> = ["provider", "shard"]
+                .into_iter()
+                .filter_map(|key| {
+                    signature[key]
+                        .as_str()
+                        .map(|value| format!("{key}=\"{value}\""))
+                })
+                .collect();
+            let series: Vec<&str> = metrics
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .filter(|line| {
+                    line.starts_with("gateway_audit_")
+                        || scope.iter().any(|label| line.contains(label.as_str()))
+                })
+                .take(300)
+                .collect();
+            bundle["metrics"] = Value::from(series);
+            Json(bundle).into_response()
+        }
+        Ok(Ok(None)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"type": "not_found", "message": "no such finding"}})),
+        )
+            .into_response(),
+        _ => query_failed(),
+    }
+}
+
 /// `GET /v1/audit/requests/{request_id|trace_id|response reference}`: full
 /// record with spans. A response reference or request-id prefix (8+ hex)
 /// selects the newest matching request.
@@ -2095,6 +2226,73 @@ mod tests {
         );
         audit.flush();
         assert_eq!(findings_of(&path)[0]["detail"], json!({"value": 1}));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finding_bundles_carry_private_evidence_and_name_evicted_samples() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        let audit = store(&dir);
+        let failure = ("chatgpt", "json_completion", "provider_failure");
+        for id in ["req-gone", "req-kept"] {
+            if let Some(trace) = audit.begin(&request(id, None), b"{}") {
+                audit.span(
+                    id,
+                    "attempt_dispatched",
+                    Some("chatgpt"),
+                    None,
+                    json!({"prompt": format!("SYNTHETIC prompt {id} {}", "p".repeat(40_000))}),
+                );
+                audit.span(
+                    id,
+                    "attempt_failed",
+                    Some(failure.0),
+                    None,
+                    json!({"stage": failure.1, "reason": failure.2}),
+                );
+                *trace.http_status.lock().unwrap() = Some(502);
+                trace.finish(
+                    "completed",
+                    br#"{"error":{"code":"provider_unavailable"}}"#,
+                    40,
+                    false,
+                );
+            }
+        }
+        audit.flush();
+        // The ring evicted one sample; the finding still points at it.
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "DELETE FROM spans WHERE request_id = 'req-gone'; \
+                     DELETE FROM requests WHERE request_id = 'req-gone';",
+                )
+                .unwrap();
+        }
+        let fingerprint = findings_of(&path)
+            .into_iter()
+            .find(|f| f["kind"] == "attempt")
+            .unwrap()["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let bundle = finding_bundle(&path, &fingerprint).unwrap().unwrap();
+        assert_eq!(bundle["finding"]["occurrences"], 2);
+        assert_eq!(bundle["evicted_sample_ids"], json!(["req-gone"]));
+        let samples = bundle["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0]["request"]["request_id"], "req-kept");
+        let prompt = samples[0]["spans"][0]["attrs"]["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with("SYNTHETIC prompt req-kept"));
+        assert!(
+            prompt.ends_with("…[truncated]") && prompt.len() < 17_000,
+            "{}",
+            prompt.len()
+        );
+        assert_eq!(samples[0]["raw_capture"], json!({}));
+        assert!(finding_bundle(&path, "0000000000000000").unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
