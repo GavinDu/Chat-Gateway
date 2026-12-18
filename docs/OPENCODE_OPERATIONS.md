@@ -4,10 +4,11 @@ Practical rules for running OpenCode against the local Chat Gateway with
 ChatGPT and Meta AI (the two active providers). Each rule comes from a live
 incident; the linked issue has the evidence.
 
-## Use the tool-less `gateway` agent
+## The tool-less `gateway` agent
 
-The gateway is text-only: it cannot run OpenCode's tools. Configure a primary
-agent that denies all tools and make it the default (`default_agent`):
+For chat without tools (or on providers that refuse agent prompts),
+configure a primary agent that denies all tools and make it the default
+(`default_agent`). For agents that run tools, see "Tool calls" below.
 
 ```jsonc
 "agents": {
@@ -41,6 +42,46 @@ with a tool catalog:
 
 Sessions keep the agent they were created with. Resuming an old `build`
 session keeps using `build`; start a new session or switch with shift+tab.
+
+## Tool calls: running OpenCode agents through the gateway
+
+The gateway accepts OpenAI function tools (#1980): `tools`, `tool_choice`
+(`auto`, `required`, `none` or a named function), `parallel_tool_calls`,
+assistant `tool_calls` and `role: tool` results. The provider never runs a
+tool; OpenCode does.
+
+- **Request:** the gateway puts a compact tool protocol in front of the
+  provider prompt: each tool's signature, the first paragraph of its
+  description, and short parameter notes (dropped above 16 KB). It asks the
+  model to answer with fenced `tool_call` blocks and not to use its own
+  tools or connectors.
+- **Response:** a block naming an offered tool becomes an OpenAI `tool_calls`
+  entry with `finish_reason: "tool_calls"`, in JSON and SSE. On a tool
+  request the SSE answer is held until complete, so a call is never streamed
+  as text. A `tool_call` block for an unknown tool, or one with invalid
+  JSON, is delivered as text.
+- **History:** earlier calls and their results go back to the provider as
+  transcript text in the same fenced form. When the last messages are tool
+  results, they are the active request.
+- **Audit:** every tool request records a content-free `tool_reply` span
+  (`outcome` is `calls`, `text` or `invalid`, plus the call count and a
+  reason).
+
+To let an OpenCode agent use tools, declare tool support on the gateway
+model and give the agent permissions (or use the default `build` agent):
+
+```jsonc
+"chatgpt": {
+  "modelID": "chatgpt/gpt-4o",
+  "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+  ...
+}
+```
+
+ChatGPT's own connectors still see the prompt. Use tools only on an account
+with connectors and agent tools turned off (see below, #1872). Meta AI
+refuses OpenCode's full `build` harness prompt (#1873); that refusal is
+final, and the gateway does not reshape the prompt.
 
 ## Answers that stop partway get a follow-up
 

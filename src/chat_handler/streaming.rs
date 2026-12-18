@@ -30,6 +30,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         idle_timeout: idle_timeout_c,
         response_model: response_model_c,
         follow_up,
+        tools,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
@@ -95,6 +96,15 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                             continue;
                         }
                         progress.note_progress();
+                        // A tool request's answer is held until it is
+                        // complete: only then is it known to be a call
+                        // (#1980). The accumulator keeps the text.
+                        if tools.is_some() {
+                            if done_after_delta {
+                                break;
+                            }
+                            continue;
+                        }
                         let content = if pending_separator.is_empty() {
                             content
                         } else {
@@ -186,6 +196,11 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         } else {
             diagnostics.audit_response(&full, followed_up);
         }
+        let (full, tool_reply) = if provider_gateway_error.is_none() {
+            resolve_tool_reply(tools.as_ref(), full, &diagnostics)
+        } else {
+            (full, None)
+        };
         let stream_error = provider_gateway_error.as_ref().map(|error| {
             // Name the failed provider and its stable error category: the
             // terminal chunk is what a retrying client actually reads.
@@ -289,7 +304,36 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 yield Ok(Event::default().data("[DONE]"));
                 return;
             }
-            if let Some(reference) = reference.as_deref() {
+            let mut finish_reason = "stop";
+            if tools.is_some() {
+                // The held answer goes out now: its text, then any calls.
+                let text = match &tool_reply {
+                    Some((text, _)) => text.as_str(),
+                    None => full.as_str(),
+                };
+                if !text.is_empty() {
+                    let data = sse_completion_chunk(
+                        &identity,
+                        &response_model_c,
+                        serde_json::json!({ "content": text }),
+                        None,
+                    );
+                    yield Ok(Event::default().data(data.to_string()));
+                }
+                if let Some((_, calls)) = &tool_reply {
+                    let data = sse_completion_chunk(
+                        &identity,
+                        &response_model_c,
+                        serde_json::json!({
+                            "tool_calls": crate::chat_render::tool_calls_json(calls, true)
+                        }),
+                        None,
+                    );
+                    yield Ok(Event::default().data(data.to_string()));
+                    finish_reason = "tool_calls";
+                }
+            }
+            if let Some(reference) = reference.as_deref().filter(|_| tool_reply.is_none()) {
                 let data = sse_completion_chunk(
                     &identity,
                     &response_model_c,
@@ -303,7 +347,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 &identity,
                 &response_model_c,
                 serde_json::json!({}),
-                Some("stop"),
+                Some(finish_reason),
             );
             finish["usage"] = serde_json::json!({
                 "prompt_tokens": prompt_tokens_c,

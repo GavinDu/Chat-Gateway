@@ -89,6 +89,48 @@ pub(crate) fn json_completion_body(
     })
 }
 
+/// OpenAI `tool_calls` entries; `with_index` adds the per-call index that
+/// streamed deltas carry.
+pub(crate) fn tool_calls_json(
+    calls: &[crate::tool_calls::ToolCall],
+    with_index: bool,
+) -> serde_json::Value {
+    serde_json::Value::Array(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let mut entry = serde_json::json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments },
+                });
+                if with_index {
+                    entry["index"] = serde_json::json!(index);
+                }
+                entry
+            })
+            .collect(),
+    )
+}
+
+/// Turn a text completion body into a tool-call completion (#1980).
+pub(crate) fn into_tool_calls_body(
+    mut body: serde_json::Value,
+    text: &str,
+    calls: &[crate::tool_calls::ToolCall],
+) -> serde_json::Value {
+    let message = &mut body["choices"][0]["message"];
+    message["content"] = if text.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(text)
+    };
+    message["tool_calls"] = tool_calls_json(calls, false);
+    body["choices"][0]["finish_reason"] = serde_json::json!("tool_calls");
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -100,7 +100,7 @@ pub(crate) fn oversized_chat_body_error() -> Response {
 // Returning a ready-to-send Axum response keeps validation errors consistent at the handler boundary.
 #[allow(clippy::result_large_err)]
 fn parse_and_validate_chat_req(body: &[u8]) -> Result<ChatReq, Response> {
-    let req = serde_json::from_slice::<ChatReq>(body).map_err(|error| {
+    let mut req = serde_json::from_slice::<ChatReq>(body).map_err(|error| {
         api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -113,6 +113,19 @@ fn parse_and_validate_chat_req(body: &[u8]) -> Result<ChatReq, Response> {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             code,
+            message,
+        )
+    })?;
+    req.tool_set = crate::tool_calls::ToolSet::from_request(
+        req.tools.as_ref(),
+        req.tool_choice.as_ref(),
+        req.parallel_tool_calls,
+    )
+    .map_err(|message| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_tools",
             message,
         )
     })?;
