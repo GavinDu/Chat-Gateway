@@ -296,6 +296,22 @@ pub(super) fn sweep(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// One finding by fingerprint, in the same shape as [`list`].
+pub(super) fn get(connection: &Connection, fingerprint: &str) -> rusqlite::Result<Option<Value>> {
+    let all = list(
+        connection,
+        &FindingsQuery {
+            kind: None,
+            since_ms: None,
+            limit: Some(1000),
+        },
+    )?;
+    Ok(all["findings"]
+        .as_array()
+        .and_then(|findings| findings.iter().find(|f| f["fingerprint"] == fingerprint))
+        .cloned())
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 pub(crate) struct FindingsQuery {
     kind: Option<String>,

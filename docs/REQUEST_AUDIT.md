@@ -109,6 +109,64 @@ curl -s 'http://127.0.0.1:8080/v1/audit/findings?since_ms=<epoch ms>' | jq
 `gateway_audit_findings_total{kind}` counts occurrences classified by this
 process.
 
+### Evidence bundles
+
+`GET /v1/audit/findings/<fingerprint>` returns the finding plus an
+**owner-private** evidence bundle for diagnosis (#1971, phase 3):
+
+- `samples`: each sample request the ring still holds, with its record and
+  spans. That includes prompts sent, `attempt_response`, partial output and
+  provider error text. Strings are shortened to 16 KiB.
+- `samples[].raw_capture`: for each provider in the sample, up to 40 raw
+  capture records written from 2 s before its first span to 2 s after its
+  last. Strings are shortened to 4 KiB. It is empty when raw capture is off.
+- `evicted_sample_ids`: sample ids the ring has already evicted.
+- `metrics`: current `gateway_audit_*` series, plus every series labelled
+  with the finding's provider or shard.
+
+Unlike the finding itself, the bundle contains content. It stays behind the
+same admin auth as the rest of `/v1/audit/*` and must never be filed
+publicly.
+
+### Automatic triage and issue filing
+
+`scripts/audit_triage.py` (#1971, phases 4–5) turns recurring findings into
+GitHub issues. It runs on the host. It uses the local `gh` login, so the
+gateway holds no GitHub token.
+
+```sh
+python3 scripts/audit_triage.py            # dry run: print what would be filed
+python3 scripts/audit_triage.py --file     # file or comment on GitHub
+```
+
+For each finding seen in the last 24 hours with 3 or more occurrences (at
+most 3 per run), the script:
+
+1. Skips symptom findings, such as a provider skipped while cooling down.
+2. Fetches the finding's evidence bundle.
+3. Asks the gateway's own model (`--model auto`, routed by availability) for
+   a diagnosis.
+   - The prompt is read-only: no actions, tools, connectors or browsing
+     (#1872).
+   - It is tagged with a fresh UUID, sent as request kind `audit_triage`,
+     and paced 75 s apart (#1956).
+4. Leak-checks the diagnosis. The repository is public, so a diagnosis that
+   shares a run of 6 words with any prompt, answer or capture in the evidence
+   is withheld. Links, `@` mentions and code spans are stripped from what is
+   kept.
+5. Files one issue per fingerprint, labelled `auto-detected`.
+   - The issue is built only from content-free fields: signature tokens,
+     counts, times, sample request ids and numeric detail.
+   - Later growth becomes a comment on the open issue. A recurrence after the
+     issue was closed files a new issue naming the old one.
+   - Reported fingerprints are remembered in
+     `~/.chat-gateway-audit-triage.json` (0600). A finding is re-reported
+     only after it grows and 24 hours have passed.
+
+Options: `--min-occurrences`, `--since-hours`, `--max-issues`,
+`--renotify-hours`, `--no-model`, and `--api-key-env` (default
+`CHAT_GATEWAY_API_KEY`, sent as a bearer token).
+
 ## Storage and privacy
 
 - The database is `audit.sqlite3`, next to the conversation database
