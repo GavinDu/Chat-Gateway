@@ -336,6 +336,13 @@ start_gateway() {
   # inside the private data volume; copy them out with docker cp.
   if [[ "${CHAT_GATEWAY_PROVIDER_RAW_CAPTURE:-}" == "1" ]]; then
     args+=(-e "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_DIR=/app/data/raw-capture")
+    if [[ -n "${CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES:-}" ]]; then
+      if [[ ! "$CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES" =~ ^[1-9][0-9]*$ ]]; then
+        echo "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES must be a positive byte count" >&2
+        exit 1
+      fi
+      args+=(-e "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES=$CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES")
+    fi
     echo "WARNING: provider raw capture enabled; raw provider responses are written to /app/data/raw-capture" >&2
   fi
   args+=("$IMAGE" --config /run/config/config.yaml)
