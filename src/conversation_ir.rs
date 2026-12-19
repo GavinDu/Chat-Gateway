@@ -38,10 +38,15 @@ impl MessageRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContentPart {
-    Text { text: String },
+    Text {
+        text: String,
+    },
     /// Opaque reference only. Provider-specific bytes, URLs, DOM objects, and
     /// browser handles must not be embedded in the canonical conversation.
-    ModalityReference { modality: String, reference: String },
+    ModalityReference {
+        modality: String,
+        reference: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,7 +118,11 @@ pub enum ValidationError {
 
 impl Conversation {
     pub fn new(messages: Vec<Message>, boundaries: Vec<TurnBoundary>) -> Self {
-        Self { version: CONVERSATION_IR_VERSION, messages, boundaries }
+        Self {
+            version: CONVERSATION_IR_VERSION,
+            messages,
+            boundaries,
+        }
     }
 
     /// Lossless for the existing text-only persistence type. Unknown roles
@@ -125,7 +134,9 @@ impl Conversation {
             let role = MessageRole::parse(&message.role).ok_or(ValidationError::InvalidBoundary)?;
             canonical.push(Message {
                 role,
-                content: vec![ContentPart::Text { text: message.content.clone() }],
+                content: vec![ContentPart::Text {
+                    text: message.content.clone(),
+                }],
                 tool_calls: Vec::new(),
                 tool_result: None,
             });
@@ -154,20 +165,30 @@ impl Conversation {
             }
             let mut previous_ordinal = None;
             for call in &message.tool_calls {
-                if call.id.is_empty() || call.id.len() > 128 || !call.id.is_ascii()
-                    || call.id.bytes().any(|byte| byte.is_ascii_control()) {
+                if call.id.is_empty()
+                    || call.id.len() > 128
+                    || !call.id.is_ascii()
+                    || call.id.bytes().any(|byte| byte.is_ascii_control())
+                {
                     return Err(ValidationError::InvalidToolCallId);
                 }
-                if call.name.is_empty() || call.name.len() > 64 || !call.name.is_ascii()
-                    || !call.name.bytes().all(|byte| byte.is_ascii_alphanumeric()
-                        || matches!(byte, b'_' | b'-' | b'.')) {
+                if call.name.is_empty()
+                    || call.name.len() > 64
+                    || !call.name.is_ascii()
+                    || !call.name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+                {
                     return Err(ValidationError::InvalidToolName);
                 }
                 if previous_ordinal.is_some_and(|previous| call.ordinal <= previous) {
                     return Err(ValidationError::InvalidToolCallOrder);
                 }
                 previous_ordinal = Some(call.ordinal);
-                if calls.insert(call.id.as_str(), (call.name.as_str(), message_index)).is_some() {
+                if calls
+                    .insert(call.id.as_str(), (call.name.as_str(), message_index))
+                    .is_some()
+                {
                     return Err(ValidationError::DuplicateToolCallId);
                 }
             }
@@ -181,7 +202,11 @@ impl Conversation {
                 if !results.insert(result.call_id.as_str()) {
                     return Err(ValidationError::DuplicateToolResult);
                 }
-                if result.name.as_deref().is_some_and(|name| name != *call_name) {
+                if result
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name != *call_name)
+                {
                     return Err(ValidationError::ToolResultNameMismatch);
                 }
             }
@@ -197,30 +222,54 @@ mod tests {
     fn text(role: MessageRole, value: &str) -> Message {
         Message {
             role,
-            content: vec![ContentPart::Text { text: value.to_owned() }],
+            content: vec![ContentPart::Text {
+                text: value.to_owned(),
+            }],
             tool_calls: Vec::new(),
             tool_result: None,
         }
     }
 
     fn call(id: &str, name: &str, ordinal: u32) -> ToolCall {
-        ToolCall { id: id.into(), name: name.into(), arguments: serde_json::json!({"n": ordinal}), ordinal }
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: serde_json::json!({"n": ordinal}),
+            ordinal,
+        }
     }
 
     #[test]
     fn roles_and_text_are_preserved_from_legacy_messages() {
         let legacy = vec![
-            ChatMessage { role: "system".into(), content: "rules".into() },
-            ChatMessage { role: "developer".into(), content: "policy".into() },
-            ChatMessage { role: "user".into(), content: "request".into() },
-            ChatMessage { role: "assistant".into(), content: "answer".into() },
+            ChatMessage {
+                role: "system".into(),
+                content: "rules".into(),
+            },
+            ChatMessage {
+                role: "developer".into(),
+                content: "policy".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "request".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "answer".into(),
+            },
         ];
         let ir = Conversation::from_legacy(&legacy).unwrap();
         assert_eq!(ir.messages[0].role, MessageRole::System);
         assert_eq!(ir.messages[1].role, MessageRole::Developer);
         assert_eq!(ir.messages[2].role, MessageRole::User);
         assert_eq!(ir.messages[3].role, MessageRole::Assistant);
-        assert_eq!(ir.messages[2].content, vec![ContentPart::Text { text: "request".into() }]);
+        assert_eq!(
+            ir.messages[2].content,
+            vec![ContentPart::Text {
+                text: "request".into()
+            }]
+        );
         assert!(ir.validate().is_ok());
     }
 
@@ -229,27 +278,58 @@ mod tests {
         let mut assistant = text(MessageRole::Assistant, "working");
         assistant.tool_calls = vec![call("c1", "read", 0), call("c2", "search", 1)];
         let mut first = text(MessageRole::Tool, "second result");
-        first.tool_result = Some(ToolResultReference { call_id: "c2".into(), name: Some("search".into()) });
+        first.tool_result = Some(ToolResultReference {
+            call_id: "c2".into(),
+            name: Some("search".into()),
+        });
         let mut second = text(MessageRole::Tool, "first result");
-        second.tool_result = Some(ToolResultReference { call_id: "c1".into(), name: Some("read".into()) });
-        let ir = Conversation::new(vec![text(MessageRole::User, "go"), assistant, first, second], vec![
-            TurnBoundary { message_index: 0, kind: TurnBoundaryKind::Start },
-            TurnBoundary { message_index: 3, kind: TurnBoundaryKind::End },
-        ]);
+        second.tool_result = Some(ToolResultReference {
+            call_id: "c1".into(),
+            name: Some("read".into()),
+        });
+        let ir = Conversation::new(
+            vec![text(MessageRole::User, "go"), assistant, first, second],
+            vec![
+                TurnBoundary {
+                    message_index: 0,
+                    kind: TurnBoundaryKind::Start,
+                },
+                TurnBoundary {
+                    message_index: 3,
+                    kind: TurnBoundaryKind::End,
+                },
+            ],
+        );
         assert!(ir.validate().is_ok());
-        assert_eq!(ir.messages[1].tool_calls.iter().map(|call| call.ordinal).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(
+            ir.messages[1]
+                .tool_calls
+                .iter()
+                .map(|call| call.ordinal)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
     }
 
     #[test]
     fn rejects_unknown_roles_and_tool_result_association_errors() {
         assert!(MessageRole::parse("function").is_none());
         let mut orphan = text(MessageRole::Tool, "orphan");
-        orphan.tool_result = Some(ToolResultReference { call_id: "missing".into(), name: None });
-        assert_eq!(Conversation::new(vec![orphan], vec![]).validate(), Err(ValidationError::ToolResultWithoutCall));
+        orphan.tool_result = Some(ToolResultReference {
+            call_id: "missing".into(),
+            name: None,
+        });
+        assert_eq!(
+            Conversation::new(vec![orphan], vec![]).validate(),
+            Err(ValidationError::ToolResultWithoutCall)
+        );
 
         let mut assistant = text(MessageRole::Assistant, "");
         assistant.tool_calls = vec![call("same", "read", 0), call("same", "read", 1)];
-        assert_eq!(Conversation::new(vec![assistant], vec![]).validate(), Err(ValidationError::DuplicateToolCallId));
+        assert_eq!(
+            Conversation::new(vec![assistant], vec![]).validate(),
+            Err(ValidationError::DuplicateToolCallId)
+        );
     }
 
     #[test]
@@ -258,14 +338,33 @@ mod tests {
         assistant.tool_calls = vec![call("c1", "read", 0)];
         let result = || {
             let mut message = text(MessageRole::Tool, "result");
-            message.tool_result = Some(ToolResultReference { call_id: "c1".into(), name: Some("wrong".into()) });
+            message.tool_result = Some(ToolResultReference {
+                call_id: "c1".into(),
+                name: Some("wrong".into()),
+            });
             message
         };
-        assert_eq!(Conversation::new(vec![assistant.clone(), result()], vec![]).validate(), Err(ValidationError::ToolResultNameMismatch));
+        assert_eq!(
+            Conversation::new(vec![assistant.clone(), result()], vec![]).validate(),
+            Err(ValidationError::ToolResultNameMismatch)
+        );
         let mut valid = result();
         valid.tool_result.as_mut().unwrap().name = Some("read".into());
-        assert_eq!(Conversation::new(vec![assistant.clone(), valid.clone(), valid], vec![]).validate(), Err(ValidationError::DuplicateToolResult));
-        assert_eq!(Conversation::new(vec![assistant], vec![TurnBoundary { message_index: 9, kind: TurnBoundaryKind::End }]).validate(), Err(ValidationError::InvalidBoundary));
+        assert_eq!(
+            Conversation::new(vec![assistant.clone(), valid.clone(), valid], vec![]).validate(),
+            Err(ValidationError::DuplicateToolResult)
+        );
+        assert_eq!(
+            Conversation::new(
+                vec![assistant],
+                vec![TurnBoundary {
+                    message_index: 9,
+                    kind: TurnBoundaryKind::End,
+                }],
+            )
+            .validate(),
+            Err(ValidationError::InvalidBoundary)
+        );
     }
 
     #[test]
