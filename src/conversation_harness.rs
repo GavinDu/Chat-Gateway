@@ -43,7 +43,10 @@ pub(crate) fn render(tools: Option<&ToolSet>, prompt: String) -> String {
     };
     let catalog = tools.protocol();
     let mut rendered = String::with_capacity(
-        CONTRACT.len().saturating_add(catalog.len()).saturating_add(prompt.len()),
+        CONTRACT
+            .len()
+            .saturating_add(catalog.len())
+            .saturating_add(prompt.len()),
     );
     rendered.push_str(CONTRACT);
     rendered.push_str(&catalog);
@@ -64,7 +67,18 @@ mod tests {
 
     fn tools() -> ToolSet {
         ToolSet::from_request(
-            Some(&json!([{"type":"function","function":{"name":"lookup","description":"Look up a public fact.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}])),
+            Some(&json!([{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up a public fact.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"]
+                }
+            }
+        }])),
             None,
             None,
         )
@@ -86,7 +100,9 @@ mod tests {
     #[test]
     fn offered_tools_remain_optional_and_direct_answers_are_allowed() {
         let rendered = render(Some(&tools()), "quoted history".to_owned());
-        assert!(rendered.contains("When tool choice is automatic, use a tool only when it materially helps; otherwise answer directly."));
+        assert!(rendered.contains(
+            "When tool choice is automatic, use a tool only when it materially helps; otherwise answer directly."
+        ));
         assert!(rendered.contains("TOOLS_BEGIN"));
         assert!(rendered.ends_with("quoted history"));
     }
@@ -108,6 +124,9 @@ mod tests {
         assert_eq!(first.contract_hash.len(), 64);
         assert_eq!(first.contract_bytes, CONTRACT.len());
         assert!(first.tool_catalog_bytes > 0);
-        assert_eq!(first.total_instruction_bytes, first.contract_bytes + first.tool_catalog_bytes);
+        assert_eq!(
+            first.total_instruction_bytes,
+            first.contract_bytes + first.tool_catalog_bytes
+        );
     }
 }
