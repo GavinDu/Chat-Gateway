@@ -836,7 +836,11 @@ pub(super) async fn run(
             } else {
                 provider_prompt.clone()
             };
-            let tool_nudge_plan = req.tool_set.as_ref().map(|_| {
+            // Only an agent turn is steered back to tool use: a compaction,
+            // title or generate request must keep its text answer even when
+            // the conversation holds tool results (#1984).
+            let nudge_eligible = matches!(request_kind, "primary" | "unspecified");
+            let tool_nudge_plan = req.tool_set.as_ref().filter(|_| nudge_eligible).map(|_| {
                 follow_up::FollowUpPlan::tool_nudge(
                     follow_up_base.clone(),
                     &provider_model,
