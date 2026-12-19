@@ -63,6 +63,14 @@ tool; OpenCode does.
 - **History:** earlier calls and their results go back to the provider as
   transcript text in the same fenced form. When the last messages are tool
   results, they are the active request.
+- **Nudge:** ChatGPT sometimes answers a large coding task by running its
+  own sandbox (`functions.exec`, `container.exec`), which cannot see the
+  user's machine, and then replies with text only. When a tool request gets
+  a text answer **and** the provider ran its own tools in that turn, the
+  gateway sends one follow-up in a new chat: the turn's context with the
+  protocol, the answer so far, and a short instruction to reply with the
+  `tool_call` block for the next step. The follow-up's answer is appended
+  (a `tool_nudge` audit span, #1984).
 - **Audit:** every tool request records a content-free `tool_reply` span
   (`outcome` is `calls`, `text` or `invalid`, plus the call count and a
   reason).

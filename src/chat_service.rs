@@ -463,6 +463,7 @@ mod attempt_diagnostics_tests {
         ChatEvent {
             content: content.into(),
             done,
+            provider_tool_calls: 0,
         }
     }
 
@@ -939,6 +940,8 @@ pub struct CollectedResponse {
     pub content: String,
     pub first_event_elapsed: Option<Duration>,
     pub error: Option<GatewayError>,
+    /// Calls the provider made to its own tools in this attempt (#1984).
+    pub provider_tool_calls: u32,
 }
 
 /// A channel closing without an explicit terminal event is never success.
@@ -1075,6 +1078,7 @@ impl ResponseAccumulator {
             Ok(event) if event.done => {
                 self.saw_done = true;
                 self.finished = true;
+                self.collected.provider_tool_calls = event.provider_tool_calls;
                 if event.content.is_empty() {
                     StreamUpdate::Complete
                 } else {
@@ -2569,6 +2573,7 @@ mod tests {
         tx.send(Ok(ChatEvent {
             content: "partial".to_owned(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -2664,6 +2669,7 @@ mod tests {
             ScriptedSend::Events(vec![Ok(ChatEvent {
                 content: "recovered".into(),
                 done: true,
+                provider_tool_calls: 0,
             })]),
         ])));
         let error = match service
@@ -2698,6 +2704,7 @@ mod tests {
                 Ok(ChatEvent {
                     content: "partial answer".into(),
                     done: false,
+                    provider_tool_calls: 0,
                 }),
                 Err(GatewayError::provider_failure("provider disconnected")),
             ]),
@@ -2734,10 +2741,12 @@ mod tests {
                     Ok(ChatEvent {
                         content: "delayed".into(),
                         done: false,
+                        provider_tool_calls: 0,
                     }),
                     Ok(ChatEvent {
                         content: String::new(),
                         done: true,
+                        provider_tool_calls: 0,
                     }),
                 ],
             ),
@@ -2789,12 +2798,14 @@ mod tests {
             tx.send(Ok(ChatEvent {
                 content: format!("{}:{}", request.provider.as_str(), request.prompt),
                 done: false,
+                provider_tool_calls: 0,
             }))
             .await
             .expect("test receiver remains open");
             tx.send(Ok(ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }))
             .await
             .expect("test receiver remains open");
@@ -2811,6 +2822,7 @@ mod tests {
             .send(Ok(ChatEvent {
                 content: "partial stream".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }))
             .await
             .unwrap();
@@ -2868,6 +2880,7 @@ mod tests {
             .send(Ok(ChatEvent {
                 content: "partial answer".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }))
             .await
             .unwrap();
@@ -2894,6 +2907,7 @@ mod tests {
             .send(Ok(ChatEvent {
                 content: "complete".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }))
             .await
             .unwrap();
@@ -2901,6 +2915,7 @@ mod tests {
             .send(Ok(ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }))
             .await
             .unwrap();
@@ -2961,12 +2976,14 @@ mod tests {
         tx.send(Ok(ChatEvent {
             content: String::new(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
         tx.send(Ok(ChatEvent {
             content: String::new(),
             done: true,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -2991,18 +3008,21 @@ mod tests {
         tx.send(Ok(ChatEvent {
             content: String::new(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
         tx.send(Ok(ChatEvent {
             content: "answer".to_owned(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
         tx.send(Ok(ChatEvent {
             content: String::new(),
             done: true,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -3022,6 +3042,7 @@ mod tests {
         tx.send(Ok(ChatEvent {
             content: "partial".into(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -3040,6 +3061,7 @@ mod tests {
         tx.send(Ok(ChatEvent {
             content: "partial answer".into(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -3059,18 +3081,22 @@ mod tests {
             Ok(ChatEvent {
                 content: String::new(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Ok(ChatEvent {
                 content: "first".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Ok(ChatEvent {
                 content: " second".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Ok(ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }),
         ];
         let (tx, rx) = mpsc::channel(8);
@@ -3109,6 +3135,7 @@ mod tests {
                 vec![ChatEvent {
                     content: "only terminal content".to_owned(),
                     done: true,
+                    provider_tool_calls: 0,
                 }],
                 "only terminal content",
             ),
@@ -3117,10 +3144,12 @@ mod tests {
                     ChatEvent {
                         content: "first".to_owned(),
                         done: false,
+                        provider_tool_calls: 0,
                     },
                     ChatEvent {
                         content: " final".to_owned(),
                         done: true,
+                        provider_tool_calls: 0,
                     },
                 ],
                 "first final",
@@ -3163,6 +3192,7 @@ mod tests {
             let mut scripted = vec![Ok(ChatEvent {
                 content: "partial".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             })];
             if !missing_done {
                 scripted.push(Err(GatewayError::provider_failure("backend failure")));
@@ -3207,18 +3237,21 @@ mod tests {
         tx.send(Ok(ChatEvent {
             content: "answer".into(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
         tx.send(Ok(ChatEvent {
             content: String::new(),
             done: true,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
         tx.send(Ok(ChatEvent {
             content: "must-not-append".into(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -3316,12 +3349,14 @@ mod first_event_tests {
         tx.send(Ok(ChatEvent {
             content: String::new(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
         tx.send(Ok(ChatEvent {
             content: "answer".into(),
             done: false,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -3335,6 +3370,7 @@ mod first_event_tests {
         tx.send(Ok(ChatEvent {
             content: "complete answer".into(),
             done: true,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();
@@ -3352,6 +3388,7 @@ mod first_event_tests {
         tx.send(Ok(ChatEvent {
             content: String::new(),
             done: true,
+            provider_tool_calls: 0,
         }))
         .await
         .unwrap();

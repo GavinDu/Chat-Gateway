@@ -3779,6 +3779,7 @@ mod queued_send_cancellation_tests {
                     .send(Ok(ProviderChunk {
                         content: "terminal".to_owned(),
                         done: true,
+                        provider_tool_calls: 0,
                     }))
                     .await
                     .unwrap();
@@ -3813,6 +3814,7 @@ mod queued_send_cancellation_tests {
                         .send(Ok(ProviderChunk {
                             content: "partial".to_owned(),
                             done: false,
+                            provider_tool_calls: 0,
                         }))
                         .await
                         .is_err()

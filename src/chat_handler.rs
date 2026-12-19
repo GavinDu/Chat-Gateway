@@ -61,6 +61,8 @@ struct StreamingAttempt {
     follow_up: Option<follow_up::FollowUpPlan>,
     /// Client tools offered on this request (#1980).
     tools: Option<crate::tool_calls::ToolSet>,
+    /// One corrective follow-up for a tool request (#1984).
+    tool_nudge: Option<follow_up::FollowUpPlan>,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -98,6 +100,8 @@ struct JsonAttempt<'a> {
     follow_up: Option<follow_up::FollowUpPlan>,
     /// Client tools offered on this request (#1980).
     tools: Option<crate::tool_calls::ToolSet>,
+    /// One corrective follow-up for a tool request (#1984).
+    tool_nudge: Option<follow_up::FollowUpPlan>,
 }
 
 /// A finished answer on a tool request (#1980). Returns the answer in its
@@ -817,14 +821,22 @@ pub(super) async fn run(
             state.audit.annotate(&request_id, |annotation| {
                 annotation.provider = Some(provider_name.clone());
             });
+            let follow_up_base = if thread_url.is_some() {
+                crate::tool_calls::with_protocol(req.tool_set.as_ref(), prompt.clone())
+            } else {
+                provider_prompt.clone()
+            };
+            let tool_nudge_plan = req.tool_set.as_ref().map(|_| {
+                follow_up::FollowUpPlan::tool_nudge(
+                    follow_up_base.clone(),
+                    &provider_model,
+                    provider_timeout,
+                )
+            });
             let follow_up_plan = follow_up::FollowUpPlan::for_attempt(
                 &state,
                 &provider_name,
-                if thread_url.is_some() {
-                    crate::tool_calls::with_protocol(req.tool_set.as_ref(), prompt.clone())
-                } else {
-                    provider_prompt.clone()
-                },
+                follow_up_base,
                 &provider_model,
                 provider_timeout,
             );
@@ -1027,6 +1039,7 @@ pub(super) async fn run(
                     response_model: serving_model(&state, &provider_name, &req.model),
                     follow_up: follow_up_plan,
                     tools: req.tool_set.clone(),
+                    tool_nudge: tool_nudge_plan,
                 });
             }
 
@@ -1058,6 +1071,7 @@ pub(super) async fn run(
                 response_model: serving_model(&state, &provider_name, &req.model),
                 follow_up: follow_up_plan,
                 tools: req.tool_set.clone(),
+                tool_nudge: tool_nudge_plan,
             })
             .await;
             match response {
@@ -1344,6 +1358,7 @@ mod first_stream_admission_tests {
         let chunk = chat_backend::ChatEvent {
             content: "hello".to_owned(),
             done: false,
+            provider_tool_calls: 0,
         };
         assert_eq!(
             chat_service::classify_initial_stream_event(FirstEvent::Chunk(chunk.clone())).unwrap(),
