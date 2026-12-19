@@ -148,6 +148,8 @@ struct MetricData {
     phase_ms: BTreeMap<(String, &'static str), Histogram>,
     request_ttft_ms: BTreeMap<(String, &'static str, &'static str), Histogram>,
     completion_reasons: BTreeMap<(String, &'static str), u64>,
+    /// Provider-side tool calls by provider and sanitized tool name.
+    provider_tool_use: BTreeMap<(String, String), u64>,
     handler_ms: BTreeMap<String, Histogram>,
     queue_ms: BTreeMap<String, Histogram>,
     page_lock_ms: BTreeMap<String, Histogram>,
@@ -236,6 +238,17 @@ impl MetricsRegistry {
                 .entry((provider.to_owned(), phase))
                 .or_default()
                 .observe(elapsed_ms);
+        }
+    }
+
+    /// Calls a provider made to its own tools during a turn (#1984, #1872).
+    /// `tool` must already be a bounded, content-free label.
+    pub(crate) fn record_provider_tool_use(&self, provider: &str, tool: &str, calls: u64) {
+        if let Ok(mut data) = self.data.lock() {
+            *data
+                .provider_tool_use
+                .entry((provider.to_owned(), tool.to_owned()))
+                .or_default() += calls;
         }
     }
 
@@ -666,6 +679,15 @@ impl MetricsRegistry {
                 escape_label(provider)
             );
         }
+        let _ = writeln!(out, "# TYPE gateway_provider_tool_use_total counter");
+        for ((provider, tool), count) in &data.provider_tool_use {
+            let _ = writeln!(
+                out,
+                "gateway_provider_tool_use_total{{provider=\"{}\",tool=\"{}\"}} {count}",
+                escape_label(provider),
+                escape_label(tool)
+            );
+        }
         let _ = writeln!(out, "# TYPE gateway_poll_tick_ms histogram");
         for (provider, histogram) in &data.poll_tick_ms {
             histogram.render(&mut out, "gateway_poll_tick_ms", "provider", provider);
@@ -911,6 +933,7 @@ mod tests {
             "# TYPE gateway_chat_input_requests_total counter\n",
             "# TYPE gateway_chat_lifecycle_total counter\n",
             "# TYPE gateway_provider_completion_decisions_total counter\n",
+            "# TYPE gateway_provider_tool_use_total counter\n",
             "# TYPE gateway_poll_tick_ms histogram\n",
             "# TYPE gateway_poll_evaluations_total counter\n",
             "# TYPE gateway_provider_requests_total counter\n",

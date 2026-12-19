@@ -184,6 +184,13 @@ Additional measurements:
 - `gateway_provider_completion_decisions_total{provider,reason}` distinguishes
   `idle_grace` from `explicit_signal`. A browser decision is not proof of durable
   API success; use the existing canonical provider outcome counter as well.
+- `gateway_provider_tool_use_total{provider,tool}` counts calls a provider
+  made to its own tools during a turn: code execution, connectors, browsing.
+  `tool` is the provider's tool name, or `other` when that name is not a
+  short safe label. ChatGPT reports these in its conversation stream. They
+  are never delivered as the answer, and they run outside the gateway, so a
+  call to a connector can act on real accounts (#1872, #1984). The
+  `provider_tool_use` detector turns any increase into a finding.
 
 `gateway_overhead_ms` includes pacing and other residual work; it is not a CPU
 measurement. Request IDs remain in logs, never metric labels. Benchmark reports
