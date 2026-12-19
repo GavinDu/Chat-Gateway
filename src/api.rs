@@ -640,7 +640,6 @@ mod wire_chat_message_contract_tests {
     }
 }
 
-
 #[cfg(test)]
 mod tool_call_association_contract_tests {
     use super::ChatReq;
