@@ -194,6 +194,23 @@ pub(crate) fn evaluate(earlier: &Snapshot, now: &Snapshot) -> Vec<Alert> {
         }
     }
 
+    // A provider ran its own tools (code execution, connectors) during a
+    // turn: actions outside the gateway's view (#1984, #1872).
+    for series in now.named("gateway_provider_tool_use_total") {
+        let calls = now.delta(earlier, series);
+        if calls > 0.0 {
+            alerts.push(alert(
+                json!({
+                    "detector": "provider_tool_use",
+                    "provider": series.label("provider").unwrap_or("unknown"),
+                    "tool": series.label("tool").unwrap_or("other"),
+                }),
+                calls,
+                0.0,
+            ));
+        }
+    }
+
     // A browser worker crashed and was replaced.
     let restarts = now.total_delta(earlier, "gateway_browser_worker_restarts_total");
     if restarts > 0.0 {
@@ -275,6 +292,7 @@ mod tests {
              gateway_browser_loop_stalls_total{shard=\"chatgpt\"} 9\n\
              gateway_browser_loop_stalls_total{shard=\"shared\"} 2\n\
              gateway_browser_worker_restarts_total 1\n\
+             gateway_provider_tool_use_total{provider=\"chatgpt\",tool=\"functions.exec\"} 4\n\
              gateway_provider_session_state{provider=\"metaai\",state=\"needs_login\"} 1\n\
              gateway_provider_session_state{provider=\"metaai\",state=\"ready\"} 0\n",
         );
@@ -290,6 +308,7 @@ mod tests {
                 r#"{"detector":"browser_worker_restarts"}"#,
                 r#"{"detector":"provider_session_unusable","provider":"metaai","state":"needs_login"}"#,
                 r#"{"detector":"provider_timeouts","provider":"chatgpt"}"#,
+                r#"{"detector":"provider_tool_use","provider":"chatgpt","tool":"functions.exec"}"#,
                 r#"{"detector":"unanswered_rate"}"#,
             ]
         );

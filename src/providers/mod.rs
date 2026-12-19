@@ -2295,6 +2295,9 @@ pub(crate) async fn run_send_with_terminal_url(
     chunks: mpsc::Sender<Result<ProviderChunk>>,
     terminal_url: &mut Option<String>,
 ) {
+    let metrics = policy.metrics.clone();
+    let request_id_for_log = policy.request_id.clone();
+    let provider_name = adapter.name().to_owned();
     // ChatGPT: observe this attempt's own conversation stream, so an answer
     // whose rich-markup render fails in the page can still be delivered
     // (#1933). Observers are page-scoped and removed when the attempt ends.
@@ -2332,9 +2335,24 @@ pub(crate) async fn run_send_with_terminal_url(
         reply_source.as_ref().map(|(source, _, _)| source.as_ref()),
     )
     .await;
-    if let Some((_, request_id, response_id)) = reply_source {
+    if let Some((source, request_id, response_id)) = reply_source {
         page.off_request(request_id);
         page.off_response(response_id);
+        let calls = source
+            .lock()
+            .map(|source| source.provider_tool_calls())
+            .unwrap_or_default();
+        if !calls.is_empty() {
+            for (tool, count) in &calls {
+                metrics.record_provider_tool_use(&provider_name, tool, u64::from(*count));
+            }
+            tracing::warn!(
+                request_id = ?request_id_for_log,
+                provider = %provider_name,
+                tools = ?calls,
+                "provider ran its own tools during the turn; their actions are outside the gateway (#1984, #1872)"
+            );
+        }
     }
 }
 

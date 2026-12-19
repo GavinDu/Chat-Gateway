@@ -30,6 +30,24 @@ pub(crate) struct ReplyStream {
     started: usize,
     finished: usize,
     retained_bytes: usize,
+    /// ChatGPT's own tool calls in this attempt (#1984, #1872): message ids
+    /// already counted, and calls per sanitized recipient name.
+    tool_message_ids: std::collections::HashSet<String>,
+    provider_tools: std::collections::BTreeMap<String, u32>,
+}
+
+/// A provider tool name as a bounded, content-free label.
+fn tool_label(recipient: &str) -> String {
+    let ok = !recipient.is_empty()
+        && recipient.len() <= 64
+        && recipient
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if ok {
+        recipient.to_ascii_lowercase()
+    } else {
+        "other".to_owned()
+    }
 }
 
 /// The conversation endpoints whose bodies carry the reply. `prepare` and
@@ -78,6 +96,26 @@ impl ReplyStream {
 
     pub(crate) fn done(&self) -> bool {
         self.done
+    }
+
+    /// Calls ChatGPT made to its own tools (code execution, connectors,
+    /// browsing) during this attempt, by tool name. The gateway never sees
+    /// or controls these; they are reported, never delivered.
+    pub(crate) fn provider_tool_calls(&self) -> Vec<(String, u32)> {
+        self.provider_tools
+            .iter()
+            .map(|(name, count)| (name.clone(), *count))
+            .collect()
+    }
+
+    fn note_tool_call(&mut self, id: &str, recipient: &str) {
+        if recipient == "all" || !self.tool_message_ids.insert(id.to_owned()) {
+            return;
+        }
+        *self
+            .provider_tools
+            .entry(tool_label(recipient))
+            .or_default() += 1;
     }
 
     /// The final assistant answer (all final-channel fragments in order) once
@@ -161,6 +199,9 @@ impl ReplyStream {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        if let (Some("assistant"), Some(recipient)) = (role, recipient) {
+            self.note_tool_call(id, recipient);
+        }
         let final_answer = role == Some("assistant")
             && recipient.is_none_or(|recipient| recipient == "all")
             && matches!(channel, None | Some("final"))
@@ -181,6 +222,15 @@ impl ReplyStream {
     }
 
     fn apply_operation(&mut self, path: &str, op: &str, value: &Value) {
+        if let ("/message/recipient", "replace", Value::String(recipient)) = (path, op, value) {
+            if let Some(id) = self
+                .current
+                .and_then(|index| self.messages.get(index))
+                .map(|message| message.id.clone())
+            {
+                self.note_tool_call(&id, recipient);
+            }
+        }
         let Some(message) = self.current.and_then(|index| self.messages.get_mut(index)) else {
             return;
         };
@@ -296,6 +346,32 @@ mod tests {
                 "m-final".to_owned(),
                 "# Title\n\nFirst line continues.".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn provider_tool_calls_are_counted_once_per_message_by_safe_name() {
+        let mut stream = ReplyStream::default();
+        feed(
+            &mut stream,
+            &[
+                r#"{"v":{"message":{"id":"u","author":{"role":"user"},"recipient":"all","content":{"content_type":"text","parts":["q"]}}}}"#,
+                r#"{"v":{"message":{"id":"e1","author":{"role":"assistant"},"recipient":"functions.exec","channel":"commentary","content":{"content_type":"text","parts":[""]}}}}"#,
+                r#"{"v":{"message":{"id":"e1","author":{"role":"assistant"},"recipient":"functions.exec","channel":"commentary","content":{"content_type":"text","parts":["ls"]}}}}"#,
+                r#"{"v":{"message":{"id":"r1","author":{"role":"tool","name":"functions.exec"},"recipient":"all","content":{"content_type":"text","parts":[""]}}}}"#,
+                r#"{"v":{"message":{"id":"e2","author":{"role":"assistant"},"recipient":"all","content":{"content_type":"text","parts":[""]}}}}"#,
+                r#"{"p":"/message/recipient","o":"replace","v":"api_tool.call_tool"}"#,
+                r#"{"v":{"message":{"id":"e3","author":{"role":"assistant"},"recipient":"weird tool/name","content":{"content_type":"text","parts":[""]}}}}"#,
+                ASSISTANT_FINAL,
+            ],
+        );
+        assert_eq!(
+            stream.provider_tool_calls(),
+            vec![
+                ("api_tool.call_tool".to_owned(), 1),
+                ("functions.exec".to_owned(), 1),
+                ("other".to_owned(), 1),
+            ]
         );
     }
 

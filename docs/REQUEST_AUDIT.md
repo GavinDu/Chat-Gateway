@@ -81,6 +81,7 @@ problems (#1971). As each record closes, the writer classifies it:
 | `provider_timeouts` (per provider) | 2 or more provider timeouts |
 | `browser_loop_stalls` (per shard) | 3 or more browser event-loop stalls |
 | `browser_worker_restarts` | a browser worker was replaced |
+| `provider_tool_use` | a provider ran its own tools (code execution, connectors) during a turn, per provider and tool |
 | `provider_session_unusable` (per provider, state) | an enabled provider is `needs_login` or `degraded` |
 
 A finding aggregates all occurrences of one fingerprint: count, first and
