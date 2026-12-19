@@ -819,6 +819,7 @@ pub(super) async fn run(
                     .requires_execution_receipt(&provider_name),
             )
             .with_audit(state.audit.sink(&request_id));
+            let harness = crate::conversation_harness::diagnostics(req.tool_set.as_ref());
             diagnostics.audit_dispatch(
                 &provider_prompt,
                 serde_json::json!({
@@ -826,6 +827,11 @@ pub(super) async fn run(
                     "model": provider_model,
                     "continues_thread": has_history && thread_url.is_some(),
                     "timeout_ms": provider_timeout.as_millis().min(u64::MAX as u128) as u64,
+                    "harness_version": harness.version,
+                    "harness_contract_sha256": harness.contract_hash,
+                    "harness_contract_bytes": harness.contract_bytes,
+                    "tool_catalog_bytes": harness.tool_catalog_bytes,
+                    "harness_instruction_bytes": harness.total_instruction_bytes,
                 }),
             );
             state.audit.annotate(&request_id, |annotation| {
