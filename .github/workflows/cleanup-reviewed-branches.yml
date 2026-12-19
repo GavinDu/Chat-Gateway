@@ -331,6 +331,19 @@ jobs:
                 name: "chore/reconcile-15-superseded-branches-20261121",
                 mergedPrHead: true,
               },
+              // PR #2002 merged after all four exact-head CI jobs passed.
+              {
+                name: "feat/1992-canonical-ir-validated",
+                sha: "f863e839d313bba378c9dcf1ff16204797b5618d",
+                mergedPr: 2002,
+              },
+              // Closed PR #2001 is fully superseded by merged PR #2002; all changed paths are covered.
+              {
+                name: "feat/1992-canonical-ir-types",
+                sha: "d4f3c900a9a31331d22bbdc8b22795b1d0ea2b82",
+                supersededPr: 2001,
+                successorPr: 2002,
+              },
             ];
             for (const candidate of candidates) {
               let remote;
