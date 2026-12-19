@@ -6260,14 +6260,21 @@ async fn real_router_nudges_a_text_answer_after_provider_tool_use() {
                     .expect("a tool_calls delta"),
                 chunks
                     .iter()
-                    .find_map(|chunk| chunk["choices"][0]["finish_reason"].as_str().map(str::to_owned))
+                    .find_map(|chunk| {
+                        chunk["choices"][0]["finish_reason"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
                     .unwrap(),
             )
         } else {
             let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
             (
                 payload["choices"][0]["message"]["tool_calls"].clone(),
-                payload["choices"][0]["finish_reason"].as_str().unwrap().to_owned(),
+                payload["choices"][0]["finish_reason"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
             )
         };
         assert_eq!(finish, "tool_calls", "stream={stream}");
@@ -6275,7 +6282,10 @@ async fn real_router_nudges_a_text_answer_after_provider_tool_use() {
         let requests = backend.observed_requests().await;
         assert_eq!(requests.len(), 2, "one nudge, stream={stream}");
         let nudge = &requests[1].prompt;
-        assert!(nudge.starts_with("TOOLS_BEGIN\n"), "the nudge keeps the protocol");
+        assert!(
+            nudge.starts_with("TOOLS_BEGIN\n"),
+            "the nudge keeps the protocol"
+        );
         assert!(nudge.contains("I&apos;ll inspect the project first."));
         assert!(nudge.contains("Reply now with only the tool_call block for your next step."));
     }
@@ -6293,6 +6303,10 @@ async fn real_router_does_not_nudge_a_plain_text_answer() {
         let response = app.oneshot(tool_request(stream, messages)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
-        assert_eq!(backend.observed_requests().await.len(), 1, "stream={stream}");
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            1,
+            "stream={stream}"
+        );
     }
 }
