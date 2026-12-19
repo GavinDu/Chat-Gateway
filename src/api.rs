@@ -198,9 +198,14 @@ fn wire_message_to_text(
                     || !call.id.is_ascii()
                     || call.id.chars().any(char::is_control)
                 {
-                    return Err(format!("{at}.id must be a nonempty ASCII identifier of at most 128 bytes"));
+                    return Err(format!(
+                        "{at}.id must be a nonempty ASCII identifier of at most 128 bytes"
+                    ));
                 }
-                if call_names.insert(call.id.clone(), call.function.name.clone()).is_some() {
+                if call_names
+                    .insert(call.id.clone(), call.function.name.clone())
+                    .is_some()
+                {
                     return Err(format!("{at}.id duplicates an earlier tool call id"));
                 }
                 calls.push((
@@ -222,7 +227,9 @@ fn wire_message_to_text(
                         || !id.is_ascii()
                         || id.chars().any(char::is_control)
                     {
-                        return Err(format!("messages[{index}].tool_call_id must be a nonempty ASCII identifier of at most 128 bytes"));
+                        return Err(format!(
+                            "messages[{index}].tool_call_id must be a nonempty ASCII identifier of at most 128 bytes"
+                        ));
                     }
                     let mapped = call_names.get(id).ok_or_else(|| {
                         format!("messages[{index}].tool_call_id does not match an earlier assistant tool call")
@@ -230,7 +237,10 @@ fn wire_message_to_text(
                     if resolved_call_ids.contains(id) {
                         return Err(format!("messages[{index}].tool_call_id has more than one result"));
                     }
-                    if name.is_some_and(|provided| provided != mapped) {
+                    if name
+                        .as_deref()
+                        .is_some_and(|provided| provided != mapped.as_str())
+                    {
                         return Err(format!("messages[{index}].name does not match tool_call_id"));
                     }
                     resolved_call_ids.insert(id.to_owned());
@@ -653,7 +663,9 @@ mod tool_call_association_contract_tests {
         let error = request(json!([
             {"role":"tool","tool_call_id":"call_missing","content":"result"}
         ])).unwrap_err();
-        assert!(error.to_string().contains("does not match an earlier assistant tool call"));
+        assert!(error
+            .to_string()
+            .contains("does not match an earlier assistant tool call"));
     }
 
     #[test]
@@ -664,7 +676,9 @@ mod tool_call_association_contract_tests {
                 {"id":"call_same","type":"function","function":{"name":"list","arguments":"{}"}}
             ]}
         ])).unwrap_err();
-        assert!(duplicate_calls.to_string().contains("duplicates an earlier tool call id"));
+        assert!(duplicate_calls
+            .to_string()
+            .contains("duplicates an earlier tool call id"));
 
         let duplicate_results = request(json!([
             {"role":"assistant","content":null,"tool_calls":[
@@ -673,7 +687,9 @@ mod tool_call_association_contract_tests {
             {"role":"tool","tool_call_id":"call_once","content":"first"},
             {"role":"tool","tool_call_id":"call_once","content":"second"}
         ])).unwrap_err();
-        assert!(duplicate_results.to_string().contains("more than one result"));
+        assert!(duplicate_results
+            .to_string()
+            .contains("more than one result"));
     }
 
     #[test]
@@ -684,7 +700,9 @@ mod tool_call_association_contract_tests {
             ]},
             {"role":"tool","tool_call_id":"call_read","name":"write","content":"result"}
         ])).unwrap_err();
-        assert!(error.to_string().contains("name does not match tool_call_id"));
+        assert!(error
+            .to_string()
+            .contains("name does not match tool_call_id"));
     }
 
     #[test]
@@ -695,7 +713,9 @@ mod tool_call_association_contract_tests {
                     {"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}
                 ]}
             ])).unwrap_err();
-            assert!(error.to_string().contains("id must be a nonempty ASCII identifier"));
+            assert!(error
+                .to_string()
+                .contains("id must be a nonempty ASCII identifier"));
         }
     }
 }
