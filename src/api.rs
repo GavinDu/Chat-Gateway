@@ -662,7 +662,7 @@ mod tool_call_association_contract_tests {
     fn rejects_tool_results_without_a_matching_prior_call() {
         let error = request(json!([
             {"role":"tool","tool_call_id":"call_missing","content":"result"}
-        ])).unwrap_err();
+        ])).err().expect("invalid tool transcript must be rejected");
         assert!(error
             .to_string()
             .contains("does not match an earlier assistant tool call"));
@@ -675,7 +675,7 @@ mod tool_call_association_contract_tests {
                 {"id":"call_same","type":"function","function":{"name":"read","arguments":"{}"}},
                 {"id":"call_same","type":"function","function":{"name":"list","arguments":"{}"}}
             ]}
-        ])).unwrap_err();
+        ])).err().expect("invalid tool transcript must be rejected");
         assert!(duplicate_calls
             .to_string()
             .contains("duplicates an earlier tool call id"));
@@ -686,7 +686,7 @@ mod tool_call_association_contract_tests {
             ]},
             {"role":"tool","tool_call_id":"call_once","content":"first"},
             {"role":"tool","tool_call_id":"call_once","content":"second"}
-        ])).unwrap_err();
+        ])).err().expect("invalid tool transcript must be rejected");
         assert!(duplicate_results
             .to_string()
             .contains("more than one result"));
@@ -699,7 +699,7 @@ mod tool_call_association_contract_tests {
                 {"id":"call_read","type":"function","function":{"name":"read","arguments":"{}"}}
             ]},
             {"role":"tool","tool_call_id":"call_read","name":"write","content":"result"}
-        ])).unwrap_err();
+        ])).err().expect("invalid tool transcript must be rejected");
         assert!(error
             .to_string()
             .contains("name does not match tool_call_id"));
@@ -707,12 +707,12 @@ mod tool_call_association_contract_tests {
 
     #[test]
     fn rejects_empty_or_oversized_call_ids() {
-        for id in ["", &"x".repeat(129)] {
+        for id in [String::new(), "x".repeat(129)] {
             let error = request(json!([
                 {"role":"assistant","content":null,"tool_calls":[
                     {"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}
                 ]}
-            ])).unwrap_err();
+            ])).err().expect("invalid tool transcript must be rejected");
             assert!(error
                 .to_string()
                 .contains("id must be a nonempty ASCII identifier"));
