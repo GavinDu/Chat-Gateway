@@ -30,7 +30,7 @@ mod chat_service;
 mod cli;
 mod config;
 mod context;
-mod conversation_ir;
+pub mod conversation_ir;
 mod credential_diagnosis;
 mod diagnostics;
 mod embedded_login;
