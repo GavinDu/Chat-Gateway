@@ -17,6 +17,8 @@ pub(super) struct FollowUpPlan {
     pub(super) text: String,
     pub(super) max_attempts: u32,
     pub(super) timeout: std::time::Duration,
+    /// Tool nudge only: the conversation already holds tool results.
+    pub(super) in_tool_loop: bool,
 }
 
 impl FollowUpPlan {
@@ -34,6 +36,7 @@ impl FollowUpPlan {
             text: config.prompt.clone(),
             max_attempts: config.max_attempts,
             timeout,
+            in_tool_loop: false,
         })
     }
 
@@ -51,7 +54,7 @@ impl FollowUpPlan {
 
 /// Sent once when a tool request was answered with text while the provider
 /// ran its own tools (#1984): those cannot reach the client's machine.
-pub(super) const TOOL_NUDGE: &str = "Your own tools and sandbox cannot reach the user's machine, so nothing you ran there happened for the user. Reply now with only the tool_call block for your next step.";
+pub(super) const TOOL_NUDGE: &str = "Your own tools and sandbox cannot reach the user's machine, so nothing you ran there happened for the user. Reply now with only the tool_call block for your next step. If the user's task is already complete, reply only with DONE.";
 
 impl FollowUpPlan {
     /// Always available on a tool request, independent of the configurable
@@ -60,6 +63,7 @@ impl FollowUpPlan {
         base_prompt: String,
         provider_model: &str,
         timeout: std::time::Duration,
+        in_tool_loop: bool,
     ) -> Self {
         Self {
             base_prompt,
@@ -67,24 +71,41 @@ impl FollowUpPlan {
             text: TOOL_NUDGE.to_owned(),
             max_attempts: 1,
             timeout,
+            in_tool_loop,
         }
     }
 }
 
-/// Whether a finished tool-request answer gets the tool nudge: no error, no
-/// tool call, and the provider ran its own tools instead.
+/// Whether a finished tool-request answer gets the tool nudge: no tool call,
+/// and either the provider ran its own tools instead, or the conversation is
+/// already a tool loop (a text plan there ends the client's agent loop).
 pub(super) fn needs_tool_nudge(
     tools: Option<&crate::tool_calls::ToolSet>,
+    plan: &FollowUpPlan,
     answer: &str,
     provider_tool_calls: u32,
 ) -> bool {
-    provider_tool_calls > 0
+    (provider_tool_calls > 0 || plan.in_tool_loop)
         && tools.is_some_and(|tools| {
             matches!(
                 tools.parse_reply(answer),
                 crate::tool_calls::ToolReply::Text
             )
         })
+}
+
+/// A nudge answer is used only when it calls a tool; anything else (DONE, a
+/// summary) leaves the original answer as the final one.
+pub(super) fn nudge_called_a_tool(
+    tools: Option<&crate::tool_calls::ToolSet>,
+    nudge_answer: &str,
+) -> bool {
+    tools.is_some_and(|tools| {
+        matches!(
+            tools.parse_reply(nudge_answer),
+            crate::tool_calls::ToolReply::Calls { .. }
+        )
+    })
 }
 
 /// Content-free audit and log record of a tool nudge.

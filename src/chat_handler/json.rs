@@ -87,7 +87,7 @@ pub(super) async fn json_provider_response(
     // A tool request answered with text while the provider ran its own
     // tools gets one corrective follow-up (#1984); its answer is appended.
     if let (None, Some(plan)) = (failed.as_ref(), tool_nudge.as_ref()) {
-        if follow_up::needs_tool_nudge(tools.as_ref(), &full, collected.provider_tool_calls) {
+        if follow_up::needs_tool_nudge(tools.as_ref(), plan, &full, collected.provider_tool_calls) {
             follow_up::record_tool_nudge(
                 state,
                 request_id,
@@ -106,7 +106,9 @@ pub(super) async fn json_provider_response(
                         )
                         .await;
                     // A failed nudge keeps the original, complete answer.
-                    if continued.error.is_none() && !continued.content.trim().is_empty() {
+                    if continued.error.is_none()
+                        && follow_up::nudge_called_a_tool(tools.as_ref(), &continued.content)
+                    {
                         full.push_str(follow_up::separator(&full));
                         full.push_str(&continued.content);
                         followed_up = true;

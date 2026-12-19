@@ -686,6 +686,16 @@ pub(super) async fn run(
                 state.cfg.server.refusal_wait_seconds,
             ))
     };
+    // Only busy slots (held by in-flight requests, which will finish): queue
+    // for them up to busy_wait_seconds instead of failing with 429.
+    let busy_deadline = if state.cfg.server.availability_wait_seconds == 0 {
+        availability_deadline
+    } else {
+        request_started
+            + availability_budget.max(std::time::Duration::from_secs(
+                state.cfg.server.busy_wait_seconds,
+            ))
+    };
     // Assigned at the top of every pool pass before any break; the loop
     // always executes its body at least once. `attempted` accumulates the
     // per-provider trail across passes (admissions win over later skips).
@@ -831,6 +841,7 @@ pub(super) async fn run(
                     follow_up_base.clone(),
                     &provider_model,
                     provider_timeout,
+                    req.messages.iter().any(|message| message.role == "tool"),
                 )
             });
             let follow_up_plan = follow_up::FollowUpPlan::for_attempt(
@@ -1142,9 +1153,16 @@ pub(super) async fn run(
             chat_service::AvailabilityDecision::Admit => {
                 // Apparent availability but the pass admitted nothing
                 // (permit race, pacing, worker flap). Back off briefly so a
-                // tight loop cannot hot-spin inside the budget.
+                // tight loop cannot hot-spin inside the budget. When every
+                // candidate is only busy, the slot frees when its request
+                // ends: queue for it on the longer busy budget.
                 const ADMIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
-                let remaining = pool_deadline.saturating_duration_since(Instant::now());
+                let deadline = if all_busy {
+                    pool_deadline.max(busy_deadline)
+                } else {
+                    pool_deadline
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining < ADMIT_BACKOFF {
                     break 'pool all_busy;
                 }
@@ -1154,7 +1172,7 @@ pub(super) async fn run(
                     "availability_wait",
                     None,
                     None,
-                    serde_json::json!({ "wait_ms": step.as_millis().min(u64::MAX as u128) as u64, "reason": "admitted_nothing" }),
+                    serde_json::json!({ "wait_ms": step.as_millis().min(u64::MAX as u128) as u64, "reason": if all_busy { "provider_busy" } else { "admitted_nothing" } }),
                 );
                 state.metrics.record_chat_phase(
                     pool_head,

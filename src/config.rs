@@ -72,6 +72,14 @@ pub struct ServerConfig {
     /// availability budget; ignored when `availability_wait_seconds` is 0.
     #[serde(default = "default_refusal_wait_seconds")]
     pub refusal_wait_seconds: u64,
+    /// Wait budget in seconds (0-900) when every candidate is only busy
+    /// with another in-flight request: the request queues for the slot
+    /// instead of failing with 429 after `availability_wait_seconds`. An
+    /// agent client sending a compaction during a long turn otherwise
+    /// retries it every 30 s. Never shorter than the availability budget;
+    /// ignored when `availability_wait_seconds` is 0.
+    #[serde(default = "default_busy_wait_seconds")]
+    pub busy_wait_seconds: u64,
     /// How long (seconds, 0-86400) the gateway remembers that a provider
     /// refused a conversation or prompt shape, and tries other providers
     /// first for later turns. Only content-free hashes are kept, in memory.
@@ -132,6 +140,7 @@ impl Default for ServerConfig {
             chrome_profile_dir: String::new(),
             response_reference: true,
             refusal_wait_seconds: default_refusal_wait_seconds(),
+            busy_wait_seconds: default_busy_wait_seconds(),
             refusal_memory_seconds: default_refusal_memory_seconds(),
             follow_up: FollowUpConfig::default(),
         }
@@ -302,6 +311,9 @@ impl AppConfig {
         }
         if self.server.refusal_wait_seconds > 600 {
             anyhow::bail!("server.refusal_wait_seconds must be between 0 and 600 seconds");
+        }
+        if self.server.busy_wait_seconds > 900 {
+            anyhow::bail!("server.busy_wait_seconds must be between 0 and 900 seconds");
         }
         if self.server.refusal_memory_seconds > 86_400 {
             anyhow::bail!("server.refusal_memory_seconds must be between 0 and 86400 seconds");
@@ -502,6 +514,9 @@ fn default_availability_wait_seconds() -> u64 {
 fn default_refusal_wait_seconds() -> u64 {
     120
 }
+fn default_busy_wait_seconds() -> u64 {
+    300
+}
 fn default_refusal_memory_seconds() -> u64 {
     1800
 }
@@ -598,6 +613,7 @@ mod tests {
         assert_eq!(defaults.server.availability_wait_seconds, 30);
         assert_eq!(defaults.server.refusal_wait_seconds, 120);
         assert_eq!(defaults.server.refusal_memory_seconds, 1800);
+        assert_eq!(defaults.server.busy_wait_seconds, 300);
         assert!(defaults.server.follow_up.applies_to("chatgpt"));
         assert_eq!(defaults.server.follow_up.prompt, "continue");
         assert_eq!(defaults.server.follow_up.max_attempts, 1);
@@ -627,6 +643,7 @@ mod tests {
         for bad in [
             "server:\n  refusal_wait_seconds: 601\nproviders: []\n",
             "server:\n  refusal_memory_seconds: 86401\nproviders: []\n",
+            "server:\n  busy_wait_seconds: 901\nproviders: []\n",
             "server:\n  follow_up:\n    prompt: '  '\nproviders: []\n",
             "server:\n  follow_up:\n    max_attempts: 0\nproviders: []\n",
             "server:\n  follow_up:\n    max_attempts: 4\nproviders: []\n",
