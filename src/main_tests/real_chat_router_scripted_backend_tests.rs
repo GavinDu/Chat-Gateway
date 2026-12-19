@@ -6418,3 +6418,35 @@ async fn real_router_queues_for_a_busy_slot_instead_of_failing() {
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(payload["choices"][0]["message"]["content"], "queued answer");
 }
+
+#[tokio::test]
+async fn real_router_never_nudges_a_compaction_inside_a_tool_loop() {
+    // Live: OpenCode's compaction carries tools and tool results; a nudge
+    // turned its summary into a tool call (#1984).
+    for stream in [false, true] {
+        let (app, _, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                response_events_with_provider_tools("Summary: listed files, found a.rs.", 0),
+                response_events(TOOL_ANSWER),
+            ],
+            None,
+        );
+        let mut request = tool_request(stream, tool_loop_messages());
+        request.headers_mut().insert(
+            "x-chat-gateway-request-kind",
+            header::HeaderValue::from_static("compaction"),
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("Summary: listed files"), "stream={stream}");
+        assert!(!text.contains("\"tool_calls\""), "stream={stream}: {text}");
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            1,
+            "stream={stream}"
+        );
+    }
+}
