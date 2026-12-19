@@ -63,14 +63,22 @@ tool; OpenCode does.
 - **History:** earlier calls and their results go back to the provider as
   transcript text in the same fenced form. When the last messages are tool
   results, they are the active request.
-- **Nudge:** ChatGPT sometimes answers a large coding task by running its
-  own sandbox (`functions.exec`, `container.exec`), which cannot see the
-  user's machine, and then replies with text only. When a tool request gets
-  a text answer **and** the provider ran its own tools in that turn, the
-  gateway sends one follow-up in a new chat: the turn's context with the
-  protocol, the answer so far, and a short instruction to reply with the
-  `tool_call` block for the next step. The follow-up's answer is appended
-  (a `tool_nudge` audit span, #1984).
+- **Nudge:** ChatGPT sometimes answers a coding task with a plan in text
+  instead of a call. On a large task it first runs its own sandbox
+  (`functions.exec`, `container.exec`), which cannot see the user's
+  machine. A text answer ends OpenCode's agent loop, so when a tool request
+  gets text and either the provider ran its own tools in that turn or the
+  conversation already holds tool results, the gateway sends one follow-up
+  in a new chat: the turn's context with the protocol, the answer so far,
+  and "reply with the tool_call block for your next step, or DONE". The
+  follow-up's answer is appended only if it calls a tool. Otherwise the
+  original answer stands, so a real final answer still ends the task (a
+  `tool_nudge` audit span, #1984).
+- **Queueing:** OpenCode sends a compaction while its long turn holds
+  ChatGPT's only slot. A request whose candidates are only busy now queues
+  for the slot up to `server.busy_wait_seconds` (default 300) instead of
+  failing with 429 after `availability_wait_seconds` and being retried
+  every 30 s.
 - **Audit:** every tool request records a content-free `tool_reply` span
   (`outcome` is `calls`, `text` or `invalid`, plus the call count and a
   reason).

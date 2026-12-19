@@ -171,7 +171,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         let mut collected = collected;
         let mut nudged = false;
         if let (None, Some(plan)) = (collected.error.as_ref(), tool_nudge.as_ref()) {
-            if follow_up::needs_tool_nudge(tools.as_ref(), &collected.content, collected.provider_tool_calls) {
+            if follow_up::needs_tool_nudge(tools.as_ref(), plan, &collected.content, collected.provider_tool_calls) {
                 follow_up::record_tool_nudge(&state_c, &request_id_c, &provider_c, collected.provider_tool_calls);
                 match follow_up::send(&state_c, &provider_c, plan, &collected.content, diagnostics.correlation()).await {
                     Ok(events) => {
@@ -179,7 +179,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                             .chat_service
                             .collect_with_idle_timeout(events, Instant::now(), plan.timeout, idle_timeout_c)
                             .await;
-                        if continued.error.is_none() && !continued.content.trim().is_empty() {
+                        if continued.error.is_none() && follow_up::nudge_called_a_tool(tools.as_ref(), &continued.content) {
                             let separator = follow_up::separator(&collected.content);
                             collected.content.push_str(separator);
                             collected.content.push_str(&continued.content);

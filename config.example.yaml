@@ -29,6 +29,11 @@ server:
   # this long for another provider's cooldown instead of
   # availability_wait_seconds (never shorter; ignored when that is 0).
   refusal_wait_seconds: 120
+  # When every candidate is only busy with another in-flight request, queue
+  # for the slot up to this long instead of failing with 429 after
+  # availability_wait_seconds (an agent's compaction during a long turn).
+  # 0-900; never shorter than the availability budget.
+  busy_wait_seconds: 300
   # Remember for this long that a provider refused a conversation or system
   # prompt, and try other providers first on later turns. Only content-free
   # hashes are kept, in memory. 0 disables.

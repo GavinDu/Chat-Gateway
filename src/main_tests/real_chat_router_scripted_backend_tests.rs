@@ -6087,6 +6087,9 @@ async fn real_router_tool_calls_round_trip_in_json_and_sse() {
             vec![
                 response_events(TOOL_ANSWER),
                 response_events("There is one file."),
+                // The final text answer inside a tool loop gets the nudge
+                // once; DONE keeps it as the answer (#1984).
+                response_events("DONE"),
             ],
             None,
         );
@@ -6309,4 +6312,109 @@ async fn real_router_does_not_nudge_a_plain_text_answer() {
             "stream={stream}"
         );
     }
+}
+
+fn tool_loop_messages() -> serde_json::Value {
+    serde_json::json!([
+        {"role": "user", "content": "list files"},
+        {"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call_loop1", "type": "function",
+            "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}
+        }]},
+        {"role": "tool", "tool_call_id": "call_loop1", "content": "a.rs"}
+    ])
+}
+
+#[tokio::test]
+async fn real_router_nudges_a_text_plan_inside_a_tool_loop() {
+    for stream in [false, true] {
+        let (app, _, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                response_events_with_provider_tools("I'll inspect the repository root next.", 0),
+                response_events(TOOL_ANSWER),
+            ],
+            None,
+        );
+        let response = app
+            .oneshot(tool_request(stream, tool_loop_messages()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("\"tool_calls\""), "stream={stream}: {text}");
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            2,
+            "stream={stream}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_router_keeps_a_final_answer_when_the_nudge_says_done() {
+    for stream in [false, true] {
+        let (app, _, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                response_events_with_provider_tools("There is one file: a.rs.", 0),
+                response_events("DONE"),
+            ],
+            None,
+        );
+        let response = app
+            .oneshot(tool_request(stream, tool_loop_messages()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("There is one file: a.rs."), "stream={stream}");
+        // `[DONE]` is the SSE terminator, not the nudge answer.
+        assert!(
+            !text.replace("[DONE]", "").contains("DONE"),
+            "stream={stream}: {text}"
+        );
+        assert!(!text.contains("\"tool_calls\""), "stream={stream}");
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            2,
+            "stream={stream}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_router_queues_for_a_busy_slot_instead_of_failing() {
+    // An agent client's compaction arrives while its long turn holds the
+    // only slot. It must queue for that slot (busy_wait_seconds) rather than
+    // fail with 429 after the shorter availability budget (#1984).
+    let server = config::ServerConfig {
+        availability_wait_seconds: 1,
+        busy_wait_seconds: 10,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, _) = fixture_with_server_config(
+        &["chatgpt"],
+        vec![response_events("queued answer")],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    let held = state.pool.acquire("chatgpt").await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        drop(held);
+    });
+    let started = std::time::Instant::now();
+    let response = send(app, false, "chatgpt/fake-model", "router_busy_queue_001").await;
+    release.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1_500));
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["choices"][0]["message"]["content"], "queued answer");
 }
