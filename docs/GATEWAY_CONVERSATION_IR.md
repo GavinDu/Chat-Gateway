@@ -46,3 +46,9 @@ The association checks are transcript-local and deterministic: a tool result is 
 ## Regression coverage added in this slice
 
 Unit tests cover out-of-order results for parallel calls, unknown call IDs, duplicate call IDs, duplicate results, conflicting result names, and invalid call-ID boundaries. Existing JSON/SSE and tool-call tests remain the regression baseline.
+
+## Typed IR module (version 1)
+
+The additive Rust model is exposed as `conversation_ir` so orchestration and adapter modules can consume the same contract without duplicating types. It currently models explicit roles, ordered assistant tool calls, tool-result references, text and opaque modality references, and indexed turn boundaries. `Conversation::validate` rejects unsupported versions, invalid boundaries, invalid or duplicate call IDs, invalid tool names/order, orphan or duplicate results, and result-name mismatches. `Conversation::from_legacy` is an explicit text-only conversion from the existing `ChatMessage` store and rejects unknown roles; it does not fabricate tool metadata or modality references.
+
+The module is intentionally additive in this slice: API JSON and SSE integration, durable event storage, authority provenance for quoted/untrusted segments, and explicit lossy-conversion diagnostics remain follow-up acceptance work. The module's public visibility is deliberate because it is the shared cross-module contract, not an internal test-only helper.
