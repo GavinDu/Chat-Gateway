@@ -113,6 +113,9 @@ pub struct BackendCapabilities {
 pub struct ChatEvent {
     pub content: String,
     pub done: bool,
+    /// On the terminal event: calls the provider made to its own tools
+    /// during the attempt (#1984). Zero otherwise.
+    pub provider_tool_calls: u32,
 }
 
 /// Opaque gateway-owned correlation, never provider account or thread data.
@@ -184,6 +187,7 @@ impl From<ProviderChunk> for ChatEvent {
         Self {
             content: chunk.content,
             done: chunk.done,
+            provider_tool_calls: chunk.provider_tool_calls,
         }
     }
 }
@@ -834,8 +838,7 @@ pub(crate) mod test_support {
                                 if released.is_ok() {
                                     let _ = tx.send(Ok(ChatEvent {
                                         content: String::new(),
-                                        done: true,
-                                    })).await;
+                                        done: true, provider_tool_calls: 0, })).await;
                                 }
                             }
                         }
@@ -859,8 +862,7 @@ pub(crate) mod test_support {
                                 if released.is_ok() {
                                     let _ = tx.send(Ok(ChatEvent {
                                         content: String::new(),
-                                        done: true,
-                                    })).await;
+                                        done: true, provider_tool_calls: 0, })).await;
                                 }
                             }
                         }
@@ -898,6 +900,7 @@ pub(crate) mod test_support {
                     tx.try_send(Ok(ChatEvent {
                         content: "synthetic receipt response".to_owned(),
                         done: false,
+                        provider_tool_calls: 0,
                     }))
                     .unwrap();
                     tokio::spawn(async move {
@@ -924,6 +927,7 @@ pub(crate) mod test_support {
                             .send(Ok(ChatEvent {
                                 content: "discarded partial".to_owned(),
                                 done: false,
+                                provider_tool_calls: 0,
                             }))
                             .await;
                         let _ = tx
@@ -990,12 +994,14 @@ mod tests {
             tx.send(Ok(ChatEvent {
                 content: format!("{}:{}", request.provider.as_str(), request.prompt),
                 done: false,
+                provider_tool_calls: 0,
             }))
             .await
             .expect("receiver should be alive");
             tx.send(Ok(ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }))
             .await
             .expect("receiver should be alive");
@@ -1233,6 +1239,7 @@ mod tests {
             ChatEvent {
                 content: "chatgpt:hello".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }
         );
         assert_eq!(
@@ -1240,6 +1247,7 @@ mod tests {
             ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }
         );
         assert!(events.recv().await.is_none());

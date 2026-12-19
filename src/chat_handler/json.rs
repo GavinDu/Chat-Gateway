@@ -30,6 +30,7 @@ pub(super) async fn json_provider_response(
         response_model,
         follow_up,
         tools,
+        tool_nudge,
     } = attempt;
     let collected = state
         .chat_service
@@ -82,6 +83,40 @@ pub(super) async fn json_provider_response(
             full.push_str(&continued.content);
         }
         followed_up = true;
+    }
+    // A tool request answered with text while the provider ran its own
+    // tools gets one corrective follow-up (#1984); its answer is appended.
+    if let (None, Some(plan)) = (failed.as_ref(), tool_nudge.as_ref()) {
+        if follow_up::needs_tool_nudge(tools.as_ref(), &full, collected.provider_tool_calls) {
+            follow_up::record_tool_nudge(
+                state,
+                request_id,
+                provider,
+                collected.provider_tool_calls,
+            );
+            match follow_up::send(state, provider, plan, &full, diagnostics.correlation()).await {
+                Ok(events) => {
+                    let continued = state
+                        .chat_service
+                        .collect_with_idle_timeout(
+                            events,
+                            Instant::now(),
+                            plan.timeout,
+                            idle_timeout,
+                        )
+                        .await;
+                    // A failed nudge keeps the original, complete answer.
+                    if continued.error.is_none() && !continued.content.trim().is_empty() {
+                        full.push_str(follow_up::separator(&full));
+                        full.push_str(&continued.content);
+                        followed_up = true;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(request_id = %request_id, provider = %provider, error_kind = ?error.kind, "tool nudge could not be sent");
+                }
+            }
+        }
     }
     let ttft_ms = collected
         .first_event_elapsed

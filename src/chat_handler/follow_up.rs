@@ -49,6 +49,66 @@ impl FollowUpPlan {
     }
 }
 
+/// Sent once when a tool request was answered with text while the provider
+/// ran its own tools (#1984): those cannot reach the client's machine.
+pub(super) const TOOL_NUDGE: &str = "Your own tools and sandbox cannot reach the user's machine, so nothing you ran there happened for the user. Reply now with only the tool_call block for your next step.";
+
+impl FollowUpPlan {
+    /// Always available on a tool request, independent of the configurable
+    /// follow-up.
+    pub(super) fn tool_nudge(
+        base_prompt: String,
+        provider_model: &str,
+        timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            base_prompt,
+            provider_model: provider_model.to_owned(),
+            text: TOOL_NUDGE.to_owned(),
+            max_attempts: 1,
+            timeout,
+        }
+    }
+}
+
+/// Whether a finished tool-request answer gets the tool nudge: no error, no
+/// tool call, and the provider ran its own tools instead.
+pub(super) fn needs_tool_nudge(
+    tools: Option<&crate::tool_calls::ToolSet>,
+    answer: &str,
+    provider_tool_calls: u32,
+) -> bool {
+    provider_tool_calls > 0
+        && tools.is_some_and(|tools| {
+            matches!(
+                tools.parse_reply(answer),
+                crate::tool_calls::ToolReply::Text
+            )
+        })
+}
+
+/// Content-free audit and log record of a tool nudge.
+pub(super) fn record_tool_nudge(
+    state: &AppState,
+    request_id: &str,
+    provider: &str,
+    provider_tool_calls: u32,
+) {
+    state.audit.span(
+        request_id,
+        "tool_nudge",
+        Some(provider),
+        None,
+        serde_json::json!({ "provider_tool_calls": provider_tool_calls }),
+    );
+    tracing::info!(
+        request_id = %request_id,
+        provider = %provider,
+        provider_tool_calls,
+        "provider used its own tools instead of the client's; sending the tool nudge"
+    );
+}
+
 /// Only an answer that broke off qualifies. Refusals, rejected input,
 /// expired sessions, challenges and unconfirmed sends never do.
 pub(super) fn eligible(kind: chat_backend::GatewayErrorKind) -> bool {

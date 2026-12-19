@@ -24,6 +24,9 @@ use tokio::sync::mpsc;
 pub struct ProviderChunk {
     pub content: String,
     pub done: bool,
+    /// On the terminal chunk: calls the provider made to its own tools
+    /// during the attempt (#1984). Zero otherwise.
+    pub provider_tool_calls: u32,
 }
 
 /// Browser-side challenge signal. Keep a typed error all the way through
@@ -2381,6 +2384,22 @@ fn adopt_chatgpt_reply_source(
     true
 }
 
+/// Total calls the provider made to its own tools so far in this attempt.
+fn reply_source_tool_calls(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> u32 {
+    source
+        .and_then(|source| source.lock().ok())
+        .map(|source| {
+            source
+                .provider_tool_calls()
+                .iter()
+                .map(|(_, count)| *count)
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 /// The attempt's conversation stream is still open, so a "couldn't load"
 /// notice is not yet a final failure.
 fn chatgpt_reply_source_pending(
@@ -2972,6 +2991,7 @@ async fn run_send_loop(
                             .send(Ok(ProviderChunk {
                                 content: String::new(),
                                 done: false,
+                                provider_tool_calls: 0,
                             }))
                             .await
                             .is_err()
@@ -3079,6 +3099,7 @@ async fn run_send_loop(
                                 .send(Ok(ProviderChunk {
                                     content: answer,
                                     done: false,
+                                    provider_tool_calls: 0,
                                 }))
                                 .await
                                 .is_err()
@@ -3106,6 +3127,7 @@ async fn run_send_loop(
                                     .send(Ok(ProviderChunk {
                                         content: suffix,
                                         done: false,
+                                        provider_tool_calls: 0,
                                     }))
                                     .await
                                     .is_err()
@@ -3120,6 +3142,7 @@ async fn run_send_loop(
                             .send(Ok(ProviderChunk {
                                 content: String::new(),
                                 done: true,
+                                provider_tool_calls: reply_source_tool_calls(reply_source),
                             }))
                             .await;
                         break;
@@ -3143,6 +3166,7 @@ async fn run_send_loop(
                             .send(Ok(ProviderChunk {
                                 content: delta,
                                 done: false,
+                                provider_tool_calls: 0,
                             }))
                             .await
                             .is_err()
@@ -3158,6 +3182,7 @@ async fn run_send_loop(
                             .send(Ok(ProviderChunk {
                                 content: String::new(),
                                 done: false,
+                                provider_tool_calls: 0,
                             }))
                             .await
                             .is_err()
@@ -3313,6 +3338,7 @@ async fn run_send_loop(
                             .send(Ok(ProviderChunk {
                                 content: delta,
                                 done: false,
+                                provider_tool_calls: 0,
                             }))
                             .await
                             .is_err()
@@ -3338,6 +3364,7 @@ async fn run_send_loop(
                             .send(Ok(ProviderChunk {
                                 content: suffix,
                                 done: false,
+                                provider_tool_calls: 0,
                             }))
                             .await
                             .is_err()
@@ -3352,6 +3379,7 @@ async fn run_send_loop(
                     .send(Ok(ProviderChunk {
                         content: String::new(),
                         done: true,
+                        provider_tool_calls: reply_source_tool_calls(reply_source),
                     }))
                     .await;
                 break;

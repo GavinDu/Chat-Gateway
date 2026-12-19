@@ -219,10 +219,12 @@ fn response_events(content: &str) -> ScriptedSend {
         Ok(ChatEvent {
             content: content.to_owned(),
             done: false,
+            provider_tool_calls: 0,
         }),
         Ok(ChatEvent {
             content: String::new(),
             done: true,
+            provider_tool_calls: 0,
         }),
     ])
 }
@@ -1034,6 +1036,7 @@ async fn real_router_stream_error_names_failed_provider() {
             Ok(ChatEvent {
                 content: "partial-fragment".into(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Err(GatewayError::provider_failure("synthetic failure")),
         ])],
@@ -1064,6 +1067,7 @@ async fn real_router_json_partial_error_names_failed_provider() {
             Ok(ChatEvent {
                 content: "partial-fragment".into(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Err(GatewayError::provider_failure("synthetic failure")),
         ])],
@@ -1295,6 +1299,7 @@ async fn real_router_reuses_one_context_snapshot_across_failover() {
                     Ok(ChatEvent {
                         content: "discarded partial answer".to_owned(),
                         done: false,
+                        provider_tool_calls: 0,
                     }),
                     Err(GatewayError::provider_failure("synthetic partial failure")),
                 ]),
@@ -1443,10 +1448,12 @@ async fn real_router_compact_boundary_preserves_dispatch_and_commit() {
                         Ok(ChatEvent {
                             content: "BOUNDARY_SEED_ANSWER".into(),
                             done: false,
+                            provider_tool_calls: 0,
                         }),
                         Ok(ChatEvent {
                             content: String::new(),
                             done: true,
+                            provider_tool_calls: 0,
                         }),
                     ],
                     RemoteThreadObservation::new("chatgpt".into(), url.into()),
@@ -1575,6 +1582,7 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
                 ChatEvent {
                     content: "answer A".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 wait_a,
                 Some(started_a),
@@ -1583,6 +1591,7 @@ async fn real_router_concurrent_conversations_preserve_sqlite_work_budget() {
                 ChatEvent {
                     content: "answer B".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 wait_b,
                 Some(started_b),
@@ -1715,6 +1724,7 @@ async fn real_router_first_content_failure_reason_distinguishes_empty_from_close
                 vec![ScriptedSend::Events(vec![Ok(ChatEvent {
                     content: String::new(),
                     done: terminal,
+                    provider_tool_calls: 0,
                 })])],
                 None,
             );
@@ -1772,6 +1782,7 @@ async fn real_router_empty_or_closed_first_content_can_fail_over_without_partial
                     ScriptedSend::Events(vec![Ok(ChatEvent {
                         content: String::new(),
                         done: terminal,
+                        provider_tool_calls: 0,
                     })]),
                     response_events("fallback answer"),
                 ],
@@ -1828,6 +1839,7 @@ async fn real_router_terminal_event_with_content_matches_json_and_sse() {
             vec![ScriptedSend::Events(vec![Ok(ChatEvent {
                 content: "single terminal answer".to_owned(),
                 done: true,
+                provider_tool_calls: 0,
             })])],
             None,
         );
@@ -2054,6 +2066,7 @@ async fn real_router_old_json_failure_cannot_publish_into_replacement_epoch() {
             ChatEvent {
                 content: "discarded-old-answer".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             },
             release_rx,
             Some(started_tx),
@@ -2162,6 +2175,7 @@ async fn real_router_stale_and_current_worker_health_receipts() {
                     "success" => Ok(ChatEvent {
                         content: String::new(),
                         done: true,
+                        provider_tool_calls: 0,
                     }),
                     "expiry" => Err(GatewayError::session_expired("synthetic")),
                     "challenge" => Err(GatewayError::challenge("synthetic")),
@@ -2217,6 +2231,7 @@ async fn real_router_partial_json_error_never_commits_transcript() {
             Ok(ChatEvent {
                 content: "partial private answer".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Err(GatewayError::provider_failure("synthetic provider error")),
         ])],
@@ -2279,11 +2294,13 @@ async fn real_router_attempt_observation_requires_matching_proof_and_terminal_co
             let mut events = vec![Ok(ChatEvent {
                 content: "synthetic observed answer".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             })];
             if terminal == "done" {
                 events.push(Ok(ChatEvent {
                     content: String::new(),
                     done: true,
+                    provider_tool_calls: 0,
                 }));
             } else if terminal == "error" {
                 events.push(Err(GatewayError::provider_failure(
@@ -2360,10 +2377,12 @@ fn sync_proof_observed_answer() -> ScriptedSend {
             Ok(ChatEvent {
                 content: "SYNC_PROOF_SEED_ANSWER".into(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Ok(ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }),
         ],
         RemoteThreadObservation::new(
@@ -2781,10 +2800,12 @@ async fn real_router_receipt_mismatch_rolls_back_and_retry_replays() {
                     Ok(ChatEvent {
                         content: content.into(),
                         done: false,
+                        provider_tool_calls: 0,
                     }),
                     Ok(ChatEvent {
                         content: String::new(),
                         done: true,
+                        provider_tool_calls: 0,
                     }),
                 ],
                 RemoteThreadObservation::new("chatgpt".into(), url.into()),
@@ -2961,6 +2982,7 @@ async fn real_router_stream_error_sends_error_event_without_committing_turn() {
             Ok(ChatEvent {
                 content: "partial".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Err(GatewayError::provider_failure("provider stopped")),
         ])],
@@ -3026,6 +3048,7 @@ async fn real_router_client_drop_cancels_sse_and_releases_provider_permit() {
             ChatEvent {
                 content: "partial first delta".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             },
             cancelled_tx,
         )],
@@ -3136,6 +3159,7 @@ async fn real_router_canonical_mode_keeps_only_completed_gateway_history() {
                 ChatEvent {
                     content: "interrupted-partial-answer".into(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 cancelled_tx,
             ),
@@ -3267,6 +3291,7 @@ async fn real_router_drop_after_content_cancels_before_independent_retry() {
                 ChatEvent {
                     content: "discarded-first-attempt".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 cancelled_tx,
             ),
@@ -3357,6 +3382,7 @@ async fn real_http_repeated_stream_failures_recover_without_process_restart() {
     let partial = || ChatEvent {
         content: "UNCOMMITTED_NETWORK_PARTIAL".into(),
         done: false,
+        provider_tool_calls: 0,
     };
     let (app, state, backend) = fixture_with_backend(
         &["chatgpt"],
@@ -3538,6 +3564,7 @@ async fn assert_active_provider_cancellation_isolation_and_recovery(provider: &s
                 ChatEvent {
                     content: "A_DISCARDED_PARTIAL".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 closed_tx,
             ),
@@ -3659,6 +3686,7 @@ async fn real_router_dropped_delta_invalidates_sync_and_retries_with_replay() {
                 ChatEvent {
                     content: "discarded remote partial".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 cancelled_tx,
             ),
@@ -3899,6 +3927,7 @@ async fn real_router_cancelled_absent_admission_allows_explicit_retry() {
                 ChatEvent {
                     content: "discarded first answer".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 cancelled_tx,
             ),
@@ -3971,6 +4000,7 @@ async fn real_router_absent_admission_cannot_resurrect_deleted_conversation() {
                     ChatEvent {
                         content: "stale first answer".to_owned(),
                         done: false,
+                        provider_tool_calls: 0,
                     },
                     release_rx,
                     Some(started_tx),
@@ -4067,6 +4097,7 @@ async fn real_router_stale_json_cannot_resurrect_or_replace_deleted_conversation
                     ChatEvent {
                         content: "stale JSON answer".to_owned(),
                         done: false,
+                        provider_tool_calls: 0,
                     },
                     release_rx,
                     Some(started_tx),
@@ -4169,6 +4200,7 @@ async fn real_router_external_import_during_sse_keeps_mapping_unverified() {
                 ChatEvent {
                     content: "completed answer".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 release_rx,
                 None,
@@ -4261,6 +4293,7 @@ async fn real_router_stale_sse_cannot_resurrect_or_replace_deleted_conversation(
                     ChatEvent {
                         content: "stale answer".to_owned(),
                         done: false,
+                        provider_tool_calls: 0,
                     },
                     release_rx,
                     None,
@@ -4369,6 +4402,7 @@ async fn real_router_stale_sse_completion_invalidates_mapping_after_json_handoff
                 ChatEvent {
                     content: "delayed SSE answer".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 release_rx,
                 None,
@@ -4637,6 +4671,7 @@ async fn real_router_failed_handoff_never_advances_canonical_transcript() {
                 Ok(ChatEvent {
                     content: "partial discarded answer".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 }),
                 Err(GatewayError::provider_failure("synthetic interrupted send")),
             ]),
@@ -4800,14 +4835,17 @@ async fn real_router_metaai_multiple_content_events_commit_exactly_one_turn() {
                 Ok(ChatEvent {
                     content: "first ".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 }),
                 Ok(ChatEvent {
                     content: "second".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 }),
                 Ok(ChatEvent {
                     content: " third".to_owned(),
                     done: true,
+                    provider_tool_calls: 0,
                 }),
             ])],
             None,
@@ -4871,6 +4909,7 @@ async fn real_router_metaai_failed_or_truncated_sse_never_commits() {
         let mut events = vec![Ok(ChatEvent {
             content: "uncommitted partial".to_owned(),
             done: false,
+            provider_tool_calls: 0,
         })];
         if explicit_error {
             events.push(Err(GatewayError::provider_failure("synthetic failure")));
@@ -5044,10 +5083,12 @@ async fn real_router_metaai_delivers_multiple_deltas_before_terminal_commit() {
                 ChatEvent {
                     content: "gated-first".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
                 ChatEvent {
                     content: "-gated-second".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 },
             ],
             wait,
@@ -5333,6 +5374,7 @@ async fn real_router_timeout_after_admission_is_final_not_resent() {
                 ScriptedSend::Events(vec![Ok(crate::chat_backend::ChatEvent {
                     content: "must not be reached".into(),
                     done: true,
+                    provider_tool_calls: 0,
                 })]),
             ],
             None,
@@ -5685,10 +5727,12 @@ mod response_reference {
                 Ok(ChatEvent {
                     content: "threaded answer".to_owned(),
                     done: false,
+                    provider_tool_calls: 0,
                 }),
                 Ok(ChatEvent {
                     content: String::new(),
                     done: true,
+                    provider_tool_calls: 0,
                 }),
             ],
             crate::chat_backend::RemoteThreadObservation::new(
@@ -5779,6 +5823,7 @@ mod refusal_routing_and_follow_up {
             Ok(ChatEvent {
                 content: "first half".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }),
             Err(error),
         ])
@@ -6173,4 +6218,95 @@ async fn real_router_rejects_invalid_tools_before_dispatch() {
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(payload["error"]["code"], "invalid_tools");
     assert!(backend.observed_requests().await.is_empty());
+}
+
+/// A finished answer whose terminal event reports provider-side tool calls.
+fn response_events_with_provider_tools(content: &str, provider_tool_calls: u32) -> ScriptedSend {
+    ScriptedSend::Events(vec![
+        Ok(ChatEvent {
+            content: content.to_owned(),
+            done: false,
+            provider_tool_calls: 0,
+        }),
+        Ok(ChatEvent {
+            content: String::new(),
+            done: true,
+            provider_tool_calls,
+        }),
+    ])
+}
+
+#[tokio::test]
+async fn real_router_nudges_a_text_answer_after_provider_tool_use() {
+    for stream in [false, true] {
+        let (app, _, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                response_events_with_provider_tools("I'll inspect the project first.", 3),
+                response_events(TOOL_ANSWER),
+            ],
+            None,
+        );
+        let messages = serde_json::json!([{"role": "user", "content": "port the module"}]);
+        let response = app.oneshot(tool_request(stream, messages)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let (calls, finish) = if stream {
+            let chunks = sse_payloads(&body);
+            (
+                chunks
+                    .iter()
+                    .find_map(|chunk| chunk["choices"][0]["delta"].get("tool_calls").cloned())
+                    .expect("a tool_calls delta"),
+                chunks
+                    .iter()
+                    .find_map(|chunk| {
+                        chunk["choices"][0]["finish_reason"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .unwrap(),
+            )
+        } else {
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (
+                payload["choices"][0]["message"]["tool_calls"].clone(),
+                payload["choices"][0]["finish_reason"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(finish, "tool_calls", "stream={stream}");
+        assert_eq!(calls[0]["function"]["name"], "bash");
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 2, "one nudge, stream={stream}");
+        let nudge = &requests[1].prompt;
+        assert!(
+            nudge.starts_with("TOOLS_BEGIN\n"),
+            "the nudge keeps the protocol"
+        );
+        assert!(nudge.contains("I&apos;ll inspect the project first."));
+        assert!(nudge.contains("Reply now with only the tool_call block for your next step."));
+    }
+}
+
+#[tokio::test]
+async fn real_router_does_not_nudge_a_plain_text_answer() {
+    for stream in [false, true] {
+        let (app, _, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![response_events_with_provider_tools("There is one file.", 0)],
+            None,
+        );
+        let messages = serde_json::json!([{"role": "user", "content": "how many files?"}]);
+        let response = app.oneshot(tool_request(stream, messages)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            1,
+            "stream={stream}"
+        );
+    }
 }

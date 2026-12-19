@@ -31,6 +31,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         response_model: response_model_c,
         follow_up,
         tools,
+        tool_nudge,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
@@ -165,7 +166,33 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             segment.first_event_elapsed = first_content_elapsed;
             break segment;
         };
-        let followed_up = follow_ups_sent > 0;
+        // A tool request's answer is still held here. Text while the
+        // provider ran its own tools gets one corrective follow-up (#1984).
+        let mut collected = collected;
+        let mut nudged = false;
+        if let (None, Some(plan)) = (collected.error.as_ref(), tool_nudge.as_ref()) {
+            if follow_up::needs_tool_nudge(tools.as_ref(), &collected.content, collected.provider_tool_calls) {
+                follow_up::record_tool_nudge(&state_c, &request_id_c, &provider_c, collected.provider_tool_calls);
+                match follow_up::send(&state_c, &provider_c, plan, &collected.content, diagnostics.correlation()).await {
+                    Ok(events) => {
+                        let continued = state_c
+                            .chat_service
+                            .collect_with_idle_timeout(events, Instant::now(), plan.timeout, idle_timeout_c)
+                            .await;
+                        if continued.error.is_none() && !continued.content.trim().is_empty() {
+                            let separator = follow_up::separator(&collected.content);
+                            collected.content.push_str(separator);
+                            collected.content.push_str(&continued.content);
+                            nudged = true;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(request_id = %request_id_c, provider = %provider_c, error_kind = ?error.kind, "tool nudge could not be sent");
+                    }
+                }
+            }
+        }
+        let followed_up = follow_ups_sent > 0 || nudged;
         diagnostics.reducer_finished();
         let full = collected.content;
         let ttft_ms = collected
