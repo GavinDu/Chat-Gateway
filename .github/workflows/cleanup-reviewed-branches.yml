@@ -22,6 +22,12 @@ jobs:
           script: |
             const {owner, repo} = context.repo;
             const candidates = [
+              // PR #1749 merged to main; #1734 is closed. Pin the exact reviewed head.
+              {
+                name: "feat/1734-reqwest-pull-body",
+                sha: "79faa1c2e5d9e714b8ed94afd3646906867586f5",
+                mergedPr: 1749,
+              },
               // Exact PR #683 head, merged to main after all required CI passed.
               {
                 name: "fix/relay-reconnect-session-probe-20261107",
