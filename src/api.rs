@@ -731,8 +731,8 @@ mod tool_call_association_contract_tests {
                     {"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}
                 ]}
             ]))
-        .err()
-        .expect("invalid tool transcript must be rejected");
+            .err()
+            .expect("invalid tool transcript must be rejected");
             assert!(error
                 .to_string()
                 .contains("id must be a nonempty ASCII identifier"));
