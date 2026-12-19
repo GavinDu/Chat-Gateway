@@ -369,12 +369,18 @@ mod tests {
 
     #[test]
     fn modality_references_round_trip_without_provider_specific_payloads() {
-        let ir = Conversation::new(vec![Message {
-            role: MessageRole::User,
-            content: vec![ContentPart::ModalityReference { modality: "image".into(), reference: "asset:opaque-1".into() }],
-            tool_calls: vec![],
-            tool_result: None,
-        }], vec![]);
+        let ir = Conversation::new(
+            vec![Message {
+                role: MessageRole::User,
+                content: vec![ContentPart::ModalityReference {
+                    modality: "image".into(),
+                    reference: "asset:opaque-1".into(),
+                }],
+                tool_calls: vec![],
+                tool_result: None,
+            }],
+            vec![],
+        );
         let encoded = serde_json::to_string(&ir).unwrap();
         let decoded: Conversation = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, ir);
