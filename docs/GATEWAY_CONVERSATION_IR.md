@@ -38,6 +38,11 @@ The durable store currently uses text messages rather than first-class typed too
 3. Define explicit conversion-loss reporting for modality references and unsupported OpenAI fields.
 4. Connect JSON and SSE to one canonical semantic outcome model and test cancellation/recovery against the existing persistence transaction boundary.
 
+
+### Boundary test contract
+
+The association checks are transcript-local and deterministic: a tool result is accepted only after the corresponding assistant call has appeared in the same submitted message sequence. Parallel calls may resolve in a different result order, but each call ID is single-use. These checks do not by themselves prove durable pending-call state across separate HTTP requests; that belongs to the canonical turn/lifecycle implementation and its conversation/owner fencing tests.
+
 ## Regression coverage added in this slice
 
 Unit tests cover out-of-order results for parallel calls, unknown call IDs, duplicate call IDs, duplicate results, conflicting result names, and invalid call-ID boundaries. Existing JSON/SSE and tool-call tests remain the regression baseline.
