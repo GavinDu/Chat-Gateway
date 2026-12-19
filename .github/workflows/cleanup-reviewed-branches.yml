@@ -22,6 +22,12 @@ jobs:
           script: |
             const {owner, repo} = context.repo;
             const candidates = [
+              // PR #2000 merged to main after all four required CI jobs passed; #1992 remains open for typed-IR follow-up.
+              {
+                name: "feat/1992-tool-call-association",
+                sha: "6795c9aaeaa964c101712cfb3d0c1910f0e3e469",
+                mergedPr: 2000,
+              },
               // PR #1749 merged to main; #1734 is closed. Pin the exact reviewed head.
               {
                 name: "feat/1734-reqwest-pull-body",
