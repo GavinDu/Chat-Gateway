@@ -232,16 +232,22 @@ fn wire_message_to_text(
                         ));
                     }
                     let mapped = call_names.get(id).ok_or_else(|| {
-                        format!("messages[{index}].tool_call_id does not match an earlier assistant tool call")
+                        format!(
+                            "messages[{index}].tool_call_id does not match an earlier assistant tool call"
+                        )
                     })?;
                     if resolved_call_ids.contains(id) {
-                        return Err(format!("messages[{index}].tool_call_id has more than one result"));
+                        return Err(format!(
+                            "messages[{index}].tool_call_id has more than one result"
+                        ));
                     }
                     if name
                         .as_deref()
                         .is_some_and(|provided| provided != mapped.as_str())
                     {
-                        return Err(format!("messages[{index}].name does not match tool_call_id"));
+                        return Err(format!(
+                            "messages[{index}].name does not match tool_call_id"
+                        ));
                     }
                     resolved_call_ids.insert(id.to_owned());
                     Some(mapped.as_str())
@@ -653,16 +659,23 @@ mod tool_call_association_contract_tests {
             ]},
             {"role":"tool","tool_call_id":"call_list","content":"listing"},
             {"role":"tool","tool_call_id":"call_read","content":"file"}
-        ])).unwrap();
-        assert!(parsed.messages[1].content.starts_with("Result of tool `list`:"));
-        assert!(parsed.messages[2].content.starts_with("Result of tool `read`:"));
+        ]))
+        .unwrap();
+        assert!(parsed.messages[1]
+            .content
+            .starts_with("Result of tool `list`:"));
+        assert!(parsed.messages[2]
+            .content
+            .starts_with("Result of tool `read`:"));
     }
 
     #[test]
     fn rejects_tool_results_without_a_matching_prior_call() {
         let error = request(json!([
             {"role":"tool","tool_call_id":"call_missing","content":"result"}
-        ])).err().expect("invalid tool transcript must be rejected");
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
         assert!(error
             .to_string()
             .contains("does not match an earlier assistant tool call"));
@@ -675,7 +688,9 @@ mod tool_call_association_contract_tests {
                 {"id":"call_same","type":"function","function":{"name":"read","arguments":"{}"}},
                 {"id":"call_same","type":"function","function":{"name":"list","arguments":"{}"}}
             ]}
-        ])).err().expect("invalid tool transcript must be rejected");
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
         assert!(duplicate_calls
             .to_string()
             .contains("duplicates an earlier tool call id"));
@@ -686,7 +701,9 @@ mod tool_call_association_contract_tests {
             ]},
             {"role":"tool","tool_call_id":"call_once","content":"first"},
             {"role":"tool","tool_call_id":"call_once","content":"second"}
-        ])).err().expect("invalid tool transcript must be rejected");
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
         assert!(duplicate_results
             .to_string()
             .contains("more than one result"));
@@ -699,7 +716,9 @@ mod tool_call_association_contract_tests {
                 {"id":"call_read","type":"function","function":{"name":"read","arguments":"{}"}}
             ]},
             {"role":"tool","tool_call_id":"call_read","name":"write","content":"result"}
-        ])).err().expect("invalid tool transcript must be rejected");
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
         assert!(error
             .to_string()
             .contains("name does not match tool_call_id"));
@@ -712,7 +731,9 @@ mod tool_call_association_contract_tests {
                 {"role":"assistant","content":null,"tool_calls":[
                     {"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}
                 ]}
-            ])).err().expect("invalid tool transcript must be rejected");
+            ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
             assert!(error
                 .to_string()
                 .contains("id must be a nonempty ASCII identifier"));
