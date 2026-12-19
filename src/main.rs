@@ -31,6 +31,7 @@ mod cli;
 mod config;
 mod context;
 pub mod conversation_ir;
+mod conversation_harness;
 mod credential_diagnosis;
 mod diagnostics;
 mod embedded_login;
