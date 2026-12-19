@@ -5,7 +5,7 @@ pub(crate) mod ops;
 
 use crate::{chat_backend::Role, context, memory::ChatMessage};
 use axum::{response::IntoResponse, Json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(serde::Deserialize)]
 pub(crate) struct ChatReq {
@@ -132,11 +132,13 @@ where
     let messages = <Vec<WireTextMessage> as serde::Deserialize>::deserialize(deserializer)?;
     // Tool results name their call by id; the transcript names the tool.
     let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut resolved_call_ids: HashSet<String> = HashSet::new();
     messages
         .into_iter()
         .enumerate()
         .map(|(index, message)| {
-            wire_message_to_text(index, message, &mut call_names).map_err(serde::de::Error::custom)
+            wire_message_to_text(index, message, &mut call_names, &mut resolved_call_ids)
+                .map_err(serde::de::Error::custom)
         })
         .collect()
 }
@@ -145,6 +147,7 @@ fn wire_message_to_text(
     index: usize,
     message: WireTextMessage,
     call_names: &mut HashMap<String, String>,
+    resolved_call_ids: &mut HashSet<String>,
 ) -> Result<ChatMessage, String> {
     let WireTextMessage {
         role,
@@ -190,7 +193,21 @@ fn wire_message_to_text(
                 if !crate::tool_calls::valid_tool_name(&call.function.name) {
                     return Err(format!("{at}.function.name is not a valid tool name"));
                 }
-                call_names.insert(call.id, call.function.name.clone());
+                if call.id.is_empty()
+                    || call.id.len() > 128
+                    || !call.id.is_ascii()
+                    || call.id.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "{at}.id must be a nonempty ASCII identifier of at most 128 bytes"
+                    ));
+                }
+                if call_names
+                    .insert(call.id.clone(), call.function.name.clone())
+                    .is_some()
+                {
+                    return Err(format!("{at}.id duplicates an earlier tool call id"));
+                }
                 calls.push((
                     call.function.name,
                     call.function.arguments.unwrap_or_else(|| "{}".to_owned()),
@@ -203,11 +220,40 @@ fn wire_message_to_text(
             }
         }
         "tool" => {
-            let tool = name.as_deref().or_else(|| {
-                tool_call_id
-                    .as_deref()
-                    .and_then(|id| call_names.get(id).map(String::as_str))
-            });
+            let tool = match tool_call_id.as_deref() {
+                Some(id) => {
+                    if id.is_empty()
+                        || id.len() > 128
+                        || !id.is_ascii()
+                        || id.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "messages[{index}].tool_call_id must be a nonempty ASCII identifier of at most 128 bytes"
+                        ));
+                    }
+                    let mapped = call_names.get(id).ok_or_else(|| {
+                        format!(
+                            "messages[{index}].tool_call_id does not match an earlier assistant tool call"
+                        )
+                    })?;
+                    if resolved_call_ids.contains(id) {
+                        return Err(format!(
+                            "messages[{index}].tool_call_id has more than one result"
+                        ));
+                    }
+                    if name
+                        .as_deref()
+                        .is_some_and(|provided| provided != mapped.as_str())
+                    {
+                        return Err(format!(
+                            "messages[{index}].name does not match tool_call_id"
+                        ));
+                    }
+                    resolved_call_ids.insert(id.to_owned());
+                    Some(mapped.as_str())
+                }
+                None => name.as_deref(),
+            };
             crate::tool_calls::render_tool_result(tool, &content)
         }
         _ => content,
@@ -590,6 +636,106 @@ mod wire_chat_message_contract_tests {
             .unwrap();
             let error = super::validate_chat_req(&request).unwrap_err();
             assert_eq!(error.0, "invalid_message_role", "{role}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_call_association_contract_tests {
+    use super::ChatReq;
+    use serde_json::json;
+
+    fn request(messages: serde_json::Value) -> Result<ChatReq, serde_json::Error> {
+        serde_json::from_value(json!({ "model": "auto", "messages": messages }))
+    }
+
+    #[test]
+    fn tool_result_resolves_to_the_exact_prior_call_id() {
+        let parsed = request(json!([
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_read","type":"function","function":{"name":"read","arguments":"{}"}},
+                {"id":"call_list","type":"function","function":{"name":"list","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call_list","content":"listing"},
+            {"role":"tool","tool_call_id":"call_read","content":"file"}
+        ]))
+        .unwrap();
+        assert!(parsed.messages[1]
+            .content
+            .starts_with("Result of tool `list`:"));
+        assert!(parsed.messages[2]
+            .content
+            .starts_with("Result of tool `read`:"));
+    }
+
+    #[test]
+    fn rejects_tool_results_without_a_matching_prior_call() {
+        let error = request(json!([
+            {"role":"tool","tool_call_id":"call_missing","content":"result"}
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
+        assert!(error
+            .to_string()
+            .contains("does not match an earlier assistant tool call"));
+    }
+
+    #[test]
+    fn rejects_duplicate_call_ids_and_duplicate_results() {
+        let duplicate_calls = request(json!([
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_same","type":"function","function":{"name":"read","arguments":"{}"}},
+                {"id":"call_same","type":"function","function":{"name":"list","arguments":"{}"}}
+            ]}
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
+        assert!(duplicate_calls
+            .to_string()
+            .contains("duplicates an earlier tool call id"));
+
+        let duplicate_results = request(json!([
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_once","type":"function","function":{"name":"read","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call_once","content":"first"},
+            {"role":"tool","tool_call_id":"call_once","content":"second"}
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
+        assert!(duplicate_results
+            .to_string()
+            .contains("more than one result"));
+    }
+
+    #[test]
+    fn rejects_result_name_that_conflicts_with_its_call_id() {
+        let error = request(json!([
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_read","type":"function","function":{"name":"read","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call_read","name":"write","content":"result"}
+        ]))
+        .err()
+        .expect("invalid tool transcript must be rejected");
+        assert!(error
+            .to_string()
+            .contains("name does not match tool_call_id"));
+    }
+
+    #[test]
+    fn rejects_empty_or_oversized_call_ids() {
+        for id in [String::new(), "x".repeat(129)] {
+            let error = request(json!([
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}
+                ]}
+            ]))
+            .err()
+            .expect("invalid tool transcript must be rejected");
+            assert!(error
+                .to_string()
+                .contains("id must be a nonempty ASCII identifier"));
         }
     }
 }
