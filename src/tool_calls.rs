@@ -298,15 +298,7 @@ impl ToolSet {
 /// The provider prompt with the tool protocol in front, or unchanged for a
 /// text request.
 pub(crate) fn with_protocol(tools: Option<&ToolSet>, prompt: String) -> String {
-    match tools {
-        Some(tools) => {
-            let mut out = tools.protocol();
-            out.push('\n');
-            out.push_str(&prompt);
-            out
-        }
-        None => prompt,
-    }
+    crate::conversation_harness::render(tools, prompt)
 }
 
 /// The transcript form of an assistant turn that called tools. Used both for
