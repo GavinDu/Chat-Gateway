@@ -724,6 +724,21 @@ mod tool_call_association_contract_tests {
     }
 
     #[test]
+    fn rejects_empty_tool_result_call_ids() {
+        let error = request(json!([
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_read","type":"function","function":{"name":"read","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"","content":"result"}
+        ]))
+        .err()
+        .expect("tool result without a valid call id must be rejected");
+        assert!(error
+            .to_string()
+            .contains("tool_call_id must be a nonempty ASCII identifier"));
+    }
+
+    #[test]
     fn rejects_empty_or_oversized_call_ids() {
         for id in [String::new(), "x".repeat(129)] {
             let error = request(json!([
