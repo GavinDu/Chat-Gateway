@@ -1997,8 +1997,7 @@ async fn real_router_fails_over_after_admission_deadline_without_commit() {
     );
     let response = send(app, false, "auto", "router_admission_timeout_001").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["X-Gateway-Provider"], "claude");
-    let requests = backend.observed_requests().await;
+    assert_eq!(response.headers()["X-Gateway-Provider"], "claude");    let requests = backend.observed_requests().await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].provider.as_str(), "chatgpt");
     assert_eq!(requests[1].provider.as_str(), "claude");
@@ -3997,8 +3996,7 @@ async fn real_router_absent_admission_cannot_resurrect_deleted_conversation() {
             &["chatgpt", "claude"],
             vec![
                 ScriptedSend::PartialThenRelease(
-                    ChatEvent {
-                        content: "stale first answer".to_owned(),
+                    ChatEvent {                        content: "stale first answer".to_owned(),
                         done: false,
                         provider_tool_calls: 0,
                     },
@@ -5997,8 +5995,7 @@ mod refusal_routing_and_follow_up {
             for stream in [false, true] {
                 let (app, _, backend) = fixture(
                     &["chatgpt"],
-                    vec![script_clone(&script), response_events("must not be sent")],
-                    config::ServerConfig {
+                    vec![script_clone(&script), response_events("must not be sent")],                    config::ServerConfig {
                         availability_wait_seconds: 0,
                         follow_up: follow_up.clone(),
                         ..config::ServerConfig::default()
@@ -6341,7 +6338,9 @@ async fn real_router_metaai_keeps_plain_chat_when_client_tools_are_offered() {
     for stream in [false, true] {
         let (app, state, backend) = fixture_with_backend(
             &["metaai"],
-            vec![response_events("I can explain the approach without running a tool.")],
+            vec![response_events(
+                "I can explain the approach without running a tool.",
+            )],
             None,
         );
         let messages = serde_json::json!([{
@@ -6364,9 +6363,9 @@ async fn real_router_metaai_keeps_plain_chat_when_client_tools_are_offered() {
             assert!(chunks
                 .iter()
                 .all(|chunk| chunk["choices"][0]["delta"].get("tool_calls").is_none()));
-            assert!(chunks.iter().any(|chunk| {
-                chunk["choices"][0]["finish_reason"].as_str() == Some("stop")
-            }));
+            assert!(chunks
+                .iter()
+                .any(|chunk| { chunk["choices"][0]["finish_reason"].as_str() == Some("stop") }));
         } else {
             let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(
@@ -6378,13 +6377,18 @@ async fn real_router_metaai_keeps_plain_chat_when_client_tools_are_offered() {
         }
         let requests = backend.observed_requests().await;
         assert_eq!(requests.len(), 1, "plain answer must not trigger a retry");
-        assert!(requests[0].prompt.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
+        assert!(requests[0]
+            .prompt
+            .starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
         assert!(requests[0].prompt.contains("TOOLS_BEGIN\n"));
         assert_eq!(
-            state.memory.conversation_messages_for_owner(
-                "local",
-                "router_tools_metaai_001"
-            ).unwrap().last().unwrap().content,
+            state
+                .memory
+                .conversation_messages_for_owner("local", "router_tools_metaai_001")
+                .unwrap()
+                .last()
+                .unwrap()
+                .content,
             "I can explain the approach without running a tool."
         );
     }
