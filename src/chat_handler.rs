@@ -601,7 +601,17 @@ pub(super) async fn run(
         &req.messages,
     ) {
         Ok(budget) => budget,
-        Err(_) => {
+        Err(error) => {
+            state.audit.span(
+                &request_id,
+                "context_budget_rejected",
+                None,
+                None,
+                serde_json::json!({
+                    "required_tokens": error.required_tokens,
+                    "available_tokens": error.available_tokens,
+                }),
+            );
             log_lifecycle(&req.model, req.stream, "validation_error", 0, None);
             return api_error(
                 StatusCode::BAD_REQUEST,
