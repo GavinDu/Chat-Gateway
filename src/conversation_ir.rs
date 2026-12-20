@@ -405,21 +405,21 @@ mod tests {
         ];
         let valid = vec![
             TurnBoundary {
-                    message_index: 0,
-                    kind: TurnBoundaryKind::Start,
-                },
+                message_index: 0,
+                kind: TurnBoundaryKind::Start,
+            },
             TurnBoundary {
-                    message_index: 1,
-                    kind: TurnBoundaryKind::End,
-                },
+                message_index: 1,
+                kind: TurnBoundaryKind::End,
+            },
             TurnBoundary {
-                    message_index: 2,
-                    kind: TurnBoundaryKind::Start,
-                },
+                message_index: 2,
+                kind: TurnBoundaryKind::Start,
+            },
             TurnBoundary {
-                    message_index: 2,
-                    kind: TurnBoundaryKind::End,
-                },
+                message_index: 2,
+                kind: TurnBoundaryKind::End,
+            },
         ];
         assert!(Conversation::new(messages.clone(), valid)
             .validate()
@@ -427,18 +427,18 @@ mod tests {
 
         let invalid_sequences = vec![
             vec![TurnBoundary {
-                    message_index: 0,
-                    kind: TurnBoundaryKind::End,
-                }],
+                message_index: 0,
+                kind: TurnBoundaryKind::End,
+            }],
             vec![TurnBoundary {
-                    message_index: 0,
-                    kind: TurnBoundaryKind::Start,
-                }],
+                message_index: 0,
+                kind: TurnBoundaryKind::Start,
+            }],
             vec![
                 TurnBoundary {
-                    message_index: 0,
-                    kind: TurnBoundaryKind::Start,
-                },
+                message_index: 0,
+                kind: TurnBoundaryKind::Start,
+            },
                 TurnBoundary {
                     message_index: 1,
                     kind: TurnBoundaryKind::Start,
