@@ -1,9 +1,10 @@
 //! Provider-neutral conversation representation for #1992.
 //!
-//! This module is deliberately independent of browser/provider types. It is
-//! an additive semantic model: existing persistence remains the source of
-//! durable history until a separately reviewed migration preserves its
-//! owner/turn fencing guarantees.
+//! Every chat request, JSON or SSE, is converted to this model at the API
+//! boundary, validated here, and only then rendered to the gateway's
+//! transcript form; client tool calls in an answer use the same [`ToolCall`].
+//! This module is independent of browser/provider types. The existing store
+//! remains the source of durable history, with its owner/turn fencing.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,16 @@ impl MessageRole {
             _ => None,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Developer => "developer",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,10 +70,25 @@ pub struct ToolCall {
     pub ordinal: u32,
 }
 
+impl ToolCall {
+    /// Arguments in the OpenAI wire form: a JSON string. Arguments a client
+    /// sent that were not JSON are kept as that exact text.
+    pub(crate) fn arguments_json(&self) -> String {
+        match &self.arguments {
+            Value::String(text) => text.clone(),
+            arguments => arguments.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolResultReference {
-    pub call_id: String,
+    /// The call this result answers. `None` for a legacy tool message that
+    /// carries no id: it stays readable but is never associated by guess.
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
     pub name: Option<String>,
 }
 
@@ -107,6 +133,7 @@ pub enum ValidationError {
     InvalidRole,
     InvalidBoundary,
     InvalidToolCallId,
+    InvalidToolResultCallId,
     DuplicateToolCallId,
     InvalidToolName,
     InvalidToolCallOrder,
@@ -115,6 +142,33 @@ pub enum ValidationError {
     ToolResultNameMismatch,
     ToolCallsOnNonAssistant,
     ToolResultOnNonTool,
+}
+
+impl std::fmt::Display for ValidationError {
+    /// Fixed, content-free text that continues `messages[N]`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UnsupportedVersion => ": unsupported conversation version",
+            Self::InvalidRole => ".role is not supported",
+            Self::InvalidBoundary => ": invalid turn boundary",
+            Self::InvalidToolCallId => {
+                ".tool_calls[].id must be a nonempty ASCII identifier of at most 128 bytes"
+            }
+            Self::InvalidToolResultCallId => {
+                ".tool_call_id must be a nonempty ASCII identifier of at most 128 bytes"
+            }
+            Self::DuplicateToolCallId => ".tool_calls[].id duplicates an earlier tool call id",
+            Self::InvalidToolName => ".tool_calls[].function.name is not a valid tool name",
+            Self::InvalidToolCallOrder => ".tool_calls are not in a contiguous order",
+            Self::ToolResultWithoutCall => {
+                ".tool_call_id does not match an earlier assistant tool call"
+            }
+            Self::DuplicateToolResult => ".tool_call_id has more than one result",
+            Self::ToolResultNameMismatch => ".name does not match tool_call_id",
+            Self::ToolCallsOnNonAssistant => ".tool_calls is only valid on assistant messages",
+            Self::ToolResultOnNonTool => ".tool_call_id is only valid on tool messages",
+        })
+    }
 }
 
 impl Conversation {
@@ -146,6 +200,17 @@ impl Conversation {
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_at().map_err(|(_, error)| error)
+    }
+
+    /// Like [`Self::validate`], naming the message an error belongs to when
+    /// it belongs to one, so the API can report its position.
+    pub fn validate_at(&self) -> Result<(), (Option<usize>, ValidationError)> {
+        self.validate_envelope().map_err(|error| (None, error))?;
+        self.validate_messages()
+    }
+
+    fn validate_envelope(&self) -> Result<(), ValidationError> {
         if self.version != CONVERSATION_IR_VERSION {
             return Err(ValidationError::UnsupportedVersion);
         }
@@ -170,67 +235,134 @@ impl Conversation {
         if !expecting_start {
             return Err(ValidationError::InvalidBoundary);
         }
+        Ok(())
+    }
 
+    fn validate_messages(&self) -> Result<(), (Option<usize>, ValidationError)> {
         let mut calls: HashMap<&str, (&str, usize)> = HashMap::new();
         let mut results = HashSet::new();
         for (message_index, message) in self.messages.iter().enumerate() {
             if !message.tool_calls.is_empty() && message.role != MessageRole::Assistant {
-                return Err(ValidationError::ToolCallsOnNonAssistant);
+                return Err((
+                    Some(message_index),
+                    ValidationError::ToolCallsOnNonAssistant,
+                ));
             }
             if message.tool_result.is_some() && message.role != MessageRole::Tool {
-                return Err(ValidationError::ToolResultOnNonTool);
+                return Err((Some(message_index), ValidationError::ToolResultOnNonTool));
             }
             let mut previous_ordinal = None;
             for call in &message.tool_calls {
-                if call.id.is_empty()
-                    || call.id.len() > 128
-                    || !call.id.is_ascii()
-                    || call.id.bytes().any(|byte| byte.is_ascii_control())
-                {
-                    return Err(ValidationError::InvalidToolCallId);
+                if !valid_call_id(&call.id) {
+                    return Err((Some(message_index), ValidationError::InvalidToolCallId));
                 }
-                if call.name.is_empty()
-                    || call.name.len() > 64
-                    || !call.name.is_ascii()
-                    || !call.name.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-                    })
-                {
-                    return Err(ValidationError::InvalidToolName);
+                if !crate::tool_calls::valid_tool_name(&call.name) {
+                    return Err((Some(message_index), ValidationError::InvalidToolName));
                 }
                 let expected_ordinal = previous_ordinal.map_or(0, |previous| previous + 1);
                 if call.ordinal != expected_ordinal {
-                    return Err(ValidationError::InvalidToolCallOrder);
+                    return Err((Some(message_index), ValidationError::InvalidToolCallOrder));
                 }
                 previous_ordinal = Some(call.ordinal);
                 if calls
                     .insert(call.id.as_str(), (call.name.as_str(), message_index))
                     .is_some()
                 {
-                    return Err(ValidationError::DuplicateToolCallId);
+                    return Err((Some(message_index), ValidationError::DuplicateToolCallId));
                 }
             }
-            if let Some(result) = &message.tool_result {
-                let Some((call_name, call_index)) = calls.get(result.call_id.as_str()) else {
-                    return Err(ValidationError::ToolResultWithoutCall);
+            if let Some((result, call_id)) = message
+                .tool_result
+                .as_ref()
+                .and_then(|result| Some((result, result.call_id.as_deref()?)))
+            {
+                if !valid_call_id(call_id) {
+                    return Err((
+                        Some(message_index),
+                        ValidationError::InvalidToolResultCallId,
+                    ));
+                }
+                let Some((call_name, call_index)) = calls.get(call_id) else {
+                    return Err((Some(message_index), ValidationError::ToolResultWithoutCall));
                 };
                 if *call_index >= message_index {
-                    return Err(ValidationError::ToolResultWithoutCall);
+                    return Err((Some(message_index), ValidationError::ToolResultWithoutCall));
                 }
-                if !results.insert(result.call_id.as_str()) {
-                    return Err(ValidationError::DuplicateToolResult);
+                if !results.insert(call_id) {
+                    return Err((Some(message_index), ValidationError::DuplicateToolResult));
                 }
                 if result
                     .name
                     .as_deref()
                     .is_some_and(|name| name != *call_name)
                 {
-                    return Err(ValidationError::ToolResultNameMismatch);
+                    return Err((Some(message_index), ValidationError::ToolResultNameMismatch));
                 }
             }
         }
         Ok(())
     }
+
+    /// The gateway's text transcript of this conversation: tool calls and
+    /// results take the fenced form of the tool protocol. This is the only
+    /// place the canonical model is flattened; ids are not part of the text.
+    /// Callers validate first; a modality reference has no text form.
+    pub(crate) fn transcript(&self) -> Vec<ChatMessage> {
+        self.messages
+            .iter()
+            .map(|message| {
+                let text = message.text();
+                let content = match message.role {
+                    MessageRole::Assistant if !message.tool_calls.is_empty() => {
+                        crate::tool_calls::render_assistant_turn(&text, &message.tool_calls)
+                    }
+                    MessageRole::Tool => {
+                        crate::tool_calls::render_tool_result(self.result_tool_name(message), &text)
+                    }
+                    _ => text,
+                };
+                ChatMessage {
+                    role: message.role.as_str().to_owned(),
+                    content,
+                }
+            })
+            .collect()
+    }
+
+    /// The tool a result belongs to: from its call, else its own name.
+    fn result_tool_name<'a>(&'a self, message: &'a Message) -> Option<&'a str> {
+        let result = message.tool_result.as_ref()?;
+        result
+            .call_id
+            .as_deref()
+            .and_then(|id| {
+                self.messages
+                    .iter()
+                    .flat_map(|message| &message.tool_calls)
+                    .find(|call| call.id == id)
+                    .map(|call| call.name.as_str())
+            })
+            .or(result.name.as_deref())
+    }
+}
+
+impl Message {
+    pub(crate) fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                ContentPart::ModalityReference { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn valid_call_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.is_ascii()
+        && !id.bytes().any(|byte| byte.is_ascii_control())
 }
 
 #[cfg(test)]
@@ -297,12 +429,12 @@ mod tests {
         assistant.tool_calls = vec![call("c1", "read", 0), call("c2", "search", 1)];
         let mut first = text(MessageRole::Tool, "second result");
         first.tool_result = Some(ToolResultReference {
-            call_id: "c2".into(),
+            call_id: Some("c2".into()),
             name: Some("search".into()),
         });
         let mut second = text(MessageRole::Tool, "first result");
         second.tool_result = Some(ToolResultReference {
-            call_id: "c1".into(),
+            call_id: Some("c1".into()),
             name: Some("read".into()),
         });
         let ir = Conversation::new(
@@ -334,7 +466,7 @@ mod tests {
         assert!(MessageRole::parse("function").is_none());
         let mut orphan = text(MessageRole::Tool, "orphan");
         orphan.tool_result = Some(ToolResultReference {
-            call_id: "missing".into(),
+            call_id: Some("missing".into()),
             name: None,
         });
         assert_eq!(
@@ -357,7 +489,7 @@ mod tests {
         let result = || {
             let mut message = text(MessageRole::Tool, "result");
             message.tool_result = Some(ToolResultReference {
-                call_id: "c1".into(),
+                call_id: Some("c1".into()),
                 name: Some("wrong".into()),
             });
             message
@@ -510,7 +642,7 @@ mod tests {
 
         let mut assistant_with_result = text(MessageRole::Assistant, "answer");
         assistant_with_result.tool_result = Some(ToolResultReference {
-            call_id: "call_1".into(),
+            call_id: Some("call_1".into()),
             name: Some("read".into()),
         });
         assert_eq!(

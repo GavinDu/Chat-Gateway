@@ -1,6 +1,6 @@
 # Gateway conversation IR: wire and transcript invariants
 
-Status: incremental contract for #1992. This note records the semantics currently enforced at the OpenAI-compatible boundary; it is not a claim that the complete provider-neutral IR or durable tool-call event model has shipped.
+Status: the canonical model in `src/conversation_ir.rs` is the request path of every chat completion, JSON and SSE (#1992). Finished turns use the normalized outcome in `src/turn_outcome.rs` (#1995).
 
 ## Ownership boundaries
 
@@ -25,30 +25,52 @@ A tool result may identify its originating call with `tool_call_id`. When suppli
 - Unknown roles, unsupported content parts, unknown message fields, malformed tool metadata, and mismatched tool-result IDs fail at the request boundary before provider dispatch.
 - The gateway does not infer authorization from a model-generated tool call.
 
-## Conversion and lifecycle
+## Request path
 
-The current browser-provider bridge renders accepted tool calls/results into the existing fenced text protocol. The OpenAI JSON and SSE response renderers share the same parsed tool-call outcome. The gateway persists the existing canonical transcript representation and the client executes the returned calls.
+1. `api.rs` converts each OpenAI message to a canonical `Message`. Per-field rules (content parts, `type`, `name`) fail here with their position.
+2. `Conversation::validate_at` checks rules about the whole conversation: roles, call ids, call order, result association. Errors name the message.
+3. `Conversation::transcript` renders the gateway transcript. It is the only place where the model is flattened to text: calls and results take the fenced form of the tool protocol.
+4. The harness (`conversation_harness.rs`) reserves its instructions and the tool catalog, then the context builder fills the rest.
 
-The durable store currently uses text messages rather than first-class typed tool-call/result rows. A future storage migration must be additive and must preserve owner isolation, conversation/turn fencing, call IDs, parallel-call order, and exactly-once completed-turn publication. It must not create a competing conversation store.
+Conversions that lose something are explicit:
 
-## Explicit gaps tracked by #1992 and dependent issues
+| Input | Result |
+|---|---|
+| Image, audio or file part; unknown field | rejected with its position |
+| Unknown role | rejected, `invalid_message_role` |
+| Call ids | used for association, not shown to the provider |
+| Tool message without `tool_call_id` | kept as text, never associated by guess |
+| Call arguments that are not JSON | kept as that exact text |
 
-1. Introduce a first-class typed IR used by request validation, orchestration, provider translation, and response rendering rather than relying on transcript text as the only shared representation.
-2. Preserve call IDs and parallel-call grouping through the normalized IR and durable lifecycle, not only validate result association at ingress.
-3. Define explicit conversion-loss reporting for modality references and unsupported OpenAI fields.
-4. Connect JSON and SSE to one canonical semantic outcome model and test cancellation/recovery against the existing persistence transaction boundary.
+## Outcomes
 
+`TurnOutcome` classifies each finished answer and failed attempt once. JSON and SSE render the same value.
+
+| Outcome | Meaning | Client sees |
+|---|---|---|
+| `final_answer` | text | `finish_reason: stop` |
+| `client_tool_calls` | valid calls of offered tools | `tool_calls`, `finish_reason: tool_calls` |
+| `provider_side_tool_activity` | text, and the provider ran its own tools | `stop`; never a client call |
+| `malformed_output` | a call block that is invalid or names an unknown tool | text and a `reason`; never a client call |
+| `provider_refusal` | the provider declined | typed error; no retry |
+| `ambiguous_delivery` | the prompt may have been delivered | HTTP 424; never sent again |
+| `unsupported_capability`, `provider_unavailable`, `transport_failure`, `gateway_failure` | the attempt failed | typed error |
+
+A completion carries `x_gateway_outcome` (`outcome`, `provider_tool_calls`, and `reason` when malformed) on tool requests and whenever the provider ran its own tools. In SSE it is on the chunk with `finish_reason`. Failed attempts record the outcome in the `attempt_failed` audit span.
+
+One corrective follow-up is sent for an invalid call, or for text that would end the client's tool loop. It is never sent after an error, refusal or unconfirmed delivery.
+
+## Durable history
+
+The store keeps text messages in the transcript form above, with its owner, conversation and turn fencing. Typed calls are not stored: an OpenAI client sends the whole tool history, with ids, on every request, and it is validated again each time. No second conversation store exists.
 
 ### Boundary test contract
 
-The association checks are transcript-local and deterministic: a tool result is accepted only after the corresponding assistant call has appeared in the same submitted message sequence. Parallel calls may resolve in a different result order, but each call ID is single-use. These checks do not by themselves prove durable pending-call state across separate HTTP requests; that belongs to the canonical turn/lifecycle implementation and its conversation/owner fencing tests.
+The association checks are transcript-local and deterministic: a tool result is accepted only after the corresponding assistant call has appeared in the same submitted message sequence. Parallel calls may resolve in a different result order, but each call ID is single-use. 
 
-## Regression coverage added in this slice
+## Tests
 
-Unit tests cover out-of-order results for parallel calls, unknown call IDs, duplicate call IDs, duplicate results, conflicting result names, and invalid call-ID boundaries. Existing JSON/SSE and tool-call tests remain the regression baseline.
-
-## Typed IR module (version 1)
-
-The additive Rust model is exposed as `conversation_ir` so orchestration and adapter modules can consume the same contract without duplicating types. It currently models explicit roles, ordered assistant tool calls, tool-result references, text and opaque modality references, and indexed turn boundaries. `Conversation::validate` rejects unsupported versions, invalid boundaries, invalid or duplicate call IDs, invalid tool names, non-contiguous per-message call ordinals (which must start at zero), orphan or duplicate results, and result-name mismatches. It also rejects tool calls on non-assistant messages and result references on non-tool messages. Serde models deny unknown fields so provider/browser-specific fields cannot silently enter the canonical shape. `Conversation::from_legacy` is an explicit text-only conversion from the existing `ChatMessage` store and rejects unknown roles; it does not fabricate tool metadata or modality references.
-
-The module is intentionally additive in this slice: API JSON and SSE integration, durable event storage, authority provenance for quoted/untrusted segments, and explicit lossy-conversion diagnostics remain follow-up acceptance work. The module's public visibility is deliberate because it is the shared cross-module contract, not an internal test-only helper.
+- `conversation_ir.rs`: invariants of the model.
+- `api.rs`: wire conversion and error positions.
+- `turn_outcome.rs`: classification.
+- `main_tests/conversation_contract_tests.rs`: JSON and SSE equivalence, several rounds with parallel and out-of-order results, disconnect and broken streams, refusal and unconfirmed delivery, forged envelopes.
