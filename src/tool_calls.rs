@@ -654,15 +654,29 @@ mod tests {
             {"type":"function","function":{"name":"zeta","description":"last","parameters":{"type":"object","properties":{"z":{"type":"string"}}}}},
             {"type":"function","function":{"name":"alpha","description":"first","parameters":{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}}}}}
         ]);
-        let set = ToolSet::from_request(Some(&tools), None, None).unwrap().unwrap();
+        let set = ToolSet::from_request(Some(&tools), None, None)
+            .unwrap()
+            .unwrap();
         let registry = CapabilityRegistry::from_tool_set(Some(&set));
         let entries = registry.capabilities();
-        assert_eq!(entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), vec!["alpha", "zeta"]);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
         assert_eq!(entries[0].description, "first");
         assert_eq!(entries[0].parameters["required"], json!(["x"]));
-        assert_eq!(entries[0].authorization, CapabilityAuthorization::ClientDeclared);
+        assert_eq!(
+            entries[0].authorization,
+            CapabilityAuthorization::ClientDeclared
+        );
         assert_eq!(entries[0].execution_owner, CapabilityExecutionOwner::Client);
-        assert_eq!(entries[0].protocol, CapabilityProtocol::OpenAiCompatibleTextFenceV1);
+        assert_eq!(
+            entries[0].protocol,
+            CapabilityProtocol::OpenAiCompatibleTextFenceV1
+        );
     }
 
     #[test]
@@ -675,8 +689,12 @@ mod tests {
             {"type":"function","function":{"name":"alpha","parameters":{"type":"object"}}},
             {"type":"function","function":{"name":"beta","parameters":{"type":"object"}}}
         ]);
-        let first = ToolSet::from_request(Some(&a), None, None).unwrap().unwrap();
-        let second = ToolSet::from_request(Some(&b), None, None).unwrap().unwrap();
+        let first = ToolSet::from_request(Some(&a), None, None)
+            .unwrap()
+            .unwrap();
+        let second = ToolSet::from_request(Some(&b), None, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             CapabilityRegistry::from_tool_set(Some(&first)),
             CapabilityRegistry::from_tool_set(Some(&second))
