@@ -105,6 +105,28 @@ impl CapabilityRegistry {
     pub(crate) fn is_empty(&self) -> bool {
         self.capabilities.is_empty()
     }
+
+    /// Content-free size of the registry metadata used by diagnostics.
+    pub(crate) fn metadata_bytes(&self) -> usize {
+        self.capabilities.iter().fold(0usize, |total, capability| {
+            let provenance = match capability.authorization {
+                CapabilityAuthorization::ClientDeclared => "client_declared".len(),
+            };
+            let owner = match capability.execution_owner {
+                CapabilityExecutionOwner::Client => "client".len(),
+            };
+            let protocol = match capability.protocol {
+                CapabilityProtocol::OpenAiCompatibleTextFenceV1 => "openai_text_fence_v1".len(),
+            };
+            total
+                .saturating_add(capability.name.len())
+                .saturating_add(capability.description.len())
+                .saturating_add(capability.parameters.to_string().len())
+                .saturating_add(provenance)
+                .saturating_add(owner)
+                .saturating_add(protocol)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
