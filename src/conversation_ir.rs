@@ -104,6 +104,7 @@ pub struct Conversation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     UnsupportedVersion,
+    InvalidRole,
     InvalidBoundary,
     InvalidToolCallId,
     DuplicateToolCallId,
@@ -131,7 +132,7 @@ impl Conversation {
     pub fn from_legacy(messages: &[ChatMessage]) -> Result<Self, ValidationError> {
         let mut canonical = Vec::with_capacity(messages.len());
         for message in messages {
-            let role = MessageRole::parse(&message.role).ok_or(ValidationError::InvalidBoundary)?;
+            let role = MessageRole::parse(&message.role).ok_or(ValidationError::InvalidRole)?;
             canonical.push(Message {
                 role,
                 content: vec![ContentPart::Text {
@@ -148,10 +149,26 @@ impl Conversation {
         if self.version != CONVERSATION_IR_VERSION {
             return Err(ValidationError::UnsupportedVersion);
         }
+        // Boundaries are an ordered sequence of complete, non-overlapping
+        // start/end pairs. A pair may cover a single message, but an end may
+        // never appear first and a conversation may not end mid-turn.
+        let mut expecting_start = true;
+        let mut previous_index = None;
         for boundary in &self.boundaries {
-            if boundary.message_index as usize >= self.messages.len() {
+            if boundary.message_index as usize >= self.messages.len()
+                || previous_index.is_some_and(|previous| boundary.message_index < previous)
+            {
                 return Err(ValidationError::InvalidBoundary);
             }
+            match boundary.kind {
+                TurnBoundaryKind::Start if expecting_start => expecting_start = false,
+                TurnBoundaryKind::End if !expecting_start => expecting_start = true,
+                _ => return Err(ValidationError::InvalidBoundary),
+            }
+            previous_index = Some(boundary.message_index);
+        }
+        if !expecting_start {
+            return Err(ValidationError::InvalidBoundary);
         }
 
         let mut calls: HashMap<&str, (&str, usize)> = HashMap::new();
@@ -365,6 +382,85 @@ mod tests {
             .validate(),
             Err(ValidationError::InvalidBoundary)
         );
+    }
+
+    #[test]
+    fn legacy_conversion_rejects_unknown_roles_with_a_typed_error() {
+        let legacy = vec![ChatMessage {
+            role: "function".into(),
+            content: "untrusted".into(),
+        }];
+        assert_eq!(
+            Conversation::from_legacy(&legacy),
+            Err(ValidationError::InvalidRole)
+        );
+    }
+
+    #[test]
+    fn turn_boundaries_must_be_ordered_complete_pairs() {
+        let messages = vec![
+            text(MessageRole::User, "first"),
+            text(MessageRole::Assistant, "answer"),
+            text(MessageRole::User, "second"),
+        ];
+        let valid = vec![
+            TurnBoundary {
+                message_index: 0,
+                kind: TurnBoundaryKind::Start,
+            },
+            TurnBoundary {
+                message_index: 1,
+                kind: TurnBoundaryKind::End,
+            },
+            TurnBoundary {
+                message_index: 2,
+                kind: TurnBoundaryKind::Start,
+            },
+            TurnBoundary {
+                message_index: 2,
+                kind: TurnBoundaryKind::End,
+            },
+        ];
+        assert!(Conversation::new(messages.clone(), valid)
+            .validate()
+            .is_ok());
+
+        let invalid_sequences = vec![
+            vec![TurnBoundary {
+                message_index: 0,
+                kind: TurnBoundaryKind::End,
+            }],
+            vec![TurnBoundary {
+                message_index: 0,
+                kind: TurnBoundaryKind::Start,
+            }],
+            vec![
+                TurnBoundary {
+                    message_index: 0,
+                    kind: TurnBoundaryKind::Start,
+                },
+                TurnBoundary {
+                    message_index: 1,
+                    kind: TurnBoundaryKind::Start,
+                },
+            ],
+            vec![
+                TurnBoundary {
+                    message_index: 2,
+                    kind: TurnBoundaryKind::Start,
+                },
+                TurnBoundary {
+                    message_index: 1,
+                    kind: TurnBoundaryKind::End,
+                },
+            ],
+        ];
+        for boundaries in invalid_sequences {
+            assert_eq!(
+                Conversation::new(messages.clone(), boundaries).validate(),
+                Err(ValidationError::InvalidBoundary)
+            );
+        }
     }
 
     #[test]
