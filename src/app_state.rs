@@ -18,6 +18,7 @@ pub(crate) struct AuthKeyContext {
     /// Stable configured key name; never the raw bearer secret.
     pub(crate) key_id: String,
     pub(crate) provider_allowlist: Option<Vec<String>>,
+    pub(crate) tool_allowlist: Option<Vec<String>>,
 }
 
 pub(crate) struct AppState {

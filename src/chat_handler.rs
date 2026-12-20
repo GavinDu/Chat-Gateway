@@ -340,12 +340,22 @@ impl RequestRejections {
 /// HTTP 400 for a request a provider declined while no other provider could
 /// take it. The trail holds only provider names and fixed reason labels,
 /// never upstream text.
-fn all_providers_refused_response(trail: Option<&str>, reference: Option<&str>) -> Response {
+fn all_providers_refused_response(
+    trail: Option<&str>,
+    reference: Option<&str>,
+    tools_offered: bool,
+) -> Response {
     let mut message = String::from(
         "a provider declined to answer this request (for example a safety filter) and no other \
          provider could take it; rephrase or shorten the request, or remove instructions the \
          provider may reject",
     );
+    if tools_offered {
+        message.push_str(
+            "; the request offered tools, which not every provider accepts: ordinary chat without \
+             tools may still work (see x_gateway_capabilities in /v1/models)",
+        );
+    }
     if let Some(trail) = trail {
         message.push_str(" (");
         message.push_str(trail);
@@ -591,6 +601,21 @@ pub(super) async fn run(
                 total_ms: request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             });
         };
+
+    if let Some(selection) = req.tool_selection.filter(|selection| selection.reduced()) {
+        state.audit.span(
+            &request_id,
+            "tool_selection",
+            None,
+            None,
+            serde_json::json!({
+                "offered": selection.offered,
+                "not_allowed": selection.not_allowed,
+                "over_budget": selection.over_budget,
+                "parameter_notes_dropped": selection.notes_dropped,
+            }),
+        );
+    }
 
     let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
     let max_context_budget = chat_service::context_budget_for(request_kind, &req.messages);
@@ -1360,6 +1385,7 @@ pub(super) async fn run(
         return all_providers_refused_response(
             pool_attempt_trail(&attempted).as_deref(),
             failure_reference.as_deref(),
+            req.tool_set.is_some(),
         );
     }
 

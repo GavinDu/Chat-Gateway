@@ -14,6 +14,9 @@ const CATALOG_SOFT_LIMIT: usize = 16 * 1024;
 const TOOL_DESCRIPTION_CHARS: usize = 320;
 const PARAM_DESCRIPTION_CHARS: usize = 120;
 const MAX_TOOLS: usize = 128;
+/// Most tokens the whole tool protocol may take. Above it, whole tools are
+/// left out (see [`ToolSet::select`]).
+const CATALOG_TOKEN_LIMIT: usize = 16_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolChoice {
@@ -36,6 +39,32 @@ pub(crate) struct ToolSet {
     tools: Vec<ToolDef>,
     choice: ToolChoice,
     parallel: bool,
+}
+
+/// Content-free record of how the offered tools were reduced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ToolSelection {
+    pub(crate) offered: usize,
+    /// Left out because the API key does not allow them.
+    pub(crate) not_allowed: usize,
+    /// Left out because the catalog would exceed its token limit.
+    pub(crate) over_budget: usize,
+    /// Per-parameter notes were left out; signatures stay complete.
+    pub(crate) notes_dropped: bool,
+}
+
+impl ToolSelection {
+    pub(crate) fn reduced(&self) -> bool {
+        self.not_allowed > 0 || self.over_budget > 0 || self.notes_dropped
+    }
+}
+
+/// Whether an assistant entry of this transcript called the tool.
+fn already_called(name: &str, messages: &[crate::memory::ChatMessage]) -> bool {
+    let call = format!("{{\"name\":\"{name}\"");
+    messages
+        .iter()
+        .any(|message| message.role == "assistant" && message.content.contains(&call))
 }
 
 /// Provenance of a capability in the request-scoped registry.
@@ -237,6 +266,57 @@ impl ToolSet {
         }))
     }
 
+    /// Tools to offer the provider: those `allowed` for this key, then as
+    /// many as fit the catalog limit. The registry is the client's own list;
+    /// the gateway never adds a tool. When tools must be left out, the named
+    /// choice and tools already called in this conversation stay first, then
+    /// the client's order decides. `Err` when the client requires a tool
+    /// that this key may not use.
+    pub(crate) fn select(
+        mut self,
+        allowed: Option<&[String]>,
+        messages: &[crate::memory::ChatMessage],
+    ) -> Result<(Option<Self>, ToolSelection), String> {
+        let mut selection = ToolSelection {
+            offered: self.tools.len(),
+            ..ToolSelection::default()
+        };
+        if let Some(allowed) = allowed {
+            self.tools
+                .retain(|tool| allowed.iter().any(|name| name == &tool.name));
+            selection.not_allowed = selection.offered - self.tools.len();
+            match &self.choice {
+                ToolChoice::Named(name) if !self.knows(name) => {
+                    return Err(format!("the API key is not allowed to use tool '{name}'"));
+                }
+                ToolChoice::Required if self.tools.is_empty() => {
+                    return Err("the API key is not allowed to use any offered tool".to_owned());
+                }
+                _ => {}
+            }
+            if self.tools.is_empty() {
+                return Ok((None, selection));
+            }
+        }
+        while self.tools.len() > 1
+            && crate::context::estimate_message_tokens(&self.protocol()) > CATALOG_TOKEN_LIMIT
+        {
+            let needed = |tool: &ToolDef| {
+                matches!(&self.choice, ToolChoice::Named(name) if name == &tool.name)
+                    || already_called(&tool.name, messages)
+            };
+            let drop = self
+                .tools
+                .iter()
+                .rposition(|tool| !needed(tool))
+                .unwrap_or(self.tools.len() - 1);
+            self.tools.remove(drop);
+            selection.over_budget += 1;
+        }
+        selection.notes_dropped = self.render_protocol(true).len() > CATALOG_SOFT_LIMIT;
+        Ok((Some(self), selection))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.tools.len()
     }
@@ -309,6 +389,11 @@ impl ToolSet {
                 out.push_str(&description);
             }
             out.push('\n');
+            if needs_full_schema(&tool.parameters) {
+                out.push_str("    JSON schema: ");
+                out.push_str(&tool.parameters.to_string());
+                out.push('\n');
+            }
             if param_descriptions {
                 for param in &params {
                     let description = summary(&param.description, PARAM_DESCRIPTION_CHARS);
@@ -439,7 +524,7 @@ fn parameters(schema: &Value) -> Vec<Param> {
                 .iter()
                 .map(|(name, property)| Param {
                     name: name.clone(),
-                    kind: type_label(property, 0),
+                    kind: type_label(property),
                     required: required.contains(&name.as_str()),
                     description: property
                         .get("description")
@@ -452,50 +537,124 @@ fn parameters(schema: &Value) -> Vec<Param> {
         .unwrap_or_default()
 }
 
-/// A short TypeScript-like label for a JSON schema.
-fn type_label(schema: &Value, depth: usize) -> String {
-    if depth > 3 {
-        return "any".to_owned();
+/// Schema keywords the signature form cannot express. A tool that uses one
+/// also gets its full JSON schema, so no constraint is lost.
+const UNLABELLED_KEYWORDS: &[&str] = &[
+    "$ref",
+    "allOf",
+    "not",
+    "if",
+    "patternProperties",
+    "prefixItems",
+    "dependentRequired",
+    "dependentSchemas",
+    "propertyNames",
+    "contains",
+];
+
+fn needs_full_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            UNLABELLED_KEYWORDS.contains(&key.as_str())
+                || match key.as_str() {
+                    // Property names are data, not keywords.
+                    "properties" | "$defs" | "definitions" => value
+                        .as_object()
+                        .is_some_and(|properties| properties.values().any(needs_full_schema)),
+                    "enum" | "const" | "default" | "examples" | "required" => false,
+                    _ => needs_full_schema(value),
+                }
+        }),
+        Value::Array(items) => items.iter().any(needs_full_schema),
+        _ => false,
+    }
+}
+
+/// Constraints that decide whether an argument is valid, in short form.
+fn constraints(schema: &Value) -> String {
+    let mut notes = Vec::new();
+    for (key, label) in [
+        ("minimum", "min"),
+        ("exclusiveMinimum", "above"),
+        ("maximum", "max"),
+        ("exclusiveMaximum", "below"),
+        ("multipleOf", "multiple of"),
+        ("minLength", "min length"),
+        ("maxLength", "max length"),
+        ("minItems", "min items"),
+        ("maxItems", "max items"),
+        ("minProperties", "min properties"),
+        ("maxProperties", "max properties"),
+        ("pattern", "pattern"),
+        ("format", "format"),
+    ] {
+        // Generators add the safe-integer range to every integer.
+        let value = schema
+            .get(key)
+            .filter(|value| value.as_i64().map(i64::abs) != Some(9_007_199_254_740_991));
+        match value {
+            Some(Value::String(text)) => notes.push(format!("{label} {text}")),
+            Some(value @ Value::Number(_)) => notes.push(format!("{label} {value}")),
+            _ => {}
+        }
+    }
+    if schema.get("uniqueItems") == Some(&Value::Bool(true)) {
+        notes.push("unique items".to_owned());
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", notes.join(", "))
+    }
+}
+
+/// A TypeScript-like label for a JSON schema. Complete: every enum value,
+/// nested field, optional marker and constraint is shown.
+fn type_label(schema: &Value) -> String {
+    if let Some(value) = schema.get("const") {
+        return value.to_string();
     }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        let shown: Vec<String> = values.iter().take(8).map(Value::to_string).collect();
-        let mut label = shown.join("|");
-        if values.len() > 8 {
-            label.push_str("|...");
-        }
-        return label;
+        return values
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
     }
     for key in ["anyOf", "oneOf"] {
         if let Some(options) = schema.get(key).and_then(Value::as_array) {
-            let labels: Vec<String> = options.iter().map(|o| type_label(o, depth + 1)).collect();
-            return labels.join("|");
+            return options.iter().map(type_label).collect::<Vec<_>>().join("|");
         }
     }
-    match schema.get("type") {
+    let base = match schema.get("type") {
         Some(Value::String(kind)) => match kind.as_str() {
             "array" => {
                 let item = schema
                     .get("items")
-                    .map(|items| type_label(items, depth + 1))
+                    .map(type_label)
                     .unwrap_or_else(|| "any".to_owned());
-                if item.contains('|') {
+                if item.contains('|') || item.contains('[') {
                     format!("({item})[]")
                 } else {
                     format!("{item}[]")
                 }
             }
-            "object" => match schema.get("properties").and_then(Value::as_object) {
-                Some(properties) if !properties.is_empty() && depth < 2 => {
-                    let fields: Vec<String> = properties
-                        .iter()
-                        .map(|(name, property)| {
-                            format!("{name}: {}", type_label(property, depth + 1))
-                        })
-                        .collect();
-                    format!("{{{}}}", fields.join(", "))
+            "object" => {
+                let fields: Vec<String> = parameters(schema)
+                    .into_iter()
+                    .map(|field| {
+                        let optional = if field.required { "" } else { "?" };
+                        format!("{}{optional}: {}", field.name, field.kind)
+                    })
+                    .collect();
+                match (fields.is_empty(), schema.get("additionalProperties")) {
+                    (true, Some(values @ Value::Object(_))) => {
+                        format!("{{[key]: {}}}", type_label(values))
+                    }
+                    (true, _) => "object".to_owned(),
+                    (false, _) => format!("{{{}}}", fields.join(", ")),
                 }
-                _ => "object".to_owned(),
-            },
+            }
             other => other.to_owned(),
         },
         Some(Value::Array(kinds)) => kinds
@@ -504,7 +663,8 @@ fn type_label(schema: &Value, depth: usize) -> String {
             .collect::<Vec<_>>()
             .join("|"),
         _ => "any".to_owned(),
-    }
+    };
+    format!("{base}{}", constraints(schema))
 }
 
 /// First paragraph, whitespace collapsed, cut at a sentence end or a char
@@ -891,5 +1051,141 @@ mod tests {
             render_tool_result(Some("bash"), "a\nb"),
             "Result of tool `bash`:\na\nb"
         );
+    }
+
+    fn tool(name: &str, parameters: Value) -> Value {
+        json!({"type": "function", "function": {"name": name, "parameters": parameters}})
+    }
+
+    fn set(tools: Vec<Value>, choice: Option<Value>) -> ToolSet {
+        ToolSet::from_request(Some(&json!(tools)), choice.as_ref(), None)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn schemas_are_shown_without_losing_values_fields_or_constraints() {
+        let values: Vec<String> = (0..12).map(|n| format!("v{n}")).collect();
+        let protocol = set(
+            vec![tool(
+                "edit",
+                json!({"type": "object", "required": ["edits", "mode"], "properties": {
+                    "mode": {"type": "string", "enum": values},
+                    "edits": {"type": "array", "minItems": 1, "items": {
+                        "type": "object", "required": ["at"], "properties": {
+                            "at": {"type": "object", "required": ["line"], "properties": {
+                                "line": {"type": "integer", "minimum": 1,
+                                         "maximum": 9_007_199_254_740_991_i64},
+                                "deep": {"type": "object", "properties": {
+                                    "x": {"type": "string", "pattern": "^a"}}}}},
+                            "note": {"type": "string"}}}}}}),
+            )],
+            None,
+        )
+        .protocol();
+        for value in &values {
+            assert!(protocol.contains(&format!("\"{value}\"")), "{protocol}");
+        }
+        assert!(
+            protocol.contains(
+                "edits: ({at: {line: integer [min 1], deep?: {x?: string [pattern ^a]}}, note?: string})[] [min items 1]"
+            ),
+            "{protocol}"
+        );
+        assert!(!protocol.contains("9007199254740991"));
+        assert!(!protocol.contains("JSON schema:"));
+    }
+
+    #[test]
+    fn a_schema_the_signature_cannot_express_is_sent_in_full() {
+        let schema = json!({"type": "object", "properties": {"q": {"$ref": "#/$defs/Q"}},
+            "$defs": {"Q": {"type": "string"}}});
+        let protocol = set(vec![tool("find", schema.clone())], None).protocol();
+        assert!(protocol.contains(&format!("JSON schema: {schema}")));
+        // A parameter that happens to be called like a keyword is not one.
+        let named = json!({"type": "object", "properties": {"not": {"type": "string"}}});
+        assert!(!set(vec![tool("find", named)], None)
+            .protocol()
+            .contains("JSON schema:"));
+    }
+
+    #[test]
+    fn only_tools_the_key_allows_are_offered() {
+        let tools = || vec![tool("read", json!({})), tool("bash", json!({}))];
+        let allow = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let (selected, report) = set(tools(), None)
+            .select(Some(&allow(&["read", "other"])), &[])
+            .unwrap();
+        let selected = selected.unwrap();
+        assert!(!selected.protocol().contains("bash("));
+        assert_eq!((report.offered, report.not_allowed), (2, 1));
+        // A call of a withheld tool is not a client call.
+        assert_eq!(
+            selected.parse_reply("```tool_call\n{\"name\":\"bash\",\"arguments\":{}}\n```"),
+            ToolReply::Invalid {
+                reason: "unknown_tool"
+            }
+        );
+        // None allowed: a text request, unless the client requires a tool.
+        assert!(set(tools(), None)
+            .select(Some(&[]), &[])
+            .unwrap()
+            .0
+            .is_none());
+        assert!(set(tools(), Some(json!("required")))
+            .select(Some(&[]), &[])
+            .is_err());
+        let named = json!({"type": "function", "function": {"name": "bash"}});
+        assert!(set(tools(), Some(named))
+            .select(Some(&allow(&["read"])), &[])
+            .is_err());
+        // No allowlist: everything, untouched.
+        let (all, report) = set(tools(), None).select(None, &[]).unwrap();
+        assert_eq!(all.unwrap().len(), 2);
+        assert!(!report.reduced());
+    }
+
+    #[test]
+    fn an_oversized_catalog_drops_whole_tools_and_keeps_the_needed_ones() {
+        let big = |name: &str| {
+            let values: Vec<String> = (0..600).map(|n| format!("{name}_value_{n}")).collect();
+            tool(
+                name,
+                json!({"type": "object", "properties": {"v": {"enum": values}}}),
+            )
+        };
+        let tools: Vec<Value> = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .iter()
+            .map(|name| big(name))
+            .collect();
+        let named = json!({"type": "function", "function": {"name": "h"}});
+        let history = [crate::memory::ChatMessage {
+            role: "assistant".to_owned(),
+            content: render_assistant_turn(
+                "",
+                &[ToolCall {
+                    id: "c1".to_owned(),
+                    name: "g".to_owned(),
+                    arguments: json!({}),
+                    ordinal: 0,
+                }],
+            ),
+        }];
+        let select = || {
+            set(tools.clone(), Some(named.clone()))
+                .select(None, &history)
+                .unwrap()
+        };
+        let (selected, report) = select();
+        let selected = selected.unwrap();
+        let protocol = selected.protocol();
+        assert!(crate::context::estimate_message_tokens(&protocol) <= CATALOG_TOKEN_LIMIT);
+        assert!(report.over_budget > 0);
+        assert_eq!(selected.len() + report.over_budget, 8);
+        for name in ["a", "g", "h"] {
+            assert!(protocol.contains(&format!("{name}_value_599")), "{name}");
+        }
+        assert!(!protocol.contains("f_value_0"));
+        assert_eq!(select().0.unwrap().protocol(), protocol, "deterministic");
     }
 }

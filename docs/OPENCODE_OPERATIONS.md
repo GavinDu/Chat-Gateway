@@ -4,6 +4,74 @@ Practical rules for running OpenCode against the local Chat Gateway with
 ChatGPT and Meta AI (the two active providers). Each rule comes from a live
 incident; the linked issue has the evidence.
 
+## Quick start: unmodified OpenCode
+
+No fork, patch or plugin is needed. Point a standard OpenAI-compatible
+provider at the gateway:
+
+```jsonc
+{
+  "providers": {
+    "chat-gateway": {
+      "name": "Chat Gateway",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
+      "models": {
+        // Runs tools: ChatGPT has live evidence for it.
+        "chatgpt": {
+          "modelID": "chatgpt/gpt-4o",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 24000, "output": 4096 }
+        },
+        // Conversation only: tool use is not verified on Meta AI.
+        "metaai": {
+          "modelID": "metaai/meta-ai",
+          "capabilities": { "tools": false, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 24000, "output": 4096 }
+        }
+      }
+    }
+  }
+}
+```
+
+`apiKey` can be any text while `auth.keys` is empty. Who does what:
+
+| Part | Role |
+|---|---|
+| OpenCode | user interface; runs every tool, under its own permissions |
+| Gateway | keeps the conversation, adds its own short instructions and the tool list, translates calls and results; never runs a tool |
+| Provider | reasoning and text |
+
+The gateway's instructions (`src/conversation_harness.rs`, versioned and
+hashed in the audit) do not depend on OpenCode's system prompt, which is
+passed on as ordinary conversation.
+
+Standard request fields: `stream_options.include_usage` works.
+`max_tokens` and `max_completion_tokens` are accepted but **not applied**: a
+browser provider has no such control. The answer lists them in
+`x_gateway_ignored_parameters`. `temperature`, `top_p` and other unknown
+fields are rejected with `unsupported_parameter`.
+
+An optional plugin can label requests (`x-chat-gateway-request-kind`) and
+make titles locally, which saves ChatGPT's single slot. Without labels, a
+request that replays its own history gets the larger 24,000-token window, so
+summaries work.
+
+## What each provider can do
+
+`GET /v1/models` reports this per model in `x_gateway_capabilities`.
+
+| Provider | Chat | Client tools | Evidence |
+|---|---|---|---|
+| ChatGPT | yes | supported | live OpenCode tool loops on 2026-12-18, account default model (#1984). It often tries its own sandbox first and needs the gateway's follow-up, so turns take 50–150 s |
+| Meta AI | yes | unknown | one small live call on 2026-12-18; it refuses OpenCode's full agent prompt (#1873) |
+| Qwen, Claude, Gemini, Grok, Manus, Mistral, Perplexity | not verified here | unknown | none |
+
+`unknown` means do not rely on it. The gateway still passes tools on, and a
+refusal is returned as it is. Every configured ChatGPT model name is an alias
+of the account's default model; the gateway does not select a model (#1984).
+
 ## The tool-less `gateway` agent
 
 For chat without tools (or on providers that refuse agent prompts),
@@ -51,15 +119,28 @@ assistant `tool_calls` and `role: tool` results. The provider never runs a
 tool; OpenCode does.
 
 - **Request:** the gateway puts a compact tool protocol in front of the
-  provider prompt: each tool's signature, the first paragraph of its
-  description, and short parameter notes (dropped above 16 KB). It asks the
+  provider prompt: each tool's complete signature (every enum value, nested
+  field and constraint; the full JSON schema when a signature cannot express
+  it), the first paragraph of its description, and short parameter notes
+  (dropped above 16 KB). It asks the
   model to answer with fenced `tool_call` blocks and not to use its own
   tools or connectors.
 - **Response:** a block naming an offered tool becomes an OpenAI `tool_calls`
   entry with `finish_reason: "tool_calls"`, in JSON and SSE. On a tool
   request the SSE answer is held until complete, so a call is never streamed
   as text. A `tool_call` block for an unknown tool, or one with invalid
-  JSON, is delivered as text.
+  JSON, gets one corrective follow-up; if that fails too it is delivered as
+  text, never as a call.
+- **Which tools:** `auth.keys[].tool_allowlist` limits the tools a key may
+  offer; others are left out, and requiring one fails with 403
+  `tool_not_allowed`. Without it the client's own list applies, and the
+  client enforces its permissions when it runs a call. If the list would
+  exceed 16,000 tokens, whole tools are left out (last ones first; the
+  required tool and tools already used stay). A `tool_selection` audit span
+  records the counts.
+- **Size:** the current request, the user's task, and the instructions are
+  never cut. Together they may take 64,000 tokens; beyond that the request
+  fails with `context_budget_exceeded`.
 - **History:** earlier calls and their results go back to the provider as
   transcript text in the same fenced form. When the last messages are tool
   results, they are the active request.
@@ -68,7 +149,7 @@ tool; OpenCode does.
   (`functions.exec`, `container.exec`), which cannot see the user's
   machine. A text answer ends OpenCode's agent loop, so when a tool request
   gets text and either the provider ran its own tools in that turn or the
-  conversation already holds tool results, the gateway sends one follow-up
+  request returned tool results, the gateway sends one follow-up
   in a new chat: the turn's context with the protocol, the answer so far,
   and "reply with the tool_call block for your next step, or DONE". The
   follow-up's answer is appended only if it calls a tool. Otherwise the
@@ -141,8 +222,11 @@ through the gateway: start a new session.
 
 ChatGPT runs its own tools for prompts it receives through the gateway. With
 the GitHub connector enabled, agentic prompts created a branch and opened pull
-requests on a real repository (#1872). The gateway cannot see or stop those
-actions. **Disable connectors and agent tools on any account used by the
+requests on a real repository (#1872). The gateway detects such activity on
+ChatGPT but cannot stop it: `x_gateway_outcome.provider_tool_calls` in the
+answer is above 0, the outcome is `provider_side_tool_activity` for a text
+answer, `gateway_provider_tool_use_total` counts it by tool, and telemetry
+raises a finding. **Disable connectors and agent tools on any account used by the
 gateway.** A send the gateway cannot confirm is no longer failed over or
 retried (#1870, HTTP 424 `provider_delivery_unknown`), so one prompt is not
 delivered twice. The same applies to a timeout once a provider has accepted
@@ -185,6 +269,15 @@ and failed three turns in a row; the same requests passed on an idle machine
 CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
 
 ## Where to look when something fails
+
+| What you see | Meaning | What to do |
+|---|---|---|
+| 400 `provider_refused` | the provider declined; final | use another provider, or chat without tools |
+| 400 `context_budget_exceeded` | the current request is too large | send less in one turn, or start a new session |
+| 403 `tool_not_allowed` | the key's `tool_allowlist` excludes a required tool | change the key or the request |
+| 424 `provider_delivery_unknown` | the prompt may have been delivered | check, then resend deliberately |
+| `x_gateway_outcome.outcome: malformed_output` | the model's call was invalid (`reason`) | retry the turn |
+| `x_gateway_outcome.outcome: provider_side_tool_activity` | the provider ran its own tools | check the account's connectors |
 
 - Every answer ends with a reference such as `chatgpt-s6761c3a2-r53889bc0`
   (provider, provider conversation, gateway request); errors end with

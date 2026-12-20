@@ -27,7 +27,10 @@ pub(crate) fn prepare_chat_request(
     // Bytes extraction happens before the handler; preserve the structured
     // OpenAI error envelope on oversized payloads.
     let body = body.map_err(|_| Box::new(oversized_chat_body_error()))?;
-    let req = parse_and_validate_chat_req(&body).map_err(Box::new)?;
+    let mut req = parse_and_validate_chat_req(&body).map_err(Box::new)?;
+    let allowed_tools =
+        auth_context.and_then(|Extension(context)| context.tool_allowlist.as_deref());
+    select_tools(&mut req, allowed_tools).map_err(Box::new)?;
     let owner_key_id = auth_context
         .map(|Extension(context)| context.key_id.as_str())
         .unwrap_or("local")
@@ -78,6 +81,26 @@ pub(crate) fn prepare_chat_request(
         owner_key_id,
         conversation_id,
     })
+}
+
+/// Reduce the offered tools to those this key may use and the catalog has
+/// room for. Whole tools only: a schema is never shortened to fit.
+#[allow(clippy::result_large_err)]
+fn select_tools(req: &mut ChatReq, allowed: Option<&[String]>) -> Result<(), Response> {
+    let Some(tools) = req.tool_set.take() else {
+        return Ok(());
+    };
+    let (tools, selection) = tools.select(allowed, &req.messages).map_err(|message| {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "authentication_error",
+            "tool_not_allowed",
+            message,
+        )
+    })?;
+    req.tool_set = tools;
+    req.tool_selection = Some(selection);
+    Ok(())
 }
 
 pub(crate) fn valid_conversation_id(value: &str) -> bool {

@@ -37,6 +37,10 @@ pub struct ApiKeyConfig {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub provider_allowlist: Option<Vec<String>>,
+    /// Client tools this key may offer to a provider. Absent means every
+    /// tool the client declares; an empty list means none.
+    #[serde(default)]
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -293,6 +297,7 @@ impl AppConfig {
             secret_hash: format!("{:x}", sha2::Sha256::digest(key.as_bytes())),
             scopes: vec!["admin".into(), "chat".into()],
             provider_allowlist: None,
+            tool_allowlist: None,
         });
         Ok(())
     }
@@ -383,6 +388,17 @@ impl AppConfig {
             {
                 anyhow::bail!(
                     "auth key '{}' scopes must contain chat and/or admin",
+                    key.name
+                );
+            }
+            if let Some(tool) = key
+                .tool_allowlist
+                .iter()
+                .flatten()
+                .find(|tool| !crate::tool_calls::valid_tool_name(tool))
+            {
+                anyhow::bail!(
+                    "auth key '{}' has an invalid tool name '{tool}' in tool_allowlist",
                     key.name
                 );
             }
@@ -839,6 +855,12 @@ mod tests {
         let bad_scope = config("auth:\n  keys:\n    - name: local-client\n      secret_hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n      scopes: [root]\n");
         assert!(bad_scope.validate().is_err());
 
+        let tools = |list: &str| {
+            config(&format!("auth:\n  keys:\n    - name: local-client\n      secret_hash: {}\n      scopes: [chat]\n      tool_allowlist: {list}\n", "a".repeat(64)))
+        };
+        assert!(tools("[read, grep]").validate().is_ok());
+        assert!(tools("[]").validate().is_ok());
+        assert!(tools("['rm -rf']").validate().is_err());
         let bad_provider = config("auth:\n  keys:\n    - name: local-client\n      secret_hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n      scopes: [chat]\n      provider_allowlist: [unknown]\n");
         assert!(bad_provider.validate().is_err());
     }

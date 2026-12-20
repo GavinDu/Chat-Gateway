@@ -406,3 +406,84 @@ async fn an_unlabelled_summary_request_keeps_its_history_and_its_text() {
     assert_eq!(requests.len(), 1, "a summary is not steered to a tool call");
     assert!(requests[0].prompt.contains("FIRST_REQUEST"));
 }
+
+#[tokio::test]
+async fn a_key_offers_only_its_allowed_tools_to_the_provider() {
+    let keyed = |app: Router, tools: &[&str]| {
+        app.layer(Extension(AuthKeyContext {
+            key_id: "local".to_owned(),
+            provider_allowlist: None,
+            tool_allowlist: Some(tools.iter().map(|tool| tool.to_string()).collect()),
+        }))
+    };
+    for stream in [false, true] {
+        // Allowed: offered and callable.
+        let (app, _, backend) =
+            fixture_with_backend(&["chatgpt"], vec![response_events(TOOL_ANSWER)], None);
+        let response = keyed(app, &["bash"])
+            .oneshot(tool_request(stream, user("go")))
+            .await
+            .unwrap();
+        assert_eq!(seen(response, stream).await.calls.len(), 1);
+        assert!(backend.observed_requests().await[0]
+            .prompt
+            .contains("- bash("));
+
+        // Not allowed: the provider never sees it and cannot call it.
+        let (app, _, backend) =
+            fixture_with_backend(&["chatgpt"], vec![response_events(TOOL_ANSWER)], None);
+        let response = keyed(app, &["read"])
+            .oneshot(tool_request(stream, user("go")))
+            .await
+            .unwrap();
+        let view = seen(response, stream).await;
+        assert!(view.calls.is_empty());
+        assert_eq!(view.finish, "stop");
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].prompt.contains("TOOLS_BEGIN"));
+    }
+
+    // Requiring a tool the key may not use fails before dispatch.
+    let (app, _, backend) = fixture_with_backend(&["chatgpt"], vec![], None);
+    let mut request = tool_request(false, user("go"));
+    let body = std::mem::replace(request.body_mut(), Body::empty());
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(body, 65_536).await.unwrap()).unwrap();
+    body["tool_choice"] = serde_json::json!("required");
+    *request.body_mut() = Body::from(body.to_string());
+    let response = keyed(app, &["read"]).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("tool_not_allowed"));
+    assert!(backend.observed_requests().await.is_empty());
+}
+
+#[tokio::test]
+async fn model_discovery_states_capabilities_by_evidence() {
+    let (_, state, _) = fixture_with_backend(&["chatgpt", "metaai"], vec![], None);
+    state.models_cache.write().await.extend([
+        ("chatgpt".to_owned(), vec!["model-a".to_owned()]),
+        ("metaai".to_owned(), vec!["model-b".to_owned()]),
+    ]);
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(crate::api::models::models))
+        .with_state(state);
+    let response = app
+        .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let models = list["data"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    for model in models {
+        let expected = match model["owned_by"].as_str().unwrap() {
+            "chatgpt" => "supported",
+            _ => "unknown",
+        };
+        let capabilities = &model["x_gateway_capabilities"];
+        assert_eq!(capabilities["client_tools"], expected, "{model}");
+        assert!(capabilities["client_tools_evidence"].is_string());
+    }
+}

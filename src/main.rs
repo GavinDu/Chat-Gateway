@@ -1360,6 +1360,7 @@ fn authorize_api_request(
     Ok(Some(AuthKeyContext {
         key_id: format!("key:{}", key.name),
         provider_allowlist: key.provider_allowlist.clone(),
+        tool_allowlist: key.tool_allowlist.clone(),
     }))
 }
 
@@ -3183,6 +3184,7 @@ mod api_key_auth_tests {
                 secret_hash: hash_api_key("test-secret"),
                 scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
                 provider_allowlist: Some(vec!["chatgpt".into()]),
+                tool_allowlist: None,
             }],
         }
     }

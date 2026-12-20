@@ -90,6 +90,20 @@ pub(crate) async fn models(
             }
         }
     }
+    if let Some(models) = model_list
+        .get_mut("data")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for model in models {
+            let capabilities = model
+                .get("owned_by")
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::providers::capabilities_json);
+            if let Some(capabilities) = capabilities {
+                model["x_gateway_capabilities"] = capabilities;
+            }
+        }
+    }
     Json(model_list)
 }
 
