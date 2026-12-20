@@ -5438,7 +5438,6 @@ mod provider_dom_tests {
     }
 }
 
-
 #[cfg(test)]
 mod normalized_outcome_contract_tests {
     use super::{CapabilitySupport, MalformedProviderOutputKind, NormalizedProviderOutcome};
