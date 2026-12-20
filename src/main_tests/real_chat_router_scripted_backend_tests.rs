@@ -6143,7 +6143,9 @@ async fn real_router_tool_calls_round_trip_in_json_and_sse() {
 
         // The provider saw the protocol outside the escaped transcript.
         let requests = backend.observed_requests().await;
-        assert!(requests[0].prompt.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
+        assert!(requests[0]
+            .prompt
+            .starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
         assert!(requests[0].prompt.contains("TOOLS_BEGIN\n"));
         assert!(requests[0]
             .prompt
