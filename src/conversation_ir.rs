@@ -541,5 +541,4 @@ mod tests {
         });
         assert!(serde_json::from_value::<Conversation>(encoded).is_err());
     }
-
 }
