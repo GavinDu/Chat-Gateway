@@ -6192,7 +6192,8 @@ async fn real_router_tool_calls_round_trip_in_json_and_sse() {
         }
         let requests = backend.observed_requests().await;
         let prompt = &requests[1].prompt;
-        assert!(prompt.starts_with("TOOLS_BEGIN\n"));
+        assert!(prompt.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
+        assert!(prompt.contains("TOOLS_BEGIN\n"));
         let (_, current) = prompt.split_once("<current_user_request>\n").unwrap();
         assert!(
             current
