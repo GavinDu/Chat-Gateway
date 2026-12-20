@@ -599,6 +599,7 @@ pub(super) async fn run(
         max_context_budget,
         req.tool_set.as_ref(),
         &req.messages,
+        canonical_only,
     ) {
         Ok(budget) => budget,
         Err(error) => {
@@ -617,7 +618,7 @@ pub(super) async fn run(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "context_budget_exceeded",
-                "the current request and required conversation instructions exceed the configured context budget",
+                "the current request and required conversation instructions exceed the context limit; start a new session or send less in one turn",
             );
         }
     };

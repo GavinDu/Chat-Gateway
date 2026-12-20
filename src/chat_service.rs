@@ -1733,6 +1733,14 @@ pub(crate) async fn prepare_chat_context(
     )
     .await?;
     prepared.context_token_budget = context_budget;
+    if !canonical_only {
+        // A long tool loop pushes the user's task out of the window (#1996).
+        if let Some(prompt) =
+            context::prompt_with_tool_loop_task(&prepared.windowed, incoming_messages)
+        {
+            prepared.prompt = prompt;
+        }
+    }
     if canonical_only {
         prepared.prompt =
             context::render_prompt_with_turn_instructions(&prepared.windowed, instructions);

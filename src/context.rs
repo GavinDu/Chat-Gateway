@@ -383,8 +383,45 @@ pub(crate) fn render_follow_up_prompt(base: &str, partial: &str, follow_up: &str
     rendered
 }
 
-/// Conservative, dependency-free estimate for browser-backed providers without
-/// authoritative tokenizer usage. Count multibyte characters separately.
+/// Tokens one transcript message costs, including its envelope.
+pub(crate) fn message_tokens(message: &ChatMessage) -> usize {
+    estimate_message_tokens(&message.content).saturating_add(8)
+}
+
+/// The user's task while the transcript ends in tool results: the newest
+/// user message. `None` outside a tool loop, where the task is the current
+/// request itself.
+pub(crate) fn tool_loop_task(messages: &[ChatMessage]) -> Option<&ChatMessage> {
+    messages
+        .last()
+        .filter(|message| message.role.eq_ignore_ascii_case("tool"))?;
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role.eq_ignore_ascii_case("user"))
+}
+
+/// Prompt for a tool loop whose window no longer reaches back to the user's
+/// task: the task goes in front of the window as a quoted entry. `None` when
+/// the window already shows a user message or this is not a tool loop. Only
+/// the prompt changes; the selected window (what gets committed) does not.
+pub(crate) fn prompt_with_tool_loop_task(
+    windowed: &[ChatMessage],
+    incoming: &[ChatMessage],
+) -> Option<String> {
+    let task = tool_loop_task(incoming)?;
+    if windowed
+        .iter()
+        .any(|message| message.role.eq_ignore_ascii_case("user"))
+    {
+        return None;
+    }
+    let mut messages = Vec::with_capacity(windowed.len() + 1);
+    messages.push(task.clone());
+    messages.extend_from_slice(windowed);
+    Some(render_prompt(&messages))
+}
+
 /// Estimate the mandatory current request separately from replayable history.
 /// Trailing tool results form one active request; otherwise only a final user
 /// message is mandatory. Modality references embedded in content are counted
@@ -408,6 +445,8 @@ pub(crate) fn current_request_tokens(messages: &[ChatMessage]) -> usize {
     }
 }
 
+/// Conservative, dependency-free estimate for browser-backed providers without
+/// authoritative tokenizer usage. Count multibyte characters separately.
 pub(crate) fn estimate_message_tokens(content: &str) -> usize {
     let mut ascii = 0usize;
     let mut non_ascii = 0usize;
@@ -1234,6 +1273,28 @@ mod tests {
                 + 8
         );
         assert_eq!(super::current_request_tokens(&tool_results[..2]), 0);
+    }
+
+    #[test]
+    fn a_tool_loop_keeps_the_task_when_the_window_drops_it() {
+        let incoming = vec![
+            m("user", "old question"),
+            m("assistant", "old answer"),
+            m("user", "port <this> module"),
+            m("assistant", "call"),
+            m("tool", "file contents"),
+        ];
+        assert_eq!(
+            super::tool_loop_task(&incoming).unwrap().content,
+            "port <this> module"
+        );
+        let prompt = super::prompt_with_tool_loop_task(&incoming[3..], &incoming).unwrap();
+        let task = prompt.find("port &lt;this&gt; module").unwrap();
+        assert!(task < prompt.find("<current_user_request>").unwrap());
+        assert!(!prompt.contains("old question"));
+        // Already visible, or not a tool loop: nothing to add.
+        assert!(super::prompt_with_tool_loop_task(&incoming[2..], &incoming).is_none());
+        assert!(super::prompt_with_tool_loop_task(&incoming[..2], &incoming[..3]).is_none());
     }
 
     #[test]
