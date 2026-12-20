@@ -6055,7 +6055,14 @@ fn tool_request_for_provider(
         .method("POST")
         .uri("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
-        .header("X-Conversation-Id", format!("router_tools_{provider}_001"))
+        .header(
+            "X-Conversation-Id",
+            if provider == "chatgpt" {
+                "router_tools_001".to_owned()
+            } else {
+                format!("router_tools_{provider}_001")
+            },
+        )
         .body(Body::from(
             serde_json::json!({
                 "model": format!("{provider}/fake-model"),
