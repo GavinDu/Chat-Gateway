@@ -37,31 +37,63 @@ pub(crate) fn reserved_instruction_tokens(tools: Option<&ToolSet>) -> usize {
         .saturating_add(1)
 }
 
+/// Most tokens the mandatory sections (instructions, tool protocol, the
+/// user's task and the current request) may take together. Deliberately
+/// separate from the history window: a file the client just read is the
+/// current request, not history, and rejecting it at the 8,000-token window
+/// ended every coding session at its first large read. Above the largest
+/// single message the API boundary accepts (128 KiB).
+pub(crate) const REQUIRED_CONTEXT_CEILING: usize = 64_000;
+
+/// Share of the window (1/N) kept for history however large the current
+/// request is, so a big tool result does not hide the steps before it.
+const HISTORY_FLOOR_DIVISOR: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PromptBudgetError {
     pub required_tokens: usize,
     pub available_tokens: usize,
 }
 
-/// Return the budget left for canonical request/history after reserving the
-/// stable harness and offered tool protocol. The active user message or the
-/// complete trailing tool-result group is mandatory; fail closed if those
-/// required sections cannot fit instead of preserving an over-budget suffix.
+/// Token budget for the current request plus history, after reserving the
+/// stable harness and the offered tool protocol from `window`.
+///
+/// Mandatory sections are never cut: they may exceed the window up to
+/// [`REQUIRED_CONTEXT_CEILING`], and beyond it the request fails with a typed
+/// error. `strict` (canonical mode, where the stored transcript is the
+/// context) keeps everything inside the window; its caller reports an
+/// oversized turn.
 pub(crate) fn context_budget_for_request(
-    available_tokens: usize,
+    window: usize,
     tools: Option<&ToolSet>,
     messages: &[crate::memory::ChatMessage],
+    strict: bool,
 ) -> Result<usize, PromptBudgetError> {
     let reserved = reserved_instruction_tokens(tools);
+    if strict {
+        return if reserved > window {
+            Err(PromptBudgetError {
+                required_tokens: reserved,
+                available_tokens: window,
+            })
+        } else {
+            Ok(window - reserved)
+        };
+    }
     let current = crate::context::current_request_tokens(messages);
-    let required = reserved.saturating_add(current);
-    if required > available_tokens {
+    let task = crate::context::tool_loop_task(messages).map_or(0, crate::context::message_tokens);
+    let required = reserved.saturating_add(current).saturating_add(task);
+    let ceiling = REQUIRED_CONTEXT_CEILING.max(window);
+    if required > ceiling {
         return Err(PromptBudgetError {
             required_tokens: required,
-            available_tokens,
+            available_tokens: ceiling,
         });
     }
-    Ok(available_tokens.saturating_sub(reserved))
+    let history = window
+        .saturating_sub(required)
+        .max(window / HISTORY_FLOOR_DIVISOR);
+    Ok(current.saturating_add(history))
 }
 
 pub(crate) fn diagnostics(tools: Option<&ToolSet>) -> HarnessDiagnostics {
@@ -171,43 +203,81 @@ mod tests {
         assert!(!rendered.contains("OpenCode"));
     }
 
+    fn message(role: &str, content: &str) -> crate::memory::ChatMessage {
+        crate::memory::ChatMessage {
+            role: role.to_owned(),
+            content: content.to_owned(),
+        }
+    }
+
     #[test]
     fn context_budget_reserves_harness_and_complete_tool_protocol() {
         let tools = tools();
-        let messages = [crate::memory::ChatMessage {
-            role: "user".to_owned(),
-            content: "current request 🦀".to_owned(),
-        }];
+        let messages = [message("user", "current request 🦀")];
         let reserve = reserved_instruction_tokens(Some(&tools));
-        let current = crate::context::current_request_tokens(&messages);
         assert_eq!(
-            context_budget_for_request(reserve + current + 100, Some(&tools), &messages),
-            Ok(100 + current)
+            context_budget_for_request(8_000, Some(&tools), &messages, false),
+            Ok(8_000 - reserve)
         );
         assert_eq!(
-            context_budget_for_request(usize::MAX, None, &messages),
-            Ok(usize::MAX)
+            context_budget_for_request(8_000, None, &messages, false),
+            Ok(8_000)
         );
     }
 
     #[test]
-    fn oversized_required_request_and_tool_instructions_fail_without_truncation() {
+    fn a_large_tool_result_is_accepted_whole_and_keeps_room_for_history() {
         let tools = tools();
-        let messages = [crate::memory::ChatMessage {
-            role: "user".to_owned(),
-            content: "🦀".repeat(64),
-        }];
-        let required = reserved_instruction_tokens(Some(&tools))
-            + crate::context::current_request_tokens(&messages);
-        let error = context_budget_for_request(required - 1, Some(&tools), &messages).unwrap_err();
-        assert_eq!(error.required_tokens, required);
-        assert_eq!(error.available_tokens, required - 1);
+        // ~10,000 tokens: one ordinary source file, above the 8,000 window.
+        let messages = [
+            message("user", "port this module"),
+            message("assistant", "reading"),
+            message("tool", &"x".repeat(40_000)),
+        ];
+        let current = crate::context::current_request_tokens(&messages);
+        assert!(current > 8_000);
         assert_eq!(
-            context_budget_for_request(1, None, &messages)
-                .unwrap_err()
-                .required_tokens,
-            crate::context::current_request_tokens(&messages)
+            context_budget_for_request(8_000, Some(&tools), &messages, false),
+            Ok(current + 4_000)
         );
+    }
+
+    #[test]
+    fn required_content_above_the_ceiling_fails_without_truncation() {
+        let tools = tools();
+        let fits = REQUIRED_CONTEXT_CEILING - reserved_instruction_tokens(Some(&tools)) - 8;
+        let request = |tokens: usize| [message("user", &"🦀".repeat(tokens))];
+        assert!(context_budget_for_request(8_000, Some(&tools), &request(fits), false).is_ok());
+        assert_eq!(
+            context_budget_for_request(8_000, Some(&tools), &request(fits + 1), false),
+            Err(PromptBudgetError {
+                required_tokens: REQUIRED_CONTEXT_CEILING + 1,
+                available_tokens: REQUIRED_CONTEXT_CEILING,
+            })
+        );
+    }
+
+    #[test]
+    fn the_task_of_a_tool_loop_counts_as_required_content() {
+        let task = "🦀".repeat(REQUIRED_CONTEXT_CEILING);
+        let messages = [
+            message("user", &task),
+            message("assistant", "call"),
+            message("tool", "result"),
+        ];
+        assert!(context_budget_for_request(8_000, None, &messages, false).is_err());
+    }
+
+    #[test]
+    fn strict_mode_stays_inside_the_window() {
+        let tools = tools();
+        let messages = [message("user", &"x".repeat(80_000))];
+        let reserve = reserved_instruction_tokens(Some(&tools));
+        assert_eq!(
+            context_budget_for_request(8_000, Some(&tools), &messages, true),
+            Ok(8_000 - reserve)
+        );
+        assert!(context_budget_for_request(reserve - 1, Some(&tools), &messages, true).is_err());
     }
 
     #[test]

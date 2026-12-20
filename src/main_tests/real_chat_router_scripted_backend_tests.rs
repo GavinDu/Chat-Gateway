@@ -6533,3 +6533,66 @@ async fn real_router_never_nudges_a_compaction_inside_a_tool_loop() {
         );
     }
 }
+
+#[tokio::test]
+async fn real_router_sends_a_large_tool_result_whole_with_the_users_task() {
+    // Real workload (#1996): the first source file an agent reads is larger
+    // than the 8,000-token history window. It must reach the provider whole,
+    // together with the task, instead of failing with HTTP 400.
+    for stream in [false, true] {
+        let (app, _, backend) =
+            fixture_with_backend(&["chatgpt"], vec![response_events(TOOL_ANSWER)], None);
+        let file = format!("FILE_START {} FILE_END", "x".repeat(40_000));
+        let response = app
+            .oneshot(tool_request(
+                stream,
+                serde_json::json!([
+                    {"role": "system", "content": "s".repeat(20_000)},
+                    {"role": "user", "content": "PORT_THE_MODULE"},
+                    {"role": "assistant", "content": "y".repeat(20_000), "tool_calls": [{
+                        "id": "call_big1", "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"command\":\"cat f\"}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_big1", "content": file}
+                ]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "stream={stream}");
+        to_bytes(response.into_body(), 262_144).await.unwrap();
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 1);
+        let prompt = &requests[0].prompt;
+        assert!(prompt.contains("FILE_START") && prompt.contains("FILE_END"));
+        assert!(prompt.contains("PORT_THE_MODULE"), "stream={stream}");
+        assert!(prompt.contains("TOOLS_BEGIN"));
+    }
+}
+
+#[tokio::test]
+async fn real_router_rejects_required_content_above_the_ceiling_before_dispatch() {
+    let (app, _, backend) = fixture_with_backend(&["chatgpt"], vec![], None);
+    let part = "x".repeat(90_000);
+    let calls: Vec<_> = (0..3)
+        .map(|n| {
+            serde_json::json!({"id": format!("call_{n}"), "type": "function",
+            "function": {"name": "bash", "arguments": "{\"command\":\"cat f\"}"}})
+        })
+        .collect();
+    let mut messages = vec![
+        serde_json::json!({"role": "user", "content": "read all"}),
+        serde_json::json!({"role": "assistant", "content": null, "tool_calls": calls}),
+    ];
+    messages.extend((0..3).map(|n| {
+        serde_json::json!({"role": "tool", "tool_call_id": format!("call_{n}"), "content": part})
+    }));
+    let response = app
+        .oneshot(tool_request(false, serde_json::json!(messages)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["error"]["code"], "context_budget_exceeded");
+    assert!(backend.observed_requests().await.is_empty());
+}
