@@ -68,17 +68,17 @@ mod tests {
     fn tools() -> ToolSet {
         ToolSet::from_request(
             Some(&json!([{
-            "type": "function",
-            "function": {
-                "name": "lookup",
-                "description": "Look up a public fact.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"query": {"type": "string"}},
-                    "required": ["query"]
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Look up a public fact.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"]
+                    }
                 }
-            }
-        }])),
+            }])),
             None,
             None,
         )
