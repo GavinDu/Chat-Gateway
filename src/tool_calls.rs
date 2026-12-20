@@ -38,6 +38,75 @@ pub(crate) struct ToolSet {
     parallel: bool,
 }
 
+/// Provenance of a capability in the request-scoped registry.
+///
+/// This is deliberately not described as a gateway ACL: the existing
+/// authentication context authorizes providers, not individual client tools.
+/// The gateway can prove only that the authenticated request declared the
+/// capability; the client remains responsible for enforcing its own tool
+/// permissions when it executes the returned call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityAuthorization {
+    ClientDeclared,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityExecutionOwner {
+    Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityProtocol {
+    OpenAiCompatibleTextFenceV1,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ToolCapability {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) parameters: Value,
+    pub(crate) authorization: CapabilityAuthorization,
+    pub(crate) execution_owner: CapabilityExecutionOwner,
+    pub(crate) protocol: CapabilityProtocol,
+}
+
+/// Deterministic, request-scoped view of the existing validated ToolSet.
+/// It does not create a second tool catalog or an execution runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CapabilityRegistry {
+    capabilities: Vec<ToolCapability>,
+}
+
+impl CapabilityRegistry {
+    /// Build a registry only from tools explicitly declared in this request.
+    /// Sorting by stable tool name makes registry iteration independent of the
+    /// order in which a client serialized its tool definitions.
+    pub(crate) fn from_tool_set(tools: Option<&ToolSet>) -> Self {
+        let mut capabilities = tools
+            .into_iter()
+            .flat_map(|set| set.tools.iter())
+            .map(|tool| ToolCapability {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+                authorization: CapabilityAuthorization::ClientDeclared,
+                execution_owner: CapabilityExecutionOwner::Client,
+                protocol: CapabilityProtocol::OpenAiCompatibleTextFenceV1,
+            })
+            .collect::<Vec<_>>();
+        capabilities.sort_by(|left, right| left.name.cmp(&right.name));
+        Self { capabilities }
+    }
+
+    pub(crate) fn capabilities(&self) -> &[ToolCapability] {
+        &self.capabilities
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.capabilities.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ToolCall {
     pub(crate) id: String,
@@ -548,6 +617,48 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn capability_registry_is_empty_without_request_declared_tools() {
+        let registry = CapabilityRegistry::from_tool_set(None);
+        assert!(registry.is_empty());
+        assert!(registry.capabilities().is_empty());
+    }
+
+    #[test]
+    fn capability_registry_is_sorted_and_preserves_schema_and_execution_boundary() {
+        let tools = json!([
+            {"type":"function","function":{"name":"zeta","description":"last","parameters":{"type":"object","properties":{"z":{"type":"string"}}}}},
+            {"type":"function","function":{"name":"alpha","description":"first","parameters":{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}}}}}
+        ]);
+        let set = ToolSet::from_request(Some(&tools), None, None).unwrap().unwrap();
+        let registry = CapabilityRegistry::from_tool_set(Some(&set));
+        let entries = registry.capabilities();
+        assert_eq!(entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), vec!["alpha", "zeta"]);
+        assert_eq!(entries[0].description, "first");
+        assert_eq!(entries[0].parameters["required"], json!(["x"]));
+        assert_eq!(entries[0].authorization, CapabilityAuthorization::ClientDeclared);
+        assert_eq!(entries[0].execution_owner, CapabilityExecutionOwner::Client);
+        assert_eq!(entries[0].protocol, CapabilityProtocol::OpenAiCompatibleTextFenceV1);
+    }
+
+    #[test]
+    fn capability_registry_is_deterministic_for_different_input_order() {
+        let a = json!([
+            {"type":"function","function":{"name":"beta","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"alpha","parameters":{"type":"object"}}}
+        ]);
+        let b = json!([
+            {"type":"function","function":{"name":"alpha","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"beta","parameters":{"type":"object"}}}
+        ]);
+        let first = ToolSet::from_request(Some(&a), None, None).unwrap().unwrap();
+        let second = ToolSet::from_request(Some(&b), None, None).unwrap().unwrap();
+        assert_eq!(
+            CapabilityRegistry::from_tool_set(Some(&first)),
+            CapabilityRegistry::from_tool_set(Some(&second))
+        );
     }
 
     #[test]
