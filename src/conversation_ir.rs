@@ -436,9 +436,9 @@ mod tests {
             }],
             vec![
                 TurnBoundary {
-                message_index: 0,
-                kind: TurnBoundaryKind::Start,
-            },
+                    message_index: 0,
+                    kind: TurnBoundaryKind::Start,
+                },
                 TurnBoundary {
                     message_index: 1,
                     kind: TurnBoundaryKind::Start,
