@@ -275,6 +275,50 @@ pub enum TypingStrategy {
     SharedComposer,
 }
 
+/// Whether a provider was shown to follow the client tool protocol. Unknown
+/// is not support: it is never inferred from another provider or from
+/// scripted tests, only from recorded live turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilitySupport {
+    Supported,
+    Unknown,
+}
+
+/// Client tool support of an adapter with the evidence for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientToolSupport {
+    pub support: CapabilitySupport,
+    /// Date and issue of the live evidence, or why there is none.
+    pub evidence: &'static str,
+}
+
+impl ClientToolSupport {
+    const UNVERIFIED: Self = Self {
+        support: CapabilitySupport::Unknown,
+        evidence: "no live tool-call evidence",
+    };
+}
+
+/// Capabilities of a provider as `/v1/models` reports them.
+pub(crate) fn capabilities_json(provider: &str) -> Option<serde_json::Value> {
+    let spec = ADAPTERS.iter().find(|spec| spec.id == provider)?;
+    let names = |modalities: &[Modality]| {
+        modalities
+            .iter()
+            .map(|modality| format!("{modality:?}").to_ascii_lowercase())
+            .collect::<Vec<_>>()
+    };
+    Some(serde_json::json!({
+        "client_tools": match spec.client_tools.support {
+            CapabilitySupport::Supported => "supported",
+            CapabilitySupport::Unknown => "unknown",
+        },
+        "client_tools_evidence": spec.client_tools.evidence,
+        "input": names(spec.input_modalities),
+        "output": names(spec.output_modalities),
+    }))
+}
+
 type AdapterFactory = fn(ProviderConfig) -> Arc<dyn SiteAdapter>;
 
 #[allow(dead_code)]
@@ -290,6 +334,7 @@ pub struct AdapterSpec {
     pub threads: ThreadSupport,
     pub input_modalities: &'static [Modality],
     pub output_modalities: &'static [Modality],
+    pub client_tools: ClientToolSupport,
     pub typing: TypingStrategy,
     factory: AdapterFactory,
 }
@@ -301,6 +346,7 @@ struct AdapterContract {
     threads: ThreadSupport,
     input_modalities: &'static [Modality],
     output_modalities: &'static [Modality],
+    client_tools: ClientToolSupport,
 }
 
 const fn adapter_spec(
@@ -322,6 +368,7 @@ const fn adapter_spec(
         threads: contract.threads,
         input_modalities: contract.input_modalities,
         output_modalities: contract.output_modalities,
+        client_tools: contract.client_tools,
         typing: TypingStrategy::SharedComposer,
         factory,
     }
@@ -338,6 +385,7 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::None,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(qwen::QwenAdapter { cfg }),
     ),
@@ -351,6 +399,10 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::SidebarClick,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport {
+                support: CapabilitySupport::Unknown,
+                evidence: "one small live call 2026-12-18; refuses agent-sized prompts (#1873)",
+            },
         },
         |cfg| Arc::new(metaai::MetaAIAdapter { cfg }),
     ),
@@ -364,6 +416,7 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::UrlAddressable,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(claude::ClaudeAdapter { cfg }),
     ),
@@ -377,6 +430,10 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::UrlAddressable,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport {
+                support: CapabilitySupport::Supported,
+                evidence: "live OpenCode tool loops 2026-12-18, account default model (#1984)",
+            },
         },
         |cfg| Arc::new(chatgpt::ChatGPTAdapter { cfg }),
     ),
@@ -390,6 +447,7 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::None,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(gemini::GeminiAdapter { cfg }),
     ),
@@ -403,6 +461,7 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::None,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(grok::GrokAdapter { cfg }),
     ),
@@ -416,6 +475,7 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::None,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(manus::ManusAdapter { cfg }),
     ),
@@ -429,6 +489,7 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::None,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(mistral::MistralAdapter { cfg }),
     ),
@@ -442,6 +503,7 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             threads: ThreadSupport::None,
             input_modalities: &[Modality::Text],
             output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(perplexity::PerplexityAdapter { cfg }),
     ),
@@ -5394,5 +5456,35 @@ mod provider_dom_tests {
             "unfilled ChatGPT selector"
         );
         assert!(rendered.contains(&common::js_string(chatgpt::dom::MARKDOWN_BLOCK)));
+    }
+}
+
+#[cfg(test)]
+mod client_tool_capability_tests {
+    use super::*;
+
+    #[test]
+    fn only_providers_with_live_evidence_claim_client_tools() {
+        for spec in ADAPTERS {
+            let expected = if spec.id == "chatgpt" {
+                CapabilitySupport::Supported
+            } else {
+                CapabilitySupport::Unknown
+            };
+            assert_eq!(spec.client_tools.support, expected, "{}", spec.id);
+            assert!(!spec.client_tools.evidence.is_empty(), "{}", spec.id);
+            let json = capabilities_json(spec.id).unwrap();
+            assert_eq!(json["input"], serde_json::json!(["text"]), "{}", spec.id);
+            assert_eq!(json["output"], serde_json::json!(["text"]), "{}", spec.id);
+        }
+        assert_eq!(
+            capabilities_json("chatgpt").unwrap()["client_tools"],
+            "supported"
+        );
+        assert_eq!(
+            capabilities_json("metaai").unwrap()["client_tools"],
+            "unknown"
+        );
+        assert!(capabilities_json("nonexistent").is_none());
     }
 }

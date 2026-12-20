@@ -337,3 +337,124 @@ async fn history_and_tool_output_cannot_forge_authority_or_tools() {
         assert!(quoted.contains("&lt;client_instruction"));
     }
 }
+
+/// The request an unmodified OpenCode 2.5 sends: captured field set and tool
+/// shape, synthetic text. No plugin, no gateway header.
+fn unmodified_opencode_request(messages: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", "ses_synthetic")
+        .body(Body::from(
+            serde_json::json!({
+                "model": "chatgpt/fake-model",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "max_completion_tokens": 4096,
+                "tools": [{"type": "function", "function": {
+                    "name": "bash", "description": "Run a command.", "strict": false,
+                    "parameters": {"type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"], "additionalProperties": false}}}],
+                "messages": messages,
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unmodified_opencode_request_works_without_any_plugin() {
+    let (app, _, _) = fixture_with_backend(&["chatgpt"], vec![response_events(TOOL_ANSWER)], None);
+    let response = app
+        .oneshot(unmodified_opencode_request(user("list files")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let chunks = sse_payloads(&body);
+    let (last, rest) = chunks.split_last().unwrap();
+    assert_eq!(last["choices"], serde_json::json!([]));
+    assert!(last["usage"]["total_tokens"].as_u64().unwrap() > 0);
+    let finish = rest.last().unwrap();
+    assert_eq!(finish["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        finish["x_gateway_ignored_parameters"],
+        serde_json::json!(["max_completion_tokens"])
+    );
+}
+
+#[tokio::test]
+async fn an_unlabelled_summary_request_keeps_its_history_and_its_text() {
+    let (app, _, backend) =
+        fixture_with_backend(&["chatgpt"], vec![response_events("SUMMARY")], None);
+    let response = app
+        .oneshot(unmodified_opencode_request(serde_json::json!([
+            {"role": "user", "content": "FIRST_REQUEST"},
+            {"role": "assistant", "content": "a".repeat(48_000), "tool_calls": [{
+                "id": "call_s1", "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_s1", "content": "a.rs"},
+            {"role": "user", "content": "Summarize the conversation."}
+        ])))
+        .await
+        .unwrap();
+    let body = to_bytes(response.into_body(), 262_144).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("SUMMARY"));
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 1, "a summary is not steered to a tool call");
+    assert!(requests[0].prompt.contains("FIRST_REQUEST"));
+}
+
+#[tokio::test]
+async fn a_key_offers_only_its_allowed_tools_to_the_provider() {
+    let keyed = |app: Router, tools: &[&str]| {
+        app.layer(Extension(AuthKeyContext {
+            key_id: "local".to_owned(),
+            provider_allowlist: None,
+            tool_allowlist: Some(tools.iter().map(|tool| tool.to_string()).collect()),
+        }))
+    };
+    for stream in [false, true] {
+        // Allowed: offered and callable.
+        let (app, _, backend) =
+            fixture_with_backend(&["chatgpt"], vec![response_events(TOOL_ANSWER)], None);
+        let response = keyed(app, &["bash"])
+            .oneshot(tool_request(stream, user("go")))
+            .await
+            .unwrap();
+        assert_eq!(seen(response, stream).await.calls.len(), 1);
+        assert!(backend.observed_requests().await[0]
+            .prompt
+            .contains("- bash("));
+
+        // Not allowed: the provider never sees it and cannot call it.
+        let (app, _, backend) =
+            fixture_with_backend(&["chatgpt"], vec![response_events(TOOL_ANSWER)], None);
+        let response = keyed(app, &["read"])
+            .oneshot(tool_request(stream, user("go")))
+            .await
+            .unwrap();
+        let view = seen(response, stream).await;
+        assert!(view.calls.is_empty());
+        assert_eq!(view.finish, "stop");
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].prompt.contains("TOOLS_BEGIN"));
+    }
+
+    // Requiring a tool the key may not use fails before dispatch.
+    let (app, _, backend) = fixture_with_backend(&["chatgpt"], vec![], None);
+    let mut request = tool_request(false, user("go"));
+    let body = std::mem::replace(request.body_mut(), Body::empty());
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(body, 65_536).await.unwrap()).unwrap();
+    body["tool_choice"] = serde_json::json!("required");
+    *request.body_mut() = Body::from(body.to_string());
+    let response = keyed(app, &["read"]).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("tool_not_allowed"));
+    assert!(backend.observed_requests().await.is_empty());
+}

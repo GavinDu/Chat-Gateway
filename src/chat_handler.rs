@@ -64,6 +64,10 @@ struct StreamingAttempt {
     tools: Option<crate::tool_calls::ToolSet>,
     /// One corrective follow-up for a tool request (#1984).
     tool_nudge: Option<follow_up::FollowUpPlan>,
+    /// Accepted request parameters the provider cannot apply.
+    ignored_parameters: Vec<&'static str>,
+    /// End the stream with OpenAI's usage chunk.
+    include_usage: bool,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -103,6 +107,8 @@ struct JsonAttempt<'a> {
     tools: Option<crate::tool_calls::ToolSet>,
     /// One corrective follow-up for a tool request (#1984).
     tool_nudge: Option<follow_up::FollowUpPlan>,
+    /// Accepted request parameters the provider cannot apply.
+    ignored_parameters: Vec<&'static str>,
 }
 
 /// Classify a finished answer once for both transports and audit it on tool
@@ -334,12 +340,22 @@ impl RequestRejections {
 /// HTTP 400 for a request a provider declined while no other provider could
 /// take it. The trail holds only provider names and fixed reason labels,
 /// never upstream text.
-fn all_providers_refused_response(trail: Option<&str>, reference: Option<&str>) -> Response {
+fn all_providers_refused_response(
+    trail: Option<&str>,
+    reference: Option<&str>,
+    tools_offered: bool,
+) -> Response {
     let mut message = String::from(
         "a provider declined to answer this request (for example a safety filter) and no other \
          provider could take it; rephrase or shorten the request, or remove instructions the \
          provider may reject",
     );
+    if tools_offered {
+        message.push_str(
+            "; the request offered tools, which not every provider accepts: ordinary chat without \
+             tools may still work (see x_gateway_capabilities in /v1/models)",
+        );
+    }
     if let Some(trail) = trail {
         message.push_str(" (");
         message.push_str(trail);
@@ -586,8 +602,23 @@ pub(super) async fn run(
             });
         };
 
+    if let Some(selection) = req.tool_selection.filter(|selection| selection.reduced()) {
+        state.audit.span(
+            &request_id,
+            "tool_selection",
+            None,
+            None,
+            serde_json::json!({
+                "offered": selection.offered,
+                "not_allowed": selection.not_allowed,
+                "over_budget": selection.over_budget,
+                "parameter_notes_dropped": selection.notes_dropped,
+            }),
+        );
+    }
+
     let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
-    let max_context_budget = chat_service::context_budget_for(request_kind);
+    let max_context_budget = chat_service::context_budget_for(request_kind, &req.messages);
     let context_token_budget = match crate::conversation_harness::context_budget_for_request(
         max_context_budget,
         req.tool_set.as_ref(),
@@ -873,7 +904,11 @@ pub(super) async fn run(
                     follow_up_base.clone(),
                     &provider_model,
                     provider_timeout,
-                    req.messages.iter().any(|message| message.role == "tool"),
+                    // Only while results are being returned: a later user turn
+                    // (or an unlabelled summary request) may end in text.
+                    req.messages
+                        .last()
+                        .is_some_and(|message| message.role == "tool"),
                 )
             });
             let follow_up_plan = follow_up::FollowUpPlan::for_attempt(
@@ -1096,6 +1131,8 @@ pub(super) async fn run(
                     follow_up: follow_up_plan,
                     tools: req.tool_set.clone(),
                     tool_nudge: tool_nudge_plan,
+                    ignored_parameters: req.ignored_parameters(),
+                    include_usage: req.include_usage(),
                 });
             }
 
@@ -1128,6 +1165,7 @@ pub(super) async fn run(
                 follow_up: follow_up_plan,
                 tools: req.tool_set.clone(),
                 tool_nudge: tool_nudge_plan,
+                ignored_parameters: req.ignored_parameters(),
             })
             .await;
             match response {
@@ -1347,6 +1385,7 @@ pub(super) async fn run(
         return all_providers_refused_response(
             pool_attempt_trail(&attempted).as_deref(),
             failure_reference.as_deref(),
+            req.tool_set.is_some(),
         );
     }
 

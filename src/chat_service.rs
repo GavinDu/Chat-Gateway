@@ -1761,9 +1761,16 @@ const COMPACTION_CONTEXT_BUDGET: usize = 24_000;
 /// Context window for a request. The client-reported purpose only sizes the
 /// window; request validation still bounds every request, and it is never an
 /// authorization or provider-routing input.
-pub(crate) fn context_budget_for(request_kind: &str) -> usize {
+///
+/// A standard client does not label its requests, so one that replays its own
+/// transcript may be asking for a summary: cutting that history would empty
+/// it without notice (#1999). It gets the larger window.
+pub(crate) fn context_budget_for(request_kind: &str, messages: &[ChatMessage]) -> usize {
     match request_kind {
         "compaction" => COMPACTION_CONTEXT_BUDGET,
+        "unspecified" if messages.iter().any(|message| message.role == "assistant") => {
+            COMPACTION_CONTEXT_BUDGET
+        }
         _ => CANONICAL_CONTEXT_BUDGET,
     }
 }
@@ -3803,7 +3810,7 @@ mod optional_memory_context_priority_tests {
                     None,
                     &incoming,
                     false,
-                    context_budget_for(kind),
+                    context_budget_for(kind, &incoming),
                 )
                 .await
                 .unwrap()
@@ -3818,7 +3825,22 @@ mod optional_memory_context_priority_tests {
         assert!(compaction.prompt.contains(&"h".repeat(48_000)));
         assert!(compaction.prompt.contains("Summarize the conversation."));
         assert_eq!(compaction.context_token_budget, COMPACTION_CONTEXT_BUDGET);
-        assert_eq!(context_budget_for("unspecified"), CANONICAL_CONTEXT_BUDGET);
+        let replayed = [ChatMessage {
+            role: "assistant".to_owned(),
+            content: "earlier answer".to_owned(),
+        }];
+        assert_eq!(
+            context_budget_for("unspecified", &replayed),
+            COMPACTION_CONTEXT_BUDGET
+        );
+        assert_eq!(
+            context_budget_for("unspecified", &[]),
+            CANONICAL_CONTEXT_BUDGET
+        );
+        assert_eq!(
+            context_budget_for("primary", &replayed),
+            CANONICAL_CONTEXT_BUDGET
+        );
     }
 
     #[tokio::test]

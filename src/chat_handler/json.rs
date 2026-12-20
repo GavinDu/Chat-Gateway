@@ -31,6 +31,7 @@ pub(super) async fn json_provider_response(
         follow_up,
         tools,
         tool_nudge,
+        ignored_parameters,
     } = attempt;
     let collected = state
         .chat_service
@@ -260,6 +261,9 @@ pub(super) async fn json_provider_response(
     }
     if let Some(wire) = outcome.wire(tools.is_some(), provider_tool_calls) {
         body["x_gateway_outcome"] = wire;
+    }
+    if !ignored_parameters.is_empty() {
+        body["x_gateway_ignored_parameters"] = serde_json::json!(ignored_parameters);
     }
     if let Some(reference) = reference {
         body["x_response_ref"] = serde_json::json!(reference);

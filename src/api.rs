@@ -33,13 +33,48 @@ pub(crate) struct ChatReq {
     pub(crate) tool_choice: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) parallel_tool_calls: Option<bool>,
+    /// `{"include_usage": bool}`, streaming only.
+    #[serde(default)]
+    pub(crate) stream_options: Option<serde_json::Value>,
+    /// Output limits standard clients always send. A browser provider has no
+    /// such control and cutting a finished answer would lose text, so they
+    /// are accepted and reported back as not applied.
+    #[serde(default)]
+    pub(crate) max_tokens: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_completion_tokens: Option<u64>,
     /// Validated tools of this request, set by request preparation.
     #[serde(skip)]
     pub(crate) tool_set: Option<crate::tool_calls::ToolSet>,
+    /// How `tool_set` was reduced from the tools the client offered.
+    #[serde(skip)]
+    pub(crate) tool_selection: Option<crate::tool_calls::ToolSelection>,
     // Capture unknown OpenAI-style fields so validation can return a clear
     // unsupported_parameter error instead of misreporting them as malformed JSON.
     #[serde(flatten)]
     pub(crate) unsupported_fields: HashMap<String, serde_json::Value>,
+}
+
+impl ChatReq {
+    /// Whether a streamed answer ends with OpenAI's usage chunk.
+    pub(crate) fn include_usage(&self) -> bool {
+        self.stream_options
+            .as_ref()
+            .and_then(|options| options.get("include_usage"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Accepted parameters the gateway cannot apply.
+    pub(crate) fn ignored_parameters(&self) -> Vec<&'static str> {
+        [
+            ("max_tokens", self.max_tokens),
+            ("max_completion_tokens", self.max_completion_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|_| name))
+        .collect()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -319,6 +354,31 @@ pub(crate) fn validate_chat_req(req: &ChatReq) -> Result<(), (&'static str, Stri
         return Err((
             "unsupported_parameter",
             "temperature is not supported by the current browser-backed adapters".to_string(),
+        ));
+    }
+    if let Some(options) = req.stream_options.as_ref().filter(|value| !value.is_null()) {
+        let supported = options.as_object().is_some_and(|options| {
+            options
+                .iter()
+                .all(|(name, value)| name == "include_usage" && value.is_boolean())
+        });
+        if !supported {
+            return Err((
+                "unsupported_parameter",
+                "stream_options supports only a boolean include_usage".to_string(),
+            ));
+        }
+        if !req.stream {
+            return Err((
+                "invalid_stream_options",
+                "stream_options is only valid with stream: true".to_string(),
+            ));
+        }
+    }
+    if req.max_tokens == Some(0) || req.max_completion_tokens == Some(0) {
+        return Err((
+            "invalid_max_tokens",
+            "max_tokens and max_completion_tokens must be at least 1".to_string(),
         ));
     }
     if !req.unsupported_fields.is_empty() {

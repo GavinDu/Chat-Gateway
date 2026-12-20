@@ -188,6 +188,7 @@ pub(super) fn fixture_with_audit_and_reference(
         app = app.layer(Extension(AuthKeyContext {
             key_id: "local".to_owned(),
             provider_allowlist: Some(provider_allowlist),
+            tool_allowlist: None,
         }));
     }
     if audited {
@@ -272,6 +273,7 @@ async fn memory_request(
         .layer(Extension(AuthKeyContext {
             key_id: owner.to_owned(),
             provider_allowlist: None,
+            tool_allowlist: None,
         }))
         .oneshot(
             Request::builder()
@@ -431,6 +433,7 @@ async fn authenticated_memory_routes_enforce_scope_and_owner_identity() {
             secret_hash: hash_api_key(secret),
             scopes: vec![scope.to_owned()],
             provider_allowlist: None,
+            tool_allowlist: None,
         })
         .collect(),
     };
@@ -2500,6 +2503,7 @@ async fn real_router_admin_operations_share_injected_conversation_store() {
         request.extensions_mut().insert(AuthKeyContext {
             key_id: owner.into(),
             provider_allowlist: None,
+            tool_allowlist: None,
         });
         request
     };
@@ -3872,6 +3876,7 @@ async fn imported_thread_marker_cannot_rearm_consumed_delta() {
         .layer(Extension(AuthKeyContext {
             key_id: "foreign-owner".to_owned(),
             provider_allowlist: None,
+            tool_allowlist: None,
         }))
         .oneshot(request())
         .await
@@ -4961,12 +4966,14 @@ async fn real_router_metaai_export_requires_admin_scope_and_same_owner() {
                     secret_hash: hash_api_key("synthetic-scope-key"),
                     scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
                     provider_allowlist: Some(vec!["metaai".to_owned()]),
+                    tool_allowlist: None,
                 },
                 config::ApiKeyConfig {
                     name: "other-owner".to_owned(),
                     secret_hash: hash_api_key("synthetic-other-key"),
                     scopes: vec!["admin".to_owned()],
                     provider_allowlist: None,
+                    tool_allowlist: None,
                 },
             ],
         };
