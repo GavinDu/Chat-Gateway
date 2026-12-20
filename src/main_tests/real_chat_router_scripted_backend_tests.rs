@@ -6378,8 +6378,8 @@ async fn real_router_metaai_keeps_plain_chat_when_client_tools_are_offered() {
         }
         let requests = backend.observed_requests().await;
         assert_eq!(requests.len(), 1, "plain answer must not trigger a retry");
-        assert!(requests[0].prompt.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\\n"));
-        assert!(requests[0].prompt.contains("TOOLS_BEGIN\\n"));
+        assert!(requests[0].prompt.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
+        assert!(requests[0].prompt.contains("TOOLS_BEGIN\n"));
         assert_eq!(
             state.memory.conversation_messages_for_owner(
                 "local",
