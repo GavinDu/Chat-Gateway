@@ -198,7 +198,8 @@ impl Conversation {
                 {
                     return Err(ValidationError::InvalidToolName);
                 }
-                if previous_ordinal.is_some_and(|previous| call.ordinal <= previous) {
+                let expected_ordinal = previous_ordinal.map_or(0, |previous| previous + 1);
+                if call.ordinal != expected_ordinal {
                     return Err(ValidationError::InvalidToolCallOrder);
                 }
                 previous_ordinal = Some(call.ordinal);
@@ -481,4 +482,64 @@ mod tests {
         let decoded: Conversation = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, ir);
     }
+
+    #[test]
+    fn rejects_non_contiguous_or_non_zero_tool_call_ordinals() {
+        for ordinals in [vec![1], vec![0, 2], vec![0, 0]] {
+            let mut assistant = text(MessageRole::Assistant, "working");
+            assistant.tool_calls = ordinals
+                .into_iter()
+                .enumerate()
+                .map(|(index, ordinal)| call(&format!("call_{index}"), "read", ordinal))
+                .collect();
+            assert_eq!(
+                Conversation::new(vec![assistant], vec![]).validate(),
+                Err(ValidationError::InvalidToolCallOrder)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_tool_calls_and_results_on_the_wrong_roles() {
+        let mut user_with_call = text(MessageRole::User, "request");
+        user_with_call.tool_calls = vec![call("call_1", "read", 0)];
+        assert_eq!(
+            Conversation::new(vec![user_with_call], vec![]).validate(),
+            Err(ValidationError::ToolCallsOnNonAssistant)
+        );
+
+        let mut assistant_with_result = text(MessageRole::Assistant, "answer");
+        assistant_with_result.tool_result = Some(ToolResultReference {
+            call_id: "call_1".into(),
+            name: Some("read".into()),
+        });
+        assert_eq!(
+            Conversation::new(vec![assistant_with_result], vec![]).validate(),
+            Err(ValidationError::ToolResultOnNonTool)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_ir_versions_before_interpreting_messages() {
+        let mut ir = Conversation::new(vec![text(MessageRole::User, "hello")], vec![]);
+        ir.version = CONVERSATION_IR_VERSION + 1;
+        assert_eq!(ir.validate(), Err(ValidationError::UnsupportedVersion));
+    }
+
+    #[test]
+    fn canonical_serialization_rejects_unknown_fields() {
+        let encoded = serde_json::json!({
+            "version": CONVERSATION_IR_VERSION,
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "hello"}],
+                "tool_calls": [],
+                "tool_result": null,
+                "provider_dom": {"page": "must-not-leak"}
+            }],
+            "boundaries": []
+        });
+        assert!(serde_json::from_value::<Conversation>(encoded).is_err());
+    }
+
 }
