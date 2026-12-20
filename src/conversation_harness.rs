@@ -184,7 +184,10 @@ mod tests {
             context_budget_for_request(reserve + current + 100, Some(&tools), &messages),
             Ok(100 + current)
         );
-        assert_eq!(context_budget_for_request(usize::MAX, None, &messages), Ok(usize::MAX));
+        assert_eq!(
+            context_budget_for_request(usize::MAX, None, &messages),
+            Ok(usize::MAX)
+        );
     }
 
     #[test]
@@ -200,7 +203,9 @@ mod tests {
         assert_eq!(error.required_tokens, required);
         assert_eq!(error.available_tokens, required - 1);
         assert_eq!(
-            context_budget_for_request(1, None, &messages).unwrap_err().required_tokens,
+            context_budget_for_request(1, None, &messages)
+                .unwrap_err()
+                .required_tokens,
             crate::context::current_request_tokens(&messages)
         );
     }
