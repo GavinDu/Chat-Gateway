@@ -64,6 +64,10 @@ struct StreamingAttempt {
     tools: Option<crate::tool_calls::ToolSet>,
     /// One corrective follow-up for a tool request (#1984).
     tool_nudge: Option<follow_up::FollowUpPlan>,
+    /// Accepted request parameters the provider cannot apply.
+    ignored_parameters: Vec<&'static str>,
+    /// End the stream with OpenAI's usage chunk.
+    include_usage: bool,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
@@ -103,6 +107,8 @@ struct JsonAttempt<'a> {
     tools: Option<crate::tool_calls::ToolSet>,
     /// One corrective follow-up for a tool request (#1984).
     tool_nudge: Option<follow_up::FollowUpPlan>,
+    /// Accepted request parameters the provider cannot apply.
+    ignored_parameters: Vec<&'static str>,
 }
 
 /// Classify a finished answer once for both transports and audit it on tool
@@ -587,7 +593,7 @@ pub(super) async fn run(
         };
 
     let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
-    let max_context_budget = chat_service::context_budget_for(request_kind);
+    let max_context_budget = chat_service::context_budget_for(request_kind, &req.messages);
     let context_token_budget = match crate::conversation_harness::context_budget_for_request(
         max_context_budget,
         req.tool_set.as_ref(),
@@ -873,7 +879,11 @@ pub(super) async fn run(
                     follow_up_base.clone(),
                     &provider_model,
                     provider_timeout,
-                    req.messages.iter().any(|message| message.role == "tool"),
+                    // Only while results are being returned: a later user turn
+                    // (or an unlabelled summary request) may end in text.
+                    req.messages
+                        .last()
+                        .is_some_and(|message| message.role == "tool"),
                 )
             });
             let follow_up_plan = follow_up::FollowUpPlan::for_attempt(
@@ -1096,6 +1106,8 @@ pub(super) async fn run(
                     follow_up: follow_up_plan,
                     tools: req.tool_set.clone(),
                     tool_nudge: tool_nudge_plan,
+                    ignored_parameters: req.ignored_parameters(),
+                    include_usage: req.include_usage(),
                 });
             }
 
@@ -1128,6 +1140,7 @@ pub(super) async fn run(
                 follow_up: follow_up_plan,
                 tools: req.tool_set.clone(),
                 tool_nudge: tool_nudge_plan,
+                ignored_parameters: req.ignored_parameters(),
             })
             .await;
             match response {

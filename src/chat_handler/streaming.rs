@@ -32,6 +32,8 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         follow_up,
         tools,
         tool_nudge,
+        ignored_parameters,
+        include_usage,
     } = attempt;
     let conversation_for_headers = conv_stream.clone();
     let provider_for_headers = provider_c.clone();
@@ -394,7 +396,23 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             {
                 finish["x_gateway_outcome"] = wire;
             }
+            if !ignored_parameters.is_empty() {
+                finish["x_gateway_ignored_parameters"] = serde_json::json!(ignored_parameters);
+            }
+            let usage = finish["usage"].clone();
             yield Ok(Event::default().data(finish.to_string()));
+            if include_usage {
+                // OpenAI's form: one last chunk with no choices.
+                let mut last = sse_completion_chunk(
+                    &identity,
+                    &response_model_c,
+                    serde_json::json!({}),
+                    None,
+                );
+                last["choices"] = serde_json::json!([]);
+                last["usage"] = usage;
+                yield Ok(Event::default().data(last.to_string()));
+            }
         }
         yield Ok(Event::default().data("[DONE]"));
     };

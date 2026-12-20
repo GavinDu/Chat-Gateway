@@ -2537,14 +2537,47 @@ mod api_contract_tests {
     }
 
     #[test]
-    fn explicitly_rejects_unsupported_stream_options_include_usage() {
+    fn accepts_the_parameters_every_standard_client_sends() {
+        // Captured from an unmodified OpenCode 2.5 (#1999).
+        let parse = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": true
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ChatReq>(body).unwrap()
+        };
+        let req = parse(serde_json::json!({
+            "stream_options": {"include_usage": true}, "max_completion_tokens": 4096
+        }));
+        assert!(validate_chat_req(&req).is_ok());
+        assert!(req.include_usage());
+        assert_eq!(req.ignored_parameters(), vec!["max_completion_tokens"]);
+        assert!(!parse(serde_json::json!({})).include_usage());
+
+        for (extra, code) in [
+            (
+                serde_json::json!({"stream": false, "stream_options": {"include_usage": true}}),
+                "invalid_stream_options",
+            ),
+            (serde_json::json!({"max_tokens": 0}), "invalid_max_tokens"),
+        ] {
+            assert_eq!(validate_chat_req(&parse(extra)).unwrap_err().0, code);
+        }
+    }
+
+    #[test]
+    fn explicitly_rejects_unsupported_stream_options() {
         let req = serde_json::from_value::<ChatReq>(serde_json::json!({
             "model": "auto",
             "messages": [{"role": "user", "content": "hello"}],
             "stream": true,
-            "stream_options": {"include_usage": true}
+            "stream_options": {"include_obfuscation": true}
         }))
-        .expect("stream_options should deserialize into the unsupported-field map");
+        .expect("stream_options is validated after parsing");
         let error = validate_chat_req(&req).unwrap_err();
         assert_eq!(error.0, "unsupported_parameter");
         assert!(error.1.contains("stream_options"));
