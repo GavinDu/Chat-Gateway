@@ -6143,7 +6143,10 @@ async fn real_router_tool_calls_round_trip_in_json_and_sse() {
 
         // The provider saw the protocol outside the escaped transcript.
         let requests = backend.observed_requests().await;
-        assert!(requests[0].prompt.starts_with("TOOLS_BEGIN\n"));
+        assert!(requests[0]
+            .prompt
+            .starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
+        assert!(requests[0].prompt.contains("TOOLS_BEGIN\n"));
         assert!(requests[0]
             .prompt
             .contains("- bash(command: string): Run a shell command."));
@@ -6189,7 +6192,8 @@ async fn real_router_tool_calls_round_trip_in_json_and_sse() {
         }
         let requests = backend.observed_requests().await;
         let prompt = &requests[1].prompt;
-        assert!(prompt.starts_with("TOOLS_BEGIN\n"));
+        assert!(prompt.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"));
+        assert!(prompt.contains("TOOLS_BEGIN\n"));
         let (_, current) = prompt.split_once("<current_user_request>\n").unwrap();
         assert!(
             current
@@ -6286,7 +6290,7 @@ async fn real_router_nudges_a_text_answer_after_provider_tool_use() {
         assert_eq!(requests.len(), 2, "one nudge, stream={stream}");
         let nudge = &requests[1].prompt;
         assert!(
-            nudge.starts_with("TOOLS_BEGIN\n"),
+            nudge.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\n"),
             "the nudge keeps the protocol"
         );
         assert!(nudge.contains("I&apos;ll inspect the project first."));
