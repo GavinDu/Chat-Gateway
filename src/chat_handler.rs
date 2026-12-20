@@ -594,6 +594,33 @@ pub(super) async fn run(
         };
 
     let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
+    let max_context_budget = chat_service::context_budget_for(request_kind);
+    let context_token_budget = match crate::conversation_harness::context_budget_for_request(
+        max_context_budget,
+        req.tool_set.as_ref(),
+        &req.messages,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            state.audit.span(
+                &request_id,
+                "context_budget_rejected",
+                None,
+                None,
+                serde_json::json!({
+                    "required_tokens": error.required_tokens,
+                    "available_tokens": error.available_tokens,
+                }),
+            );
+            log_lifecycle(&req.model, req.stream, "validation_error", 0, None);
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "context_budget_exceeded",
+                "the current request and required conversation instructions exceed the configured context budget",
+            );
+        }
+    };
     let chat_service::PreparedChatContext {
         memory_egress_policy,
         personal_memory_items,
@@ -609,7 +636,7 @@ pub(super) async fn run(
         conversation_id.as_deref(),
         &req.messages,
         canonical_only,
-        chat_service::context_budget_for(request_kind),
+        context_token_budget,
     )
     .await
     {

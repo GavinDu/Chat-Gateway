@@ -385,6 +385,29 @@ pub(crate) fn render_follow_up_prompt(base: &str, partial: &str, follow_up: &str
 
 /// Conservative, dependency-free estimate for browser-backed providers without
 /// authoritative tokenizer usage. Count multibyte characters separately.
+/// Estimate the mandatory current request separately from replayable history.
+/// Trailing tool results form one active request; otherwise only a final user
+/// message is mandatory. Modality references embedded in content are counted
+/// by the same Unicode-aware estimator.
+pub(crate) fn current_request_tokens(messages: &[ChatMessage]) -> usize {
+    let Some(last) = messages.last() else {
+        return 0;
+    };
+    if last.role.eq_ignore_ascii_case("tool") {
+        messages
+            .iter()
+            .rev()
+            .take_while(|message| message.role.eq_ignore_ascii_case("tool"))
+            .fold(0usize, |total, message| {
+                total.saturating_add(estimate_message_tokens(&message.content).saturating_add(8))
+            })
+    } else if last.role.eq_ignore_ascii_case("user") {
+        estimate_message_tokens(&last.content).saturating_add(8)
+    } else {
+        0
+    }
+}
+
 pub(crate) fn estimate_message_tokens(content: &str) -> usize {
     let mut ascii = 0usize;
     let mut non_ascii = 0usize;
@@ -1159,6 +1182,30 @@ mod tests {
         assert_eq!(report.messages, expected);
         assert_eq!(report.decisions.len(), 5);
         assert!(report.decisions.iter().all(|entry| entry.included));
+    }
+
+    #[test]
+    fn current_request_budget_counts_unicode_and_all_trailing_tool_results() {
+        let user = vec![m("user", "你好🙂")];
+        assert_eq!(
+            super::current_request_tokens(&user),
+            estimate_message_tokens("你好🙂") + 8
+        );
+
+        let tool_results = vec![
+            m("user", "inspect files"),
+            m("assistant", "tool call"),
+            m("tool", "first result"),
+            m("tool", "second 🦀 result"),
+        ];
+        assert_eq!(
+            super::current_request_tokens(&tool_results),
+            estimate_message_tokens("first result")
+                + 8
+                + estimate_message_tokens("second 🦀 result")
+                + 8
+        );
+        assert_eq!(super::current_request_tokens(&tool_results[..2]), 0);
     }
 
     #[test]

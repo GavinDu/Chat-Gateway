@@ -21,7 +21,47 @@ pub(crate) struct HarnessDiagnostics {
     pub tool_catalog_bytes: usize,
     pub capability_count: usize,
     pub capability_metadata_bytes: usize,
+    pub reserved_instruction_tokens: usize,
     pub total_instruction_bytes: usize,
+}
+
+/// Reserve the stable harness and complete rendered tool protocol before
+/// the transcript builder allocates the remaining budget to current request
+/// plus relevant history. The protocol is indivisible when tools are offered.
+pub(crate) fn reserved_instruction_tokens(tools: Option<&ToolSet>) -> usize {
+    let Some(tools) = tools else {
+        return 0;
+    };
+    crate::context::estimate_message_tokens(CONTRACT)
+        .saturating_add(crate::context::estimate_message_tokens(&tools.protocol()))
+        .saturating_add(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromptBudgetError {
+    pub required_tokens: usize,
+    pub available_tokens: usize,
+}
+
+/// Return the budget left for canonical request/history after reserving the
+/// stable harness and offered tool protocol. The active user message or the
+/// complete trailing tool-result group is mandatory; fail closed if those
+/// required sections cannot fit instead of preserving an over-budget suffix.
+pub(crate) fn context_budget_for_request(
+    available_tokens: usize,
+    tools: Option<&ToolSet>,
+    messages: &[crate::memory::ChatMessage],
+) -> Result<usize, PromptBudgetError> {
+    let reserved = reserved_instruction_tokens(tools);
+    let current = crate::context::current_request_tokens(messages);
+    let required = reserved.saturating_add(current);
+    if required > available_tokens {
+        return Err(PromptBudgetError {
+            required_tokens: required,
+            available_tokens,
+        });
+    }
+    Ok(available_tokens.saturating_sub(reserved))
 }
 
 pub(crate) fn diagnostics(tools: Option<&ToolSet>) -> HarnessDiagnostics {
@@ -40,6 +80,7 @@ pub(crate) fn diagnostics(tools: Option<&ToolSet>) -> HarnessDiagnostics {
         tool_catalog_bytes,
         capability_count,
         capability_metadata_bytes,
+        reserved_instruction_tokens: reserved_instruction_tokens(tools),
         total_instruction_bytes: if tools.is_some() {
             CONTRACT.len().saturating_add(tool_catalog_bytes)
         } else {
@@ -107,6 +148,7 @@ mod tests {
         assert_eq!(report.tool_catalog_bytes, 0);
         assert_eq!(report.capability_count, 0);
         assert_eq!(report.capability_metadata_bytes, 0);
+        assert_eq!(report.reserved_instruction_tokens, 0);
         assert_eq!(report.total_instruction_bytes, 0);
     }
 
@@ -130,6 +172,45 @@ mod tests {
     }
 
     #[test]
+    fn context_budget_reserves_harness_and_complete_tool_protocol() {
+        let tools = tools();
+        let messages = [crate::memory::ChatMessage {
+            role: "user".to_owned(),
+            content: "current request 🦀".to_owned(),
+        }];
+        let reserve = reserved_instruction_tokens(Some(&tools));
+        let current = crate::context::current_request_tokens(&messages);
+        assert_eq!(
+            context_budget_for_request(reserve + current + 100, Some(&tools), &messages),
+            Ok(100 + current)
+        );
+        assert_eq!(
+            context_budget_for_request(usize::MAX, None, &messages),
+            Ok(usize::MAX)
+        );
+    }
+
+    #[test]
+    fn oversized_required_request_and_tool_instructions_fail_without_truncation() {
+        let tools = tools();
+        let messages = [crate::memory::ChatMessage {
+            role: "user".to_owned(),
+            content: "🦀".repeat(64),
+        }];
+        let required = reserved_instruction_tokens(Some(&tools))
+            + crate::context::current_request_tokens(&messages);
+        let error = context_budget_for_request(required - 1, Some(&tools), &messages).unwrap_err();
+        assert_eq!(error.required_tokens, required);
+        assert_eq!(error.available_tokens, required - 1);
+        assert_eq!(
+            context_budget_for_request(1, None, &messages)
+                .unwrap_err()
+                .required_tokens,
+            crate::context::current_request_tokens(&messages)
+        );
+    }
+
+    #[test]
     fn harness_hash_and_budget_diagnostics_are_deterministic() {
         let first = diagnostics(Some(&tools()));
         let second = diagnostics(Some(&tools()));
@@ -139,6 +220,7 @@ mod tests {
         assert!(first.tool_catalog_bytes > 0);
         assert_eq!(first.capability_count, 1);
         assert!(first.capability_metadata_bytes > 0);
+        assert!(first.reserved_instruction_tokens > 0);
         assert_eq!(
             first.total_instruction_bytes,
             first.contract_bytes + first.tool_catalog_bytes
