@@ -31,6 +31,8 @@ pub struct ProviderChunk {
 
 /// Why a provider response could not be normalized into a successful turn.
 /// Kept separate from provider refusal and transport/delivery failures.
+/// This boundary type is intentionally staged before adapter mappings land.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MalformedProviderOutputKind {
     InvalidToolCall,
@@ -43,6 +45,8 @@ pub enum MalformedProviderOutputKind {
 /// This is a boundary contract, not a claim that every adapter already emits
 /// every variant. Adapters must map only evidence they can establish; unknown
 /// capability support must never be promoted to supported by inference.
+/// The variants remain staged until evidence-backed adapter mappings are added.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum NormalizedProviderOutcome {
     FinalAnswer(String),
@@ -56,6 +60,8 @@ pub enum NormalizedProviderOutcome {
 }
 
 /// Conservative tri-state capability declaration. Unknown is not support.
+/// Adapter declarations are added in a later independently tested slice.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CapabilitySupport {
     Supported,
