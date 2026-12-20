@@ -404,23 +404,55 @@ mod tests {
             text(MessageRole::User, "second"),
         ];
         let valid = vec![
-            TurnBoundary { message_index: 0, kind: TurnBoundaryKind::Start },
-            TurnBoundary { message_index: 1, kind: TurnBoundaryKind::End },
-            TurnBoundary { message_index: 2, kind: TurnBoundaryKind::Start },
-            TurnBoundary { message_index: 2, kind: TurnBoundaryKind::End },
+            TurnBoundary {
+                    message_index: 0,
+                    kind: TurnBoundaryKind::Start,
+                },
+            TurnBoundary {
+                    message_index: 1,
+                    kind: TurnBoundaryKind::End,
+                },
+            TurnBoundary {
+                    message_index: 2,
+                    kind: TurnBoundaryKind::Start,
+                },
+            TurnBoundary {
+                    message_index: 2,
+                    kind: TurnBoundaryKind::End,
+                },
         ];
-        assert!(Conversation::new(messages.clone(), valid).validate().is_ok());
+        assert!(Conversation::new(messages.clone(), valid)
+            .validate()
+            .is_ok());
 
         let invalid_sequences = vec![
-            vec![TurnBoundary { message_index: 0, kind: TurnBoundaryKind::End }],
-            vec![TurnBoundary { message_index: 0, kind: TurnBoundaryKind::Start }],
+            vec![TurnBoundary {
+                    message_index: 0,
+                    kind: TurnBoundaryKind::End,
+                }],
+            vec![TurnBoundary {
+                    message_index: 0,
+                    kind: TurnBoundaryKind::Start,
+                }],
             vec![
-                TurnBoundary { message_index: 0, kind: TurnBoundaryKind::Start },
-                TurnBoundary { message_index: 1, kind: TurnBoundaryKind::Start },
+                TurnBoundary {
+                    message_index: 0,
+                    kind: TurnBoundaryKind::Start,
+                },
+                TurnBoundary {
+                    message_index: 1,
+                    kind: TurnBoundaryKind::Start,
+                },
             ],
             vec![
-                TurnBoundary { message_index: 2, kind: TurnBoundaryKind::Start },
-                TurnBoundary { message_index: 1, kind: TurnBoundaryKind::End },
+                TurnBoundary {
+                    message_index: 2,
+                    kind: TurnBoundaryKind::Start,
+                },
+                TurnBoundary {
+                    message_index: 1,
+                    kind: TurnBoundaryKind::End,
+                },
             ],
         ];
         for boundaries in invalid_sequences {
