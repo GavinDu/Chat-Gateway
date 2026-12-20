@@ -6043,14 +6043,22 @@ mod refusal_routing_and_follow_up {
 
 /// OpenCode-shaped tool request (#1980).
 fn tool_request(stream: bool, messages: serde_json::Value) -> Request<Body> {
+    tool_request_for_provider("chatgpt", stream, messages)
+}
+
+fn tool_request_for_provider(
+    provider: &str,
+    stream: bool,
+    messages: serde_json::Value,
+) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
-        .header("X-Conversation-Id", "router_tools_001")
+        .header("X-Conversation-Id", format!("router_tools_{provider}_001"))
         .body(Body::from(
             serde_json::json!({
-                "model": "chatgpt/fake-model",
+                "model": format!("{provider}/fake-model"),
                 "stream": stream,
                 "tool_choice": "auto",
                 "tools": [{"type": "function", "function": {
@@ -6314,6 +6322,63 @@ async fn real_router_does_not_nudge_a_plain_text_answer() {
             backend.observed_requests().await.len(),
             1,
             "stream={stream}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_router_metaai_keeps_plain_chat_when_client_tools_are_offered() {
+    // Tool availability is optional: a provider may answer normally without
+    // returning a client tool call. Keep this regression independent of live
+    // Meta AI tool-protocol acceptance.
+    for stream in [false, true] {
+        let (app, state, backend) = fixture_with_backend(
+            &["metaai"],
+            vec![response_events("I can explain the approach without running a tool.")],
+            None,
+        );
+        let messages = serde_json::json!([{
+            "role": "user",
+            "content": "Explain how you would inspect a Rust module."
+        }]);
+        let response = app
+            .oneshot(tool_request_for_provider("metaai", stream, messages))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "stream={stream}");
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        if stream {
+            let chunks = sse_payloads(&body);
+            let text: String = chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert!(text.contains("I can explain the approach"), "{text}");
+            assert!(chunks
+                .iter()
+                .all(|chunk| chunk["choices"][0]["delta"].get("tool_calls").is_none()));
+            assert!(chunks.iter().any(|chunk| {
+                chunk["choices"][0]["finish_reason"].as_str() == Some("stop")
+            }));
+        } else {
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                payload["choices"][0]["message"]["content"],
+                "I can explain the approach without running a tool."
+            );
+            assert!(payload["choices"][0]["message"].get("tool_calls").is_none());
+            assert_eq!(payload["choices"][0]["finish_reason"], "stop");
+        }
+        let requests = backend.observed_requests().await;
+        assert_eq!(requests.len(), 1, "plain answer must not trigger a retry");
+        assert!(requests[0].prompt.starts_with("GATEWAY_CONVERSATION_HARNESS_BEGIN\\n"));
+        assert!(requests[0].prompt.contains("TOOLS_BEGIN\\n"));
+        assert_eq!(
+            state.memory.conversation_messages_for_owner(
+                "local",
+                "router_tools_metaai_001"
+            ).unwrap().last().unwrap().content,
+            "I can explain the approach without running a tool."
         );
     }
 }
