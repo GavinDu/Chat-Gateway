@@ -166,23 +166,26 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             segment.first_event_elapsed = first_content_elapsed;
             break segment;
         };
-        // A tool request's answer is still held here. Text while the
-        // provider ran its own tools gets one corrective follow-up (#1984).
+        // A tool request's answer is still held here. One that cannot
+        // continue the client's work gets one corrective follow-up (#1984).
+        let mut provider_tool_calls = collected.provider_tool_calls;
         let mut collected = collected;
         let mut nudged = false;
         if let (None, Some(plan)) = (collected.error.as_ref(), tool_nudge.as_ref()) {
-            if follow_up::needs_tool_nudge(tools.as_ref(), plan, &collected.content, collected.provider_tool_calls) {
+            if let Some(plan) = plan.nudge_for(tools.as_ref(), &collected.content, collected.provider_tool_calls) {
                 follow_up::record_tool_nudge(&state_c, &request_id_c, &provider_c, collected.provider_tool_calls);
-                match follow_up::send(&state_c, &provider_c, plan, &collected.content, diagnostics.correlation()).await {
+                match follow_up::send(&state_c, &provider_c, &plan, &collected.content, diagnostics.correlation()).await {
                     Ok(events) => {
                         let continued = state_c
                             .chat_service
                             .collect_with_idle_timeout(events, Instant::now(), plan.timeout, idle_timeout_c)
                             .await;
-                        if continued.error.is_none() && follow_up::nudge_called_a_tool(tools.as_ref(), &continued.content) {
-                            let separator = follow_up::separator(&collected.content);
-                            collected.content.push_str(separator);
-                            collected.content.push_str(&continued.content);
+                        provider_tool_calls += continued.provider_tool_calls;
+                        if let (None, Some(merged)) = (
+                            continued.error,
+                            follow_up::merge_nudge(tools.as_ref(), &collected.content, &continued.content),
+                        ) {
+                            collected.content = merged;
                             nudged = true;
                         }
                     }
@@ -218,16 +221,16 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 provider: &provider_c,
                 stage: "sse_completion",
                 reason: safe_backend_reason(Some(error.kind)),
+                kind: Some(error.kind),
                 provider_started: provider_started_c,
             });
         } else {
             diagnostics.audit_response(&full, followed_up);
         }
-        let (full, tool_reply) = if provider_gateway_error.is_none() {
-            resolve_tool_reply(tools.as_ref(), full, &diagnostics)
-        } else {
-            (full, None)
-        };
+        let outcome = provider_gateway_error
+            .is_none()
+            .then(|| resolve_turn(tools.as_ref(), full.clone(), provider_tool_calls, &diagnostics));
+        let full = outcome.as_ref().map_or(full, |outcome| outcome.stored_turn());
         let stream_error = provider_gateway_error.as_ref().map(|error| {
             // Name the failed provider and its stable error category: the
             // terminal chunk is what a retrying client actually reads.
@@ -332,12 +335,11 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 return;
             }
             let mut finish_reason = "stop";
+            // Set whenever the stream had no error, which is this branch.
+            let calls = outcome.as_ref().map_or(&[][..], |outcome| outcome.calls());
             if tools.is_some() {
                 // The held answer goes out now: its text, then any calls.
-                let text = match &tool_reply {
-                    Some((text, _)) => text.as_str(),
-                    None => full.as_str(),
-                };
+                let text = outcome.as_ref().map_or("", |outcome| outcome.text());
                 if !text.is_empty() {
                     let data = sse_completion_chunk(
                         &identity,
@@ -347,7 +349,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                     );
                     yield Ok(Event::default().data(data.to_string()));
                 }
-                if let Some((_, calls)) = &tool_reply {
+                if !calls.is_empty() {
                     let data = sse_completion_chunk(
                         &identity,
                         &response_model_c,
@@ -360,7 +362,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                     finish_reason = "tool_calls";
                 }
             }
-            if let Some(reference) = reference.as_deref().filter(|_| tool_reply.is_none()) {
+            if let Some(reference) = reference.as_deref().filter(|_| calls.is_empty()) {
                 let data = sse_completion_chunk(
                     &identity,
                     &response_model_c,
@@ -385,6 +387,12 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             finish["x_request_id"] = serde_json::json!(request_id_c);
             if let Some(reference) = reference {
                 finish["x_response_ref"] = serde_json::json!(reference);
+            }
+            if let Some(wire) = outcome
+                .as_ref()
+                .and_then(|outcome| outcome.wire(tools.is_some(), provider_tool_calls))
+            {
+                finish["x_gateway_outcome"] = wire;
             }
             yield Ok(Event::default().data(finish.to_string()));
         }

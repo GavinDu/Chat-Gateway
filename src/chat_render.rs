@@ -103,7 +103,7 @@ pub(crate) fn tool_calls_json(
                 let mut entry = serde_json::json!({
                     "id": call.id,
                     "type": "function",
-                    "function": { "name": call.name, "arguments": call.arguments },
+                    "function": { "name": call.name, "arguments": call.arguments_json() },
                 });
                 if with_index {
                     entry["index"] = serde_json::json!(index);

@@ -84,17 +84,18 @@ pub(super) async fn json_provider_response(
         }
         followed_up = true;
     }
-    // A tool request answered with text while the provider ran its own
-    // tools gets one corrective follow-up (#1984); its answer is appended.
+    let mut provider_tool_calls = collected.provider_tool_calls;
+    // A tool request whose answer cannot continue the client's work gets one
+    // corrective follow-up (#1984).
     if let (None, Some(plan)) = (failed.as_ref(), tool_nudge.as_ref()) {
-        if follow_up::needs_tool_nudge(tools.as_ref(), plan, &full, collected.provider_tool_calls) {
+        if let Some(plan) = plan.nudge_for(tools.as_ref(), &full, collected.provider_tool_calls) {
             follow_up::record_tool_nudge(
                 state,
                 request_id,
                 provider,
                 collected.provider_tool_calls,
             );
-            match follow_up::send(state, provider, plan, &full, diagnostics.correlation()).await {
+            match follow_up::send(state, provider, &plan, &full, diagnostics.correlation()).await {
                 Ok(events) => {
                     let continued = state
                         .chat_service
@@ -106,11 +107,12 @@ pub(super) async fn json_provider_response(
                         )
                         .await;
                     // A failed nudge keeps the original, complete answer.
-                    if continued.error.is_none()
-                        && follow_up::nudge_called_a_tool(tools.as_ref(), &continued.content)
-                    {
-                        full.push_str(follow_up::separator(&full));
-                        full.push_str(&continued.content);
+                    provider_tool_calls += continued.provider_tool_calls;
+                    if let (None, Some(merged)) = (
+                        continued.error,
+                        follow_up::merge_nudge(tools.as_ref(), &full, &continued.content),
+                    ) {
+                        full = merged;
                         followed_up = true;
                     }
                 }
@@ -141,6 +143,7 @@ pub(super) async fn json_provider_response(
             provider,
             stage: "json_completion",
             reason: safe_backend_reason(Some(error.kind)),
+            kind: Some(error.kind),
             provider_started,
         });
         let message = error.to_string();
@@ -176,7 +179,8 @@ pub(super) async fn json_provider_response(
     diagnostics.audit_response(&full, followed_up);
     // A tool request's answer is stored in its canonical transcript form so
     // the client's replayed history matches the stored conversation.
-    let (full, tool_reply) = resolve_tool_reply(tools.as_ref(), full, &diagnostics);
+    let outcome = resolve_turn(tools.as_ref(), full, provider_tool_calls, &diagnostics);
+    let full = outcome.stored_turn();
 
     // A follow-up answered in a new provider chat: neither thread holds
     // this exact turn, so none is recorded for reuse.
@@ -237,8 +241,10 @@ pub(super) async fn json_provider_response(
     // Stored memory keeps the plain answer; only the delivered copy carries
     // the reference. Tool calls carry it only in `x_response_ref`: their
     // text goes back to the model as history.
-    let delivered = match (&reference, &tool_reply) {
-        (Some(reference), None) => format!("{full}{}", crate::response_ref::footer(reference)),
+    let delivered = match &reference {
+        Some(reference) if outcome.calls().is_empty() => {
+            format!("{full}{}", crate::response_ref::footer(reference))
+        }
         _ => full,
     };
     let mut body = json_completion_body(
@@ -249,8 +255,11 @@ pub(super) async fn json_provider_response(
         &delivered,
         prompt_tokens,
     );
-    if let Some((text, calls)) = &tool_reply {
-        body = crate::chat_render::into_tool_calls_body(body, text, calls);
+    if !outcome.calls().is_empty() {
+        body = crate::chat_render::into_tool_calls_body(body, outcome.text(), outcome.calls());
+    }
+    if let Some(wire) = outcome.wire(tools.is_some(), provider_tool_calls) {
+        body["x_gateway_outcome"] = wire;
     }
     if let Some(reference) = reference {
         body["x_response_ref"] = serde_json::json!(reference);

@@ -11,6 +11,7 @@ use crate::chat_render::{
     completion_response_headers, json_completion_body, sse_completion_chunk, CompletionIdentity,
 };
 use crate::chat_request::{prepare_chat_request, PreparedChatRequest};
+use crate::turn_outcome::TurnOutcome;
 
 mod follow_up;
 mod json;
@@ -104,37 +105,24 @@ struct JsonAttempt<'a> {
     tool_nudge: Option<follow_up::FollowUpPlan>,
 }
 
-/// A finished answer on a tool request (#1980). Returns the answer in its
-/// stored transcript form plus the text and calls to deliver; `None` calls
-/// means an ordinary text answer.
-fn resolve_tool_reply(
+/// Classify a finished answer once for both transports and audit it on tool
+/// requests (#1995).
+fn resolve_turn(
     tools: Option<&crate::tool_calls::ToolSet>,
     answer: String,
+    provider_tool_calls: u32,
     diagnostics: &chat_service::AttemptDiagnostics,
-) -> (String, Option<(String, Vec<crate::tool_calls::ToolCall>)>) {
-    use crate::tool_calls::ToolReply;
-    let Some(tools) = tools else {
-        return (answer, None);
-    };
-    match tools.parse_reply(&answer) {
-        ToolReply::Text => {
-            diagnostics.audit_tool_reply(tools.len(), "text", 0, None);
-            (answer, None)
-        }
-        ToolReply::Invalid { reason } => {
-            diagnostics.audit_tool_reply(tools.len(), "invalid", 0, Some(reason));
-            (answer, None)
-        }
-        ToolReply::Calls { text, calls } => {
-            diagnostics.audit_tool_reply(tools.len(), "calls", calls.len(), None);
-            let pairs: Vec<(String, String)> = calls
-                .iter()
-                .map(|call| (call.name.clone(), call.arguments.clone()))
-                .collect();
-            let stored = crate::tool_calls::render_assistant_turn(&text, &pairs);
-            (stored, Some((text, calls)))
-        }
+) -> TurnOutcome {
+    let outcome = TurnOutcome::from_answer(tools, answer, provider_tool_calls);
+    if let Some(tools) = tools {
+        let (label, reason) = match &outcome {
+            TurnOutcome::ClientToolCalls { .. } => ("calls", None),
+            TurnOutcome::MalformedOutput { reason, .. } => ("invalid", Some(*reason)),
+            _ => ("text", None),
+        };
+        diagnostics.audit_tool_reply(tools.len(), label, outcome.calls().len(), reason);
     }
+    outcome
 }
 
 /// One provider's last outcome in the pool loop, for the human-readable
@@ -388,6 +376,8 @@ struct AttemptFailure<'a> {
     provider: &'a str,
     stage: &'static str,
     reason: &'static str,
+    /// Typed cause; `None` when the provider was skipped, not tried.
+    kind: Option<chat_backend::GatewayErrorKind>,
     provider_started: Instant,
 }
 
@@ -426,6 +416,9 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
         serde_json::json!({
             "stage": failure.stage,
             "reason": failure.reason,
+            "outcome": failure.kind.map(|kind| {
+                TurnOutcome::from_error(kind, failure.stage != "backend_admission").label()
+            }),
             "duration_ms": duration_ms,
         }),
     );
@@ -809,6 +802,7 @@ pub(super) async fn run(
                         } else {
                             "candidate_skipped"
                         },
+                        kind: busy.then_some(chat_backend::GatewayErrorKind::ProviderBusy),
                         provider_started: request_started,
                     });
                     last_err = Some(message);
@@ -957,6 +951,7 @@ pub(super) async fn run(
                         provider: &provider_name,
                         stage: "backend_admission",
                         reason: admission_reason,
+                        kind: Some(e.kind),
                         provider_started,
                     });
                     last_err = Some(e.to_string());
@@ -985,6 +980,17 @@ pub(super) async fn run(
                     chat_service::FirstEvent::EmptyCompletion => "empty_completion",
                     chat_service::FirstEvent::Closed => "stream_closed_before_content",
                     chat_service::FirstEvent::Chunk(_) => "unclassified",
+                };
+                let first_failure_kind = match &first_event {
+                    chat_service::FirstEvent::Timeout => {
+                        Some(chat_backend::GatewayErrorKind::Timeout)
+                    }
+                    chat_service::FirstEvent::Error(error) => Some(error.kind),
+                    chat_service::FirstEvent::EmptyCompletion
+                    | chat_service::FirstEvent::Closed => {
+                        Some(chat_backend::GatewayErrorKind::ProviderFailure)
+                    }
+                    chat_service::FirstEvent::Chunk(_) => None,
                 };
                 diagnostics.observe_first_event(&first_event);
                 let first = match chat_service::classify_initial_stream_event(first_event) {
@@ -1017,6 +1023,7 @@ pub(super) async fn run(
                             provider: &provider_name,
                             stage: "first_stream_event",
                             reason: first_failure_reason,
+                            kind: first_failure_kind,
                             provider_started,
                         });
                         last_err = Some(message);

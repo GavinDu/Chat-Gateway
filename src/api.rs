@@ -3,9 +3,17 @@ pub(crate) mod health;
 pub(crate) mod models;
 pub(crate) mod ops;
 
-use crate::{chat_backend::Role, context, memory::ChatMessage};
+use crate::{
+    chat_backend::Role,
+    context,
+    conversation_ir::{
+        ContentPart, Conversation, Message as CanonicalMessage, MessageRole, ToolCall,
+        ToolResultReference,
+    },
+    memory::ChatMessage,
+};
 use axum::{response::IntoResponse, Json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(serde::Deserialize)]
 pub(crate) struct ChatReq {
@@ -130,25 +138,42 @@ where
     D: serde::Deserializer<'de>,
 {
     let messages = <Vec<WireTextMessage> as serde::Deserialize>::deserialize(deserializer)?;
-    // Tool results name their call by id; the transcript names the tool.
-    let mut call_names: HashMap<String, String> = HashMap::new();
-    let mut resolved_call_ids: HashSet<String> = HashSet::new();
-    messages
+    // An unknown role has no canonical form. Hand the messages on as they
+    // are: `validate_chat_req` always rejects them with its typed error.
+    if messages
+        .iter()
+        .any(|message| MessageRole::parse(&message.role).is_none())
+    {
+        return messages
+            .into_iter()
+            .enumerate()
+            .map(|(index, message)| {
+                Ok(ChatMessage {
+                    content: wire_content_to_text(index, message.content)
+                        .map_err(serde::de::Error::custom)?,
+                    role: message.role,
+                })
+            })
+            .collect();
+    }
+    let messages = messages
         .into_iter()
         .enumerate()
-        .map(|(index, message)| {
-            wire_message_to_text(index, message, &mut call_names, &mut resolved_call_ids)
-                .map_err(serde::de::Error::custom)
+        .map(|(index, message)| wire_to_canonical(index, message).map_err(serde::de::Error::custom))
+        .collect::<Result<Vec<_>, D::Error>>()?;
+    let conversation = Conversation::new(messages, Vec::new());
+    conversation.validate_at().map_err(|(index, error)| {
+        serde::de::Error::custom(match index {
+            Some(index) => format!("messages[{index}]{error}"),
+            None => format!("messages{error}"),
         })
-        .collect()
+    })?;
+    Ok(conversation.transcript())
 }
 
-fn wire_message_to_text(
-    index: usize,
-    message: WireTextMessage,
-    call_names: &mut HashMap<String, String>,
-    resolved_call_ids: &mut HashSet<String>,
-) -> Result<ChatMessage, String> {
+/// One wire message in canonical form. Rules about the whole conversation
+/// (call ids, result association, roles) belong to `Conversation::validate`.
+fn wire_to_canonical(index: usize, message: WireTextMessage) -> Result<CanonicalMessage, String> {
     let WireTextMessage {
         role,
         content,
@@ -156,109 +181,63 @@ fn wire_message_to_text(
         tool_call_id,
         name,
     } = message;
-    let has_calls = tool_calls.as_ref().is_some_and(|calls| !calls.is_empty());
-    let content = match content {
-        // An assistant turn that only called tools has no content.
-        serde_json::Value::Null if has_calls => String::new(),
-        content => wire_content_to_text(index, content)?,
-    };
-    if tool_calls.is_some() && role != "assistant" {
+    let role = MessageRole::parse(&role)
+        .ok_or_else(|| format!("messages[{index}].role is not supported"))?;
+    if tool_calls.is_some() && role != MessageRole::Assistant {
         return Err(format!(
             "messages[{index}].tool_calls is only valid on assistant messages"
         ));
     }
-    if tool_call_id.is_some() && role != "tool" {
+    if name
+        .as_deref()
+        .is_some_and(|name| !crate::tool_calls::valid_tool_name(name))
+    {
         return Err(format!(
-            "messages[{index}].tool_call_id is only valid on tool messages"
+            "messages[{index}].name must be 1-64 letters, digits, '_', '-' or '.'"
         ));
     }
-    if let Some(name) = &name {
-        if !crate::tool_calls::valid_tool_name(name) {
-            return Err(format!(
-                "messages[{index}].name must be 1-64 letters, digits, '_', '-' or '.'"
-            ));
-        }
-    }
-    let content = match role.as_str() {
+    let tool_calls = tool_calls.unwrap_or_default();
+    let text = match content {
+        // An assistant turn that only called tools has no content.
+        serde_json::Value::Null if !tool_calls.is_empty() => String::new(),
+        content => wire_content_to_text(index, content)?,
+    };
+    let text = match role {
         // Earlier answers come back with the gateway's response reference
         // appended; providers and conversation snapshots never see it.
-        "assistant" => {
-            let text = crate::response_ref::strip_footer(&content).to_owned();
-            let mut calls = Vec::new();
-            for (call_index, call) in tool_calls.unwrap_or_default().into_iter().enumerate() {
-                let at = format!("messages[{index}].tool_calls[{call_index}]");
-                if call.kind.as_deref().is_some_and(|kind| kind != "function") {
-                    return Err(format!("{at}.type must be 'function'"));
-                }
-                if !crate::tool_calls::valid_tool_name(&call.function.name) {
-                    return Err(format!("{at}.function.name is not a valid tool name"));
-                }
-                if call.id.is_empty()
-                    || call.id.len() > 128
-                    || !call.id.is_ascii()
-                    || call.id.chars().any(char::is_control)
-                {
-                    return Err(format!(
-                        "{at}.id must be a nonempty ASCII identifier of at most 128 bytes"
-                    ));
-                }
-                if call_names
-                    .insert(call.id.clone(), call.function.name.clone())
-                    .is_some()
-                {
-                    return Err(format!("{at}.id duplicates an earlier tool call id"));
-                }
-                calls.push((
-                    call.function.name,
-                    call.function.arguments.unwrap_or_else(|| "{}".to_owned()),
+        MessageRole::Assistant => crate::response_ref::strip_footer(&text).to_owned(),
+        _ => text,
+    };
+    let tool_calls = tool_calls
+        .into_iter()
+        .enumerate()
+        .map(|(call_index, call)| {
+            if call.kind.as_deref().is_some_and(|kind| kind != "function") {
+                return Err(format!(
+                    "messages[{index}].tool_calls[{call_index}].type must be 'function'"
                 ));
             }
-            if calls.is_empty() {
-                text
-            } else {
-                crate::tool_calls::render_assistant_turn(&text, &calls)
-            }
-        }
-        "tool" => {
-            let tool = match tool_call_id.as_deref() {
-                Some(id) => {
-                    if id.is_empty()
-                        || id.len() > 128
-                        || !id.is_ascii()
-                        || id.chars().any(char::is_control)
-                    {
-                        return Err(format!(
-                            "messages[{index}].tool_call_id must be a nonempty ASCII identifier of at most 128 bytes"
-                        ));
-                    }
-                    let mapped = call_names.get(id).ok_or_else(|| {
-                        format!(
-                            "messages[{index}].tool_call_id does not match an earlier assistant tool call"
-                        )
-                    })?;
-                    if resolved_call_ids.contains(id) {
-                        return Err(format!(
-                            "messages[{index}].tool_call_id has more than one result"
-                        ));
-                    }
-                    if name
-                        .as_deref()
-                        .is_some_and(|provided| provided != mapped.as_str())
-                    {
-                        return Err(format!(
-                            "messages[{index}].name does not match tool_call_id"
-                        ));
-                    }
-                    resolved_call_ids.insert(id.to_owned());
-                    Some(mapped.as_str())
-                }
-                None => name.as_deref(),
-            };
-            crate::tool_calls::render_tool_result(tool, &content)
-        }
-        _ => content,
-    };
-    Ok(ChatMessage { role, content })
+            let arguments = call.function.arguments.unwrap_or_else(|| "{}".to_owned());
+            Ok(ToolCall {
+                id: call.id,
+                name: call.function.name,
+                arguments: serde_json::from_str(&arguments)
+                    .unwrap_or(serde_json::Value::String(arguments)),
+                ordinal: call_index as u32,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let tool_result =
+        (role == MessageRole::Tool || tool_call_id.is_some()).then_some(ToolResultReference {
+            call_id: tool_call_id,
+            name,
+        });
+    Ok(CanonicalMessage {
+        role,
+        content: vec![ContentPart::Text { text }],
+        tool_calls,
+        tool_result,
+    })
 }
 
 /// Validate request semantics separately from JSON decoding so the contract
@@ -736,6 +715,25 @@ mod tool_call_association_contract_tests {
         assert!(error
             .to_string()
             .contains("tool_call_id must be a nonempty ASCII identifier"));
+    }
+
+    #[test]
+    fn legacy_results_and_non_json_arguments_keep_their_text() {
+        let req = request(serde_json::json!([
+            {"role": "user", "content": "go"},
+            {"role": "tool", "name": "read", "content": "named"},
+            {"role": "tool", "content": "bare"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "read", "arguments": "not json"}}]},
+        ]))
+        .unwrap();
+        assert_eq!(req.messages[1].content, "Result of tool `read`:\nnamed");
+        assert_eq!(req.messages[2].content, "Tool result:\nbare");
+        assert_eq!(
+            req.messages[3].content,
+            "```tool_call\n{\"name\":\"read\",\"arguments\":\"not json\"}\n```"
+        );
     }
 
     #[test]

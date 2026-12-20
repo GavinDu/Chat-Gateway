@@ -129,13 +129,7 @@ impl CapabilityRegistry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ToolCall {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    /// Arguments as a compact JSON object string (the OpenAI wire form).
-    pub(crate) arguments: String,
-}
+pub(crate) use crate::conversation_ir::ToolCall;
 
 /// What the model answered on a tool-enabled request.
 #[derive(Debug, Clone, PartialEq)]
@@ -349,6 +343,7 @@ impl ToolSet {
                         id: new_call_id(),
                         name,
                         arguments,
+                        ordinal: calls.len() as u32,
                     });
                     spans.push((block.start, block.end));
                 }
@@ -395,15 +390,13 @@ pub(crate) fn with_protocol(tools: Option<&ToolSet>, prompt: String) -> String {
 /// The transcript form of an assistant turn that called tools. Used both for
 /// the answer the gateway stores and for history the client sends back, so
 /// the two stay identical.
-pub(crate) fn render_assistant_turn(text: &str, calls: &[(String, String)]) -> String {
+pub(crate) fn render_assistant_turn(text: &str, calls: &[ToolCall]) -> String {
     let mut out = text.trim().to_owned();
-    for (name, arguments) in calls {
+    for call in calls {
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        let arguments = serde_json::from_str::<Value>(arguments)
-            .unwrap_or_else(|_| Value::String(arguments.clone()));
-        let call = serde_json::json!({ "name": name, "arguments": arguments });
+        let call = serde_json::json!({ "name": call.name, "arguments": call.arguments });
         out.push_str("```");
         out.push_str(FENCE_LANGUAGE);
         out.push('\n');
@@ -572,9 +565,9 @@ fn fenced_blocks(text: &str) -> Vec<Block> {
     blocks
 }
 
-/// `(name, arguments JSON)` from a block body; tolerant of HTML entities a
+/// `(name, arguments object)` from a block body; tolerant of HTML entities a
 /// provider transcript may have introduced and of `parameters`/`args` keys.
-fn parse_call(body: &str) -> Option<(String, String)> {
+fn parse_call(body: &str) -> Option<(String, Value)> {
     let value = serde_json::from_str::<Value>(body.trim())
         .ok()
         .or_else(|| serde_json::from_str::<Value>(unescape_entities(body.trim()).as_str()).ok())?;
@@ -597,7 +590,7 @@ fn parse_call(body: &str) -> Option<(String, String)> {
         Value::Null => Value::Object(Map::new()),
         _ => return None,
     };
-    Some((name, arguments.to_string()))
+    Some((name, arguments))
 }
 
 fn unescape_entities(text: &str) -> String {
@@ -807,7 +800,8 @@ mod tests {
         assert_eq!(text, "I'll look first.");
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "bash");
-        assert_eq!(calls[0].arguments, r#"{"command":"ls -la"}"#);
+        assert_eq!(calls[0].arguments_json(), r#"{"command":"ls -la"}"#);
+        assert_eq!((calls[0].ordinal, calls[1].ordinal), (0, 1));
         assert_eq!(calls[1].name, "read");
         assert!(calls[0].id.starts_with("call_") && calls[0].id != calls[1].id);
     }
@@ -824,7 +818,7 @@ mod tests {
             let ToolReply::Calls { calls, .. } = set.parse_reply(answer) else {
                 panic!("expected a call in {answer}");
             };
-            assert_eq!(calls[0].arguments, r#"{"command":"pwd"}"#, "{answer}");
+            assert_eq!(calls[0].arguments_json(), r#"{"command":"pwd"}"#, "{answer}");
         }
     }
 
@@ -869,7 +863,7 @@ mod tests {
             panic!()
         };
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments, r#"{"command":"a"}"#);
+        assert_eq!(calls[0].arguments_json(), r#"{"command":"a"}"#);
     }
 
     #[test]
@@ -877,7 +871,12 @@ mod tests {
         let set = opencode_like();
         let rendered = render_assistant_turn(
             "Checking.",
-            &[("bash".to_owned(), r#"{"command":"ls"}"#.to_owned())],
+            &[ToolCall {
+                id: "call_1".to_owned(),
+                name: "bash".to_owned(),
+                arguments: json!({"command": "ls"}),
+                ordinal: 0,
+            }],
         );
         assert_eq!(
             rendered,
@@ -887,7 +886,7 @@ mod tests {
             panic!()
         };
         assert_eq!(text, "Checking.");
-        assert_eq!(calls[0].arguments, r#"{"command":"ls"}"#);
+        assert_eq!(calls[0].arguments_json(), r#"{"command":"ls"}"#);
         assert_eq!(
             render_tool_result(Some("bash"), "a\nb"),
             "Result of tool `bash`:\na\nb"

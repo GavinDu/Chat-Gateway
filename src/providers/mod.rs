@@ -29,47 +29,6 @@ pub struct ProviderChunk {
     pub provider_tool_calls: u32,
 }
 
-/// Why a provider response could not be normalized into a successful turn.
-/// Kept separate from provider refusal and transport/delivery failures.
-/// This boundary type is intentionally staged before adapter mappings land.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MalformedProviderOutputKind {
-    InvalidToolCall,
-    InvalidTurnStructure,
-    UnparseableResponse,
-}
-
-/// Provider-neutral result of translating one provider attempt.
-///
-/// This is a boundary contract, not a claim that every adapter already emits
-/// every variant. Adapters must map only evidence they can establish; unknown
-/// capability support must never be promoted to supported by inference.
-/// The variants remain staged until evidence-backed adapter mappings are added.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq)]
-pub enum NormalizedProviderOutcome {
-    FinalAnswer(String),
-    ClientToolCalls(Vec<crate::conversation_ir::ToolCall>),
-    ProviderRefusal,
-    UnsupportedCapability { capability: &'static str },
-    MalformedOutput { kind: MalformedProviderOutputKind },
-    ProviderSideToolActivity { calls: u32 },
-    RetryableTransportFailure,
-    AmbiguousDelivery,
-}
-
-/// Conservative tri-state capability declaration. Unknown is not support.
-/// Adapter declarations are added in a later independently tested slice.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CapabilitySupport {
-    Supported,
-    Unsupported,
-    #[default]
-    Unknown,
-}
-
 /// Browser-side challenge signal. Keep a typed error all the way through
 /// the backend mapping rather than classifying provider-controlled text.
 #[derive(Debug)]
@@ -5435,47 +5394,5 @@ mod provider_dom_tests {
             "unfilled ChatGPT selector"
         );
         assert!(rendered.contains(&common::js_string(chatgpt::dom::MARKDOWN_BLOCK)));
-    }
-}
-
-#[cfg(test)]
-mod normalized_outcome_contract_tests {
-    use super::{CapabilitySupport, MalformedProviderOutputKind, NormalizedProviderOutcome};
-
-    #[test]
-    fn capability_support_defaults_to_unknown_and_is_not_truthy_support() {
-        assert_eq!(CapabilitySupport::default(), CapabilitySupport::Unknown);
-        assert_ne!(CapabilitySupport::Unknown, CapabilitySupport::Supported);
-    }
-
-    #[test]
-    fn provider_refusal_malformed_output_and_ambiguous_delivery_are_distinct() {
-        let refusal = NormalizedProviderOutcome::ProviderRefusal;
-        let malformed = NormalizedProviderOutcome::MalformedOutput {
-            kind: MalformedProviderOutputKind::UnparseableResponse,
-        };
-        let ambiguous = NormalizedProviderOutcome::AmbiguousDelivery;
-        assert_ne!(refusal, malformed);
-        assert_ne!(refusal, ambiguous);
-        assert_ne!(malformed, ambiguous);
-    }
-
-    #[test]
-    fn provider_owned_tool_activity_is_not_a_client_tool_call() {
-        let provider_activity = NormalizedProviderOutcome::ProviderSideToolActivity { calls: 1 };
-        let client_calls = NormalizedProviderOutcome::ClientToolCalls(Vec::new());
-        assert_ne!(provider_activity, client_calls);
-    }
-
-    #[test]
-    fn success_and_failure_categories_remain_disjoint() {
-        let answer = NormalizedProviderOutcome::FinalAnswer("done".to_owned());
-        let unsupported = NormalizedProviderOutcome::UnsupportedCapability {
-            capability: "tools",
-        };
-        let transport = NormalizedProviderOutcome::RetryableTransportFailure;
-        assert_ne!(answer, unsupported);
-        assert_ne!(answer, transport);
-        assert_ne!(unsupported, transport);
     }
 }

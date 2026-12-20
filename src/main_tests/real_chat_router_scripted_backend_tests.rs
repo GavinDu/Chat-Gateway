@@ -6596,3 +6596,8 @@ async fn real_router_rejects_required_content_above_the_ceiling_before_dispatch(
     assert_eq!(payload["error"]["code"], "context_budget_exceeded");
     assert!(backend.observed_requests().await.is_empty());
 }
+
+/// Gateway-owned conversation contract (#1980): canonical request path,
+/// normalized outcomes and tool-turn lifecycle through the real router.
+#[path = "conversation_contract_tests.rs"]
+mod conversation_contract;

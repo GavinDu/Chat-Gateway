@@ -52,6 +52,7 @@ mod router;
 mod session;
 mod telemetry_detectors;
 mod tool_calls;
+mod turn_outcome;
 
 #[cfg(test)]
 use api::{add_gateway_headers, validate_chat_req, ChatReq};

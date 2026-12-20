@@ -7,8 +7,10 @@
 //! refusal is never followed up: only timeouts and provider failures after
 //! real output qualify.
 use super::*;
+use crate::tool_calls::{ToolReply, ToolSet};
 
 /// Everything a follow-up send needs, captured at dispatch.
+#[derive(Clone)]
 pub(super) struct FollowUpPlan {
     /// The full context that was sent for this turn (the replay prompt when
     /// the turn itself continued a provider thread).
@@ -76,35 +78,48 @@ impl FollowUpPlan {
     }
 }
 
-/// Whether a finished tool-request answer gets the tool nudge: no tool call,
-/// and either the provider ran its own tools instead, or the conversation is
-/// already a tool loop (a text plan there ends the client's agent loop).
-pub(super) fn needs_tool_nudge(
-    tools: Option<&crate::tool_calls::ToolSet>,
-    plan: &FollowUpPlan,
-    answer: &str,
-    provider_tool_calls: u32,
-) -> bool {
-    (provider_tool_calls > 0 || plan.in_tool_loop)
-        && tools.is_some_and(|tools| {
-            matches!(
-                tools.parse_reply(answer),
-                crate::tool_calls::ToolReply::Text
-            )
+/// Sent once when the answer held a `tool_call` block that is not a valid
+/// call of an offered tool.
+pub(super) const TOOL_CORRECTION: &str = "The tool_call block in your last answer was not a valid call of a listed tool, so nothing ran. Reply now with only one valid tool_call block for your next step, using a tool name and parameters from the list.";
+
+impl FollowUpPlan {
+    /// The one corrective follow-up a finished tool-request answer needs, if
+    /// any: an invalid call; text while the provider ran its own tools; or
+    /// text inside a tool loop (a text plan there ends the client's loop).
+    pub(super) fn nudge_for(
+        &self,
+        tools: Option<&ToolSet>,
+        answer: &str,
+        provider_tool_calls: u32,
+    ) -> Option<Self> {
+        let text = match tools?.parse_reply(answer) {
+            ToolReply::Calls { .. } => return None,
+            ToolReply::Invalid { .. } => TOOL_CORRECTION,
+            ToolReply::Text if provider_tool_calls > 0 || self.in_tool_loop => TOOL_NUDGE,
+            ToolReply::Text => return None,
+        };
+        Some(Self {
+            text: text.to_owned(),
+            ..self.clone()
         })
+    }
 }
 
-/// A nudge answer is used only when it calls a tool; anything else (DONE, a
-/// summary) leaves the original answer as the final one.
-pub(super) fn nudge_called_a_tool(
-    tools: Option<&crate::tool_calls::ToolSet>,
+/// The answer after a nudge. The nudge's answer is used only when it calls a
+/// tool; anything else (DONE, a summary) keeps the original. An invalid call
+/// is replaced, not extended, so its broken block cannot spoil the new one.
+pub(super) fn merge_nudge(
+    tools: Option<&ToolSet>,
+    answer: &str,
     nudge_answer: &str,
-) -> bool {
-    tools.is_some_and(|tools| {
-        matches!(
-            tools.parse_reply(nudge_answer),
-            crate::tool_calls::ToolReply::Calls { .. }
-        )
+) -> Option<String> {
+    let tools = tools?;
+    if !matches!(tools.parse_reply(nudge_answer), ToolReply::Calls { .. }) {
+        return None;
+    }
+    Some(match tools.parse_reply(answer) {
+        ToolReply::Invalid { .. } => nudge_answer.to_owned(),
+        _ => format!("{answer}{}{nudge_answer}", separator(answer)),
     })
 }
 
