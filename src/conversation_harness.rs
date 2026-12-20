@@ -2,7 +2,7 @@
 //!
 //! This contract describes authority and execution boundaries; provider-specific
 //! syntax is supplied separately by the existing client tool catalog.
-use crate::tool_calls::ToolSet;
+use crate::tool_calls::{CapabilityRegistry, ToolSet};
 use sha2::{Digest, Sha256};
 
 pub(crate) const HARNESS_VERSION: u32 = 1;
@@ -19,16 +19,27 @@ pub(crate) struct HarnessDiagnostics {
     pub contract_hash: String,
     pub contract_bytes: usize,
     pub tool_catalog_bytes: usize,
+    pub capability_count: usize,
+    pub capability_metadata_bytes: usize,
     pub total_instruction_bytes: usize,
 }
 
 pub(crate) fn diagnostics(tools: Option<&ToolSet>) -> HarnessDiagnostics {
     let tool_catalog_bytes = tools.map_or(0, |set| set.protocol().len());
+    let registry = CapabilityRegistry::from_tool_set(tools);
+    let capability_count = registry.capabilities().len();
+    let capability_metadata_bytes = if registry.is_empty() {
+        0
+    } else {
+        registry.metadata_bytes()
+    };
     HarnessDiagnostics {
         version: HARNESS_VERSION,
         contract_hash: contract_hash(),
         contract_bytes: if tools.is_some() { CONTRACT.len() } else { 0 },
         tool_catalog_bytes,
+        capability_count,
+        capability_metadata_bytes,
         total_instruction_bytes: if tools.is_some() {
             CONTRACT.len().saturating_add(tool_catalog_bytes)
         } else {
@@ -94,6 +105,8 @@ mod tests {
         assert_eq!(report.version, HARNESS_VERSION);
         assert_eq!(report.contract_bytes, 0);
         assert_eq!(report.tool_catalog_bytes, 0);
+        assert_eq!(report.capability_count, 0);
+        assert_eq!(report.capability_metadata_bytes, 0);
         assert_eq!(report.total_instruction_bytes, 0);
     }
 
@@ -124,6 +137,8 @@ mod tests {
         assert_eq!(first.contract_hash.len(), 64);
         assert_eq!(first.contract_bytes, CONTRACT.len());
         assert!(first.tool_catalog_bytes > 0);
+        assert_eq!(first.capability_count, 1);
+        assert!(first.capability_metadata_bytes > 0);
         assert_eq!(
             first.total_instruction_bytes,
             first.contract_bytes + first.tool_catalog_bytes
