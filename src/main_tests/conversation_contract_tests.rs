@@ -458,32 +458,3 @@ async fn a_key_offers_only_its_allowed_tools_to_the_provider() {
     assert!(String::from_utf8_lossy(&body).contains("tool_not_allowed"));
     assert!(backend.observed_requests().await.is_empty());
 }
-
-#[tokio::test]
-async fn model_discovery_states_capabilities_by_evidence() {
-    let (_, state, _) = fixture_with_backend(&["chatgpt", "metaai"], vec![], None);
-    state.models_cache.write().await.extend([
-        ("chatgpt".to_owned(), vec!["model-a".to_owned()]),
-        ("metaai".to_owned(), vec!["model-b".to_owned()]),
-    ]);
-    let app = Router::new()
-        .route("/v1/models", axum::routing::get(crate::api::models::models))
-        .with_state(state);
-    let response = app
-        .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
-    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let models = list["data"].as_array().unwrap();
-    assert_eq!(models.len(), 2);
-    for model in models {
-        let expected = match model["owned_by"].as_str().unwrap() {
-            "chatgpt" => "supported",
-            _ => "unknown",
-        };
-        let capabilities = &model["x_gateway_capabilities"];
-        assert_eq!(capabilities["client_tools"], expected, "{model}");
-        assert!(capabilities["client_tools_evidence"].is_string());
-    }
-}

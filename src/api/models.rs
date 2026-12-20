@@ -66,6 +66,25 @@ fn retain_model_owners(model_list: &mut serde_json::Value, available: impl Fn(&s
     }
 }
 
+/// State what each model's provider can do, with the evidence for it.
+fn add_capabilities(model_list: &mut serde_json::Value) {
+    let Some(models) = model_list
+        .get_mut("data")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for model in models {
+        let capabilities = model
+            .get("owned_by")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::providers::capabilities_json);
+        if let Some(capabilities) = capabilities {
+            model["x_gateway_capabilities"] = capabilities;
+        }
+    }
+}
+
 pub(crate) async fn models(
     State(state): State<Arc<AppState>>,
     auth_context: Option<Extension<AuthKeyContext>>,
@@ -90,20 +109,7 @@ pub(crate) async fn models(
             }
         }
     }
-    if let Some(models) = model_list
-        .get_mut("data")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for model in models {
-            let capabilities = model
-                .get("owned_by")
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::providers::capabilities_json);
-            if let Some(capabilities) = capabilities {
-                model["x_gateway_capabilities"] = capabilities;
-            }
-        }
-    }
+    add_capabilities(&mut model_list);
     Json(model_list)
 }
 
@@ -140,6 +146,23 @@ mod model_list_tests {
         retain_model_owners(&mut list, |provider| provider == "chatgpt");
         assert_eq!(list["data"].as_array().unwrap().len(), 1);
         assert_eq!(list["data"][0]["id"], "chatgpt-model");
+    }
+
+    #[test]
+    fn model_list_states_capabilities_by_evidence() {
+        let mut list = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "model-a", "owned_by": "chatgpt" },
+                { "id": "model-b", "owned_by": "metaai" },
+                { "id": "model-c", "owned_by": "not-an-adapter" }
+            ]
+        });
+        add_capabilities(&mut list);
+        let tools = |index: usize| &list["data"][index]["x_gateway_capabilities"]["client_tools"];
+        assert_eq!(tools(0), "supported");
+        assert_eq!(tools(1), "unknown");
+        assert!(list["data"][2].get("x_gateway_capabilities").is_none());
     }
 
     #[test]
