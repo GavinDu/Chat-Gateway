@@ -111,7 +111,7 @@ pub(super) async fn json_provider_response(
                     provider_tool_calls += continued.provider_tool_calls;
                     if let (None, Some(merged)) = (
                         continued.error,
-                        follow_up::merge_nudge(tools.as_ref(), &full, &continued.content),
+                        follow_up::merge_nudge(&plan, tools.as_ref(), &full, &continued.content),
                     ) {
                         full = merged;
                         followed_up = true;

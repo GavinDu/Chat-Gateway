@@ -940,7 +940,7 @@ pub(super) async fn run(
             } else {
                 provider_prompt.clone()
             };
-            let tool_nudge_plan = req.tool_set.as_ref().filter(|_| agent_turn).map(|_| {
+            let tool_nudge_plan = req.tool_set.as_ref().filter(|_| agent_turn).map(|tools| {
                 follow_up::FollowUpPlan::tool_nudge(
                     follow_up_base.clone(),
                     &provider_model,
@@ -950,6 +950,7 @@ pub(super) async fn run(
                     req.messages
                         .last()
                         .is_some_and(|message| message.role == "tool"),
+                    follow_up::calls_in_task(tools, &req.messages),
                 )
             });
             let follow_up_plan = follow_up::FollowUpPlan::for_attempt(

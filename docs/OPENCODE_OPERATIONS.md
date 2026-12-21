@@ -154,7 +154,10 @@ tool; OpenCode does.
   and "reply with the tool_call block for your next step, or DONE". The
   follow-up's answer is appended only if it calls a tool. Otherwise the
   original answer stands, so a real final answer still ends the task (a
-  `tool_nudge` audit span, #1984).
+  `tool_nudge` audit span, #1984). When the provider ran no tools of its
+  own, the text is probably final: the follow-up then offers DONE first,
+  and a call that exactly repeats one already made for the task is ignored
+  (#2022).
 - **Queueing:** OpenCode sends a compaction while its long turn holds
   ChatGPT's only slot. A request whose candidates are only busy now queues
   for the slot up to `server.busy_wait_seconds` (default 300) instead of
