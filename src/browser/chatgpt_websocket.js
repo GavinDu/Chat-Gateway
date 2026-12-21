@@ -117,6 +117,13 @@
         // reply (Meta AI). Keep only the latest snapshot per response id; the
         // response probe prefers it over lossy rendered-DOM extraction.
         const reply = packet.stream_reply;
+        // The reply finished without an answer (Meta AI). Count only.
+        if (reply && reply.empty === true) {
+          try {
+            const count = Number(globalThis.__chatGatewayEmptyReplies) || 0;
+            Object.defineProperty(globalThis, '__chatGatewayEmptyReplies', {value: count + 1, configurable: true, writable: true, enumerable: false});
+          } catch (_) {}
+        }
         if (reply && typeof reply.id === 'string') {
           try {
             const previous = globalThis.__chatGatewayStreamReply;

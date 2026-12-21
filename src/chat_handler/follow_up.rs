@@ -205,9 +205,6 @@ pub(super) fn merge_nudge(
     }
     Some(match tools.parse_reply(answer) {
         ToolReply::Invalid { .. } => nudge_answer.to_owned(),
-        // Meta AI ended its turn after thinking, without an answer; the text
-        // read from the page is only its status label (#2035).
-        _ if answer.trim() == "Show thinking" => nudge_answer.to_owned(),
         _ => format!("{answer}{}{nudge_answer}", separator(answer)),
     })
 }
@@ -355,15 +352,6 @@ mod tests {
             assert!(!declines_tools(ordinary), "{ordinary}");
             assert!(plan.nudge_for(tools.as_ref(), ordinary, 0).is_some());
         }
-    }
-
-    #[test]
-    fn a_bare_thinking_label_is_replaced_by_the_nudged_call() {
-        let (tools, plan) = nudge_plan(&[message("user", "fix it")]);
-        assert_eq!(
-            merge_nudge(&plan, tools.as_ref(), "Show thinking", GLOB).as_deref(),
-            Some(GLOB)
-        );
     }
 
     fn message(role: &str, content: &str) -> crate::memory::ChatMessage {
