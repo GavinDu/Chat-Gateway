@@ -18,6 +18,9 @@ struct Message {
     id: String,
     final_answer: bool,
     text: String,
+    /// Messages whose text this one already contains. After its own tool
+    /// use, ChatGPT streams the parts and the combined answer side by side.
+    sources: Vec<String>,
 }
 
 /// Accumulates every conversation response body seen during one attempt.
@@ -25,6 +28,8 @@ struct Message {
 pub(crate) struct ReplyStream {
     messages: Vec<Message>,
     current: Option<usize>,
+    /// The stream's message number (`c`) to the message it updates.
+    cursors: std::collections::HashMap<u64, usize>,
     last_op: Option<(String, String)>,
     done: bool,
     started: usize,
@@ -124,7 +129,15 @@ impl ReplyStream {
         if !self.done {
             return None;
         }
-        let mut finals = self.messages.iter().filter(|message| message.final_answer);
+        let is_part = |id: &String| {
+            self.messages.iter().any(|message| {
+                message.final_answer && message.id != *id && message.sources.contains(id)
+            })
+        };
+        let mut finals = self
+            .messages
+            .iter()
+            .filter(|message| message.final_answer && !is_part(&message.id));
         let first = finals.next()?;
         let mut text = first.text.clone();
         for message in finals {
@@ -142,6 +155,9 @@ impl ReplyStream {
             self.done = true;
             return;
         }
+        // Updates of several messages can interleave; `c` names the one this
+        // event belongs to. Without it, the event continues the current one.
+        let cursor = object.get("c").and_then(Value::as_u64);
         let path = object.get("p").and_then(Value::as_str);
         let op = object.get("o").and_then(Value::as_str);
         let Some(value) = object.get("v") else {
@@ -152,7 +168,15 @@ impl ReplyStream {
             .filter(|_| matches!(path, None | Some("")))
         {
             self.add_message(message);
+            if let (Some(cursor), Some(index)) = (cursor, self.current) {
+                self.cursors.insert(cursor, index);
+            }
             return;
+        }
+        if let Some(cursor) = cursor {
+            if let Some(index) = self.cursors.get(&cursor) {
+                self.current = Some(*index);
+            }
         }
         match (path, op, value) {
             // A patch is a list of operations; with no path/op it is implied.
@@ -206,15 +230,21 @@ impl ReplyStream {
             && recipient.is_none_or(|recipient| recipient == "all")
             && matches!(channel, None | Some("final"))
             && content_type == Some("text");
+        let sources = message
+            .pointer("/metadata/source_message_ids")
+            .map(string_list)
+            .unwrap_or_default();
         if let Some(index) = self.messages.iter().position(|known| known.id == id) {
             self.messages[index].final_answer = final_answer;
             self.messages[index].text = text;
+            self.messages[index].sources = sources;
             self.current = Some(index);
         } else {
             self.messages.push(Message {
                 id: id.to_owned(),
                 final_answer,
                 text,
+                sources,
             });
             self.current = Some(self.messages.len() - 1);
         }
@@ -241,6 +271,17 @@ impl ReplyStream {
             ("/message/content/parts/0", "replace", Value::String(text)) => {
                 message.text.clone_from(text);
             }
+            ("/message/metadata/source_message_ids", "append", ids) => {
+                message.sources.extend(string_list(ids));
+            }
+            ("/message/metadata/source_message_ids", _, ids) => {
+                message.sources = string_list(ids);
+            }
+            ("/message/metadata", "append", Value::Object(metadata)) => {
+                if let Some(ids) = metadata.get("source_message_ids") {
+                    message.sources.extend(string_list(ids));
+                }
+            }
             // Commentary and tool-addressed messages are never the answer.
             ("/message/channel", "replace", Value::String(channel)) => {
                 message.final_answer &= channel == "final";
@@ -251,6 +292,13 @@ impl ReplyStream {
             _ => {}
         }
     }
+}
+
+fn string_list(value: &Value) -> Vec<String> {
+    let strings = value.as_array().into_iter().flatten();
+    strings
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// DIL answers wrap Markdown in layout tags (`<box ...>`, `<text ...>`) and
@@ -422,6 +470,32 @@ mod tests {
         assert_eq!(
             text,
             "Intro\n\n**Step**\n\nDetail\n\n```rust\n    let x = 1;\n```\nSee <https://example.com>."
+        );
+    }
+
+    /// Live shape 2026-12-21: after its own tool use, ChatGPT streams the
+    /// parts (10, 13) and the combined answer (11) at the same time.
+    #[test]
+    fn interleaved_parts_are_not_added_to_the_combined_answer() {
+        let mut stream = ReplyStream::default();
+        feed(
+            &mut stream,
+            &[
+                r#"{"v":{"message":{"id":"part-1","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["The"]},"metadata":{}}},"c":10}"#,
+                r#"{"v":{"message":{"id":"whole","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["The"]},"metadata":{"source_message_ids":["part-1"]}}},"c":11}"#,
+                r#"{"p":"/message/content/parts/0","o":"append","v":" bug.\n\n","c":10}"#,
+                r#"{"p":"","o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":" bug.\n\n"}],"c":11}"#,
+                r#"{"v":{"message":{"id":"part-2","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["```"]},"metadata":{}}},"c":13}"#,
+                r#"{"v":[{"p":"/message/content/parts/0","o":"append","v":"```"},{"p":"/message/metadata/source_message_ids","o":"append","v":["part-2"]}],"c":11}"#,
+                r#"{"p":"/message/content/parts/0","o":"append","v":"x\n1\n```","c":13}"#,
+                r#"{"p":"","o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":"x\n1\n```"}],"c":11}"#,
+                r#"{"p":"","o":"patch","v":[{"p":"/message/status","o":"replace","v":"finished_successfully"}]}"#,
+                "[DONE]",
+            ],
+        );
+        assert_eq!(
+            stream.final_reply(),
+            Some(("whole".to_owned(), "The bug.\n\n```x\n1\n```".to_owned()))
         );
     }
 
