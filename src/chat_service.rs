@@ -1761,6 +1761,10 @@ const CANONICAL_CONTEXT_BUDGET: usize = 8000;
 /// ordinary window the history it should summarize was cut before the
 /// provider saw it, and the summary came back empty (#1932).
 const COMPACTION_CONTEXT_BUDGET: usize = 24_000;
+/// An agent turn works from the files and results it already fetched. In the
+/// ordinary window one source file pushed out the one before it, and the
+/// agent read the two in turn without end (#2031).
+const AGENT_CONTEXT_BUDGET: usize = 24_000;
 
 /// Context window for a request. The client-reported purpose only sizes the
 /// window; request validation still bounds every request, and it is never an
@@ -1769,9 +1773,14 @@ const COMPACTION_CONTEXT_BUDGET: usize = 24_000;
 /// A standard client does not label its requests, so one that replays its own
 /// transcript may be asking for a summary: cutting that history would empty
 /// it without notice (#1999). It gets the larger window.
-pub(crate) fn context_budget_for(request_kind: &str, messages: &[ChatMessage]) -> usize {
+pub(crate) fn context_budget_for(
+    request_kind: &str,
+    messages: &[ChatMessage],
+    offers_tools: bool,
+) -> usize {
     match request_kind {
         "compaction" => COMPACTION_CONTEXT_BUDGET,
+        "primary" if offers_tools => AGENT_CONTEXT_BUDGET,
         "unspecified" if messages.iter().any(|message| message.role == "assistant") => {
             COMPACTION_CONTEXT_BUDGET
         }
@@ -3827,7 +3836,7 @@ mod optional_memory_context_priority_tests {
                     None,
                     &incoming,
                     false,
-                    context_budget_for(kind, &incoming),
+                    context_budget_for(kind, &incoming, false),
                 )
                 .await
                 .unwrap()
@@ -3847,16 +3856,20 @@ mod optional_memory_context_priority_tests {
             content: "earlier answer".to_owned(),
         }];
         assert_eq!(
-            context_budget_for("unspecified", &replayed),
+            context_budget_for("unspecified", &replayed, false),
             COMPACTION_CONTEXT_BUDGET
         );
         assert_eq!(
-            context_budget_for("unspecified", &[]),
+            context_budget_for("unspecified", &[], false),
             CANONICAL_CONTEXT_BUDGET
         );
         assert_eq!(
-            context_budget_for("primary", &replayed),
+            context_budget_for("primary", &replayed, false),
             CANONICAL_CONTEXT_BUDGET
+        );
+        assert_eq!(
+            context_budget_for("primary", &replayed, true),
+            AGENT_CONTEXT_BUDGET
         );
     }
 

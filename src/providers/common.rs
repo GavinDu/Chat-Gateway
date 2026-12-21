@@ -3477,7 +3477,10 @@ fn paste_next_chunk_js(el_js: &str) -> String {
     format!(
         r#"(() => {{
             const queue = globalThis.__chatGatewayPasteQueue;
-            const done = () => {{ try {{ delete globalThis.__chatGatewayPasteQueue; }} catch (_) {{}} }};
+            const done = () => {{
+                try {{ delete globalThis.__chatGatewayPasteQueue; }} catch (_) {{}}
+                try {{ document.getElementById({draft_style})?.remove(); }} catch (_) {{}}
+            }};
             if (!Array.isArray(queue)) return 'pasted';
             const el = {el_js};
             if (!el) {{ done(); return 'editor-unsupported'; }}
@@ -3492,9 +3495,16 @@ fn paste_next_chunk_js(el_js: &str) -> String {
             if (el.dispatchEvent(paste)) {{ done(); return 'editor-unsupported'; }}
             if (queue.length === 0) {{ done(); return 'pasted'; }}
             return 'pasted-more';
-        }})()"#
+        }})()"#,
+        draft_style = js_string(CHATGPT_DRAFT_STYLE_ID),
     )
 }
+
+/// Marks the style sheet that keeps already pasted paragraphs out of layout
+/// while the rest of a long prompt is pasted. Every paste makes the page lay
+/// out the whole draft again, so the cost grew with its square: 88 s for a
+/// 64 KB prompt. The sheet is removed before the draft is verified and sent.
+const CHATGPT_DRAFT_STYLE_ID: &str = "chat-gateway-draft-layout";
 
 /// Event-loop time between consecutive paste chunks.
 const CHATGPT_PASTE_CHUNK_SETTLE: Duration = Duration::from_millis(100);
@@ -3733,6 +3743,8 @@ async fn prepare_typing<'a>(
             // #327, then a 30 s hang). The rest is queued and pasted one per
             // event-loop turn by the caller.
             try {{
+                // Left over only if an earlier paste was abandoned midway.
+                document.getElementById({draft_style})?.remove();
                 const parts = pasteChunks({text}, {chunk});
                 const first = parts.shift();
                 const clipboard = {{
@@ -3743,12 +3755,18 @@ async fn prepare_typing<'a>(
                 Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
                 if (!el.dispatchEvent(paste)) {{
                     Object.defineProperty(globalThis, '__chatGatewayPasteQueue', {{ value: parts, configurable: true, writable: true, enumerable: false }});
-                    return parts.length > 0 ? 'pasted-more' : 'pasted';
+                    if (parts.length === 0) return 'pasted';
+                    const style = document.createElement('style');
+                    style.id = {draft_style};
+                    style.textContent = {chatgpt_form_composer} + ' > p:not(:last-child) {{ display: none }}';
+                    document.head.appendChild(style);
+                    return 'pasted-more';
                 }}
             }} catch (_) {{}}
         }}"#,
         text = text_js,
         chunk = CHATGPT_PASTE_CHUNK_CHARS,
+        draft_style = js_string(CHATGPT_DRAFT_STYLE_ID),
     );
     // Do not route framework-specific paste events through other adapters.
     // Data-URL fixtures can exercise the helper without a provider origin.

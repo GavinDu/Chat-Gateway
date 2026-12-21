@@ -663,7 +663,8 @@ pub(super) async fn run(
     }
 
     let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
-    let max_context_budget = chat_service::context_budget_for(request_kind, &req.messages);
+    let max_context_budget =
+        chat_service::context_budget_for(request_kind, &req.messages, req.tool_set.is_some());
     let context_token_budget = match crate::conversation_harness::context_budget_for_request(
         max_context_budget,
         req.tool_set.as_ref(),
