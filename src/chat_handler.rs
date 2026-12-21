@@ -119,11 +119,13 @@ fn resolve_turn(
     provider_tool_calls: u32,
     diagnostics: &chat_service::AttemptDiagnostics,
 ) -> TurnOutcome {
+    let declined = tools.is_some() && follow_up::declines_tools(&answer);
     let outcome = TurnOutcome::from_answer(tools, answer, provider_tool_calls);
     if let Some(tools) = tools {
         let (label, reason) = match &outcome {
             TurnOutcome::ClientToolCalls { .. } => ("calls", None),
             TurnOutcome::MalformedOutput { reason, .. } => ("invalid", Some(*reason)),
+            _ if declined => ("declined", None),
             _ => ("text", None),
         };
         diagnostics.audit_tool_reply(tools.len(), label, outcome.calls().len(), reason);

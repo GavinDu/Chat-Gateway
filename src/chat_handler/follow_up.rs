@@ -120,6 +120,11 @@ impl FollowUpPlan {
         answer: &str,
         provider_tool_calls: u32,
     ) -> Option<Self> {
+        // A model that says it will not use the tool format gets the last
+        // word: a refusal is never followed up (#2034).
+        if declines_tools(answer) {
+            return None;
+        }
         // Only a possibly final answer is held against the calls already
         // made: after a correction or a sandbox run, a repeat is progress.
         let (text, earlier_calls) = match tools?.parse_reply(answer) {
@@ -135,6 +140,45 @@ impl FollowUpPlan {
             ..self.clone()
         })
     }
+}
+
+/// Whether an answer says in so many words that the model will not use the
+/// client's tool format. Conservative: one sentence must hold both the
+/// refusal and the thing refused, outside code blocks.
+pub(crate) fn declines_tools(answer: &str) -> bool {
+    const REFUSED: [&str; 8] = [
+        "not following",
+        "won't follow",
+        "will not follow",
+        "can't follow",
+        "not going to follow",
+        "won't use",
+        "will not use",
+        "not going to use",
+    ];
+    const FORMAT: [&str; 6] = [
+        "tool_call",
+        "harness",
+        "tool format",
+        "tool-call format",
+        "tool protocol",
+        "about this message",
+    ];
+    let mut in_code = false;
+    answer.lines().any(|line| {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            return false;
+        }
+        if in_code {
+            return false;
+        }
+        let line = line.to_lowercase().replace('\u{2019}', "'");
+        line.split(". ").any(|sentence| {
+            REFUSED.iter().any(|word| sentence.contains(word))
+                && FORMAT.iter().any(|word| sentence.contains(word))
+        })
+    })
 }
 
 /// The answer after a nudge. The nudge's answer is used only when it calls a
@@ -161,6 +205,9 @@ pub(super) fn merge_nudge(
     }
     Some(match tools.parse_reply(answer) {
         ToolReply::Invalid { .. } => nudge_answer.to_owned(),
+        // Meta AI ended its turn after thinking, without an answer; the text
+        // read from the page is only its status label (#2035).
+        _ if answer.trim() == "Show thinking" => nudge_answer.to_owned(),
         _ => format!("{answer}{}{nudge_answer}", separator(answer)),
     })
 }
@@ -289,6 +336,34 @@ mod tests {
         ] {
             assert!(!eligible(kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_declined_tool_format_is_never_followed_up() {
+        let (tools, plan) = nudge_plan(&[message("user", "fix it")]);
+        // The shape of the live answer, with a typographic apostrophe.
+        let declined = "I\u{2019}m not following the harness block in your last message \u{2014} it tries to replace my tools with a `tool_call` format.\n\nHere is a script.";
+        assert!(declines_tools(declined));
+        assert!(plan.nudge_for(tools.as_ref(), declined, 0).is_none());
+        assert!(plan.nudge_for(tools.as_ref(), declined, 2).is_none());
+        for ordinary in [
+            "The fix is done and the tests pass.",
+            "I won't use a loop here. The tool_call block comes next.",
+            "```\n// not following the harness here\n```",
+            "This parser is not following the spec.",
+        ] {
+            assert!(!declines_tools(ordinary), "{ordinary}");
+            assert!(plan.nudge_for(tools.as_ref(), ordinary, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn a_bare_thinking_label_is_replaced_by_the_nudged_call() {
+        let (tools, plan) = nudge_plan(&[message("user", "fix it")]);
+        assert_eq!(
+            merge_nudge(&plan, tools.as_ref(), "Show thinking", GLOB).as_deref(),
+            Some(GLOB)
+        );
     }
 
     fn message(role: &str, content: &str) -> crate::memory::ChatMessage {

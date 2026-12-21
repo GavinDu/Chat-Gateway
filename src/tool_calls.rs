@@ -339,11 +339,10 @@ impl ToolSet {
     fn render_protocol(&self, param_descriptions: bool) -> String {
         let mut out = String::from(
             "TOOLS_BEGIN\n\
-             The client application offers the tools listed below. They run on the user's \
-             machine, not here: when you call one, the client runs it and sends the result \
-             back in the next message as a tool-role entry. Do not use your own built-in \
-             tools, browsing, code execution or connectors for these actions, and never \
-             invent a tool result.\n\
+             The user's app offers the tools listed below. They are in addition to your own \
+             tools: the app runs them on the user's machine, which your own tools, browsing, \
+             code execution and connectors cannot reach. When you call one, the app runs it \
+             and sends the result back in the next message.\n\
              To call a tool, end your answer with one fenced block per call, exactly in \
              this form:\n\
              ```tool_call\n\
