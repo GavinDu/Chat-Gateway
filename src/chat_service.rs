@@ -1943,7 +1943,14 @@ pub(crate) enum CandidatePromptError {
 pub(crate) async fn prepare_candidate_prompt(
     request: CandidatePromptRequest<'_>,
 ) -> std::result::Result<(String, Option<String>), CandidatePromptError> {
-    let saved_thread = match request.conversation_id {
+    // Account sign-in has no website thread: a mapping left from browser use
+    // of this conversation must not shorten the prompt to a delta.
+    let uses_oauth = request
+        .state
+        .cfg
+        .provider(request.provider)
+        .is_some_and(|provider| provider.uses_oauth());
+    let saved_thread = match request.conversation_id.filter(|_| !uses_oauth) {
         Some(id) => request
             .state
             .chat_store
@@ -2310,6 +2317,12 @@ fn ineligible_thread_never_computes_transcript_marker() {
 impl ChatService {
     pub fn new(backend: Arc<dyn ChatBackend>) -> Self {
         Self { backend }
+    }
+    pub async fn models(
+        &self,
+        provider: crate::chat_backend::ProviderId,
+    ) -> std::result::Result<Vec<String>, GatewayError> {
+        self.backend.models(provider).await
     }
 
     pub(crate) fn requires_execution_receipt(&self, provider: &str) -> bool {

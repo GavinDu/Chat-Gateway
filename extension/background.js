@@ -56,6 +56,10 @@ function ensureGatewayDiagnosticIdentity(current) {
 // suppressed. A new gateway identity cannot inherit the old outage.
 const COOKIE_OUTAGE_BACKOFF_MS = 60_000;
 let automaticCookieSyncSuppressedUntil = 0;
+function gatewayManagesSignIn(provider, gateway) {
+  return Array.isArray(gateway?.providers) && gateway.providers.some(item =>
+    item?.provider === provider && item.connection_method === "chatgpt_oauth");
+}
 function classifyRelayFailure(error) {
   const message = String(error?.message || "");
   // Only the relay's own redacted cancellation category can claim an
@@ -137,7 +141,7 @@ function redactedPartitionDetails(value) {
 function recordProviderDiagnostic(provider, state, errorCode = null, attempt = null, telemetry = null) {
   // A provider sync attempt is NOT authenticated-login verification.
   // Store only stable local result codes, never raw upstream responses.
-  const safeState = ["syncing", "uploaded", "saved_activation_pending", "unchanged", "no_cookies", "skipped", "failed"].includes(state)
+  const safeState = ["syncing", "uploaded", "saved_activation_pending", "unchanged", "no_cookies", "oauth_managed", "skipped", "failed"].includes(state)
     ? state : "unknown";
   const entry = {
     state: safeState, issue: errorCode, updated_at: new Date().toISOString(),
@@ -663,6 +667,16 @@ function queueProviderSync(provider, force = false) {
     if (queuedProviderSyncs.get(provider) === pending) queuedProviderSyncs.delete(provider);
     const shouldForce = force || queuedProviderForces.has(provider);
     queuedProviderForces.delete(provider);
+    // When the gateway holds this account's own sign-in, do not read cookies.
+    // Re-check only if the last status said so: other providers and browser
+    // mode pay no extra request, and the gateway refuses such uploads anyway.
+    if (gatewayManagesSignIn(provider, lastGatewayCheck)) {
+      const status = await relayDiagnostics(false);
+      if (status.ok && gatewayManagesSignIn(provider, status.gateway)) {
+        recordProviderDiagnostic(provider, "oauth_managed", null);
+        return "oauth_managed";
+      }
+    }
     const attempt = await chrome.storage.local.get(["gateway", "token", "connectionMode", "linkedProviders", "providerLinkEpochs"]);
     // A queued sync is not active until its serialized provider task starts.
     // Expose only a fixed redacted category for the *current* owner; never

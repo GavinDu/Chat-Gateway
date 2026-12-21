@@ -742,6 +742,14 @@ test("unknown unprocessable-session errors retain generic guidance without forwa
 });
 
 
+test("a gateway that manages the ChatGPT sign-in refuses cookies without an error", async () => {
+  const api = loadShared([{name:"fixture",value:"dummy",domain:".chatgpt.com",path:"/",secure:true,httpOnly:true}], true,
+    {gateway:"http://127.0.0.1:8080",token:"fixture-token",linkedProviders:["chatgpt"]},
+    {fetchResponse:{ok:false,status:409,json:async()=>({error:{code:"provider_uses_oauth"}})}});
+  assert.equal(await api.syncProvider("chatgpt"), "oauth_managed");
+  assert.equal(api.fetchCalls.length, 1);
+});
+
 test("typed missing-cookie import error gives login guidance without leaking gateway response", async () => {
   const api = loadShared([{name:"fixture",value:"dummy",domain:".google.com",path:"/",secure:true,httpOnly:true}], true,
     {gateway:"http://127.0.0.1:8080",token:"fixture-token",linkedProviders:["gemini"]},

@@ -451,6 +451,10 @@ async function syncProvider(provider, {
   const response = await relayFetch("/relay/v1/session/" + encodeURIComponent(provider), {
     method:"POST", body:JSON.stringify(snapshot)
   }, {gateway, token, connectionMode, provider, linkEpoch});
+  if (!response.ok && response.status === 409) {
+    const failure = await response.json().catch(() => null);
+    if (failure?.error?.code === "provider_uses_oauth") return "oauth_managed";
+  }
   if (!response.ok && (response.status === 422 || response.status === 400)) {
     const failure = await response.json().catch(() => null);
     if (response.status === 422 && failure?.error?.code === "cookie_scope_conflict") {

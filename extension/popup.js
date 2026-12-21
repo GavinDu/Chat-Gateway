@@ -650,6 +650,7 @@ async function refreshStatus(force = false) {
   }
   const safeRows = candidates.filter(item => counts.get(item.provider) === 1);
   const items = await Promise.all(safeRows.map(async item => {
+    const oauth = item.connection_method === "chatgpt_oauth";
     const li = document.createElement("li");
     const heading = document.createElement("strong");
     heading.textContent = ACTIVE_PROVIDER_LABELS[item.provider] || item.provider;
@@ -671,7 +672,9 @@ async function refreshStatus(force = false) {
     // another provider is healthy. Keep the dashboard usable and fail closed
     // for only the affected provider; do not lose all login/logout controls.
     try {
-      if (origins.length && await chrome.permissions.contains({origins})) {
+      if (oauth) {
+        browser = "ChatGPT sign-in managed by gateway";
+      } else if (origins.length && await chrome.permissions.contains({origins})) {
         const present = await Promise.all(domains.map(domain => chrome.cookies.getAll({domain})));
         browser = present.some(cookies => cookies.length > 0) ? "Browser cookies present" : "No browser cookies";
       }
@@ -733,9 +736,10 @@ async function refreshStatus(force = false) {
     const linkButton = document.createElement("button");
     linkButton.type = "button";
     linkButton.className = "provider-action";
-    linkButton.textContent = !hasSavedSession ? "Log in / Connect"
+    linkButton.textContent = oauth ? "Managed by gateway" : !hasSavedSession ? "Log in / Connect"
       : item.authentication === "needs_login" ? "Re-login / Sync" : "Sync session";
-    linkButton.disabled = !providerEnabled;
+    linkButton.disabled = oauth || !providerEnabled;
+    if (oauth) linkButton.title = "Use the gateway’s ChatGPT account commands to connect or disconnect this account.";
     linkButton.addEventListener("click", () => connectProvider(
       item.provider,
       !hasSavedSession || item.authentication === "needs_login"
@@ -751,7 +755,7 @@ async function refreshStatus(force = false) {
       "Unable to open provider website. Retry from the extension."))));
     actions.append(openButton);
 
-    if (hasSavedSession) {
+    if (hasSavedSession && !oauth) {
       const logoutButton = document.createElement("button");
       logoutButton.type = "button";
       logoutButton.className = "quiet-danger provider-action";
@@ -1017,6 +1021,9 @@ async function connectProvider(provider, openLogin = false) {
     // still skips empty *automatic* refreshes to preserve older credentials.
     if (result.syncStatus === "no_cookies") {
       throw new Error("Provider cookies disappeared before sync. Sign in to the provider and retry linking.");
+    }
+    if (result.syncStatus === "oauth_managed") {
+      throw new Error("The gateway manages this ChatGPT sign-in. Browser cookies were not used.");
     }
     if (result.syncStatus && result.syncStatus !== "uploaded" &&
         result.syncStatus !== "saved_activation_pending") {

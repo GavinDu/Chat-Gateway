@@ -1564,6 +1564,18 @@ test("multiple manual syncs coalesce into one forced refresh behind an automatic
   assert.deepEqual(attempts, [false, true], "manual recovery runs once after the automatic import");
 });
 
+test("OAuth-managed ChatGPT never reads or uploads extension cookies", async () => {
+  const f = loadBackground(["chatgpt"]);
+  f.sandbox.chrome.storage.local.get = async () => ({gateway:"http://127.0.0.1:8080", token:"fixture-install", linkedProviders:["chatgpt"]});
+  f.sandbox.relayFetch = async path => {
+    assert.equal(path, "/relay/v1/diagnostics");
+    return {ok:true,json:async()=>({providers:[{provider:"chatgpt",connection_method:"chatgpt_oauth"}]})};
+  };
+  // The status is known from startup, a popup or an alarm check.
+  await f.sandbox.relayDiagnostics(true);
+  assert.equal(await f.sandbox.queueProviderSync("chatgpt", true), "oauth_managed");
+  assert.deepEqual(f.calls, []);
+});
 
 test("logout digest cleanup cannot clobber a concurrent other-provider commit", async () => {
   const f = loadBackground(["chatgpt","claude"], [], true);

@@ -27,6 +27,7 @@ mod chat_handler;
 mod chat_render;
 mod chat_request;
 mod chat_service;
+mod chatgpt_oauth;
 mod cli;
 mod config;
 mod context;
@@ -100,6 +101,20 @@ async fn main() -> anyhow::Result<()> {
         // Offline evidence only: no gateway, browser, vault or network startup.
         println!("{}", credential_diagnosis::diagnose_file(path)?);
         return Ok(());
+    }
+    if cli.chatgpt_connect {
+        return chatgpt_oauth::connect(
+            cli.chatgpt_callback_port,
+            &cli.chatgpt_profile,
+            cli.chatgpt_enable_plan,
+        )
+        .await;
+    }
+    if cli.chatgpt_logout {
+        return chatgpt_oauth::logout(&cli.chatgpt_profile).await;
+    }
+    if cli.chatgpt_auth_status {
+        return chatgpt_oauth::status().await;
     }
     let remote_proxy_trust = validate_remote_gateway_config()?;
     if cli.show_memory_egress_policy {
@@ -184,6 +199,11 @@ async fn main() -> anyhow::Result<()> {
     }
     let cfg = Arc::new(AppConfig::load(&cli.config)?);
     session::validate_encrypted_store_configuration()?;
+    if cfg.providers.iter().any(|p| p.enabled && p.uses_oauth())
+        && std::env::var("CHAT_GATEWAY_SESSION_STORE").as_deref() != Ok("vault")
+    {
+        anyhow::bail!("ChatGPT OAuth requires CHAT_GATEWAY_SESSION_STORE=vault");
+    }
     if cfg.auth.keys.is_empty() {
         tracing::warn!("API-key authentication is disabled; the listener remains loopback-only");
     }
@@ -202,6 +222,7 @@ async fn main() -> anyhow::Result<()> {
             vec![cli.test_adapter.clone().expect("checked above")]
         };
         let registry = providers::build_registry(&cfg);
+        let diagnostic_backend = chatgpt_oauth::RoutedBackend::new(&cfg, pool.clone())?;
         let mut results = Vec::with_capacity(names.len());
 
         for provider in names {
@@ -218,6 +239,61 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
 
+            if cfg.provider(&provider).is_some_and(|p| p.uses_oauth()) {
+                use crate::chat_backend::ChatBackend;
+                let models = diagnostic_backend
+                    .models(ProviderId::new(&provider).expect("known provider"))
+                    .await;
+                let mut healthy = false;
+                if models.is_ok() {
+                    let events = diagnostic_backend
+                        .send_stream(BackendRequest {
+                            provider: ProviderId::new(&provider).expect("known provider"),
+                            prompt: "Reply with exactly OK".into(),
+                            model: "chatgpt".into(),
+                            has_history: false,
+                            thread_url: None,
+                        })
+                        .await;
+                    match events {
+                        Ok(mut events) => {
+                            // The backend applies the provider timeout itself.
+                            let mut text = String::new();
+                            while let Some(event) = events.recv().await {
+                                match event {
+                                    Ok(event) => {
+                                        text.push_str(&event.content);
+                                        healthy = event.done && !text.is_empty();
+                                    }
+                                    Err(error) => {
+                                        healthy = false;
+                                        errors.push(error.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => errors.push(error.to_string()),
+                    }
+                }
+                let models = match models {
+                    Ok(models) => Some(models),
+                    Err(error) => {
+                        errors.push(error.to_string());
+                        None
+                    }
+                };
+                results.push(diagnostics::AdapterDiagnostic {
+                    provider,
+                    queue_ms,
+                    report: None,
+                    models,
+                    selectors: None,
+                    errors,
+                    healthy,
+                });
+                continue;
+            }
             let report = if queue_ms.is_some() {
                 match pool.test_adapter(&provider).await {
                     Ok(report) => Some(report),
@@ -314,7 +390,10 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool: pool.clone(),
-        chat_service: ChatService::new(pool.clone()),
+        chat_service: ChatService::new(Arc::new(chatgpt_oauth::RoutedBackend::new(
+            &cfg,
+            pool.clone(),
+        )?)),
         chat_store: memory.clone(),
         memory,
         router: ProviderRouter::new(cfg.clone()),

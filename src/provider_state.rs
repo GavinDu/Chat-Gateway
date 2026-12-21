@@ -107,6 +107,8 @@ fn safe_failure_reason(reason: &str) -> &'static str {
     match reason {
         "invalid_request" => "invalid_request",
         "model_not_found" => "model_not_found",
+        "usage_limited" => "usage_limited",
+        "access_denied" => "access_denied",
         "provider_busy" => "provider_busy",
         "session_expired" => "session_expired",
         "challenge" => "challenge",
@@ -863,6 +865,8 @@ impl ProviderSessionRegistry {
             GatewayErrorKind::InvalidRequest
             | GatewayErrorKind::ModelNotFound
             | GatewayErrorKind::ProviderBusy
+            | GatewayErrorKind::ProviderUsageLimited
+            | GatewayErrorKind::ProviderAccessDenied
             | GatewayErrorKind::Memory
             | GatewayErrorKind::UnsupportedOutput
             | GatewayErrorKind::ProviderRefused => return,

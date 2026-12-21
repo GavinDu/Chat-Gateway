@@ -67,7 +67,7 @@ fn retain_model_owners(model_list: &mut serde_json::Value, available: impl Fn(&s
 }
 
 /// State what each model's provider can do, with the evidence for it.
-fn add_capabilities(model_list: &mut serde_json::Value) {
+fn add_capabilities(model_list: &mut serde_json::Value, chatgpt_uses_oauth: bool) {
     let Some(models) = model_list
         .get_mut("data")
         .and_then(serde_json::Value::as_array_mut)
@@ -75,11 +75,17 @@ fn add_capabilities(model_list: &mut serde_json::Value) {
         return;
     };
     for model in models {
-        let capabilities = model
-            .get("owned_by")
-            .and_then(serde_json::Value::as_str)
-            .and_then(crate::providers::capabilities_json);
-        if let Some(capabilities) = capabilities {
+        let owner = model.get("owned_by").and_then(serde_json::Value::as_str);
+        let by_account = chatgpt_uses_oauth && owner == Some("chatgpt");
+        let capabilities = owner.and_then(crate::providers::capabilities_json);
+        if let Some(mut capabilities) = capabilities {
+            if by_account {
+                // The evidence is for the website; it says nothing about
+                // the models behind account sign-in.
+                capabilities["client_tools"] = "unknown".into();
+                capabilities["client_tools_evidence"] =
+                    "account sign-in transport: no live evidence yet".into();
+            }
             model["x_gateway_capabilities"] = capabilities;
         }
     }
@@ -109,7 +115,13 @@ pub(crate) async fn models(
             }
         }
     }
-    add_capabilities(&mut model_list);
+    add_capabilities(
+        &mut model_list,
+        state
+            .cfg
+            .provider("chatgpt")
+            .is_some_and(|provider| provider.uses_oauth()),
+    );
     Json(model_list)
 }
 
@@ -119,6 +131,8 @@ mod model_list_tests {
 
     fn provider(name: &str, enabled: bool, models: &[&str]) -> config::ProviderConfig {
         config::ProviderConfig {
+            transport: crate::config::ProviderTransport::Browser,
+            oauth_model: None,
             name: name.to_owned(),
             enabled,
             priority: 1,
@@ -158,11 +172,17 @@ mod model_list_tests {
                 { "id": "model-c", "owned_by": "not-an-adapter" }
             ]
         });
-        add_capabilities(&mut list);
+        add_capabilities(&mut list, false);
         let tools = |index: usize| &list["data"][index]["x_gateway_capabilities"]["client_tools"];
         assert_eq!(tools(0), "supported");
         assert_eq!(tools(1), "unknown");
         assert!(list["data"][2].get("x_gateway_capabilities").is_none());
+        // Website evidence does not carry over to account sign-in.
+        add_capabilities(&mut list, true);
+        assert_eq!(
+            list["data"][0]["x_gateway_capabilities"]["client_tools"],
+            "unknown"
+        );
     }
 
     #[test]

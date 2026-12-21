@@ -75,6 +75,8 @@ impl TurnOutcome {
             Kind::Timeout if admitted => Self::AmbiguousDelivery,
             Kind::UnsupportedOutput | Kind::ProviderInputRejected => Self::UnsupportedCapability,
             Kind::ProviderBusy
+            | Kind::ProviderUsageLimited
+            | Kind::ProviderAccessDenied
             | Kind::SessionExpired
             | Kind::Challenge
             | Kind::ProviderAssetBlocked

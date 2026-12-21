@@ -244,8 +244,10 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
     use chat_backend::GatewayErrorKind;
     match kind {
         Some(GatewayErrorKind::InvalidRequest) => "invalid_request",
-        Some(GatewayErrorKind::ModelNotFound) => "model_not_found",
+        Some(GatewayErrorKind::ModelNotFound) => MODEL_NOT_FOUND_REASON,
         Some(GatewayErrorKind::ProviderBusy) => "provider_busy",
+        Some(GatewayErrorKind::ProviderUsageLimited) => USAGE_LIMITED_REASON,
+        Some(GatewayErrorKind::ProviderAccessDenied) => ACCESS_DENIED_REASON,
         Some(GatewayErrorKind::SessionExpired) => "session_expired",
         Some(GatewayErrorKind::Challenge) => "challenge",
         Some(GatewayErrorKind::Timeout) => TIMEOUT_REASON,
@@ -266,6 +268,11 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
 const REFUSED_REASON: &str = "provider_refused";
 /// Safe reason label of a provider whose composer would not hold this prompt.
 const INPUT_REJECTED_REASON: &str = "input_rejected";
+/// Safe reason labels of an account sign-in (OAuth) request that the account
+/// itself does not allow. Sending it again cannot help.
+const USAGE_LIMITED_REASON: &str = "usage_limited";
+const ACCESS_DENIED_REASON: &str = "access_denied";
+const MODEL_NOT_FOUND_REASON: &str = "model_not_found";
 /// Safe reason label of a provider attempt that ran out of time.
 const TIMEOUT_REASON: &str = "timeout";
 /// Safe reason label of a send whose delivery could not be confirmed.
@@ -289,7 +296,14 @@ impl RequestRejections {
         if reason == REFUSED_REASON {
             self.refused.insert(provider.to_owned());
             self.rejected.insert(provider.to_owned());
-        } else if reason == INPUT_REJECTED_REASON {
+        } else if [
+            INPUT_REJECTED_REASON,
+            USAGE_LIMITED_REASON,
+            ACCESS_DENIED_REASON,
+            MODEL_NOT_FOUND_REASON,
+        ]
+        .contains(&reason)
+        {
             self.rejected.insert(provider.to_owned());
         } else if reason == DELIVERY_UNKNOWN_REASON {
             self.delivery_unknown = true;
@@ -372,6 +386,33 @@ fn all_providers_refused_response(
         REFUSED_REASON,
         message,
     )
+}
+
+/// The exact cause when the only candidate is ChatGPT account sign-in: the
+/// user can act on it (sign in, review usage or access, pick a model), so it
+/// is not hidden behind the generic pool error.
+fn account_error(
+    state: &AppState,
+    candidates: &[String],
+    attempted: &[PoolAttemptOutcome],
+) -> Option<chat_backend::GatewayError> {
+    use chat_backend::GatewayErrorKind as Kind;
+    let [provider] = candidates else { return None };
+    if !state.cfg.provider(provider)?.uses_oauth() {
+        return None;
+    }
+    let kind = match attempted.last()?.reason {
+        USAGE_LIMITED_REASON => Kind::ProviderUsageLimited,
+        ACCESS_DENIED_REASON => Kind::ProviderAccessDenied,
+        MODEL_NOT_FOUND_REASON => Kind::ModelNotFound,
+        "session_expired" | "needs_login" => Kind::SessionExpired,
+        _ => return None,
+    };
+    Some(chat_backend::GatewayError::typed(
+        kind,
+        "ChatGPT account request failed",
+        false,
+    ))
 }
 
 /// Persistence failures can carry SQLite statements, owner filesystem paths
@@ -1408,6 +1449,9 @@ pub(super) async fn run(
         attempted.len(),
         pool_attempt_trail(&attempted).as_deref(),
     );
+    if let Some(error) = account_error(&state, &candidates, &attempted) {
+        return error.into_response();
+    }
     unavailable_provider_response(
         last_err.as_deref(),
         retry_after_secs,
