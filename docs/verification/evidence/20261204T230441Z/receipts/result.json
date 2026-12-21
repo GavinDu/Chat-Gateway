@@ -1,0 +1,52 @@
+{
+  "run": "20261204T230441Z",
+  "git_head": "ab73c4b60e2868b5227367ff73b212c9eb5a773f",
+  "pr": 1778,
+  "checkout_verified_in": "actual MCP",
+  "executed_in": "Linux ARM64 isolated companion with independent Cargo target",
+  "status": "PASS",
+  "filters": {
+    "native_dispatch": {
+      "name": "native_dispatch",
+      "command": "cargo test --locked native_dispatch",
+      "started_utc": "2026-12-04T23:06:52Z",
+      "tests": [
+        "browser::pool::browser_factory::engine_regression_tests::native_dispatch_claim_is_unavailable_outside_page_callback",
+        "providers::chatgpt::attempt_diagnostics::tests::native_dispatch_token_conflict_is_sticky_and_attempt_local",
+        "providers::chatgpt::attempt_diagnostics::tests::native_dispatch_token_is_log_join_key_not_receipt_evidence",
+        "browser::pool::browser_factory::engine_regression_tests::native_dispatch_reports_missing_scope_separately_from_missing_callback_claim"
+      ],
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:12:50Z",
+      "passed": 4
+    },
+    "native_receipt": {
+      "name": "native_receipt",
+      "command": "cargo test --locked native_receipt",
+      "started_utc": "2026-12-04T23:12:50Z",
+      "tests": [
+        "providers::chatgpt::attempt_diagnostics::native_receipts::tests::backward_offsets_and_conflicting_resource_identity_are_rejected",
+        "providers::chatgpt::attempt_diagnostics::native_receipts::tests::terminal_result_is_distinct_from_close_and_cannot_be_rewritten",
+        "browser::pool::browser_factory::engine_regression_tests::native_receipt_document_fence_rejects_stale_replacement_and_borrow",
+        "providers::chatgpt::attempt_diagnostics::tests::native_receipts_are_suppressed_after_epoch_rotation",
+        "providers::chatgpt::attempt_diagnostics::tests::native_receipt_events_join_only_current_attempt_and_bounded_resource"
+      ],
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:12:52Z",
+      "passed": 5
+    },
+    "first_content_arrives_before_server_eof": {
+      "name": "first_content_arrives_before_server_eof",
+      "command": "cargo test --locked first_content_arrives_before_server_eof",
+      "started_utc": "2026-12-04T23:12:52Z",
+      "tests": [
+        "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_fetch_first_content_arrives_before_server_eof",
+        "browser::pool::browser_factory::engine_regression_tests::pinned_chatgpt_stealth_fetch_first_content_arrives_before_server_eof"
+      ],
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:12:53Z",
+      "passed": 2
+    }
+  },
+  "provider_requests": 0
+}

@@ -1,0 +1,29 @@
+{
+  "source_commit": "d7456eaf469c3be9888edd0ae2218f9a4a8ddd16",
+  "pull_request": "https://github.com/GavinDu/Chat-Gateway/pull/1778",
+  "disposition": "open",
+  "ci": {
+    "run_id": 47330992941,
+    "jobs": {
+      "test": "success",
+      "embedded-native": "success",
+      "docker-build": "success"
+    },
+    "primary_rust_tests_passed": 1221
+  },
+  "previous_local_fixture_verification": {
+    "runtime": "Linux ARM64 disposable build container",
+    "rust_version": "1.99.1",
+    "native_dispatch_tests_passed": 4,
+    "gated_transport_tests_passed": 2,
+    "failures": 0
+  },
+  "previous_local_native_build": {
+    "profile": "dev",
+    "architecture": "linux/arm64",
+    "status": "built",
+    "sha256": "7525186fc350ef05fcd67b06e2d82757f3ac5551851208d41f49469cb04177c0"
+  },
+  "exact_head_local_mcp_http_acceptance": "pending",
+  "additional_execution_this_session": false
+}

@@ -1,0 +1,476 @@
+{
+  "run": "20261204T230441Z",
+  "git_head": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+  "opencode_version": "v2.4.0",
+  "environment": "actual MCP OpenCode and API driver, scripted real Rust router on shared loopback",
+  "status": "FAIL",
+  "provider_requests": 0,
+  "stock_admission": {
+    "status": 400,
+    "error": "unsupported_parameter",
+    "fields": [
+      "max_completion_tokens",
+      "stream_options",
+      "tools"
+    ],
+    "dispatched": false
+  },
+  "native_client_full_replay": [
+    {
+      "timestamp": "2026-12-04T23:18:16.188917+00:00",
+      "check": "client_catalog_and_gateway_offline_models",
+      "result": "PASS",
+      "client_count": 1,
+      "gateway_count": 0
+    },
+    {
+      "timestamp": "2026-12-04T23:18:16.389050+00:00",
+      "check": "gateway_json_semantic_control",
+      "result": "PASS"
+    },
+    {
+      "timestamp": "2026-12-04T23:18:16.680978+00:00",
+      "check": "opencode_first_stream",
+      "result": "PASS",
+      "state": {
+        "dispatches": 2,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": false,
+        "turns": [
+          {
+            "messages": 3,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      }
+    },
+    {
+      "timestamp": "2026-12-04T23:18:16.963571+00:00",
+      "check": "opencode_same_session_recall",
+      "result": "PASS",
+      "state": {
+        "dispatches": 3,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": false,
+        "turns": [
+          {
+            "messages": 5,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      }
+    },
+    {
+      "timestamp": "2026-12-04T23:18:17.360849+00:00",
+      "check": "actual_client_partial_delta",
+      "result": "PASS",
+      "latency_ms": 392
+    },
+    {
+      "timestamp": "2026-12-04T23:18:17.390688+00:00",
+      "check": "opencode_cancel_propagates_without_commit",
+      "result": "PASS",
+      "state": {
+        "dispatches": 4,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true,
+          true,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": true,
+        "turns": [
+          {
+            "messages": 5,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      },
+      "elapsed_ms": 422
+    }
+  ],
+  "reproduced_persistence_fault": {
+    "timestamp": "2026-12-04T23:19:04.715690+00:00",
+    "check": "cancelled_assistant_replayed_and_committed_on_later_success",
+    "result": "FAIL",
+    "state": {
+      "dispatches": 5,
+      "dispatches_with_synthetic_memory": [
+        false,
+        true,
+        true,
+        true,
+        true
+      ],
+      "request_with_cancelled_history": true,
+      "backend_cancelled": true,
+      "turns": [
+        {
+          "messages": 9,
+          "has_failed_content": true,
+          "provider_thread": false
+        },
+        {
+          "messages": 2,
+          "has_failed_content": false,
+          "provider_thread": false
+        },
+        {
+          "messages": 0,
+          "has_failed_content": false,
+          "provider_thread": false
+        }
+      ],
+      "last_failure_stage": null,
+      "last_failure_reason": null,
+      "provider_retry_after_ms": null
+    }
+  },
+  "direct_failure_controls": [
+    {
+      "timestamp": "2026-12-04T23:19:04.945795+00:00",
+      "check": "gateway_failure_empty_completion",
+      "result": "PASS",
+      "http": 502,
+      "stage": "first_stream_event",
+      "reason": "empty_completion"
+    },
+    {
+      "timestamp": "2026-12-04T23:19:20.100977+00:00",
+      "check": "gateway_failure_stream_closed_before_content",
+      "result": "PASS",
+      "http": 502,
+      "stage": "first_stream_event",
+      "reason": "stream_closed_before_content"
+    },
+    {
+      "timestamp": "2026-12-04T23:19:35.459772+00:00",
+      "check": "gateway_failure_stream_failed",
+      "result": "PASS",
+      "http": 200,
+      "stage": "sse_completion",
+      "reason": "provider_failure"
+    },
+    {
+      "timestamp": "2026-12-04T23:19:50.633254+00:00",
+      "check": "gateway_http_recovery_after_failure_controls",
+      "result": "PASS",
+      "state": {
+        "dispatches": 9,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false
+        ],
+        "request_with_cancelled_history": true,
+        "backend_cancelled": true,
+        "turns": [
+          {
+            "messages": 9,
+            "has_failed_content": true,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      }
+    }
+  ],
+  "isolated_fixture_current_user_profile": [
+    {
+      "timestamp": "2026-12-04T23:21:53.009321+00:00",
+      "check": "client_catalog_and_gateway_offline_models",
+      "result": "PASS",
+      "client_count": 1,
+      "gateway_count": 0
+    },
+    {
+      "timestamp": "2026-12-04T23:21:53.034399+00:00",
+      "check": "gateway_json_semantic_control",
+      "result": "PASS"
+    },
+    {
+      "timestamp": "2026-12-04T23:21:53.501325+00:00",
+      "check": "opencode_first_stream",
+      "result": "PASS",
+      "state": {
+        "dispatches": 2,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": false,
+        "turns": [
+          {
+            "messages": 3,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      }
+    },
+    {
+      "timestamp": "2026-12-04T23:21:53.647250+00:00",
+      "check": "opencode_same_session_recall",
+      "result": "PASS",
+      "state": {
+        "dispatches": 3,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": false,
+        "turns": [
+          {
+            "messages": 5,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      }
+    },
+    {
+      "timestamp": "2026-12-04T23:21:54.073783+00:00",
+      "check": "actual_client_partial_delta",
+      "result": "PASS",
+      "latency_ms": 422
+    },
+    {
+      "timestamp": "2026-12-04T23:21:54.102694+00:00",
+      "check": "opencode_cancel_propagates_without_commit",
+      "result": "PASS",
+      "state": {
+        "dispatches": 4,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true,
+          true,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": true,
+        "turns": [
+          {
+            "messages": 5,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      },
+      "elapsed_ms": 451
+    },
+    {
+      "timestamp": "2026-12-04T23:21:54.420165+00:00",
+      "check": "opencode_same_process_recovery",
+      "result": "PASS",
+      "state": {
+        "dispatches": 5,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true,
+          true,
+          true,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": true,
+        "turns": [
+          {
+            "messages": 7,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      }
+    },
+    {
+      "timestamp": "2026-12-04T23:21:54.603063+00:00",
+      "check": "gateway_failure_empty_completion",
+      "result": "PASS",
+      "http": 502,
+      "stage": "first_stream_event",
+      "reason": "empty_completion"
+    },
+    {
+      "timestamp": "2026-12-04T23:22:09.910288+00:00",
+      "check": "gateway_failure_stream_closed_before_content",
+      "result": "PASS",
+      "http": 502,
+      "stage": "first_stream_event",
+      "reason": "stream_closed_before_content"
+    },
+    {
+      "timestamp": "2026-12-04T23:22:25.075764+00:00",
+      "check": "gateway_failure_stream_failed",
+      "result": "PASS",
+      "http": 200,
+      "stage": "sse_completion",
+      "reason": "provider_failure"
+    },
+    {
+      "timestamp": "2026-12-04T23:22:40.413910+00:00",
+      "check": "opencode_after_gateway_failure_sequence",
+      "result": "PASS",
+      "state": {
+        "dispatches": 9,
+        "dispatches_with_synthetic_memory": [
+          false,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          false,
+          true
+        ],
+        "request_with_cancelled_history": false,
+        "backend_cancelled": true,
+        "turns": [
+          {
+            "messages": 9,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 2,
+            "has_failed_content": false,
+            "provider_thread": false
+          },
+          {
+            "messages": 0,
+            "has_failed_content": false,
+            "provider_thread": false
+          }
+        ],
+        "last_failure_stage": null,
+        "last_failure_reason": null,
+        "provider_retry_after_ms": null
+      }
+    }
+  ]
+}

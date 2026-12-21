@@ -1,0 +1,23 @@
+{
+  "attempt_number": 1,
+  "canonical_message_count_on_failure": 0,
+  "canonical_turns": null,
+  "content_deltas": 0,
+  "event": "request",
+  "exact_match": null,
+  "first_content_ms": null,
+  "headers_ms": null,
+  "http_status": null,
+  "last_confirmed_stage": "sent_to_gateway_loopback",
+  "mode": "json",
+  "outcome": "fail",
+  "provider": "chatgpt",
+  "reason": "client_deadline",
+  "request_id": "a81b9242-66a7-4ab7-9a5f-cd525502978e",
+  "saw_done": false,
+  "saw_stop": false,
+  "scenario": "chatgpt-fresh-json",
+  "start_utc": "2026-12-04T12:00:21.922+00:00",
+  "stop_ms": null,
+  "total_ms": 150018
+}

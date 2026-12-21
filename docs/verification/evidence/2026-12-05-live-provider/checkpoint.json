@@ -1,0 +1,109 @@
+{
+  "run_id": "live-20261205T140157Z",
+  "tested_candidate_commit": "ef5d49b94e90f45697bd05f9dd373e448fdd5c86",
+  "candidate_image_id": "sha256:5147f8c0e6ea5d91bb4af704fbcfb6eb811a85c40c78a3e65b1fe15559fb8db0",
+  "architecture": "linux/arm64",
+  "oci_revision_matches_commit": true,
+  "candidate_pr": 1786,
+  "live_scope": {
+    "providers": [
+      "chatgpt",
+      "meta-ai"
+    ],
+    "formats": [
+      "json",
+      "sse"
+    ],
+    "max_requests_each": 8,
+    "serial": true,
+    "min_interval_seconds": 5,
+    "chatgpt_timeout_seconds": 150,
+    "meta_ai_timeout_seconds": 120,
+    "session_copy_approved": true
+  },
+  "request_budget": {
+    "chatgpt_attempted": 1,
+    "chatgpt_functional_pass": 0,
+    "chatgpt_ambiguous": 1,
+    "meta_ai_attempted": 0,
+    "remaining_chatgpt_by_cap": 7,
+    "remaining_meta_ai_by_cap": 8,
+    "further_requests_permitted_in_this_run": false
+  },
+  "scenarios": [
+    {
+      "id": "A01-chatgpt-fresh-json",
+      "result": "BLOCKED_AMBIGUOUS",
+      "gateway_admission_confirmed": true,
+      "provider_execution_or_dispatch_confirmed": false,
+      "provider_response_observed": false,
+      "assistant_content_observed": false,
+      "exact_synthetic_marker_verified": false,
+      "completion_observed": false,
+      "persisted_messages_after_resolution": 0,
+      "provider_thread_mappings_after_resolution": 0,
+      "active_admissions_after_resolution": 0,
+      "cause": "MCP sandbox shell execution timed out at 60 seconds before the configured 150-second provider timeout; request dispatch boundary unavailable. No retry sent."
+    },
+    {
+      "id": "A02-chatgpt-fresh-sse",
+      "result": "NOT_RUN",
+      "reason": "Stop after ambiguous dispatched-or-not-dispatched baseline."
+    },
+    {
+      "id": "B01-meta-ai-fresh-json",
+      "result": "NOT_RUN",
+      "reason": "Stop after ambiguous baseline; preserve serial execution and avoid overlap."
+    },
+    {
+      "id": "B02-meta-ai-fresh-sse",
+      "result": "NOT_RUN",
+      "reason": "Fresh JSON baseline not reached."
+    },
+    {
+      "id": "OpenCode-live",
+      "result": "NOT_RUN",
+      "reason": "Provider baseline not established."
+    }
+  ],
+  "observations": {
+    "health_http": 200,
+    "models_http": 200,
+    "models_included": [
+      "chatgpt",
+      "meta-ai"
+    ],
+    "metrics_http": 200,
+    "chat_input_json_count": 1,
+    "provider_request_outcome_counter_observed": false,
+    "provider_timeout_counter_observed": false,
+    "provider_state": "unknown",
+    "candidate_exit_code": 0,
+    "candidate_oom": false,
+    "installed_gateway_modified": false,
+    "production_deployment_performed": false
+  },
+  "failure_boundary": {
+    "last_confirmed": "Gateway request admitted; provider context, slot, and pacing phases observed in metrics.",
+    "first_confirmed_failure": "MCP execution wrapper stopped waiting after 60 seconds; this is the confirmed harness boundary.",
+    "upstream_dispatch": "NOT_OBSERVED",
+    "native_reader_js_dom_client_delivery": "NOT_OBSERVED",
+    "classification": "UNKNOWN_FIRST_CONTENT_FAILURE",
+    "confidence": "High that gateway admission happened; low/none for provider-side cause."
+  },
+  "cleanup": {
+    "candidate_container_removed": true,
+    "disposable_config_volume_removed": true,
+    "disposable_data_volume_removed": true,
+    "encrypted_session_copy_volume_removed": true,
+    "vault_key_copy_volume_removed": true,
+    "installed_gateway_and_volumes_untouched": true,
+    "candidate_image_retained": true
+  },
+  "limits_and_release": {
+    "request_budget_authorized": "8/provider, serial, 5-second spacing",
+    "consumed": "1 ChatGPT ambiguous attempt; 0 Meta AI",
+    "release_decision": "BLOCKED",
+    "reason": "No completed live JSON or SSE response; no persistent conversation or actual OpenCode live acceptance."
+  }
+}

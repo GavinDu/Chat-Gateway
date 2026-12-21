@@ -37,7 +37,8 @@ runtime state from `/health` before each capture.
 ```
 e2e/
   README.md
-  collect.sh               # health + metrics + correlated safe log lines
+  INDEX.md                 # every case, its artifacts and its finding
+  collect.sh               # health + all gateway metrics + correlated safe log lines
   PROVIDER_EVIDENCE.md     # evidence tiers, attempt-event contract, coverage limits
   provider-*.schema.json   # content-free attempt/summary schemas
   evidence/                # provider matrix, reconstruction contract, templates, private-capture guide
@@ -68,11 +69,6 @@ on a `docs/e2e-...` branch through the normal PR workflow.
 
 ## Index
 
-- `cases/2026-12-08-metaai-stall-long-task/` — MetaAI emits a stub then
-  goes silent on long review prompts; stall cutoff (not the client link)
-  terminates the attempts. See #1648, #1649, PRs #1790/#1791.
-- `cases/2026-12-10-code-block-truncation-verdict/` — MetaAI code-block
-  text existed in DOM textContent but was absent from extracted text;
-  source-stream fidelity was completed in #1817 (closed 2026-12-13).
-- `cases/2026-12-15-provider-baseline/` — source audit with live runtime
-  collection explicitly blocked; no live prompts were sent.
+[INDEX.md](INDEX.md) lists every case, what it holds and what it showed.
+Older run evidence from 2026-11 and early 2026-12 is under
+[docs/verification/evidence](../docs/verification/evidence/README.md).
