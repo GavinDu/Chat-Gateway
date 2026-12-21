@@ -1,0 +1,1191 @@
+//! OpenAI function tool calls over text-only browser providers (#1980).
+//!
+//! The provider never runs a tool. The gateway puts a compact tool protocol
+//! in front of the prompt, the model answers with fenced `tool_call` blocks,
+//! and the gateway returns them as OpenAI `tool_calls` for the client
+//! (for example OpenCode) to execute. Tool history from the client goes back
+//! to the provider as transcript text in the same fenced form.
+use serde_json::{Map, Value};
+
+/// Fence language the model is asked to use for a call.
+pub(crate) const FENCE_LANGUAGE: &str = "tool_call";
+/// Above this many protocol bytes, per-parameter descriptions are dropped.
+const CATALOG_SOFT_LIMIT: usize = 16 * 1024;
+const TOOL_DESCRIPTION_CHARS: usize = 320;
+const PARAM_DESCRIPTION_CHARS: usize = 120;
+const MAX_TOOLS: usize = 128;
+/// Most tokens the whole tool protocol may take. Above it, whole tools are
+/// left out (see [`ToolSet::select`]).
+const CATALOG_TOKEN_LIMIT: usize = 16_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolChoice {
+    Auto,
+    Required,
+    Named(String),
+}
+
+#[derive(Debug, Clone)]
+struct ToolDef {
+    name: String,
+    description: String,
+    parameters: Value,
+}
+
+/// Tools the client offered for this request. `None` from
+/// [`ToolSet::from_request`] means a plain text request.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolSet {
+    tools: Vec<ToolDef>,
+    choice: ToolChoice,
+    parallel: bool,
+}
+
+/// Content-free record of how the offered tools were reduced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ToolSelection {
+    pub(crate) offered: usize,
+    /// Left out because the API key does not allow them.
+    pub(crate) not_allowed: usize,
+    /// Left out because the catalog would exceed its token limit.
+    pub(crate) over_budget: usize,
+    /// Per-parameter notes were left out; signatures stay complete.
+    pub(crate) notes_dropped: bool,
+}
+
+impl ToolSelection {
+    pub(crate) fn reduced(&self) -> bool {
+        self.not_allowed > 0 || self.over_budget > 0 || self.notes_dropped
+    }
+}
+
+/// Whether an assistant entry of this transcript called the tool.
+fn already_called(name: &str, messages: &[crate::memory::ChatMessage]) -> bool {
+    let call = format!("{{\"name\":\"{name}\"");
+    messages
+        .iter()
+        .any(|message| message.role == "assistant" && message.content.contains(&call))
+}
+
+/// Provenance of a capability in the request-scoped registry.
+///
+/// This is deliberately not described as a gateway ACL: the existing
+/// authentication context authorizes providers, not individual client tools.
+/// The gateway can prove only that the authenticated request declared the
+/// capability; the client remains responsible for enforcing its own tool
+/// permissions when it executes the returned call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityAuthorization {
+    ClientDeclared,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityExecutionOwner {
+    Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapabilityProtocol {
+    OpenAiCompatibleTextFenceV1,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ToolCapability {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) parameters: Value,
+    pub(crate) authorization: CapabilityAuthorization,
+    pub(crate) execution_owner: CapabilityExecutionOwner,
+    pub(crate) protocol: CapabilityProtocol,
+}
+
+/// Deterministic, request-scoped view of the existing validated ToolSet.
+/// It does not create a second tool catalog or an execution runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CapabilityRegistry {
+    capabilities: Vec<ToolCapability>,
+}
+
+impl CapabilityRegistry {
+    /// Build a registry only from tools explicitly declared in this request.
+    /// Sorting by stable tool name makes registry iteration independent of the
+    /// order in which a client serialized its tool definitions.
+    pub(crate) fn from_tool_set(tools: Option<&ToolSet>) -> Self {
+        let mut capabilities = tools
+            .into_iter()
+            .flat_map(|set| set.tools.iter())
+            .map(|tool| ToolCapability {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+                authorization: CapabilityAuthorization::ClientDeclared,
+                execution_owner: CapabilityExecutionOwner::Client,
+                protocol: CapabilityProtocol::OpenAiCompatibleTextFenceV1,
+            })
+            .collect::<Vec<_>>();
+        capabilities.sort_by(|left, right| left.name.cmp(&right.name));
+        Self { capabilities }
+    }
+
+    pub(crate) fn capabilities(&self) -> &[ToolCapability] {
+        &self.capabilities
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.capabilities.is_empty()
+    }
+
+    /// Content-free size of the registry metadata used by diagnostics.
+    pub(crate) fn metadata_bytes(&self) -> usize {
+        self.capabilities.iter().fold(0usize, |total, capability| {
+            let provenance = match capability.authorization {
+                CapabilityAuthorization::ClientDeclared => "client_declared".len(),
+            };
+            let owner = match capability.execution_owner {
+                CapabilityExecutionOwner::Client => "client".len(),
+            };
+            let protocol = match capability.protocol {
+                CapabilityProtocol::OpenAiCompatibleTextFenceV1 => "openai_text_fence_v1".len(),
+            };
+            total
+                .saturating_add(capability.name.len())
+                .saturating_add(capability.description.len())
+                .saturating_add(capability.parameters.to_string().len())
+                .saturating_add(provenance)
+                .saturating_add(owner)
+                .saturating_add(protocol)
+        })
+    }
+}
+
+pub(crate) use crate::conversation_ir::ToolCall;
+
+/// What the model answered on a tool-enabled request.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ToolReply {
+    /// No tool call: an ordinary answer.
+    Text,
+    /// One or more calls, plus any text the model wrote around them.
+    Calls { text: String, calls: Vec<ToolCall> },
+    /// A `tool_call` block that is not a valid call of an offered tool. The
+    /// answer is delivered as text; the reason is a fixed, content-free label.
+    Invalid { reason: &'static str },
+}
+
+pub(crate) fn valid_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+impl ToolSet {
+    /// Validate the OpenAI `tools` / `tool_choice` / `parallel_tool_calls`
+    /// fields. `tool_choice: "none"` and an empty tool list both mean a plain
+    /// text request.
+    pub(crate) fn from_request(
+        tools: Option<&Value>,
+        tool_choice: Option<&Value>,
+        parallel: Option<bool>,
+    ) -> Result<Option<Self>, String> {
+        let choice = match tool_choice {
+            None | Some(Value::Null) => ToolChoice::Auto,
+            Some(Value::String(choice)) => match choice.as_str() {
+                "auto" => ToolChoice::Auto,
+                "required" => ToolChoice::Required,
+                "none" => return Ok(None),
+                _ => return Err(format!("tool_choice '{choice}' is not supported")),
+            },
+            Some(Value::Object(choice)) => {
+                let name = choice
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|_| choice.get("type").and_then(Value::as_str) == Some("function"))
+                    .ok_or("tool_choice must name a function: {\"type\":\"function\",\"function\":{\"name\":...}}")?;
+                ToolChoice::Named(name.to_owned())
+            }
+            Some(_) => return Err("tool_choice must be a string or an object".to_owned()),
+        };
+        let tools = match tools {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Array(tools)) => tools,
+            Some(_) => return Err("tools must be an array".to_owned()),
+        };
+        if tools.is_empty() {
+            return Ok(None);
+        }
+        if tools.len() > MAX_TOOLS {
+            return Err(format!("tools may contain at most {MAX_TOOLS} entries"));
+        }
+        let mut defs = Vec::with_capacity(tools.len());
+        for (index, tool) in tools.iter().enumerate() {
+            let at = format!("tools[{index}]");
+            if tool.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(format!("{at}.type must be 'function'"));
+            }
+            let function = tool
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or(format!("{at}.function must be an object"))?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| valid_tool_name(name))
+                .ok_or(format!(
+                    "{at}.function.name must be 1-64 letters, digits, '_', '-' or '.'"
+                ))?;
+            if defs.iter().any(|def: &ToolDef| def.name == name) {
+                return Err(format!("{at}.function.name '{name}' is duplicated"));
+            }
+            let description = match function.get("description") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => text.clone(),
+                Some(_) => return Err(format!("{at}.function.description must be a string")),
+            };
+            let parameters = match function.get("parameters") {
+                None | Some(Value::Null) => Value::Object(Map::new()),
+                Some(Value::Object(schema)) => Value::Object(schema.clone()),
+                Some(_) => return Err(format!("{at}.function.parameters must be an object")),
+            };
+            defs.push(ToolDef {
+                name: name.to_owned(),
+                description,
+                parameters,
+            });
+        }
+        if let ToolChoice::Named(name) = &choice {
+            if !defs.iter().any(|def| &def.name == name) {
+                return Err(format!("tool_choice names unknown tool '{name}'"));
+            }
+        }
+        Ok(Some(Self {
+            tools: defs,
+            choice,
+            parallel: parallel.unwrap_or(true),
+        }))
+    }
+
+    /// Tools to offer the provider: those `allowed` for this key, then as
+    /// many as fit the catalog limit. The registry is the client's own list;
+    /// the gateway never adds a tool. When tools must be left out, the named
+    /// choice and tools already called in this conversation stay first, then
+    /// the client's order decides. `Err` when the client requires a tool
+    /// that this key may not use.
+    pub(crate) fn select(
+        mut self,
+        allowed: Option<&[String]>,
+        messages: &[crate::memory::ChatMessage],
+    ) -> Result<(Option<Self>, ToolSelection), String> {
+        let mut selection = ToolSelection {
+            offered: self.tools.len(),
+            ..ToolSelection::default()
+        };
+        if let Some(allowed) = allowed {
+            self.tools
+                .retain(|tool| allowed.iter().any(|name| name == &tool.name));
+            selection.not_allowed = selection.offered - self.tools.len();
+            match &self.choice {
+                ToolChoice::Named(name) if !self.knows(name) => {
+                    return Err(format!("the API key is not allowed to use tool '{name}'"));
+                }
+                ToolChoice::Required if self.tools.is_empty() => {
+                    return Err("the API key is not allowed to use any offered tool".to_owned());
+                }
+                _ => {}
+            }
+            if self.tools.is_empty() {
+                return Ok((None, selection));
+            }
+        }
+        while self.tools.len() > 1
+            && crate::context::estimate_message_tokens(&self.protocol()) > CATALOG_TOKEN_LIMIT
+        {
+            let needed = |tool: &ToolDef| {
+                matches!(&self.choice, ToolChoice::Named(name) if name == &tool.name)
+                    || already_called(&tool.name, messages)
+            };
+            let drop = self
+                .tools
+                .iter()
+                .rposition(|tool| !needed(tool))
+                .unwrap_or(self.tools.len() - 1);
+            self.tools.remove(drop);
+            selection.over_budget += 1;
+        }
+        selection.notes_dropped = self.render_protocol(true).len() > CATALOG_SOFT_LIMIT;
+        Ok((Some(self), selection))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    fn knows(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool.name == name)
+    }
+
+    /// The protocol placed in front of the provider prompt. It sits outside
+    /// the escaped transcript, so its JSON examples reach the model verbatim.
+    pub(crate) fn protocol(&self) -> String {
+        let full = self.render_protocol(true);
+        if full.len() <= CATALOG_SOFT_LIMIT {
+            full
+        } else {
+            self.render_protocol(false)
+        }
+    }
+
+    fn render_protocol(&self, param_descriptions: bool) -> String {
+        let mut out = String::from(
+            "TOOLS_BEGIN\n\
+             The client application offers the tools listed below. They run on the user's \
+             machine, not here: when you call one, the client runs it and sends the result \
+             back in the next message as a tool-role entry. Do not use your own built-in \
+             tools, browsing, code execution or connectors for these actions, and never \
+             invent a tool result.\n\
+             To call a tool, end your answer with one fenced block per call, exactly in \
+             this form:\n\
+             ```tool_call\n\
+             {\"name\": \"TOOL_NAME\", \"arguments\": {\"PARAMETER\": \"VALUE\"}}\n\
+             ```\n\
+             The block must hold one JSON object with \"name\" and \"arguments\" (a JSON \
+             object matching the parameters). Write nothing after the blocks; wait for the \
+             results. When no tool is needed, answer normally with no tool_call block.\n",
+        );
+        if !self.parallel {
+            out.push_str("Call at most one tool per answer.\n");
+        }
+        match &self.choice {
+            ToolChoice::Auto => {}
+            ToolChoice::Required => out.push_str("You must call at least one tool now.\n"),
+            ToolChoice::Named(name) => {
+                out.push_str("You must call the tool `");
+                out.push_str(name);
+                out.push_str("` now.\n");
+            }
+        }
+        out.push_str("Tools (a `?` marks an optional parameter):\n");
+        for tool in &self.tools {
+            out.push_str("- ");
+            out.push_str(&tool.name);
+            out.push('(');
+            let params = parameters(&tool.parameters);
+            for (index, param) in params.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&param.name);
+                if !param.required {
+                    out.push('?');
+                }
+                out.push_str(": ");
+                out.push_str(&param.kind);
+            }
+            out.push(')');
+            let description = summary(&tool.description, TOOL_DESCRIPTION_CHARS);
+            if !description.is_empty() {
+                out.push_str(": ");
+                out.push_str(&description);
+            }
+            out.push('\n');
+            if needs_full_schema(&tool.parameters) {
+                out.push_str("    JSON schema: ");
+                out.push_str(&tool.parameters.to_string());
+                out.push('\n');
+            }
+            if param_descriptions {
+                for param in &params {
+                    let description = summary(&param.description, PARAM_DESCRIPTION_CHARS);
+                    if !description.is_empty() {
+                        out.push_str("    ");
+                        out.push_str(&param.name);
+                        out.push_str(": ");
+                        out.push_str(&description);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        out.push_str("TOOLS_END\n");
+        out
+    }
+
+    /// Find the model's tool calls in a finished answer.
+    pub(crate) fn parse_reply(&self, answer: &str) -> ToolReply {
+        let blocks = fenced_blocks(answer);
+        let mut calls = Vec::new();
+        let mut spans = Vec::new();
+        for block in &blocks {
+            let labelled = block.language == FENCE_LANGUAGE;
+            let candidate = labelled || matches!(block.language.as_str(), "" | "json" | "tool");
+            if !candidate {
+                continue;
+            }
+            match parse_call(&block.body) {
+                Some((name, arguments)) if self.knows(&name) => {
+                    calls.push(ToolCall {
+                        id: new_call_id(),
+                        name,
+                        arguments,
+                        ordinal: calls.len() as u32,
+                    });
+                    spans.push((block.start, block.end));
+                }
+                Some(_) if labelled => {
+                    return ToolReply::Invalid {
+                        reason: "unknown_tool",
+                    }
+                }
+                None if labelled => {
+                    return ToolReply::Invalid {
+                        reason: "malformed_call",
+                    }
+                }
+                // An ordinary JSON code block in an answer.
+                _ => {}
+            }
+        }
+        if calls.is_empty() {
+            return ToolReply::Text;
+        }
+        if !self.parallel {
+            calls.truncate(1);
+        }
+        let mut text = String::new();
+        let mut at = 0;
+        for (start, end) in spans {
+            text.push_str(&answer[at..start]);
+            at = end;
+        }
+        text.push_str(&answer[at..]);
+        ToolReply::Calls {
+            text: text.trim().to_owned(),
+            calls,
+        }
+    }
+}
+
+/// The provider prompt with the tool protocol in front, or unchanged for a
+/// text request.
+pub(crate) fn with_protocol(tools: Option<&ToolSet>, prompt: String) -> String {
+    crate::conversation_harness::render(tools, prompt)
+}
+
+/// The transcript form of an assistant turn that called tools. Used both for
+/// the answer the gateway stores and for history the client sends back, so
+/// the two stay identical.
+pub(crate) fn render_assistant_turn(text: &str, calls: &[ToolCall]) -> String {
+    let mut out = text.trim().to_owned();
+    for call in calls {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let call = serde_json::json!({ "name": call.name, "arguments": call.arguments });
+        out.push_str("```");
+        out.push_str(FENCE_LANGUAGE);
+        out.push('\n');
+        out.push_str(&call.to_string());
+        out.push_str("\n```");
+    }
+    out
+}
+
+/// The transcript form of a tool result.
+pub(crate) fn render_tool_result(name: Option<&str>, content: &str) -> String {
+    match name {
+        Some(name) => format!("Result of tool `{name}`:\n{content}"),
+        None => format!("Tool result:\n{content}"),
+    }
+}
+
+fn new_call_id() -> String {
+    format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24])
+}
+
+struct Param {
+    name: String,
+    kind: String,
+    required: bool,
+    description: String,
+}
+
+fn parameters(schema: &Value) -> Vec<Param> {
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| {
+            properties
+                .iter()
+                .map(|(name, property)| Param {
+                    name: name.clone(),
+                    kind: type_label(property),
+                    required: required.contains(&name.as_str()),
+                    description: property
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Schema keywords the signature form cannot express. A tool that uses one
+/// also gets its full JSON schema, so no constraint is lost.
+const UNLABELLED_KEYWORDS: &[&str] = &[
+    "$ref",
+    "allOf",
+    "not",
+    "if",
+    "patternProperties",
+    "prefixItems",
+    "dependentRequired",
+    "dependentSchemas",
+    "propertyNames",
+    "contains",
+];
+
+fn needs_full_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            UNLABELLED_KEYWORDS.contains(&key.as_str())
+                || match key.as_str() {
+                    // Property names are data, not keywords.
+                    "properties" | "$defs" | "definitions" => value
+                        .as_object()
+                        .is_some_and(|properties| properties.values().any(needs_full_schema)),
+                    "enum" | "const" | "default" | "examples" | "required" => false,
+                    _ => needs_full_schema(value),
+                }
+        }),
+        Value::Array(items) => items.iter().any(needs_full_schema),
+        _ => false,
+    }
+}
+
+/// Constraints that decide whether an argument is valid, in short form.
+fn constraints(schema: &Value) -> String {
+    let mut notes = Vec::new();
+    for (key, label) in [
+        ("minimum", "min"),
+        ("exclusiveMinimum", "above"),
+        ("maximum", "max"),
+        ("exclusiveMaximum", "below"),
+        ("multipleOf", "multiple of"),
+        ("minLength", "min length"),
+        ("maxLength", "max length"),
+        ("minItems", "min items"),
+        ("maxItems", "max items"),
+        ("minProperties", "min properties"),
+        ("maxProperties", "max properties"),
+        ("pattern", "pattern"),
+        ("format", "format"),
+    ] {
+        // Generators add the safe-integer range to every integer.
+        let value = schema
+            .get(key)
+            .filter(|value| value.as_i64().map(i64::abs) != Some(9_007_199_254_740_991));
+        match value {
+            Some(Value::String(text)) => notes.push(format!("{label} {text}")),
+            Some(value @ Value::Number(_)) => notes.push(format!("{label} {value}")),
+            _ => {}
+        }
+    }
+    if schema.get("uniqueItems") == Some(&Value::Bool(true)) {
+        notes.push("unique items".to_owned());
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", notes.join(", "))
+    }
+}
+
+/// A TypeScript-like label for a JSON schema. Complete: every enum value,
+/// nested field, optional marker and constraint is shown.
+fn type_label(schema: &Value) -> String {
+    if let Some(value) = schema.get("const") {
+        return value.to_string();
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(options) = schema.get(key).and_then(Value::as_array) {
+            return options.iter().map(type_label).collect::<Vec<_>>().join("|");
+        }
+    }
+    let base = match schema.get("type") {
+        Some(Value::String(kind)) => match kind.as_str() {
+            "array" => {
+                let item = schema
+                    .get("items")
+                    .map(type_label)
+                    .unwrap_or_else(|| "any".to_owned());
+                if item.contains('|') || item.contains('[') {
+                    format!("({item})[]")
+                } else {
+                    format!("{item}[]")
+                }
+            }
+            "object" => {
+                let fields: Vec<String> = parameters(schema)
+                    .into_iter()
+                    .map(|field| {
+                        let optional = if field.required { "" } else { "?" };
+                        format!("{}{optional}: {}", field.name, field.kind)
+                    })
+                    .collect();
+                match (fields.is_empty(), schema.get("additionalProperties")) {
+                    (true, Some(values @ Value::Object(_))) => {
+                        format!("{{[key]: {}}}", type_label(values))
+                    }
+                    (true, _) => "object".to_owned(),
+                    (false, _) => format!("{{{}}}", fields.join(", ")),
+                }
+            }
+            other => other.to_owned(),
+        },
+        Some(Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("|"),
+        _ => "any".to_owned(),
+    };
+    format!("{base}{}", constraints(schema))
+}
+
+/// First paragraph, whitespace collapsed, cut at a sentence end or a char
+/// limit.
+fn summary(text: &str, limit: usize) -> String {
+    let paragraph = text.trim().split("\n\n").next().unwrap_or_default();
+    let collapsed = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= limit {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(limit).collect();
+    match cut.rfind(". ") {
+        Some(end) if end > limit / 3 => cut[..=end].to_owned(),
+        _ => format!("{}...", cut.trim_end()),
+    }
+}
+
+struct Block {
+    language: String,
+    body: String,
+    start: usize,
+    end: usize,
+}
+
+/// Fenced code blocks with their byte span (opening fence line through the
+/// closing fence line).
+fn fenced_blocks(text: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(usize, String, String, usize)> = None; // start, fence, language, body start
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let trimmed = line.trim();
+        match &open {
+            None => {
+                let ticks = trimmed.bytes().take_while(|b| *b == b'`').count();
+                if ticks >= 3 {
+                    let language = trimmed[ticks..].trim().to_ascii_lowercase();
+                    if !language.contains('`') {
+                        open = Some((line_start, "`".repeat(ticks), language, offset));
+                    }
+                }
+            }
+            Some((start, fence, language, body_start)) => {
+                if trimmed.starts_with(fence.as_str()) && trimmed.bytes().all(|b| b == b'`') {
+                    blocks.push(Block {
+                        language: language.clone(),
+                        body: text[*body_start..line_start].to_owned(),
+                        start: *start,
+                        end: offset,
+                    });
+                    open = None;
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// `(name, arguments object)` from a block body; tolerant of HTML entities a
+/// provider transcript may have introduced and of `parameters`/`args` keys.
+fn parse_call(body: &str) -> Option<(String, Value)> {
+    let value = serde_json::from_str::<Value>(body.trim())
+        .ok()
+        .or_else(|| serde_json::from_str::<Value>(unescape_entities(body.trim()).as_str()).ok())?;
+    let object = value.as_object()?;
+    let name = object.get("name")?.as_str()?.trim().to_owned();
+    if !valid_tool_name(&name) {
+        return None;
+    }
+    let arguments = ["arguments", "parameters", "args"]
+        .iter()
+        .find_map(|key| object.get(*key))
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let arguments = match arguments {
+        Value::Object(_) => arguments,
+        Value::String(text) => match serde_json::from_str::<Value>(&text).ok()? {
+            object @ Value::Object(_) => object,
+            _ => return None,
+        },
+        Value::Null => Value::Object(Map::new()),
+        _ => return None,
+    };
+    Some((name, arguments))
+}
+
+fn unescape_entities(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn opencode_like() -> ToolSet {
+        ToolSet::from_request(
+            Some(&json!([
+                {"type": "function", "function": {
+                    "name": "bash",
+                    "description": "Executes a given bash command in a persistent shell session.\n\nLong usage notes follow here.",
+                    "parameters": {"type": "object", "properties": {
+                        "command": {"type": "string", "description": "The command to execute"},
+                        "timeout": {"type": "number", "description": "Optional timeout in milliseconds"}
+                    }, "required": ["command"]}
+                }},
+                {"type": "function", "function": {
+                    "name": "read",
+                    "description": "Reads a file from the local filesystem.",
+                    "parameters": {"type": "object", "properties": {
+                        "filePath": {"type": "string"},
+                        "mode": {"type": "string", "enum": ["text", "binary"]},
+                        "lines": {"type": "array", "items": {"type": "integer"}}
+                    }, "required": ["filePath"]}
+                }}
+            ])),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn capability_registry_is_empty_without_request_declared_tools() {
+        let registry = CapabilityRegistry::from_tool_set(None);
+        assert!(registry.is_empty());
+        assert!(registry.capabilities().is_empty());
+    }
+
+    #[test]
+    fn capability_registry_is_sorted_and_preserves_schema_and_execution_boundary() {
+        let tools = json!([
+            {"type":"function","function":{"name":"zeta","description":"last","parameters":{"type":"object","properties":{"z":{"type":"string"}}}}},
+            {"type":"function","function":{"name":"alpha","description":"first","parameters":{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}}}}}
+        ]);
+        let set = ToolSet::from_request(Some(&tools), None, None)
+            .unwrap()
+            .unwrap();
+        let registry = CapabilityRegistry::from_tool_set(Some(&set));
+        let entries = registry.capabilities();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
+        assert_eq!(entries[0].description, "first");
+        assert_eq!(entries[0].parameters["required"], json!(["x"]));
+        assert_eq!(
+            entries[0].authorization,
+            CapabilityAuthorization::ClientDeclared
+        );
+        assert_eq!(entries[0].execution_owner, CapabilityExecutionOwner::Client);
+        assert_eq!(
+            entries[0].protocol,
+            CapabilityProtocol::OpenAiCompatibleTextFenceV1
+        );
+    }
+
+    #[test]
+    fn capability_registry_is_deterministic_for_different_input_order() {
+        let a = json!([
+            {"type":"function","function":{"name":"beta","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"alpha","parameters":{"type":"object"}}}
+        ]);
+        let b = json!([
+            {"type":"function","function":{"name":"alpha","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"beta","parameters":{"type":"object"}}}
+        ]);
+        let first = ToolSet::from_request(Some(&a), None, None)
+            .unwrap()
+            .unwrap();
+        let second = ToolSet::from_request(Some(&b), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            CapabilityRegistry::from_tool_set(Some(&first)),
+            CapabilityRegistry::from_tool_set(Some(&second))
+        );
+    }
+
+    #[test]
+    fn protocol_lists_compact_signatures_and_first_paragraphs() {
+        let protocol = opencode_like().protocol();
+        assert!(protocol.starts_with("TOOLS_BEGIN\n"));
+        assert!(protocol.ends_with("TOOLS_END\n"));
+        assert!(protocol.contains(
+            "- bash(command: string, timeout?: number): Executes a given bash command in a persistent shell session.\n"
+        ));
+        assert!(protocol.contains("    command: The command to execute\n"));
+        assert!(!protocol.contains("Long usage notes"));
+        assert!(protocol
+            .contains("- read(filePath: string, mode?: \"text\"|\"binary\", lines?: integer[])"));
+        assert!(protocol.contains("```tool_call\n{\"name\": \"TOOL_NAME\""));
+    }
+
+    #[test]
+    fn oversized_catalog_drops_parameter_descriptions() {
+        let tools: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({"type": "function", "function": {
+                    "name": format!("tool_{i}"),
+                    "description": "d".repeat(300),
+                    "parameters": {"type": "object", "properties": {
+                        "a": {"type": "string", "description": "x".repeat(100)}
+                    }}
+                }})
+            })
+            .collect();
+        let set = ToolSet::from_request(Some(&Value::Array(tools)), None, None)
+            .unwrap()
+            .unwrap();
+        let protocol = set.protocol();
+        assert!(!protocol.contains(&"x".repeat(100)));
+        assert!(protocol.contains("- tool_59(a?: string)"));
+    }
+
+    #[test]
+    fn choice_none_or_no_tools_is_a_text_request() {
+        let tools = json!([{"type": "function", "function": {"name": "bash"}}]);
+        assert!(
+            ToolSet::from_request(Some(&tools), Some(&json!("none")), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(ToolSet::from_request(Some(&json!([])), None, None)
+            .unwrap()
+            .is_none());
+        assert!(ToolSet::from_request(None, None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_tool_definitions_are_rejected_with_their_position() {
+        let cases = [
+            (json!([{"type": "retrieval"}]), "tools[0].type"),
+            (json!([{"type": "function"}]), "tools[0].function"),
+            (
+                json!([{"type": "function", "function": {"name": "a b"}}]),
+                "tools[0].function.name",
+            ),
+            (
+                json!([{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "a"}}]),
+                "duplicated",
+            ),
+            (
+                json!([{"type": "function", "function": {"name": "a", "parameters": []}}]),
+                "parameters",
+            ),
+        ];
+        for (tools, expected) in cases {
+            let error = ToolSet::from_request(Some(&tools), None, None).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        let tools = json!([{"type": "function", "function": {"name": "a"}}]);
+        let named = json!({"type": "function", "function": {"name": "b"}});
+        assert!(ToolSet::from_request(Some(&tools), Some(&named), None)
+            .unwrap_err()
+            .contains("unknown tool"));
+    }
+
+    #[test]
+    fn named_and_required_choices_and_serial_calls_shape_the_protocol() {
+        let tools = json!([{"type": "function", "function": {"name": "bash"}}]);
+        let named = json!({"type": "function", "function": {"name": "bash"}});
+        let set = ToolSet::from_request(Some(&tools), Some(&named), Some(false))
+            .unwrap()
+            .unwrap();
+        let protocol = set.protocol();
+        assert!(protocol.contains("You must call the tool `bash` now."));
+        assert!(protocol.contains("Call at most one tool per answer."));
+        let required = ToolSet::from_request(Some(&tools), Some(&json!("required")), None)
+            .unwrap()
+            .unwrap();
+        assert!(required
+            .protocol()
+            .contains("You must call at least one tool now."));
+    }
+
+    #[test]
+    fn parses_calls_and_keeps_surrounding_text() {
+        let answer = "I'll look first.\n\n```tool_call\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls -la\"}}\n```\n```tool_call\n{\"name\":\"read\",\"arguments\":{\"filePath\":\"a.rs\"}}\n```\n";
+        let ToolReply::Calls { text, calls } = opencode_like().parse_reply(answer) else {
+            panic!("expected calls");
+        };
+        assert_eq!(text, "I'll look first.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments_json(), r#"{"command":"ls -la"}"#);
+        assert_eq!((calls[0].ordinal, calls[1].ordinal), (0, 1));
+        assert_eq!(calls[1].name, "read");
+        assert!(calls[0].id.starts_with("call_") && calls[0].id != calls[1].id);
+    }
+
+    #[test]
+    fn tolerates_json_fences_entities_string_arguments_and_alias_keys() {
+        let set = opencode_like();
+        for answer in [
+            "```json\n{\"name\": \"bash\", \"arguments\": {\"command\": \"pwd\"}}\n```",
+            "```tool_call\n{&quot;name&quot;: &quot;bash&quot;, &quot;arguments&quot;: {&quot;command&quot;: &quot;pwd&quot;}}\n```",
+            "```tool_call\n{\"name\": \"bash\", \"arguments\": \"{\\\"command\\\": \\\"pwd\\\"}\"}\n```",
+            "````tool_call\n{\"name\": \"bash\", \"parameters\": {\"command\": \"pwd\"}}\n````",
+        ] {
+            let ToolReply::Calls { calls, .. } = set.parse_reply(answer) else {
+                panic!("expected a call in {answer}");
+            };
+            assert_eq!(calls[0].arguments_json(), r#"{"command":"pwd"}"#, "{answer}");
+        }
+    }
+
+    #[test]
+    fn ordinary_code_and_bad_calls_are_classified() {
+        let set = opencode_like();
+        assert_eq!(set.parse_reply("Just text."), ToolReply::Text);
+        assert_eq!(
+            set.parse_reply("```json\n{\"name\": \"value\", \"list\": [1]}\n```"),
+            ToolReply::Text
+        );
+        assert_eq!(
+            set.parse_reply("```rust\nfn main() {}\n```"),
+            ToolReply::Text
+        );
+        assert_eq!(
+            set.parse_reply("```tool_call\n{\"name\": \"rm_rf\", \"arguments\": {}}\n```"),
+            ToolReply::Invalid {
+                reason: "unknown_tool"
+            }
+        );
+        assert_eq!(
+            set.parse_reply("```tool_call\n{\"name\": \"bash\", \"arguments\": {\n```"),
+            ToolReply::Invalid {
+                reason: "malformed_call"
+            }
+        );
+        assert_eq!(
+            set.parse_reply("```tool_call\n{\"name\": \"bash\""),
+            ToolReply::Text
+        );
+    }
+
+    #[test]
+    fn serial_mode_keeps_only_the_first_call() {
+        let tools = json!([{"type": "function", "function": {"name": "bash"}}]);
+        let set = ToolSet::from_request(Some(&tools), None, Some(false))
+            .unwrap()
+            .unwrap();
+        let answer = "```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"a\"}}\n```\n```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"b\"}}\n```";
+        let ToolReply::Calls { calls, .. } = set.parse_reply(answer) else {
+            panic!()
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments_json(), r#"{"command":"a"}"#);
+    }
+
+    #[test]
+    fn stored_and_replayed_assistant_turns_round_trip() {
+        let set = opencode_like();
+        let rendered = render_assistant_turn(
+            "Checking.",
+            &[ToolCall {
+                id: "call_1".to_owned(),
+                name: "bash".to_owned(),
+                arguments: json!({"command": "ls"}),
+                ordinal: 0,
+            }],
+        );
+        assert_eq!(
+            rendered,
+            "Checking.\n\n```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```"
+        );
+        let ToolReply::Calls { text, calls } = set.parse_reply(&rendered) else {
+            panic!()
+        };
+        assert_eq!(text, "Checking.");
+        assert_eq!(calls[0].arguments_json(), r#"{"command":"ls"}"#);
+        assert_eq!(
+            render_tool_result(Some("bash"), "a\nb"),
+            "Result of tool `bash`:\na\nb"
+        );
+    }
+
+    fn tool(name: &str, parameters: Value) -> Value {
+        json!({"type": "function", "function": {"name": name, "parameters": parameters}})
+    }
+
+    fn set(tools: Vec<Value>, choice: Option<Value>) -> ToolSet {
+        ToolSet::from_request(Some(&json!(tools)), choice.as_ref(), None)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn schemas_are_shown_without_losing_values_fields_or_constraints() {
+        let values: Vec<String> = (0..12).map(|n| format!("v{n}")).collect();
+        let protocol = set(
+            vec![tool(
+                "edit",
+                json!({"type": "object", "required": ["edits", "mode"], "properties": {
+                    "mode": {"type": "string", "enum": values},
+                    "edits": {"type": "array", "minItems": 1, "items": {
+                        "type": "object", "required": ["at"], "properties": {
+                            "at": {"type": "object", "required": ["line"], "properties": {
+                                "line": {"type": "integer", "minimum": 1,
+                                         "maximum": 9_007_199_254_740_991_i64},
+                                "deep": {"type": "object", "properties": {
+                                    "x": {"type": "string", "pattern": "^a"}}}}},
+                            "note": {"type": "string"}}}}}}),
+            )],
+            None,
+        )
+        .protocol();
+        for value in &values {
+            assert!(protocol.contains(&format!("\"{value}\"")), "{protocol}");
+        }
+        assert!(
+            protocol.contains(
+                "edits: ({at: {line: integer [min 1], deep?: {x?: string [pattern ^a]}}, note?: string})[] [min items 1]"
+            ),
+            "{protocol}"
+        );
+        assert!(!protocol.contains("9007199254740991"));
+        assert!(!protocol.contains("JSON schema:"));
+    }
+
+    #[test]
+    fn a_schema_the_signature_cannot_express_is_sent_in_full() {
+        let schema = json!({"type": "object", "properties": {"q": {"$ref": "#/$defs/Q"}},
+            "$defs": {"Q": {"type": "string"}}});
+        let protocol = set(vec![tool("find", schema.clone())], None).protocol();
+        assert!(protocol.contains(&format!("JSON schema: {schema}")));
+        // A parameter that happens to be called like a keyword is not one.
+        let named = json!({"type": "object", "properties": {"not": {"type": "string"}}});
+        assert!(!set(vec![tool("find", named)], None)
+            .protocol()
+            .contains("JSON schema:"));
+    }
+
+    #[test]
+    fn only_tools_the_key_allows_are_offered() {
+        let tools = || vec![tool("read", json!({})), tool("bash", json!({}))];
+        let allow = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let (selected, report) = set(tools(), None)
+            .select(Some(&allow(&["read", "other"])), &[])
+            .unwrap();
+        let selected = selected.unwrap();
+        assert!(!selected.protocol().contains("bash("));
+        assert_eq!((report.offered, report.not_allowed), (2, 1));
+        // A call of a withheld tool is not a client call.
+        assert_eq!(
+            selected.parse_reply("```tool_call\n{\"name\":\"bash\",\"arguments\":{}}\n```"),
+            ToolReply::Invalid {
+                reason: "unknown_tool"
+            }
+        );
+        // None allowed: a text request, unless the client requires a tool.
+        assert!(set(tools(), None)
+            .select(Some(&[]), &[])
+            .unwrap()
+            .0
+            .is_none());
+        assert!(set(tools(), Some(json!("required")))
+            .select(Some(&[]), &[])
+            .is_err());
+        let named = json!({"type": "function", "function": {"name": "bash"}});
+        assert!(set(tools(), Some(named))
+            .select(Some(&allow(&["read"])), &[])
+            .is_err());
+        // No allowlist: everything, untouched.
+        let (all, report) = set(tools(), None).select(None, &[]).unwrap();
+        assert_eq!(all.unwrap().len(), 2);
+        assert!(!report.reduced());
+    }
+
+    #[test]
+    fn an_oversized_catalog_drops_whole_tools_and_keeps_the_needed_ones() {
+        let big = |name: &str| {
+            let values: Vec<String> = (0..600).map(|n| format!("{name}_value_{n}")).collect();
+            tool(
+                name,
+                json!({"type": "object", "properties": {"v": {"enum": values}}}),
+            )
+        };
+        let tools: Vec<Value> = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .iter()
+            .map(|name| big(name))
+            .collect();
+        let named = json!({"type": "function", "function": {"name": "h"}});
+        let history = [crate::memory::ChatMessage {
+            role: "assistant".to_owned(),
+            content: render_assistant_turn(
+                "",
+                &[ToolCall {
+                    id: "c1".to_owned(),
+                    name: "g".to_owned(),
+                    arguments: json!({}),
+                    ordinal: 0,
+                }],
+            ),
+        }];
+        let select = || {
+            set(tools.clone(), Some(named.clone()))
+                .select(None, &history)
+                .unwrap()
+        };
+        let (selected, report) = select();
+        let selected = selected.unwrap();
+        let protocol = selected.protocol();
+        assert!(crate::context::estimate_message_tokens(&protocol) <= CATALOG_TOKEN_LIMIT);
+        assert!(report.over_budget > 0);
+        assert_eq!(selected.len() + report.over_budget, 8);
+        for name in ["a", "g", "h"] {
+            assert!(protocol.contains(&format!("{name}_value_599")), "{name}");
+        }
+        assert!(!protocol.contains("f_value_0"));
+        assert_eq!(select().0.unwrap().protocol(), protocol, "deterministic");
+    }
+}

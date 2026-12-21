@@ -104,8 +104,12 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
                         continue;
                     }
                 }
+                // Active providers publish only inside the actual worker's
+                // generation-fenced probe. Deferred adapters keep legacy policy.
+                let active = matches!(provider_name.as_str(), "chatgpt" | "metaai");
                 match pool.verify_session(&provider_name).await {
-                    Ok(true) => provider_sessions.record_probe_success(&provider_name),
+                    Ok(true) if !active => provider_sessions.record_probe_success(&provider_name),
+                    Ok(true) => {}
                     // A false result means the page is not warmed yet, not that
                     // the provider session is invalid. Leave routing state unchanged.
                     Ok(false) => {}
@@ -114,7 +118,9 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
                             .downcast_ref::<crate::browser::pool::ProviderSessionExpiredError>()
                             .is_some() =>
                     {
-                        provider_sessions.record_needs_login(&provider_name);
+                        if !active {
+                            provider_sessions.record_needs_login(&provider_name);
+                        }
                         tracing::warn!(
                             provider = %provider_name,
                             "periodic provider session verification found login required"
@@ -137,11 +143,40 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
                             provider = %provider_name,
                             "periodic provider session verification failed"
                         );
-                        provider_sessions
-                            .record_error(&provider_name, "periodic session verification failed");
+                        if !active {
+                            provider_sessions.record_error(
+                                &provider_name,
+                                "periodic session verification failed",
+                            );
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(60 + jitter_seconds)).await;
+            }
+        });
+    }
+
+    // Telemetry detectors (#1971): compare the gateway's own metrics one
+    // window apart and record content-free findings in the audit store.
+    if state.audit.enabled() {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let window = Duration::from_secs(crate::telemetry_detectors::WINDOW_SECS);
+            let mut earlier =
+                crate::telemetry_detectors::Snapshot::parse(&crate::api::ops::metrics_text(&state));
+            loop {
+                tokio::time::sleep(window).await;
+                let now = crate::telemetry_detectors::Snapshot::parse(
+                    &crate::api::ops::metrics_text(&state),
+                );
+                for alert in crate::telemetry_detectors::evaluate(&earlier, &now) {
+                    tracing::warn!(
+                        signature = %alert.signature,
+                        "telemetry detector raised a finding"
+                    );
+                    state.audit.raise_finding(alert.signature, alert.detail);
+                }
+                earlier = now;
             }
         });
     }

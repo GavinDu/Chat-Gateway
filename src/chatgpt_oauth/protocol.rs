@@ -73,6 +73,7 @@ impl Decoder {
                 Ok(Some(ChatEvent {
                     content: delta.into(),
                     done: false,
+                    provider_tool_calls: 0,
                 }))
             }
             Some("response.completed") => {
@@ -83,6 +84,7 @@ impl Decoder {
                 Ok(Some(ChatEvent {
                     content: String::new(),
                     done: true,
+                    provider_tool_calls: 0,
                 }))
             }
             Some("response.failed" | "response.incomplete" | "error") => {
@@ -150,11 +152,13 @@ mod tests {
                 vec![
                     ChatEvent {
                         content: "héllo".into(),
-                        done: false
+                        done: false,
+                        provider_tool_calls: 0,
                     },
                     ChatEvent {
                         content: String::new(),
-                        done: true
+                        done: true,
+                        provider_tool_calls: 0,
                     }
                 ]
             );

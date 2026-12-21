@@ -39,10 +39,7 @@ impl Drop for Fixture {
 }
 
 fn open(path: &Path, legacy: Option<&Path>) -> anyhow::Result<UnifiedMemory> {
-    Ok(UnifiedMemory {
-        max_tokens: 8000,
-        connection: Mutex::new(sqlite::open(Some(path), legacy)?),
-    })
+    UnifiedMemory::open_path_for_test(path, legacy, 8000)
 }
 
 // Test-only compatibility helpers keep older fixture assertions readable while
@@ -112,6 +109,1061 @@ fn store(memory: &UnifiedMemory, id: &str, text: &str) {
             format!("tab-{text}"),
         )
         .unwrap();
+}
+
+#[test]
+fn fingerprint_backfill_batches_fence_identity_and_repair_invalidated_rows() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    let id = "backfill";
+    let mut conversation = Conversation {
+        id: id.into(),
+        messages: (0..260)
+            .map(|i| m("user", &format!("中文 🦀 {i}")))
+            .collect(),
+        provider: None,
+        tab_id: None,
+    };
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(&tx, &conversation, 0).unwrap();
+        tx.execute("DELETE FROM message_fingerprints", []).unwrap();
+        tx.commit().unwrap();
+    }
+    let count = |memory: &UnifiedMemory| -> i64 {
+        memory
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM message_fingerprints", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert!(memory
+        .backfill_fingerprints_batch("other", id, None, 1)
+        .is_err());
+    assert!(memory
+        .backfill_fingerprints_batch("local", id, None, 0)
+        .is_err());
+    let first = memory
+        .backfill_fingerprints_batch("local", id, None, usize::MAX)
+        .unwrap();
+    assert_eq!(first.visited, 128);
+    assert_eq!(count(&memory), 128);
+    let cursor = first.next.unwrap();
+    drop(memory);
+    let memory = fixture.open();
+    let other = fixture.open();
+    // Direct edits invalidate earlier derived rows without turn generation.
+    other
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE messages SET content='changed' WHERE conversation_id=?1 AND position=0",
+            [id],
+        )
+        .unwrap();
+    let second = memory
+        .backfill_fingerprints_batch("local", id, Some(cursor.clone()), 128)
+        .unwrap();
+    assert_eq!(second.visited, 128);
+    let end = memory
+        .backfill_fingerprints_batch("local", id, second.next, 128)
+        .unwrap();
+    assert_eq!(end.visited, 4);
+    assert!(end.next.is_none());
+    assert_eq!(count(&memory), 259, "end of scan is not coverage");
+    memory
+        .backfill_fingerprints_batch("local", id, None, 1)
+        .unwrap();
+    assert_eq!(count(&memory), 260);
+    let digest: Vec<u8> = memory
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT digest FROM message_fingerprints WHERE conversation_id=?1 AND position=0",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, message_fingerprint(&m("user", "changed")));
+    conversation.messages.push(m("assistant", "append"));
+    {
+        let mut db = other.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(&tx, &conversation, 260).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(memory
+        .backfill_fingerprints_batch("local", id, Some(cursor), 128)
+        .is_err());
+    let fresh = memory
+        .backfill_fingerprints_batch("local", id, None, 1)
+        .unwrap()
+        .next
+        .unwrap();
+    {
+        let mut db = other.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("DELETE FROM conversations WHERE id=?1", [id])
+            .unwrap();
+        sqlite::append(&tx, &conversation, 0).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(memory
+        .backfill_fingerprints_batch("local", id, Some(fresh), 128)
+        .is_err());
+}
+
+#[tokio::test]
+async fn fingerprint_backfill_async_repairs_digest_and_rejects_wrong_cursor() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    store(&memory, "async-a", "seed");
+    store(&memory, "async-b", "other");
+    {
+        let db = memory.lock().unwrap();
+        db.execute(
+            "UPDATE message_fingerprints SET digest=zeroblob(32)
+             WHERE conversation_id='async-a' AND position=0",
+            [],
+        )
+        .unwrap();
+    }
+    let first = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.visited, 1);
+    let cursor = first.next.unwrap();
+    assert!(memory
+        .clone()
+        .backfill_fingerprints_batch_async(
+            "local".into(),
+            "async-b".into(),
+            Some(cursor.clone()),
+            1,
+        )
+        .await
+        .is_err());
+    let second = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), Some(cursor), 1)
+        .await
+        .unwrap();
+    assert_eq!(second.visited, 1);
+    let end = memory
+        .clone()
+        .backfill_fingerprints_batch_async("local".into(), "async-a".into(), second.next, 1)
+        .await
+        .unwrap();
+    assert_eq!(end.visited, 0);
+    assert!(end.next.is_none());
+    let digest: Vec<u8> = memory
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT digest FROM message_fingerprints
+             WHERE conversation_id='async-a' AND position=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, message_fingerprint(&m("user", "seed")));
+}
+
+#[test]
+fn fingerprint_backfill_rolls_back_on_corrupt_row_or_gap() {
+    let memory = UnifiedMemory::new(8_000);
+    store(&memory, "backfill-corrupt", "seed");
+    {
+        let db = memory.lock().unwrap();
+        db.execute("DELETE FROM message_fingerprints", []).unwrap();
+        db.execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id='backfill-corrupt' AND position=1",
+            [],
+        )
+        .unwrap();
+    }
+    let count = || -> i64 {
+        memory
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM message_fingerprints", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert!(memory
+        .backfill_fingerprints_batch("local", "backfill-corrupt", None, 128)
+        .is_err());
+    assert_eq!(count(), 0);
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE messages SET content='restored', position=2
+             WHERE conversation_id='backfill-corrupt' AND position=1",
+            [],
+        )
+        .unwrap();
+    assert!(memory
+        .backfill_fingerprints_batch("local", "backfill-corrupt", None, 128)
+        .is_err());
+    assert_eq!(count(), 0);
+}
+
+#[tokio::test]
+async fn verified_fingerprint_window_async_checks_owner_and_exact_bytes() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    store(&memory, "verified-async", "中文 🦀");
+    let window = memory
+        .clone()
+        .verified_fingerprint_window_async("local".into(), "verified-async".into(), 0, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut encoded = b"chat-gateway:message:v1\0".to_vec();
+    encoded.extend_from_slice(&4u64.to_be_bytes());
+    encoded.extend_from_slice(b"user");
+    encoded.extend_from_slice(&11u64.to_be_bytes());
+    encoded.extend_from_slice("中文 🦀".as_bytes());
+    let expected: [u8; 32] = Sha256::digest(encoded).into();
+    assert_eq!(window.keys, vec![expected]);
+    assert!(memory
+        .clone()
+        .verified_fingerprint_window_async("other".into(), "verified-async".into(), 0, 1)
+        .await
+        .is_err());
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM message_fingerprints WHERE conversation_id='verified-async'",
+            [],
+        )
+        .unwrap();
+    assert!(memory
+        .verified_fingerprint_window_async("local".into(), "verified-async".into(), 0, 1)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn streaming_turn_commit_matches_legacy_transcript_marker_and_summary() {
+    let memory = UnifiedMemory::new(8_000);
+    let seed: Vec<_> = (0..40)
+        .map(|i| {
+            if i % 5 == 0 {
+                m("user", " \t\n")
+            } else {
+                m("assistant", &format!("中文 🦀 {i} {}", "word ".repeat(60)))
+            }
+        })
+        .collect();
+    let mut cases = vec![
+        (Vec::new(), Vec::new(), m("assistant", "empty")),
+        (
+            vec![m("user", "repeat")],
+            vec![m("user", "repeat")],
+            m("assistant", "answer"),
+        ),
+        (seed.clone(), seed[..3].to_vec(), seed[3].clone()),
+        (seed.clone(), seed[37..39].to_vec(), seed[39].clone()),
+        (seed.clone(), seed[38..].to_vec(), m("assistant", "suffix")),
+        (seed.clone(), seed[..2].to_vec(), m("assistant", "prefix")),
+        (
+            seed.clone(),
+            vec![seed[0].clone()],
+            m("assistant", "repeat"),
+        ),
+    ];
+    for size in [128, 129, 255, 256, 257] {
+        cases.push((
+            seed.clone(),
+            (0..size).map(|i| m("user", &format!("new {i}"))).collect(),
+            m("assistant", "boundary"),
+        ));
+    }
+    for (index, (stored, incoming, assistant)) in cases.into_iter().enumerate() {
+        let id = format!("streaming-commit-{index}");
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.clone(),
+                    messages: stored.clone(),
+                    provider: None,
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let identity_before = read_identity(&memory.lock().unwrap(), &id).unwrap();
+        let mut completed = incoming.clone();
+        completed.push(assistant.clone());
+        let replay = !incoming.is_empty()
+            && (stored.starts_with(&completed) || stored.ends_with(&completed));
+        let mut expected = stored.clone();
+        if !replay {
+            expected.extend(messages_after_overlap(&stored, &incoming));
+            expected.push(assistant.clone());
+        }
+        let before = memory.transcript_materialization_for_test();
+        let incoming_count = incoming.len();
+        let marker = memory
+            .store_turn_for_owner_with_tab_id_and_marker(
+                "local",
+                id.clone(),
+                incoming,
+                assistant,
+                "chatgpt".into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            marker,
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&expected).unwrap())
+            )
+        );
+        assert_eq!(
+            memory
+                .conversation_messages_for_owner("local", &id)
+                .unwrap(),
+            expected
+        );
+        let after = memory.transcript_materialization_for_test();
+        assert_eq!(
+            after.turn_rows - before.turn_rows,
+            if incoming_count > MAX_COMPACT_CHAT_MESSAGES {
+                stored.len()
+            } else {
+                0
+            }
+        );
+        let db = memory.lock().unwrap();
+        let identity_after = read_identity(&db, &id).unwrap();
+        assert_eq!(identity_after.incarnation, identity_before.incarnation);
+        assert_eq!(identity_after.generation, identity_before.generation + 1);
+        let summary: Option<(String, i64)> = db
+            .query_row(
+                "SELECT summary,covered_through_position FROM conversation_summaries
+                 WHERE conversation_id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        let expected_summary = if expected.len() >= 16 {
+            let covered = expected.len() - 8;
+            let text = extractive_rolling_summary(&expected[..covered], 1200);
+            (!text.is_empty()).then_some((text, covered as i64))
+        } else {
+            None
+        };
+        assert_eq!(summary, expected_summary);
+    }
+}
+
+#[test]
+fn commit_receipt_rejects_valid_write_side_transcript_mutation() {
+    for size in [1usize, 256, 257] {
+        for position in ["0", "NEW.position"] {
+            let memory = UnifiedMemory::new(8_000);
+            let id = "receipt-byte-proof";
+            store(&memory, id, "original");
+            let original = memory.conversation(id).unwrap().unwrap();
+            let identity = {
+                let db = memory.lock().unwrap();
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER mutate_receipt AFTER INSERT ON messages
+                     WHEN NEW.content='candidate answer'
+                     BEGIN
+                         UPDATE messages SET content='different valid text'
+                         WHERE conversation_id=NEW.conversation_id AND position={position};
+                     END;"
+                ))
+                .unwrap();
+                read_identity(&db, id).unwrap()
+            };
+            let incoming: Vec<_> = (0..size)
+                .map(|index| m("user", &format!("next {index}")))
+                .collect();
+            let result = memory.store_turn_for_owner_with_tab_id_and_marker(
+                "local",
+                id.into(),
+                incoming.clone(),
+                m("assistant", "candidate answer"),
+                "chatgpt".into(),
+                None,
+            );
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("persisted transcript differs from planned commit"));
+            assert_eq!(memory.conversation(id).unwrap().unwrap(), original);
+            {
+                let db = memory.lock().unwrap();
+                assert_eq!(read_identity(&db, id).unwrap(), identity);
+                db.execute_batch("DROP TRIGGER mutate_receipt;").unwrap();
+            }
+            let marker = memory
+                .store_turn_for_owner_with_tab_id_and_marker(
+                    "local",
+                    id.into(),
+                    incoming,
+                    m("assistant", "candidate answer"),
+                    "chatgpt".into(),
+                    None,
+                )
+                .unwrap();
+            let persisted = memory.conversation(id).unwrap().unwrap();
+            assert_eq!(marker, transcript_marker(&persisted.messages));
+        }
+    }
+}
+
+#[test]
+fn streaming_turn_commit_rejects_corruption_outside_comparison_windows() {
+    let memory = UnifiedMemory::new(8_000);
+    let id = "streaming-corrupt";
+    for i in 0..20 {
+        store(&memory, id, &format!("seed {i}"));
+    }
+    let identity = {
+        let db = memory.lock().unwrap();
+        db.execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=15",
+            [id],
+        )
+        .unwrap();
+        read_identity(&db, id).unwrap()
+    };
+    assert!(memory
+        .store_turn_for_owner_with_tab_id_and_marker(
+            "local",
+            id.into(),
+            vec![m("user", "next")],
+            m("assistant", "answer"),
+            "chatgpt".into(),
+            None,
+        )
+        .is_err());
+    let db = memory.lock().unwrap();
+    assert_eq!(read_identity(&db, id).unwrap(), identity);
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM messages WHERE conversation_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 40);
+}
+
+#[tokio::test]
+async fn indexed_exact_overlap_matches_legacy_and_ignores_derived_keys() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let alphabet = [
+        m("user", "repeat"),
+        m("assistant", "repeat"),
+        m("user", "中文 🦀"),
+    ];
+    let mut sequences = vec![Vec::new()];
+    for len in 1..=3usize {
+        for mut code in 0..alphabet.len().pow(len as u32) {
+            let mut sequence = Vec::new();
+            for _ in 0..len {
+                sequence.push(alphabet[code % alphabet.len()].clone());
+                code /= alphabet.len();
+            }
+            sequences.push(sequence);
+        }
+    }
+    for (index, stored) in sequences.iter().enumerate() {
+        let id = format!("indexed-{index}");
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.clone(),
+                    messages: stored.clone(),
+                    provider: None,
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE message_fingerprints SET digest=zeroblob(32) WHERE conversation_id=?1",
+                [&id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for incoming in &sequences {
+            let expected = incoming.len() - messages_after_overlap(stored, incoming).len();
+            assert_eq!(
+                memory
+                    .clone()
+                    .indexed_exact_overlap_async("local".into(), id.clone(), incoming.clone())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_exact_overlap_uses_one_wal_snapshot() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    let writer = fixture.open();
+    store(&writer, "snapshot-overlap", "seed");
+    let incoming = vec![m("assistant", "answer seed"), m("user", "next")];
+    let mut db = reader.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(1)
+    );
+    store(&writer, "snapshot-overlap", "other");
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(1)
+    );
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        sqlite::indexed_exact_overlap(&tx, "local", "snapshot-overlap", &incoming).unwrap(),
+        Some(0)
+    );
+    tx.commit().unwrap();
+}
+
+#[tokio::test]
+async fn indexed_exact_overlap_checks_scope_limits_and_corruption() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let id = "indexed-large";
+    let mut stored: Vec<_> = (0..512).map(|i| m("user", &format!("row {i}"))).collect();
+    stored.extend([m("user", "repeat"), m("assistant", "answer")]);
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(
+            &tx,
+            &Conversation {
+                id: id.into(),
+                messages: stored.clone(),
+                provider: None,
+                tab_id: None,
+            },
+            0,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let incoming = vec![
+        m("user", "repeat"),
+        m("assistant", "answer"),
+        m("user", "next"),
+    ];
+    assert_eq!(
+        memory
+            .clone()
+            .indexed_exact_overlap_async("local".into(), id.into(), incoming.clone())
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("other".into(), id.into(), incoming.clone())
+        .await
+        .is_err());
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("local".into(), id.into(), vec![m("user", "x"); 129])
+        .await
+        .unwrap()
+        .is_none());
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("local".into(), "missing".into(), incoming.clone())
+        .await
+        .unwrap()
+        .is_none());
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=513",
+            [id],
+        )
+        .unwrap();
+    assert!(memory
+        .clone()
+        .indexed_exact_overlap_async("local".into(), id.into(), incoming.clone())
+        .await
+        .is_err());
+    memory
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM messages WHERE conversation_id=?1 AND position=200",
+            [id],
+        )
+        .unwrap();
+    assert!(memory
+        .indexed_exact_overlap_async("local".into(), id.into(), incoming)
+        .await
+        .is_err());
+}
+
+#[test]
+fn compact_admission_matches_full_snapshot_and_exact_delta() {
+    let memory = UnifiedMemory::new(8000);
+    for size in [0usize, 2, 40, 300] {
+        let id = format!("compact-admission-{size}");
+        let history: Vec<_> = (0..size)
+            .map(|i| {
+                if i % 2 == 0 {
+                    m("user", "repeat <tag> 中文")
+                } else {
+                    m("assistant", "answer 🦀")
+                }
+            })
+            .collect();
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.clone(),
+                    messages: history.clone(),
+                    provider: Some("chatgpt".into()),
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO conversation_summaries
+                 (conversation_id,summary,covered_through_position,updated_at)
+                 VALUES(?1,'Earlier <data> 中文',0,1)",
+                [&id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut extension = history.clone();
+        extension.push(m("user", "next & <new>"));
+        let cases = [
+            Vec::new(),
+            vec![m("user", "next")],
+            vec![m("assistant", "next")],
+            vec![m("user", "repeat <tag> 中文")],
+            history.iter().take(256).cloned().collect(),
+            extension.into_iter().take(256).collect(),
+            history.iter().take(3).cloned().collect(),
+            history
+                .iter()
+                .skip(size.saturating_sub(3))
+                .cloned()
+                .collect(),
+            vec![m("user", "🦀".repeat(100).as_str())],
+            vec![m("user", "new"); 128],
+            vec![m("user", "new"); 129],
+            vec![m("user", "new"); 256],
+        ];
+        for budget in [0, 8, 32, 128, 8000] {
+            for incoming in &cases {
+                let legacy = memory
+                    .build_context_snapshot("local", Some(&id), incoming, budget, true)
+                    .unwrap();
+                let before = memory.work_counts_for_test();
+                let compact = memory
+                    .build_compact_context_snapshot("local", Some(&id), incoming, budget)
+                    .unwrap();
+                let after = memory.work_counts_for_test();
+                let (prompt, selected, present, stored) = legacy.context;
+                assert_eq!(compact.context, (prompt, selected, present));
+                assert_eq!(compact.identity, legacy.identity);
+                assert_eq!(compact.marker, transcript_marker(&stored));
+                assert_eq!(
+                    compact.delta_prompt,
+                    crate::context::safe_delta(&stored, incoming, budget)
+                        .map(crate::context::render_prompt)
+                );
+                assert_eq!(
+                    after.context_transcript_loads,
+                    before.context_transcript_loads
+                );
+                assert_eq!(after.context_transactions - before.context_transactions, 1);
+            }
+        }
+        assert!(memory
+            .build_compact_context_snapshot("other", Some(&id), &[], 8000)
+            .is_err());
+        if size == 40 {
+            memory
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=15",
+                    [&id],
+                )
+                .unwrap();
+            assert!(memory
+                .build_compact_context_snapshot("local", Some(&id), &[m("user", "next")], 8)
+                .is_err());
+        }
+    }
+    for id in [None, Some("compact-absent")] {
+        let incoming = [m("user", "next")];
+        let compact = memory
+            .build_compact_context_snapshot("local", id, &incoming, 8000)
+            .unwrap();
+        let legacy = memory
+            .build_context_snapshot("local", id, &incoming, 8000, true)
+            .unwrap();
+        let (prompt, selected, present, stored) = legacy.context;
+        assert_eq!(compact.context, (prompt, selected, present));
+        assert_eq!(compact.identity, legacy.identity);
+        assert_eq!(compact.marker, transcript_marker(&stored));
+        assert!(compact.delta_prompt.is_none());
+    }
+    assert!(memory
+        .build_compact_context_snapshot("local", None, &vec![m("user", "new"); 257], 8000)
+        .is_err());
+}
+
+#[test]
+fn streaming_admission_scan_preserves_exact_marker_and_long_repeated_suffix() {
+    let memory = UnifiedMemory::new(8000);
+    let id = "streaming-admission-long";
+    let pattern = [m("user", "same"), m("assistant", "中文 🦀")];
+    let mut stored = vec![m("system", "different prefix")];
+    stored.extend(pattern.iter().cloned().cycle().take(300));
+    let incoming: Vec<_> = pattern.iter().cloned().cycle().take(256).collect();
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(
+            &tx,
+            &Conversation {
+                id: id.into(),
+                messages: stored.clone(),
+                provider: None,
+                tab_id: None,
+            },
+            0,
+        )
+        .unwrap();
+        let evidence = sqlite::scan_admission_history(&tx, id, &incoming).unwrap();
+        assert_eq!(evidence.count, stored.len());
+        assert_eq!(evidence.common_prefix, 0);
+        assert_eq!(evidence.overlap, 256);
+        assert!(evidence.last_is_assistant);
+        assert_eq!(evidence.marker, transcript_marker(&stored));
+        tx.commit().unwrap();
+    }
+    let legacy = memory
+        .build_context_snapshot("local", Some(id), &incoming, 32, true)
+        .unwrap();
+    let compact = memory
+        .build_compact_context_snapshot("local", Some(id), &incoming, 32)
+        .unwrap();
+    let (prompt, selected, present, _) = legacy.context;
+    assert_eq!(compact.context, (prompt, selected, present));
+    assert_eq!(compact.identity, legacy.identity);
+    assert!(compact.delta_prompt.is_none());
+}
+
+#[test]
+fn bounded_context_only_matches_full_snapshot_and_avoids_full_load() {
+    for budget in [0, 8, 32, 128, 8_000] {
+        let memory = UnifiedMemory::new(budget);
+        let id = "bounded-context";
+        let stored: Vec<_> = (0..300)
+            .map(|i| {
+                if i % 2 == 0 {
+                    m("user", &format!("repeat <tag> 中文 {i}"))
+                } else {
+                    m("assistant", &format!("answer 🦀 {i}"))
+                }
+            })
+            .collect();
+        {
+            let mut db = memory.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            sqlite::append(
+                &tx,
+                &Conversation {
+                    id: id.into(),
+                    messages: stored.clone(),
+                    provider: Some("chatgpt".into()),
+                    tab_id: None,
+                },
+                0,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO conversation_summaries
+                 (conversation_id,summary,covered_through_position,updated_at)
+                 VALUES(?1,'Earlier <data> 中文',12,1)",
+                [id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        memory
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE message_fingerprints SET digest=zeroblob(32) WHERE conversation_id=?1",
+                [id],
+            )
+            .unwrap();
+        let cases = [
+            Vec::new(),
+            vec![m("user", "next & <new>")],
+            vec![stored[0].clone()],
+            stored[..3].to_vec(),
+            stored[298..].to_vec(),
+            stored[44..].to_vec(),
+            stored[45..].to_vec(),
+            stored.clone(),
+            vec![m("user", "🦀".repeat(100).as_str())],
+            vec![m("user", "new"); 128],
+            vec![m("user", "new"); 129],
+            vec![m("user", "new"); 255],
+            vec![m("user", "new"); 256],
+            vec![m("user", "new"); 257],
+        ];
+        for incoming in cases {
+            let (prompt, selected, present, _) = memory
+                .build_context_for_owner_with_transcript("local", Some(id), &incoming)
+                .unwrap();
+            let before = memory.work_counts_for_test();
+            let retained_before = memory.transcript_materialization_for_test();
+            let actual = memory
+                .build_context_for_owner_with_history("local", Some(id), &incoming)
+                .unwrap();
+            assert_eq!(actual, (prompt, selected, present));
+            let after = memory.work_counts_for_test();
+            assert_eq!(
+                after.context_transcript_loads - before.context_transcript_loads,
+                usize::from(incoming.len() > MAX_COMPACT_CHAT_MESSAGES)
+            );
+            assert_eq!(after.context_transactions - before.context_transactions, 1);
+            assert_eq!(after.absent_reservations, before.absent_reservations);
+            let retained_after = memory.transcript_materialization_for_test();
+            assert_eq!(
+                retained_after.context_rows - retained_before.context_rows,
+                if incoming.len() > MAX_COMPACT_CHAT_MESSAGES {
+                    stored.len()
+                } else {
+                    0
+                }
+            );
+        }
+        for missing in [None, Some("missing")] {
+            let incoming = [m("user", "next")];
+            let (prompt, selected, present, _) = memory
+                .build_context_for_owner_with_transcript("local", missing, &incoming)
+                .unwrap();
+            assert_eq!(
+                memory
+                    .build_context_for_owner_with_history("local", missing, &incoming)
+                    .unwrap(),
+                (prompt, selected, present)
+            );
+        }
+        assert!(memory
+            .build_context_for_owner_with_history("other", Some(id), &[])
+            .is_err());
+        memory
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET content=x'80' WHERE conversation_id=?1 AND position=15",
+                [id],
+            )
+            .unwrap();
+        assert!(memory
+            .build_context_for_owner_with_history("local", Some(id), &[m("user", "next")])
+            .is_err());
+    }
+}
+
+#[test]
+fn readonly_streaming_context_preserves_repeated_suffix_without_reservation() {
+    let memory = UnifiedMemory::new(8_000);
+    let id = "readonly-repeated-suffix";
+    let pattern = [m("user", "repeat 中文"), m("assistant", "repeat 🦀")];
+    let mut stored = vec![m("system", "different prefix")];
+    stored.extend(pattern.iter().cloned().cycle().take(300));
+    {
+        let mut db = memory.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        sqlite::append(
+            &tx,
+            &Conversation {
+                id: id.into(),
+                messages: stored.clone(),
+                provider: Some("chatgpt".into()),
+                tab_id: None,
+            },
+            0,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    for length in [128usize, 129, 255, 256, 257] {
+        let incoming = stored[stored.len() - length..].to_vec();
+        let (prompt, selected, present, _) = memory
+            .build_context_for_owner_with_transcript("local", Some(id), &incoming)
+            .unwrap();
+        assert_eq!(selected, stored);
+        assert!(present);
+        let before = memory.work_counts_for_test();
+        let actual = memory
+            .build_context_for_owner_with_history("local", Some(id), &incoming)
+            .unwrap();
+        assert_eq!(actual, (prompt, selected, present));
+        let after = memory.work_counts_for_test();
+        assert_eq!(
+            after.context_transcript_loads - before.context_transcript_loads,
+            usize::from(length > MAX_COMPACT_CHAT_MESSAGES)
+        );
+        assert_eq!(after.absent_reservations, before.absent_reservations);
+    }
+    let before = memory.work_counts_for_test();
+    let incoming = vec![m("user", "new"); 256];
+    assert!(
+        !memory
+            .build_context_for_owner_with_history("local", Some("absent-readonly"), &incoming)
+            .unwrap()
+            .2
+    );
+    assert_eq!(
+        memory.work_counts_for_test().absent_reservations,
+        before.absent_reservations
+    );
+    assert!(memory.conversation("absent-readonly").unwrap().is_none());
+}
+
+#[test]
+fn transcript_materialization_baseline_distinguishes_context_and_commit() {
+    for turns in [1usize, 40] {
+        let memory = UnifiedMemory::new(8_000);
+        let id = "materialization-baseline";
+        for i in 0..turns {
+            store(&memory, id, &format!("seed {i} {}", "é".repeat(32)));
+        }
+        let before = memory.transcript_materialization_for_test();
+        let canonical = memory.conversation_messages_for_owner("local", id).unwrap();
+        let expected_bytes: usize = canonical
+            .iter()
+            .map(|message| message.role.len() + message.content.len())
+            .sum();
+        assert_eq!(canonical.len(), turns * 2);
+
+        // The prompt window is intentionally small, but the current exact
+        // overlap and synchronization contract still needs the transcript.
+        let (_, window, _, transcript) = memory
+            .build_context_for_owner_with_transcript_budget(
+                "local",
+                Some(id),
+                &[m("user", "new request")],
+                64,
+            )
+            .unwrap();
+        assert!(window
+            .iter()
+            .any(|message| message.content == "new request"));
+        assert_eq!(transcript, canonical);
+        let after_context = memory.transcript_materialization_for_test();
+        assert_eq!(after_context.context_rows - before.context_rows, turns * 2);
+        assert_eq!(
+            after_context.context_bytes - before.context_bytes,
+            expected_bytes
+        );
+        assert_eq!(after_context.turn_rows, before.turn_rows);
+        assert_eq!(after_context.turn_bytes, before.turn_bytes);
+
+        // An exact replay of the last completed turn must remain idempotent.
+        store(
+            &memory,
+            id,
+            &format!("seed {} {}", turns - 1, "é".repeat(32)),
+        );
+        let after_replay = memory.transcript_materialization_for_test();
+        // The streaming commit retains no historical comparison payloads.
+        // Canonical rows are still decoded and validated during the scan.
+        assert_eq!(after_replay.turn_rows, after_context.turn_rows);
+        assert_eq!(after_replay.turn_bytes, after_context.turn_bytes);
+        assert_eq!(after_replay.context_rows, after_context.context_rows);
+        assert_eq!(after_replay.context_bytes, after_context.context_bytes);
+        assert_eq!(
+            memory.conversation_messages_for_owner("local", id).unwrap(),
+            canonical
+        );
+    }
+}
+
+#[test]
+fn streaming_commit_scan_preserves_marker_and_repeated_replay() {
+    let memory = UnifiedMemory::new(8000);
+    let id = "streaming-commit-repeated";
+    let incoming = vec![m("user", "repeat"), m("assistant", "中文 🦀")];
+    let assistant = m("assistant", "final");
+    let mut stored = vec![m("system", "different prefix")];
+    stored.extend(incoming.iter().cloned().cycle().take(300));
+    stored.push(assistant.clone());
+    let mut db = memory.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    sqlite::append(
+        &tx,
+        &Conversation {
+            id: id.into(),
+            messages: stored.clone(),
+            provider: None,
+            tab_id: None,
+        },
+        0,
+    )
+    .unwrap();
+    let replay = sqlite::scan_commit_evidence(&tx, id, &incoming, Some(&assistant), true).unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.count, stored.len());
+    assert_eq!(replay.marker, Some(transcript_marker(&stored)));
+    let different = m("assistant", "different");
+    let nonreplay =
+        sqlite::scan_commit_evidence(&tx, id, &incoming, Some(&different), false).unwrap();
+    assert!(!nonreplay.replay);
+    assert!(nonreplay.marker.is_none());
+    assert_eq!(
+        nonreplay.overlap,
+        incoming.len() - messages_after_overlap(&stored, &incoming).len()
+    );
+    let empty = sqlite::scan_commit_evidence(&tx, id, &[], Some(&assistant), true).unwrap();
+    assert!(!empty.replay);
+    assert_eq!(empty.marker, Some(transcript_marker(&stored)));
+    tx.commit().unwrap();
 }
 
 fn snapshot(fixture: &Fixture) -> Vec<u8> {
@@ -191,7 +1243,7 @@ fn json_import_clears_synthetic_tab_ids_but_preserves_real_thread_urls() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 13);
 }
 
 #[test]
@@ -513,7 +1565,15 @@ fn schema_v5_migrates_to_v6_with_long_term_memory_disabled_by_default() {
             .lock()
             .unwrap()
             .execute_batch(
-                "ALTER TABLE conversations ADD COLUMN tab_id TEXT;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
+                 DROP TABLE conversation_identities;
+                 ALTER TABLE conversations ADD COLUMN tab_id TEXT;
                  DROP INDEX memory_items_owner_updated_idx;
                  DROP INDEX memory_items_owner_key_idx;
                  DROP TABLE memory_items;
@@ -528,7 +1588,7 @@ fn schema_v5_migrates_to_v6_with_long_term_memory_disabled_by_default() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 13);
     assert!(!memory.long_term_memory_enabled("owner-a").unwrap());
     let item_count: i64 = memory
         .lock()
@@ -804,6 +1864,83 @@ fn long_term_memory_disable_stops_retrieval_without_erasing_inspectable_items() 
 }
 
 #[test]
+fn personal_memory_read_uses_committed_wal_snapshot_without_writer_reservation() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    let writer = fixture.open();
+    for owner in ["owner-a", "owner-b"] {
+        reader.set_long_term_memory_enabled(owner, true).unwrap();
+        reader
+            .save_long_term_memory_item(owner, "key", owner, None, 0.9, None)
+            .unwrap();
+        reader
+            .save_long_term_memory_item(owner, "expired", "hidden", None, 1.0, Some(0))
+            .unwrap();
+    }
+    reader
+        .lock()
+        .unwrap()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let before = reader
+        .retrieve_long_term_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].value, "owner-a");
+
+    let mut connection = writer.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "UPDATE memory_settings SET enabled=0 WHERE owner_key_id='owner-a'",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE memory_items SET value='uncommitted' WHERE owner_key_id='owner-b'",
+        [],
+    )
+    .unwrap();
+    // A read-only authorization snapshot must not fail with SQLITE_BUSY.
+    // Neither the pending disable nor the pending item update is visible.
+    let a = reader
+        .retrieve_long_term_memory_items("owner-a", 100)
+        .unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].id, before[0].id);
+    assert_eq!(a[0].value, "owner-a");
+    let b = reader
+        .retrieve_long_term_memory_items("owner-b", 20)
+        .unwrap();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].value, "owner-b");
+    assert!(reader
+        .retrieve_long_term_memory_items("unknown-owner", 20)
+        .unwrap()
+        .is_empty());
+    assert!(reader
+        .retrieve_long_term_memory_items("owner-a", 0)
+        .unwrap()
+        .is_empty());
+    tx.commit().unwrap();
+
+    assert!(reader
+        .retrieve_long_term_memory_items("owner-a", 20)
+        .unwrap()
+        .is_empty());
+    let b = reader
+        .retrieve_long_term_memory_items("owner-b", 20)
+        .unwrap();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].value, "uncommitted");
+    assert_eq!(
+        reader.list_long_term_memory_items("owner-a").unwrap().len(),
+        2
+    );
+}
+
+#[test]
 fn long_term_memory_retrieval_has_deterministic_ties_and_hard_limit() {
     let fixture = Fixture::new();
     let memory = fixture.open();
@@ -908,7 +2045,7 @@ fn full_and_sliding_transcripts_append_only_new_suffix() {
         .build_context(Some("one"), &[m("user", "fourth")])
         .unwrap();
     assert_eq!(messages.len(), 7);
-    assert!(prompt.ends_with("fourth\n</conversation_message>\n"));
+    assert!(prompt.ends_with("fourth\n</conversation_message>\n</current_user_request>"));
 }
 
 #[test]
@@ -1106,6 +2243,30 @@ fn conversation_export_returns_complete_durable_record_and_missing_is_none() {
 }
 
 #[test]
+fn scoped_export_preserves_storage_errors_without_loading_foreign_messages() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    store(&memory, "export-read-failure", "private answer");
+
+    Connection::open(fixture.db())
+        .unwrap()
+        .execute_batch("DROP TABLE messages;")
+        .unwrap();
+
+    assert!(memory
+        .export_conversation_for_owner("local", "export-read-failure")
+        .is_err());
+    assert!(memory
+        .export_conversation_for_owner("foreign-owner", "export-read-failure")
+        .unwrap()
+        .is_none());
+    assert!(memory
+        .export_conversation_for_owner("local", "missing-export")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn provider_thread_schema_supports_multiple_providers_and_cascades_on_delete() {
     let fixture = Fixture::new();
     let memory = fixture.open();
@@ -1241,7 +2402,7 @@ fn schema_v1_database_migrates_provider_thread_map_without_losing_conversations(
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 13);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -1543,9 +2704,12 @@ fn conversations_and_provider_threads_are_isolated_by_api_key_owner() {
     assert!(!memory
         .has_history_for_owner("bravo", "tenant-chat-1")
         .unwrap());
-    assert!(memory
-        .export_conversation_for_owner("bravo", "tenant-chat-1")
-        .is_err());
+    for id in ["tenant-chat-1", "missing-chat-1"] {
+        assert!(memory
+            .export_conversation_for_owner("bravo", id)
+            .unwrap()
+            .is_none());
+    }
     assert!(memory
         .list_conversations_for_owner("bravo", 100, 0)
         .unwrap()
@@ -1660,7 +2824,7 @@ fn schema_v3_migration_assigns_existing_conversations_to_local_owner() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 13);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -1808,7 +2972,7 @@ fn schema_v4_migration_adds_summary_table_without_losing_tenant_data() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 13);
     let memory_tables: i64 = memory
         .lock()
         .unwrap()
@@ -2035,7 +3199,22 @@ fn schema_v6_migration_clears_synthetic_tabs_and_preserves_real_metadata_and_his
         store(&memory, "real-tab-migration", "keep real-tab history");
         let connection = memory.lock().unwrap();
         connection
-            .execute_batch("ALTER TABLE conversations ADD COLUMN tab_id TEXT;")
+            .execute_batch(
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
+                 DROP TABLE conversation_identities;
+                 ALTER TABLE conversations ADD COLUMN tab_id TEXT;",
+            )
             .unwrap();
         connection
             .execute(
@@ -2079,7 +3258,7 @@ fn schema_v6_migration_clears_synthetic_tabs_and_preserves_real_metadata_and_his
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 13);
 }
 
 #[test]
@@ -2280,7 +3459,22 @@ fn version_seven_migration_clears_synthetic_tab_id_and_preserves_history() {
     {
         let connection = rusqlite::Connection::open(fixture.db()).unwrap();
         connection
-            .execute_batch("ALTER TABLE conversations ADD COLUMN tab_id TEXT;")
+            .execute_batch(
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
+                 DROP TABLE conversation_identities;
+                 ALTER TABLE conversations ADD COLUMN tab_id TEXT;",
+            )
             .unwrap();
         connection
             .execute(
@@ -2319,7 +3513,7 @@ fn version_seven_migration_clears_synthetic_tab_id_and_preserves_history() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 13);
     let columns: Vec<String> = migrated
         .lock()
         .unwrap()
@@ -2502,6 +3696,647 @@ async fn async_conversation_store_concurrent_turns_are_transactionally_preserved
 }
 
 #[test]
+fn v9_upgrade_allocates_durable_identity_and_recreation_changes_it() {
+    let fixture = Fixture::new();
+    let identity = |memory: &UnifiedMemory| -> (String, i64) {
+        memory
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT incarnation, generation FROM conversation_identities
+                 WHERE conversation_id='identity-test'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    {
+        let memory = fixture.open();
+        store(&memory, "identity-test", "same content");
+        memory
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
+                 DROP TABLE conversation_identities;
+                 PRAGMA user_version=9;",
+            )
+            .unwrap();
+    }
+    let original = {
+        let memory = fixture.open();
+        assert_eq!(
+            memory
+                .conversation("identity-test")
+                .unwrap()
+                .unwrap()
+                .messages,
+            vec![
+                m("user", "same content"),
+                m("assistant", "answer same content")
+            ]
+        );
+        let original = identity(&memory);
+        assert_eq!(original.0.len(), 32);
+        assert_eq!(original.1, 0);
+        original
+    };
+    let first = fixture.open();
+    let second = fixture.open();
+    assert_eq!(identity(&first), original);
+    store(&second, "identity-test", "next content");
+    assert_eq!(identity(&first), (original.0.clone(), 1));
+    assert!(!first
+        .delete_conversation_for_owner("other-owner", "identity-test")
+        .unwrap());
+    assert_eq!(identity(&second), (original.0.clone(), 1));
+    let before_delete = first.conversation("identity-test").unwrap().unwrap();
+    assert!(first
+        .delete_conversation_for_owner("local", "identity-test")
+        .unwrap());
+    let remaining: i64 = second
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM conversation_identities", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining, 0);
+    store(&second, "identity-test", "same content");
+    store(&second, "identity-test", "next content");
+    let recreated = identity(&first);
+    assert_ne!(recreated.0, original.0);
+    assert_eq!(recreated.1, 2);
+    assert_eq!(
+        first.conversation("identity-test").unwrap(),
+        Some(before_delete)
+    );
+}
+
+#[tokio::test]
+async fn v10_upgrade_preserves_identities_and_admissions_expire() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    store(&memory, "migration-a", "preserve");
+    let identity = read_identity(&memory.lock().unwrap(), "migration-a").unwrap();
+    let history = memory.conversation("migration-a").unwrap();
+    memory
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+             DROP TABLE conversation_admissions;
+             PRAGMA user_version=10;",
+        )
+        .unwrap();
+    drop(memory);
+    let memory = Arc::new(fixture.open());
+    assert_eq!(
+        read_identity(&memory.lock().unwrap(), "migration-a").unwrap(),
+        identity
+    );
+    assert_eq!(memory.conversation("migration-a").unwrap(), history);
+    let snapshot = |memory: Arc<UnifiedMemory>| async move {
+        memory
+            .build_context_snapshot_async(
+                "local".to_owned(),
+                Some("pending-a".to_owned()),
+                Vec::new(),
+                8000,
+            )
+            .await
+            .unwrap()
+    };
+    let first = snapshot(memory.clone()).await;
+    drop(memory);
+    let reopened = Arc::new(fixture.open());
+    assert_eq!(snapshot(reopened.clone()).await.identity, first.identity);
+    reopened
+        .lock()
+        .unwrap()
+        .execute("UPDATE conversation_admissions SET expires_at=0", [])
+        .unwrap();
+    let next = snapshot(reopened.clone()).await;
+    assert_ne!(next.identity, first.identity);
+    assert!(reopened
+        .clone()
+        .persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: "local".to_owned(),
+            conversation_id: "pending-a".to_owned(),
+            user_msgs: vec![m("user", "stale")],
+            assistant_msg: m("assistant", "stale answer"),
+            provider: "chatgpt".to_owned(),
+            expected_marker: transcript_marker(&first.context.3),
+            expected_identity: first.identity,
+        })
+        .await
+        .is_err());
+    assert!(reopened.conversation("pending-a").unwrap().is_none());
+}
+
+#[test]
+fn existing_snapshot_reads_committed_wal_view_without_writer_reservation() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    let writer = fixture.open();
+    store(&reader, "existing-a", "committed");
+    let before = reader.conversation("existing-a").unwrap().unwrap();
+    let expected_identity = read_identity(&reader.lock().unwrap(), "existing-a").unwrap();
+    reader
+        .lock()
+        .unwrap()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+
+    let mut connection = writer.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "UPDATE messages SET content='uncommitted' WHERE conversation_id='existing-a'",
+        [],
+    )
+    .unwrap();
+
+    // The independent writer is still holding its transaction. An IMMEDIATE
+    // snapshot would fail SQLITE_BUSY with the reader's zero busy timeout.
+    let snapshot = reader
+        .build_context_snapshot("local", Some("existing-a"), &[], 8000, true)
+        .unwrap();
+    assert_eq!(snapshot.context.3, before.messages);
+    assert_eq!(
+        snapshot.identity,
+        AdmissionIdentity::Existing(expected_identity)
+    );
+    assert!(reader
+        .build_context_snapshot("foreign", Some("existing-a"), &[], 8000, true)
+        .is_err());
+    assert!(reader
+        .build_context_snapshot("local", Some("absent-a"), &[], 8000, true)
+        .is_err());
+    let read_only = reader
+        .build_context_snapshot("local", Some("absent-a"), &[], 8000, false)
+        .unwrap();
+    assert_eq!(read_only.identity, AdmissionIdentity::ReadOnly);
+    tx.rollback().unwrap();
+    let absent = reader
+        .build_context_snapshot("local", Some("absent-a"), &[], 8000, true)
+        .unwrap();
+    assert!(matches!(absent.identity, AdmissionIdentity::Absent(_)));
+}
+
+#[test]
+fn admission_escalation_rechecks_competing_creator_and_owner() {
+    for creator in [Some("local"), Some("foreign"), None] {
+        let fixture = Fixture::new();
+        let reader = fixture.open();
+        let writer = fixture.open();
+        let id = "competing-creator";
+        let mut boundary_calls = 0;
+        let result = reader.build_context_snapshot_with_admission_boundary(
+            "local",
+            Some(id),
+            &[],
+            8000,
+            true,
+            || {
+                boundary_calls += 1;
+                if let Some(owner) = creator {
+                    writer
+                        .store_turn_for_owner(
+                            owner,
+                            id.to_owned(),
+                            vec![m("user", "committed competing prompt")],
+                            m("assistant", "committed competing answer"),
+                            "chatgpt".to_owned(),
+                            "tab".to_owned(),
+                        )
+                        .unwrap();
+                }
+            },
+        );
+        assert_eq!(boundary_calls, 1);
+        match creator {
+            Some("local") => {
+                let snapshot = result.unwrap();
+                let current = writer.conversation(id).unwrap().unwrap();
+                assert_eq!(snapshot.context.3, current.messages);
+                assert_eq!(
+                    snapshot.identity,
+                    AdmissionIdentity::Existing(
+                        read_identity(&writer.lock().unwrap(), id).unwrap()
+                    )
+                );
+            }
+            Some("foreign") => {
+                let error = result.err().expect("foreign creator must be denied");
+                assert!(error.to_string().contains("another API key"));
+            }
+            None => {
+                let snapshot = result.unwrap();
+                assert!(snapshot.context.3.is_empty());
+                assert!(matches!(snapshot.identity, AdmissionIdentity::Absent(_)));
+            }
+            Some(_) => unreachable!(),
+        }
+        let leases: i64 = reader
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM conversation_admissions WHERE conversation_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leases, if creator.is_none() { 1 } else { 0 });
+    }
+}
+
+#[test]
+fn compact_admission_rechecks_competing_creator_and_owner() {
+    for creator in [Some("local"), Some("foreign"), None] {
+        let fixture = Fixture::new();
+        let reader = fixture.open();
+        let writer = fixture.open();
+        let id = "compact-competing-creator";
+        let incoming = [m("user", "new prompt")];
+        let mut boundary_calls = 0;
+        let result = reader.build_compact_context_snapshot_with_admission_boundary(
+            "local",
+            Some(id),
+            &incoming,
+            8000,
+            || {
+                boundary_calls += 1;
+                if let Some(owner) = creator {
+                    writer
+                        .store_turn_for_owner(
+                            owner,
+                            id.to_owned(),
+                            vec![m("user", "committed competing prompt")],
+                            m("assistant", "committed competing answer"),
+                            "chatgpt".to_owned(),
+                            "tab".to_owned(),
+                        )
+                        .unwrap();
+                }
+            },
+        );
+        assert_eq!(boundary_calls, 1);
+        match creator {
+            Some("local") => {
+                let snapshot = result.unwrap();
+                let current = writer.conversation(id).unwrap().unwrap();
+                let (prompt, selected) = ContextBuilder::build(&current.messages, &incoming, 8000);
+                assert_eq!(snapshot.context, (prompt, selected, true));
+                assert_eq!(snapshot.marker, transcript_marker(&current.messages));
+                assert_eq!(
+                    snapshot.delta_prompt,
+                    Some(crate::context::render_prompt(&incoming))
+                );
+                assert_eq!(
+                    snapshot.identity,
+                    AdmissionIdentity::Existing(
+                        read_identity(&writer.lock().unwrap(), id).unwrap()
+                    )
+                );
+            }
+            Some("foreign") => {
+                let error = result.err().expect("foreign creator must be denied");
+                assert!(error.to_string().contains("another API key"));
+            }
+            None => {
+                let snapshot = result.unwrap();
+                assert!(!snapshot.context.2);
+                assert_eq!(snapshot.marker, transcript_marker(&[]));
+                assert!(snapshot.delta_prompt.is_none());
+                assert!(matches!(snapshot.identity, AdmissionIdentity::Absent(_)));
+            }
+            Some(_) => unreachable!(),
+        }
+        let leases: i64 = reader
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM conversation_admissions WHERE conversation_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leases, if creator.is_none() { 1 } else { 0 });
+        assert_eq!(reader.work_counts_for_test().context_transcript_loads, 0);
+    }
+}
+
+#[test]
+fn absent_admission_capacity_is_owner_scoped_and_read_only_context_does_not_reserve() {
+    let fixture = Fixture::new();
+    let memory = fixture.open();
+    let read_only = memory
+        .build_context_for_owner_with_transcript_budget("local", Some("read-only-id"), &[], 8000)
+        .unwrap();
+    assert!(read_only.3.is_empty());
+    let connection = memory.lock().unwrap();
+    let count = || {
+        connection
+            .query_row("SELECT count(*) FROM conversation_admissions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    for index in 0..128 {
+        reserve_absent_admission(&connection, "local", &format!("reserved-{index}")).unwrap();
+    }
+    assert_eq!(count(), 128);
+    assert!(reserve_absent_admission(&connection, "local", "overflow-id").is_err());
+    assert!(reserve_absent_admission(&connection, "other", "overflow-id").is_ok());
+    assert_eq!(count(), 129);
+    connection
+        .execute(
+            "UPDATE conversation_admissions SET expires_at=0 WHERE owner_key_id='local'",
+            [],
+        )
+        .unwrap();
+    assert!(reserve_absent_admission(&connection, "local", "overflow-id").is_ok());
+    assert_eq!(count(), 2);
+}
+
+#[tokio::test]
+async fn absent_admission_cannot_resurrect_after_create_delete_or_purge() {
+    for purge in [false, true] {
+        let fixture = Fixture::new();
+        let first = Arc::new(fixture.open());
+        let snapshot = first
+            .clone()
+            .build_context_snapshot_async(
+                "local".to_owned(),
+                Some("absent-target-a".to_owned()),
+                Vec::new(),
+                8000,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(snapshot.identity, AdmissionIdentity::Absent(_)));
+        let second = fixture.open();
+        store(&second, "absent-target-a", "intervening");
+        if purge {
+            assert_eq!(second.purge_expired_conversations(i64::MAX).unwrap(), 1);
+        } else {
+            assert!(second
+                .delete_conversation_for_owner("local", "absent-target-a")
+                .unwrap());
+        }
+        drop(second);
+        let reopened = Arc::new(fixture.open());
+        let turn = SnapshotTurn {
+            owner_key_id: "local".to_owned(),
+            conversation_id: "absent-target-a".to_owned(),
+            user_msgs: vec![m("user", "stale")],
+            assistant_msg: m("assistant", "stale answer"),
+            provider: "chatgpt".to_owned(),
+            expected_marker: transcript_marker(&snapshot.context.3),
+            expected_identity: snapshot.identity,
+        };
+        assert!(reopened
+            .clone()
+            .persist_turn_from_snapshot(turn)
+            .await
+            .is_err());
+        assert!(reopened.conversation("absent-target-a").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn absent_admission_first_write_and_unrelated_owner_deletion_are_isolated() {
+    let fixture = Fixture::new();
+    let memory = Arc::new(fixture.open());
+    let other = Arc::new(fixture.open());
+    let snapshot = |id: &'static str| {
+        let memory = memory.clone();
+        async move {
+            memory
+                .build_context_snapshot_async(
+                    "local".to_owned(),
+                    Some(id.to_owned()),
+                    Vec::new(),
+                    8000,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let turn = |id: &str, admission: ContextSnapshot, answer: &str| SnapshotTurn {
+        owner_key_id: "local".to_owned(),
+        conversation_id: id.to_owned(),
+        user_msgs: vec![m("user", "question")],
+        assistant_msg: m("assistant", answer),
+        provider: "chatgpt".to_owned(),
+        expected_marker: transcript_marker(&admission.context.3),
+        expected_identity: admission.identity,
+    };
+    let first = snapshot("first-a").await;
+    let second = snapshot("first-a").await;
+    let winner = other
+        .clone()
+        .persist_turn_from_snapshot(turn("first-a", first, "winner"))
+        .await
+        .unwrap();
+    assert!(winner.is_some());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("first-a", second, "loser"))
+        .await
+        .is_err());
+    assert_eq!(
+        memory.conversation("first-a").unwrap().unwrap().messages,
+        vec![m("user", "question"), m("assistant", "winner")]
+    );
+
+    let same_suffix = snapshot("pending-a").await;
+    let different_suffix = snapshot("pending-b").await;
+    other
+        .store_turn_for_owner_with_tab_id(
+            "other-owner",
+            "foreign-a".to_owned(),
+            vec![m("user", "foreign question")],
+            m("assistant", "foreign answer"),
+            "chatgpt".to_owned(),
+            None,
+        )
+        .unwrap();
+    assert!(!other
+        .delete_conversation_for_owner("local", "foreign-a")
+        .unwrap());
+    assert_eq!(snapshot("pending-a").await.identity, same_suffix.identity);
+    assert!(other
+        .delete_conversation_for_owner("other-owner", "foreign-a")
+        .unwrap());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("pending-a", same_suffix, "valid"))
+        .await
+        .unwrap()
+        .is_some());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("pending-b", different_suffix, "valid"))
+        .await
+        .unwrap()
+        .is_some());
+    let exact = snapshot("exact-a").await;
+    other
+        .store_turn_for_owner_with_tab_id(
+            "other-owner",
+            "exact-a".to_owned(),
+            vec![m("user", "foreign")],
+            m("assistant", "foreign answer"),
+            "chatgpt".to_owned(),
+            None,
+        )
+        .unwrap();
+    assert!(other
+        .delete_conversation_for_owner("other-owner", "exact-a")
+        .unwrap());
+    assert!(memory
+        .clone()
+        .persist_turn_from_snapshot(turn("exact-a", exact, "stale"))
+        .await
+        .is_err());
+    assert!(memory.conversation("exact-a").unwrap().is_none());
+}
+
+#[test]
+fn missing_or_exhausted_generation_rolls_back_turn() {
+    for missing in [false, true] {
+        let fixture = Fixture::new();
+        let memory = fixture.open();
+        store(&memory, "identity-test", "initial");
+        let before = memory.conversation("identity-test").unwrap();
+        {
+            let connection = memory.lock().unwrap();
+            if missing {
+                connection
+                    .execute("DELETE FROM conversation_identities", [])
+                    .unwrap();
+            } else {
+                connection
+                    .execute(
+                        "UPDATE conversation_identities SET generation=?1",
+                        [i64::MAX],
+                    )
+                    .unwrap();
+            }
+        }
+        let result = memory.store_turn_for_owner_with_tab_id(
+            "local",
+            "identity-test".to_owned(),
+            vec![m("user", "must not commit")],
+            m("assistant", "must not commit"),
+            "chatgpt".to_owned(),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(memory.conversation("identity-test").unwrap(), before);
+        drop(memory);
+        if missing {
+            assert!(open(&fixture.db(), None).is_err());
+        }
+    }
+}
+
+#[test]
+fn v8_upgrade_invalidates_legacy_sync_once_and_preserves_history() {
+    let fixture = Fixture::new();
+    let mut mapping = ProviderThread {
+        conversation_id: "migration-sync".into(),
+        provider: "chatgpt".into(),
+        thread_url: "https://chatgpt.com/c/migration-sync".into(),
+        synced_through_message_id: Some("legacy-unverified".into()),
+        model: Some("chatgpt/test".into()),
+        updated_at: 123,
+    };
+    let history = {
+        let memory = fixture.open();
+        store(&memory, "migration-sync", "preserve history");
+        memory.upsert_provider_thread(&mapping).unwrap();
+        memory
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
+                 DROP TABLE conversation_identities;
+                 PRAGMA user_version=8;",
+            )
+            .unwrap();
+        memory
+            .conversation("migration-sync")
+            .unwrap()
+            .unwrap()
+            .messages
+    };
+    {
+        let memory = fixture.open();
+        let mut expected = mapping.clone();
+        expected.synced_through_message_id = None;
+        assert_eq!(
+            memory
+                .get_provider_thread("migration-sync", "chatgpt")
+                .unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            memory
+                .conversation("migration-sync")
+                .unwrap()
+                .unwrap()
+                .messages,
+            history
+        );
+        mapping.synced_through_message_id = Some("new-gateway-marker".into());
+        memory.upsert_provider_thread(&mapping).unwrap();
+    }
+    let restored = fixture.open();
+    assert_eq!(
+        restored
+            .get_provider_thread("migration-sync", "chatgpt")
+            .unwrap(),
+        Some(mapping)
+    );
+}
+
+#[test]
 fn failed_v8_migration_rolls_back_schema_and_history() {
     let fixture = Fixture::new();
     {
@@ -2512,7 +4347,20 @@ fn failed_v8_migration_rolls_back_schema_and_history() {
         let connection = Connection::open(fixture.db()).unwrap();
         connection
             .execute_batch(
-                "ALTER TABLE conversations ADD COLUMN tab_id TEXT;
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
+                  DROP TRIGGER memory_consent_on_update;
+                  DROP TRIGGER memory_revision_on_update;
+                  ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                  ALTER TABLE memory_items DROP COLUMN revision;
+                  DROP TRIGGER conversation_admission_on_insert;
+                  DROP TABLE conversation_admissions;
+                  DROP TRIGGER conversation_identity_on_insert;
+                 DROP TABLE conversation_identities;
+                 ALTER TABLE conversations ADD COLUMN tab_id TEXT;
                  CREATE INDEX conversations_tab_id_idx ON conversations(tab_id);
                  UPDATE conversations SET tab_id='tab-legacy' WHERE id='rollback-migration';
                  PRAGMA user_version=7;",
@@ -2902,7 +4750,13 @@ async fn async_store_contract_covers_conversation_and_provider_thread_operations
         .await
         .expect("provider thread lookup should use the store contract")
         .expect("provider thread should be present");
-    assert_eq!(restored, thread);
+    assert_eq!(
+        restored,
+        ProviderThread {
+            synced_through_message_id: None,
+            ..thread
+        }
+    );
 
     assert!(store
         .clone()
@@ -3055,6 +4909,274 @@ impl ConversationStore for CountingStore {
             .upsert_provider_thread_async(owner_key_id, thread)
             .await
     }
+}
+
+#[tokio::test]
+async fn fenced_store_trait_preserves_admission_receipt_and_single_use_claim() {
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let store: Arc<dyn ChatConversationStore> = memory.clone();
+    let owner = "trait-owner";
+    let id = "trait-conversation";
+    let incoming = vec![m("user", "trait question")];
+    let admission = store
+        .clone()
+        .build_compact_context_snapshot_async(
+            owner.into(),
+            Some(id.into()),
+            incoming.clone(),
+            8_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(admission.identity, AdmissionIdentity::Absent(_)));
+    assert_eq!(admission.marker, transcript_marker(&[]));
+    let assistant = m("assistant", "trait answer");
+    let receipt = store
+        .clone()
+        .persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: owner.into(),
+            conversation_id: id.into(),
+            user_msgs: incoming.clone(),
+            assistant_msg: assistant.clone(),
+            provider: "chatgpt".into(),
+            expected_marker: admission.marker,
+            expected_identity: admission.identity,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt.marker(),
+        transcript_marker(&[incoming[0].clone(), assistant])
+    );
+    assert!(store
+        .clone()
+        .build_compact_context_snapshot_async(
+            "other-owner".into(),
+            Some(id.into()),
+            incoming.clone(),
+            8_000,
+        )
+        .await
+        .is_err());
+    let full = store
+        .clone()
+        .build_context_snapshot_async(owner.into(), Some(id.into()), incoming, 8_000)
+        .await
+        .unwrap();
+    let AdmissionIdentity::Existing(identity) = full.identity else {
+        panic!("committed conversation must have an identity");
+    };
+    assert_eq!(receipt.marker(), transcript_marker(&full.context.3));
+    let mapping = ProviderThread {
+        conversation_id: id.into(),
+        provider: "chatgpt".into(),
+        thread_url: "https://chatgpt.com/c/trait".into(),
+        synced_through_message_id: Some(receipt.marker().into()),
+        model: Some("fake-model".into()),
+        updated_at: 1,
+    };
+    assert!(store
+        .clone()
+        .publish_provider_thread_if_current_async(owner.into(), mapping.clone(), receipt)
+        .await
+        .unwrap());
+    assert!(store
+        .clone()
+        .claim_provider_thread_sync_async(owner.into(), mapping.clone(), identity.clone())
+        .await
+        .unwrap());
+    assert!(!store
+        .clone()
+        .claim_provider_thread_sync_async(owner.into(), mapping, identity)
+        .await
+        .unwrap());
+    assert!(store
+        .get_provider_thread_async(owner.into(), id.into(), "chatgpt".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .synced_through_message_id
+        .is_none());
+    assert_eq!(memory.work_counts_for_test().turn_commits, 1);
+}
+
+// Polling once submits the actual spawn_blocking closure. The independent
+// lock holder prevents it from finishing before the caller drops the future.
+// A bounded watchdog releases the lock even if a regression blocks the runtime.
+async fn cancel_submitted_store_operation<F: std::future::Future>(
+    memory: Arc<UnifiedMemory>,
+    future: F,
+) {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let lock = memory.lock().unwrap();
+        ready_tx.send(()).unwrap();
+        let released = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(lock);
+        released
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), ready_rx)
+        .await
+        .expect("lock holder must start")
+        .unwrap();
+    let mut future = Box::pin(future);
+    let pending = {
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        future.as_mut().poll(&mut cx).is_pending()
+    };
+    // The test uses the current-thread runtime. A competing task must run
+    // before the lock is released; no database lock is held by a Tokio task.
+    let sentinel = tokio::spawn(async { 42 });
+    let progress = tokio::time::timeout(std::time::Duration::from_secs(2), sentinel).await;
+    drop(future);
+    let released = release_tx.send(());
+    let holder_result = tokio::task::spawn_blocking(move || holder.join().unwrap())
+        .await
+        .unwrap();
+    assert!(pending, "store operation must yield while SQLite is locked");
+    assert_eq!(progress.unwrap().unwrap(), 42);
+    assert!(released.is_ok() && holder_result.is_ok());
+}
+
+#[tokio::test]
+async fn fenced_store_cancelled_commit_and_claim_are_durable() {
+    let fixture = Fixture::new();
+    let memory = Arc::new(fixture.open());
+    let store: Arc<dyn ChatConversationStore> = memory.clone();
+    let owner = "cancel-fenced-owner";
+    let id = "cancel-fenced-conversation";
+    let first = vec![m("user", "seed question")];
+    let admission = store
+        .clone()
+        .build_compact_context_snapshot_async(owner.into(), Some(id.into()), first.clone(), 8_000)
+        .await
+        .unwrap();
+    let receipt = store
+        .clone()
+        .persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: owner.into(),
+            conversation_id: id.into(),
+            user_msgs: first,
+            assistant_msg: m("assistant", "seed answer"),
+            provider: "chatgpt".into(),
+            expected_marker: admission.marker,
+            expected_identity: admission.identity,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let mapping = ProviderThread {
+        conversation_id: id.into(),
+        provider: "chatgpt".into(),
+        thread_url: "https://chatgpt.com/c/cancel-fenced".into(),
+        synced_through_message_id: Some(receipt.marker().into()),
+        model: Some("fake-model".into()),
+        updated_at: 1,
+    };
+    assert!(store
+        .clone()
+        .publish_provider_thread_if_current_async(owner.into(), mapping.clone(), receipt)
+        .await
+        .unwrap());
+    let incoming = vec![m("user", "cancelled question")];
+    let admission = store
+        .clone()
+        .build_compact_context_snapshot_async(
+            owner.into(),
+            Some(id.into()),
+            incoming.clone(),
+            8_000,
+        )
+        .await
+        .unwrap();
+    let AdmissionIdentity::Existing(identity) = admission.identity.clone() else {
+        panic!("seed must exist");
+    };
+    cancel_submitted_store_operation(
+        memory.clone(),
+        store.clone().claim_provider_thread_sync_async(
+            owner.into(),
+            mapping.clone(),
+            identity.clone(),
+        ),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let current = store
+                .clone()
+                .get_provider_thread_async(owner.into(), id.into(), "chatgpt".into())
+                .await
+                .unwrap()
+                .unwrap();
+            if current.synced_through_message_id.is_none() {
+                assert_eq!(current.thread_url, mapping.thread_url);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("submitted claim must finish");
+    assert!(!store
+        .clone()
+        .claim_provider_thread_sync_async(owner.into(), mapping, identity)
+        .await
+        .unwrap());
+
+    cancel_submitted_store_operation(
+        memory.clone(),
+        store.clone().persist_turn_from_snapshot(SnapshotTurn {
+            owner_key_id: owner.into(),
+            conversation_id: id.into(),
+            user_msgs: incoming,
+            assistant_msg: m("assistant", "cancelled answer"),
+            provider: "chatgpt".into(),
+            expected_marker: admission.marker,
+            expected_identity: admission.identity,
+        }),
+    )
+    .await;
+    let expected = vec![
+        m("user", "seed question"),
+        m("assistant", "seed answer"),
+        m("user", "cancelled question"),
+        m("assistant", "cancelled answer"),
+    ];
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let conversation = store
+                .clone()
+                .export_conversation_async(owner.into(), id.into())
+                .await
+                .unwrap()
+                .unwrap();
+            if conversation.messages.len() != 2 {
+                assert_eq!(conversation.messages, expected);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("submitted commit must finish");
+    assert_eq!(memory.work_counts_for_test().turn_commits, 2);
+    drop(store);
+    drop(memory);
+
+    let reopened = fixture.open();
+    assert_eq!(
+        reopened.conversation_messages_for_owner(owner, id).unwrap(),
+        expected
+    );
+    assert!(reopened
+        .get_provider_thread_for_owner(owner, id, "chatgpt")
+        .unwrap()
+        .unwrap()
+        .synced_through_message_id
+        .is_none());
 }
 
 #[tokio::test]
@@ -3349,15 +5471,9 @@ async fn async_store_keeps_interleaved_conversation_thread_maps_isolated() {
         .expect("conversation B thread should exist");
 
     assert_eq!(thread_a.thread_url, "https://chatgpt.com/c/thread-a");
-    assert_eq!(
-        thread_a.synced_through_message_id.as_deref(),
-        Some("marker-a")
-    );
+    assert!(thread_a.synced_through_message_id.is_none());
     assert_eq!(thread_b.thread_url, "https://chatgpt.com/c/thread-b");
-    assert_eq!(
-        thread_b.synced_through_message_id.as_deref(),
-        Some("marker-b")
-    );
+    assert!(thread_b.synced_through_message_id.is_none());
 
     let (_, _, _, transcript_a) = store
         .clone()
@@ -3388,4 +5504,221 @@ async fn async_store_keeps_interleaved_conversation_thread_maps_isolated() {
         transcript_b,
         vec![m("user", "question B"), m("assistant", "answer B")]
     );
+}
+
+#[test]
+fn v12_memory_revisions_migrate_and_survive_reopen() {
+    let fixture = Fixture::new();
+    let original = {
+        let memory = fixture.open();
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        memory
+            .set_long_term_memory_enabled("owner-b", true)
+            .unwrap();
+        let item = memory
+            .save_long_term_memory_item("owner-a", "key", "value", None, 1.0, None)
+            .unwrap();
+        memory
+            .save_long_term_memory_item("owner-b", "key", "other", None, 1.0, None)
+            .unwrap();
+        memory
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER message_fingerprint_on_insert;
+                  DROP TRIGGER message_fingerprint_on_update;
+                  DROP TRIGGER message_fingerprint_on_delete;
+                  DROP TABLE message_fingerprints;
+                  DROP TRIGGER memory_consent_on_insert;
+                 DROP TRIGGER memory_consent_on_update;
+                 DROP TRIGGER memory_revision_on_update;
+                 ALTER TABLE memory_settings DROP COLUMN consent_epoch;
+                 ALTER TABLE memory_items DROP COLUMN revision;
+                 PRAGMA user_version=11;",
+            )
+            .unwrap();
+        item
+    };
+    let counters = |memory: &UnifiedMemory, owner: &str| -> (i64, i64) {
+        memory
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT s.consent_epoch, i.revision FROM memory_settings s
+                 JOIN memory_items i ON s.owner_key_id=i.owner_key_id
+                 WHERE s.owner_key_id=?1 AND i.memory_key='key'",
+                [owner],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    {
+        let memory = fixture.open();
+        assert_eq!(
+            memory.list_long_term_memory_items("owner-a").unwrap(),
+            vec![original.clone()]
+        );
+        assert!(!memory.long_term_memory_enabled("missing").unwrap());
+        assert_eq!(counters(&memory, "owner-a"), (0, 0));
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        assert_eq!(counters(&memory, "owner-a"), (0, 0));
+        memory
+            .set_long_term_memory_enabled("owner-a", false)
+            .unwrap();
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        let item = memory
+            .save_long_term_memory_item("owner-a", "key", "value", None, 1.0, None)
+            .unwrap();
+        assert_eq!(item.id, original.id);
+        memory
+            .store_turn_for_owner(
+                "owner-a",
+                "revision-source".into(),
+                vec![m("user", "source")],
+                m("assistant", "reply"),
+                "chatgpt".into(),
+                "tab".into(),
+            )
+            .unwrap();
+        memory
+            .save_long_term_memory_item(
+                "owner-a",
+                "key",
+                "value",
+                Some("revision-source"),
+                1.0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(counters(&memory, "owner-a"), (2, 2));
+        assert!(memory
+            .delete_conversation_for_owner("owner-a", "revision-source")
+            .unwrap());
+        assert_eq!(counters(&memory, "owner-a"), (2, 3));
+        assert_eq!(
+            memory.list_long_term_memory_items("owner-a").unwrap()[0].source_conversation_id,
+            None
+        );
+        assert_eq!(counters(&memory, "owner-b"), (0, 0));
+        let wire = serde_json::to_value(item).unwrap();
+        assert!(wire.get("revision").is_none());
+        assert!(wire.get("consent_epoch").is_none());
+    }
+    let reopened = fixture.open();
+    assert_eq!(counters(&reopened, "owner-a"), (2, 3));
+    assert_eq!(counters(&reopened, "owner-b"), (0, 0));
+}
+
+#[test]
+fn v12_memory_revision_overflow_rolls_back_and_missing_trigger_fails_closed() {
+    let fixture = Fixture::new();
+    {
+        let memory = fixture.open();
+        memory
+            .set_long_term_memory_enabled("owner-a", true)
+            .unwrap();
+        memory
+            .save_long_term_memory_item("owner-a", "key", "original", None, 1.0, None)
+            .unwrap();
+        let connection = memory.lock().unwrap();
+        connection
+            .execute(
+                "UPDATE memory_items SET revision=?1 WHERE owner_key_id='owner-a'",
+                [i64::MAX],
+            )
+            .unwrap();
+        assert!(connection
+            .execute(
+                "UPDATE memory_items SET value='changed' WHERE owner_key_id='owner-a'",
+                [],
+            )
+            .is_err());
+        let item: (String, i64) = connection
+            .query_row(
+                "SELECT value, revision FROM memory_items WHERE owner_key_id='owner-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(item, ("original".into(), i64::MAX));
+        connection
+            .execute(
+                "UPDATE memory_settings SET consent_epoch=?1 WHERE owner_key_id='owner-a'",
+                [i64::MAX],
+            )
+            .unwrap();
+        assert!(connection
+            .execute(
+                "UPDATE memory_settings SET enabled=0 WHERE owner_key_id='owner-a'",
+                [],
+            )
+            .is_err());
+        let settings: (bool, i64) = connection
+            .query_row(
+                "SELECT enabled, consent_epoch FROM memory_settings WHERE owner_key_id='owner-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(settings, (true, i64::MAX));
+        connection
+            .execute_batch("DROP TRIGGER memory_revision_on_update;")
+            .unwrap();
+    }
+    assert!(open(&fixture.db(), None).is_err());
+}
+
+#[test]
+fn versioned_memory_snapshot_observes_committed_private_versions() {
+    let fixture = Fixture::new();
+    let reader = fixture.open();
+    reader
+        .set_long_term_memory_enabled("owner-a", true)
+        .unwrap();
+    let saved = reader
+        .save_long_term_memory_item("owner-a", "key", "value", None, 1.0, None)
+        .unwrap();
+    let before = reader
+        .retrieve_versioned_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    let mut writer = Connection::open(fixture.db()).unwrap();
+    let tx = writer.transaction().unwrap();
+    tx.execute(
+        "UPDATE memory_items SET value=value, updated_at=updated_at WHERE id=?1",
+        [&saved.id],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE memory_settings SET enabled=0 WHERE owner_key_id='owner-a'",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE memory_settings SET enabled=1 WHERE owner_key_id='owner-a'",
+        [],
+    )
+    .unwrap();
+    let pending = reader
+        .retrieve_versioned_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(pending[0].revision, before[0].revision);
+    assert_eq!(pending[0].consent_epoch, before[0].consent_epoch);
+    tx.commit().unwrap();
+    let committed = reader
+        .retrieve_versioned_memory_items("owner-a", 20)
+        .unwrap();
+    assert_eq!(committed[0].item, before[0].item);
+    assert_eq!(committed[0].revision, before[0].revision + 1);
+    assert_eq!(committed[0].consent_epoch, before[0].consent_epoch + 2);
+    assert!(reader
+        .retrieve_versioned_memory_items("owner-b", 20)
+        .unwrap()
+        .is_empty());
 }

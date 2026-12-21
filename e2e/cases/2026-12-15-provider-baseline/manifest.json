@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "run_id": "source-audit-2026-12-15",
+  "evidence_kind": "code_review",
+  "observed_at_utc": "2026-12-15",
+  "repository": "GavinDu/Chat-Gateway",
+  "source_ref": "8caba57e21b2d543ee9c388e9224dc047fbf46db",
+  "runtime_attestation": {
+    "status": "blocked",
+    "reason": "The GitHub-connected environment cannot inspect the owner's local gateway or Docker runtime.",
+    "running_commit": null,
+    "image_digest": null
+  },
+  "provider_scope": {
+    "active_browser_backed_scope": ["chatgpt", "metaai"],
+    "catalog_only_not_selected": ["claude", "gemini", "grok", "mistral", "perplexity", "qwen", "manus"]
+  },
+  "live_execution": {
+    "status": "not_run",
+    "requests_sent": 0,
+    "restart_performed": false,
+    "raw_capture_enabled": false
+  },
+  "artifacts": {
+    "health_snapshot": null,
+    "prometheus_snapshot": null,
+    "request_lifecycle_log": null,
+    "runtime_resource_snapshot": null,
+    "private_raw_capture": null
+  },
+  "limitations": [
+    "Source audit is not live provider acceptance.",
+    "Provider catalog membership does not establish enabled or authenticated state.",
+    "The example configuration is not the owner's runtime configuration.",
+    "The existing collector does not capture full conversations or incremental upstream SSE chunks.",
+    "Private raw capture can contain sensitive prompts, responses, URLs, DOM and frames and must remain outside Git."
+  ]
+}

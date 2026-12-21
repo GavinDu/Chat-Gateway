@@ -1,0 +1,92 @@
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"role":"assistant"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":"From cgroups to"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Kubernetes: How Container Orchestration"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Learned to Run the World\n\nContainer orchestration"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" did not start with Kubernetes. It started with a much smaller, much drier problem: how do you stop one process on a shared"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Linux machine from eating all the CPU,"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" memory, or disk I/O and starving everyone"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" else?\n\nThe answer became cgroups."},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Everything after"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" that — Docker, Swarm"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":", Mesos,"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Nomad, Kubernetes"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" — is a story of"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" raising the"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" level of abstraction:"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" from limiting"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" a process, to packaging an application,"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" to scheduling thousands of applications across thousands of machines as if they were one computer.\n\n1. cgroups: Isolation"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Without Virtual Machines\n\nIn 2006, Google engineers Paul Menage and Rohit Seth proposed “process containers” for Linux,"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" later renamed control groups, or cgroups. Merged into"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Linux 2.6.24 in 2008, cgroups gave the kernel"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" a way to group processes into a"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" hierarchy and apply"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" resource controllers"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" to each group.\n\nTwo controllers"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" mattered most at first:\n\ncpu:"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" cpu.shares for"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" relative weight, cpu.cfs"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":"_quota_us / cpu.cfs_period_us"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" for a"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" hard cap"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":". A group"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" with quota"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":"=50000 and period=100000"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" gets"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" at"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" most half"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" a CPU.\nmemory:"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" memory.limit_in_bytes"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" for a hard"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" cap, memory.soft_limit_in_bytes for pressure-based reclamation."},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" Exceed the hard limit and the kernel invokes the OOM killer inside that group, not"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" across the whole host.\n\nA concrete example from that"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-b250e670-b2e9-4431-85c0-8fd86bff9df2","object":"chat.completion.chunk","created":1796792572,"model":"metaai/meta-ai","choices":[{"delta":{"content":" era still works conceptually today:"},"index":0,"finish_reason":null}]}
+
+data: {"error":{"message":"provider stream failed on metaai [timeout]; partial response was not committed","type":"provider_error","code":"stream_failed"}}
+
+data: [DONE]
+

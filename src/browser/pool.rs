@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 #[path = "pool/browser_factory.rs"]
 mod browser_factory;
@@ -22,6 +22,8 @@ mod browser_factory;
 mod diagnostics;
 #[path = "pool/login_helpers.rs"]
 mod login_helpers;
+#[path = "pool/loop_lag.rs"]
+mod loop_lag;
 #[path = "pool/navigation.rs"]
 mod navigation;
 #[path = "pool/page_cache.rs"]
@@ -35,6 +37,21 @@ mod worker;
 use browser_factory::build_browser;
 use diagnostics::verify_session_page;
 pub use diagnostics::ProviderSessionExpiredError;
+
+/// True when a session refresh saved nothing destructive because a live,
+/// already-authenticated ChatGPT/Meta AI page was preserved instead of
+/// replaying a changed snapshot into the shared cookie jar. This is the
+/// intended safety outcome, not an activation failure.
+pub(crate) fn is_live_replay_deferred(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<page_session::ReplayRequiresIsolatedContext>()
+        .is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn live_replay_deferred_error_for_test() -> anyhow::Error {
+    page_session::ReplayRequiresIsolatedContext.into()
+}
 use login_helpers::{
     build_login_view, login_active_info, sweep_login_pages, touch_login_meta, LoginMeta,
 };
@@ -47,6 +64,96 @@ use supervisor::{
     BrowserWorkerSpawner,
 };
 use worker::browser_thread;
+
+/// Classify restart warm-up failures without copying provider/engine error strings.
+/// Type-owned evidence can indicate a challenge or first-party denial, but this
+/// diagnostic alone never establishes whether a saved credential is valid.
+fn browser_worker_restart_failure_category(error: &anyhow::Error) -> &'static str {
+    if error
+        .downcast_ref::<BrowserWorkerUnavailableError>()
+        .is_some()
+    {
+        "browser_worker_unavailable"
+    } else if error
+        .downcast_ref::<providers::ProviderChallengeError>()
+        .is_some()
+    {
+        "manual_verification_required"
+    } else if error
+        .downcast_ref::<providers::metaai::MetaAiDocumentDeniedError>()
+        .is_some()
+    {
+        "provider_document_denied"
+    } else if error
+        .downcast_ref::<ProviderSessionExpiredError>()
+        .is_some()
+    {
+        "provider_session_expired"
+    } else {
+        "browser_worker_warmup_failed"
+    }
+}
+
+#[cfg(test)]
+mod worker_restart_failure_redaction_tests {
+    use super::{
+        browser_worker_restart_failure_category, providers, BrowserWorkerUnavailableError,
+        ProviderSessionExpiredError,
+    };
+
+    #[test]
+    fn known_rust_source_types_are_distinct_without_error_text() {
+        assert_eq!(
+            browser_worker_restart_failure_category(&anyhow::Error::new(
+                BrowserWorkerUnavailableError
+            )),
+            "browser_worker_unavailable"
+        );
+        assert_eq!(
+            browser_worker_restart_failure_category(&anyhow::Error::new(
+                providers::ProviderChallengeError::new("chatgpt")
+            )),
+            "manual_verification_required"
+        );
+        assert_eq!(
+            browser_worker_restart_failure_category(&anyhow::Error::new(
+                providers::metaai::MetaAiDocumentDeniedError
+            )),
+            "provider_document_denied"
+        );
+        assert_eq!(
+            browser_worker_restart_failure_category(&anyhow::Error::new(
+                ProviderSessionExpiredError
+            )),
+            "provider_session_expired"
+        );
+    }
+
+    #[test]
+    fn wrapped_source_type_survives_untrusted_context() {
+        let error = anyhow::Error::new(providers::metaai::MetaAiDocumentDeniedError)
+            .context("cookie=secret https://gateway.meta.ai/?token=private");
+        assert_eq!(
+            browser_worker_restart_failure_category(&error),
+            "provider_document_denied"
+        );
+    }
+
+    #[test]
+    fn raw_errors_cannot_inject_credentials_or_fake_expiry() {
+        for raw in [
+            "HTTP 403 provider_session_expired cookie=secret",
+            "https://example.invalid/?token=private",
+            "SQL INSERT /Users/owner/private/vault",
+        ] {
+            let error = anyhow::anyhow!("{raw}").context("wrapped secret data");
+            assert_eq!(
+                browser_worker_restart_failure_category(&error),
+                "browser_worker_warmup_failed"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod queue_capacity_tests {
@@ -96,7 +203,10 @@ fn browser_worker_unavailable() -> anyhow::Error {
 
 #[cfg(test)]
 mod test_adapter_restore_tests {
-    use super::{record_test_adapter_restore_result, TestAdapterReport};
+    use super::{
+        record_test_adapter_error, record_test_adapter_restore_result, TestAdapterErrorPhase,
+        TestAdapterReport,
+    };
 
     #[test]
     fn restore_success_allows_adapter_probe_to_continue() {
@@ -118,10 +228,80 @@ mod test_adapter_restore_tests {
             Err(anyhow::anyhow!("injected restore failure")),
         );
         assert!(!should_continue);
-        assert_eq!(
-            report.errors,
-            vec!["session restore failed: injected restore failure"]
+        assert_eq!(report.errors, vec!["session_restore_failed"]);
+    }
+
+    #[test]
+    fn all_worker_error_phases_redact_upstream_display_and_debug_data() {
+        let source = anyhow::anyhow!(
+            "https://private.invalid/path?token=secret; Bearer hidden; cookie=private"
         );
+        for (phase, category) in [
+            (TestAdapterErrorPhase::OpenPage, "open_page_failed"),
+            (
+                TestAdapterErrorPhase::SessionFileLoad,
+                "session_file_load_failed",
+            ),
+            (
+                TestAdapterErrorPhase::InputSelector,
+                "input_selector_unavailable",
+            ),
+            (TestAdapterErrorPhase::InputType, "input_type_failed"),
+            (TestAdapterErrorPhase::Send, "send_submission_failed"),
+        ] {
+            let mut report = TestAdapterReport::default();
+            record_test_adapter_error(&mut report, phase, &source);
+            assert_eq!(report.errors, [category]);
+            let serialized = serde_json::to_string(&report).unwrap();
+            assert!(serialized.contains(category));
+            for private in [
+                "https://private.invalid/",
+                "token=secret",
+                "Bearer hidden",
+                "cookie=private",
+            ] {
+                assert!(!serialized.contains(private), "untrusted error leaked");
+            }
+        }
+    }
+
+    #[test]
+    fn untrusted_restore_error_and_stage_never_enter_serialized_diagnostics() {
+        let mut report = TestAdapterReport::default();
+        let private = anyhow::anyhow!(
+            "https://private.invalid/session?token=secret; cookie=private; /vault/secret"
+        );
+        assert!(!record_test_adapter_restore_result(
+            &mut report,
+            "session restore failed",
+            Err(private)
+        ));
+        let mut untrusted_stage = TestAdapterReport::default();
+        assert!(!record_test_adapter_restore_result(
+            &mut untrusted_stage,
+            "stage=private-cookie",
+            Err(anyhow::anyhow!("Bearer secret-value"))
+        ));
+        assert_eq!(report.errors, ["session_restore_failed"]);
+        assert_eq!(untrusted_stage.errors, ["test_adapter_operation_failed"]);
+        for serialized in [
+            serde_json::to_string(&report).unwrap(),
+            serde_json::to_string(&untrusted_stage).unwrap(),
+        ] {
+            for private in [
+                "https://private.invalid/",
+                "token=secret",
+                "cookie=private",
+                "/vault/secret",
+                "stage=private-cookie",
+                "Bearer secret-value",
+            ] {
+                assert!(
+                    !serialized.contains(private),
+                    "leaked untrusted error material"
+                );
+            }
+        }
     }
 }
 
@@ -151,17 +331,133 @@ mod browser_worker_error_tests {
 /// Provider switch is therefore a channel send + map lookup, not a
 /// process/tab spawn.
 pub struct ObscuraPool {
-    cmd_tx: Arc<tokio::sync::RwLock<mpsc::Sender<Command>>>,
-    ready: tokio::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    /// Browser worker shards (#1912): index 0 serves every provider without
+    /// a dedicated thread; each other shard serves exactly one provider.
+    shards: Vec<WorkerShard>,
     semaphores: DashMap<String, Arc<Semaphore>>,
     cfg: Arc<AppConfig>,
     shutting_down: Arc<AtomicBool>,
-    worker_ready: Arc<AtomicBool>,
-    worker_generation: Arc<AtomicU64>,
     provider_guard: ProviderGuard,
     provider_sessions: ProviderSessionRegistry,
     metrics: MetricsRegistry,
-    session_writes: SessionWriteTracker,
+}
+
+/// One browser thread (current-thread runtime + LocalSet) with its own
+/// command channel, readiness and restart supervisor. Synchronous page work
+/// on one shard never blocks another shard's providers.
+struct WorkerShard {
+    /// Bounded metric/log label: the dedicated provider's name or "shared".
+    label: String,
+    /// Enabled providers this shard owns.
+    providers: Vec<String>,
+    cmd_tx: Arc<tokio::sync::RwLock<mpsc::Sender<Command>>>,
+    ready: tokio::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    worker_ready: Arc<AtomicBool>,
+    worker_generation: Arc<AtomicU64>,
+}
+
+pub(super) const SHARED_SHARD: &str = "shared";
+
+/// Split enabled providers into worker shards: a dedicated shard per
+/// enabled provider listed in `obscura.dedicated_provider_threads`, plus the
+/// shared shard (always present, first) for the rest. Each shard's config
+/// enables only its own providers.
+fn shard_plan(cfg: &AppConfig) -> Vec<(String, Arc<AppConfig>, Vec<String>)> {
+    let enabled: Vec<String> = cfg
+        .providers
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.name.clone())
+        .collect();
+    let mut dedicated: Vec<String> = Vec::new();
+    for name in &cfg.obscura.dedicated_provider_threads {
+        if enabled.contains(name) && !dedicated.contains(name) {
+            dedicated.push(name.clone());
+        }
+    }
+    let restricted = |owned: &[String]| {
+        let mut shard_cfg = cfg.clone();
+        for provider in &mut shard_cfg.providers {
+            provider.enabled = provider.enabled && owned.contains(&provider.name);
+        }
+        Arc::new(shard_cfg)
+    };
+    let shared: Vec<String> = enabled
+        .iter()
+        .filter(|name| !dedicated.contains(name))
+        .cloned()
+        .collect();
+    let mut plan = vec![(SHARED_SHARD.to_owned(), restricted(&shared), shared)];
+    for name in dedicated {
+        let owned = vec![name.clone()];
+        plan.push((name, restricted(&owned), owned));
+    }
+    plan
+}
+
+/// The label a worker reports for its own shard (from its restricted config).
+pub(super) fn shard_label(cfg: &AppConfig) -> String {
+    let mut enabled = cfg.providers.iter().filter(|p| p.enabled);
+    match (enabled.next(), enabled.next()) {
+        (Some(only), None)
+            if cfg
+                .obscura
+                .dedicated_provider_threads
+                .iter()
+                .any(|name| name == &only.name) =>
+        {
+            only.name.clone()
+        }
+        _ => SHARED_SHARD.to_owned(),
+    }
+}
+
+/// A read-only source-backed account check on the *current* warmed page.
+/// This is deliberately distinct from the legacy URL/composer readiness probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Operator-facing paired proof UI is tracked in #1328.
+pub enum FirstPartyAccountVerdict {
+    Verified,
+    ExplicitUnauthenticated,
+    Unknown,
+    Unsupported,
+}
+
+#[allow(dead_code)] // Kept fixed and redacted for future extension status.
+impl FirstPartyAccountVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::ExplicitUnauthenticated => "unauthenticated",
+            Self::Unknown => "unknown",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Internal observation only; the epoch never crosses the relay API.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FirstPartyAccountObservation {
+    pub(crate) verdict: FirstPartyAccountVerdict,
+    pub(crate) epoch: Option<crate::provider_state::ExecutionEpoch>,
+}
+
+impl FirstPartyAccountObservation {
+    pub(crate) fn current_verdict(
+        self,
+        registry: &ProviderSessionRegistry,
+        provider: &str,
+    ) -> FirstPartyAccountVerdict {
+        match self.verdict {
+            FirstPartyAccountVerdict::Verified
+            | FirstPartyAccountVerdict::ExplicitUnauthenticated
+                if self.epoch.is_none() || self.epoch != registry.execution_epoch(provider) =>
+            {
+                FirstPartyAccountVerdict::Unknown
+            }
+            verdict => verdict,
+        }
+    }
 }
 
 enum Command {
@@ -170,6 +466,7 @@ enum Command {
         reply: oneshot::Sender<Result<Vec<String>>>,
     },
     Send {
+        queued_at: Instant,
         provider: Provider,
         prompt: String,
         model: String,
@@ -179,6 +476,9 @@ enum Command {
         completion_idle: Duration,
         provider_guard: ProviderGuard,
         chunks: mpsc::Sender<Result<ProviderChunk>>,
+        thread_observation: oneshot::Sender<crate::chat_backend::RemoteThreadObservation>,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
+        worker_receipts: mpsc::Sender<crate::chat_backend::WorkerReceipt>,
     },
     CurrentUrl {
         provider: Provider,
@@ -188,12 +488,17 @@ enum Command {
         provider: Provider,
         reply: oneshot::Sender<Result<bool>>,
     },
+    VerifyFirstPartyAccount {
+        provider: Provider,
+        reply: oneshot::Sender<Result<FirstPartyAccountObservation>>,
+    },
     TestAdapter {
         provider: Provider,
         reply: oneshot::Sender<Result<TestAdapterReport>>,
     },
     RefreshSession {
         provider: Provider,
+        publish_ready: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     UnlinkSession {
@@ -252,7 +557,52 @@ pub struct LoginCompleted {
     pub warning: Option<String>,
 }
 
-/// Record a TestAdapter restore failure and signal that probing must stop.
+/// Every failure of --test-adapter has a fixed public code. Never expose
+/// Obscura, vault, DOM, network or caller stage Error::Display in JSON.
+#[derive(Clone, Copy)]
+enum TestAdapterErrorPhase {
+    OpenPage,
+    SessionFileLoad,
+    InputSelector,
+    InputType,
+    Send,
+}
+
+impl TestAdapterErrorPhase {
+    fn code(self) -> &'static str {
+        match self {
+            Self::OpenPage => "open_page_failed",
+            Self::SessionFileLoad => "session_file_load_failed",
+            Self::InputSelector => "input_selector_unavailable",
+            Self::InputType => "input_type_failed",
+            Self::Send => "send_submission_failed",
+        }
+    }
+}
+
+/// Deliberately ignore the upstream error object; only this static enum's
+/// category reaches the response. Retain a parameter so the entire path is
+/// executable with injected secrets in a regression test.
+fn record_test_adapter_error(
+    report: &mut TestAdapterReport,
+    phase: TestAdapterErrorPhase,
+    _source_error: &anyhow::Error,
+) {
+    report.errors.push(phase.code().to_owned());
+}
+
+/// Never emit the upstream error *or* untrusted caller-supplied stage.
+/// Obscura/vault errors can carry URLs, bearer credentials and storage paths.
+/// The report crosses the gateway operator API boundary as serialized JSON.
+fn test_adapter_restore_failure_category(stage: &str) -> &'static str {
+    match stage {
+        "session restore failed" => "session_restore_failed",
+        _ => "test_adapter_operation_failed",
+    }
+}
+
+/// Record a TestAdapter restore failure and stop probing without exposing
+/// arbitrary browser, network, vault or account error material.
 fn record_test_adapter_restore_result(
     report: &mut TestAdapterReport,
     stage: &str,
@@ -260,8 +610,10 @@ fn record_test_adapter_restore_result(
 ) -> bool {
     match result {
         Ok(()) => true,
-        Err(error) => {
-            report.errors.push(format!("{stage}: {error}"));
+        Err(_) => {
+            report
+                .errors
+                .push(test_adapter_restore_failure_category(stage).to_owned());
             false
         }
     }
@@ -284,8 +636,10 @@ pub struct TestAdapterReport {
     pub send_controls: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub input_controls: Vec<String>,
-    /// Sanitized page origin/path and restored cookie count help classify
-    /// logged-out or challenge pages without exposing query data or values.
+    /// Only fixed origin-status categories; never serialize page URL paths.
+    /// The legacy-named cookie count is current *provider-scoped* jar
+    /// presence after attempted replay, not proof of restored credentials,
+    /// account login or Chrome/Obscura snapshot parity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,32 +665,34 @@ impl ObscuraPool {
             semaphores.insert(provider.name.clone(), Arc::new(Semaphore::new(1)));
         }
         Arc::new(Self {
-            cmd_tx: Arc::new(tokio::sync::RwLock::new(cmd_tx)),
-            ready: tokio::sync::Mutex::new(None),
+            shards: vec![WorkerShard {
+                label: SHARED_SHARD.to_owned(),
+                providers: Vec::new(),
+                cmd_tx: Arc::new(tokio::sync::RwLock::new(cmd_tx)),
+                ready: tokio::sync::Mutex::new(None),
+                worker_ready: Arc::new(AtomicBool::new(false)),
+                worker_generation: Arc::new(AtomicU64::new(0)),
+            }],
             semaphores,
             cfg,
             shutting_down: Arc::new(AtomicBool::new(false)),
-            worker_ready: Arc::new(AtomicBool::new(false)),
-            worker_generation: Arc::new(AtomicU64::new(0)),
             provider_guard: ProviderGuard::default(),
             provider_sessions: ProviderSessionRegistry::default(),
             metrics: MetricsRegistry::default(),
-            session_writes: SessionWriteTracker::default(),
         })
     }
 
     /// Spawn the browser thread (browser build + page warm-up happen
     /// there; call warm_all() to await readiness).
-    pub async fn new(cfg: Arc<AppConfig>) -> Result<Arc<Self>> {
-        Self::new_with_worker_spawner(cfg, Arc::new(browser_thread)).await
+    pub async fn new(cfg: Arc<AppConfig>, metrics: MetricsRegistry) -> Result<Arc<Self>> {
+        Self::new_with_worker_spawner(cfg, metrics, Arc::new(browser_thread)).await
     }
 
     async fn new_with_worker_spawner(
         cfg: Arc<AppConfig>,
+        metrics: MetricsRegistry,
         worker_spawner: BrowserWorkerSpawner,
     ) -> Result<Arc<Self>> {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let semaphores = DashMap::new();
         for p in &cfg.providers {
             if p.enabled {
@@ -355,118 +711,70 @@ impl ObscuraPool {
                 );
             }
         }
-        let cmd_tx = Arc::new(tokio::sync::RwLock::new(cmd_tx));
         let shutting_down = Arc::new(AtomicBool::new(false));
-        let worker_ready = Arc::new(AtomicBool::new(false));
-        let worker_generation = Arc::new(AtomicU64::new(0));
-        let pool = Arc::new(Self {
-            cmd_tx: cmd_tx.clone(),
-            ready: tokio::sync::Mutex::new(Some(ready_rx)),
+        let provider_sessions = ProviderSessionRegistry::default();
+        let session_writes = SessionWriteTracker::default();
+        let mut shards = Vec::new();
+        for (label, shard_cfg, providers) in shard_plan(&cfg) {
+            let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
+            let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+            let cmd_tx = Arc::new(tokio::sync::RwLock::new(cmd_tx));
+            let worker_ready = Arc::new(AtomicBool::new(false));
+            let worker_generation = Arc::new(AtomicU64::new(0));
+            let worker_handle = worker_spawner(
+                shard_cfg.clone(),
+                cmd_rx,
+                ready_tx,
+                worker_ready.clone(),
+                provider_sessions.clone(),
+                metrics.clone(),
+                session_writes.clone(),
+            );
+            spawn_shard_supervisor(
+                label.clone(),
+                shard_cfg,
+                worker_spawner.clone(),
+                worker_handle,
+                cmd_tx.clone(),
+                worker_ready.clone(),
+                worker_generation.clone(),
+                shutting_down.clone(),
+                provider_sessions.clone(),
+                metrics.clone(),
+                session_writes.clone(),
+            );
+            shards.push(WorkerShard {
+                label,
+                providers,
+                cmd_tx,
+                ready: tokio::sync::Mutex::new(Some(ready_rx)),
+                worker_ready,
+                worker_generation,
+            });
+        }
+        Ok(Arc::new(Self {
+            shards,
             semaphores,
-            cfg: cfg.clone(),
-            shutting_down: shutting_down.clone(),
-            worker_ready: worker_ready.clone(),
-            worker_generation: worker_generation.clone(),
+            cfg,
+            shutting_down,
             provider_guard: ProviderGuard::default(),
-            provider_sessions: ProviderSessionRegistry::default(),
-            metrics: MetricsRegistry::default(),
-            session_writes: SessionWriteTracker::default(),
-        });
-        let provider_sessions = pool.provider_sessions.clone();
-        let metrics = pool.metrics.clone();
-        let session_writes = pool.session_writes.clone();
-        let mut worker_handle = Some(worker_spawner(
-            cfg.clone(),
-            cmd_rx,
-            ready_tx,
-            worker_ready.clone(),
-            provider_sessions.clone(),
-            metrics.clone(),
-            session_writes.clone(),
-        ));
+            provider_sessions,
+            metrics,
+        }))
+    }
 
-        // Recreate the thread-affine engine after a crash; never move Page values
-        // between threads. The worker performs the same browser build and warm-up
-        // sequence before it is advertised as ready again.
-        tokio::spawn(async move {
-            let mut backoff = Duration::from_secs(1);
-            loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if shutting_down.load(Ordering::Acquire) {
-                    join_worker_on_shutdown(worker_handle.take()).await;
-                    return;
-                }
-                if !cmd_tx.read().await.is_closed() {
-                    continue;
-                }
-                worker_ready.store(false, Ordering::Release);
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = wait_for_worker_shutdown(&shutting_down) => {
-                        join_worker_on_shutdown(worker_handle.take()).await;
-                        return;
-                    }
-                }
-                if shutting_down.load(Ordering::Acquire) {
-                    join_worker_on_shutdown(worker_handle.take()).await;
-                    return;
-                }
-                if !cmd_tx.read().await.is_closed() {
-                    continue;
-                }
-                // The receiver closes as the worker exits. Retain and join the
-                // thread handle before creating a replacement so a slow or
-                // stuck worker cannot be silently orphaned on every retry.
-                if !join_finished_worker(&mut worker_handle) {
-                    continue;
-                }
-                let (next_tx, next_rx) = mpsc::channel::<Command>(64);
-                *cmd_tx.write().await = next_tx;
-                let (next_ready_tx, next_ready_rx) = oneshot::channel::<Result<()>>();
-                worker_handle = Some(worker_spawner(
-                    cfg.clone(),
-                    next_rx,
-                    next_ready_tx,
-                    worker_ready.clone(),
-                    provider_sessions.clone(),
-                    metrics.clone(),
-                    session_writes.clone(),
-                ));
-                match tokio::time::timeout(Duration::from_secs(90), next_ready_rx).await {
-                    Ok(Ok(Ok(()))) => {
-                        worker_ready.store(true, Ordering::Release);
-                        worker_generation.fetch_add(1, Ordering::AcqRel);
-                        metrics.record_browser_worker_restart();
-                        tracing::info!("browser worker restarted and warmed successfully");
-                        backoff = Duration::from_secs(1);
-                    }
-                    Ok(Ok(Err(error))) => {
-                        tracing::warn!(error = %error, "browser worker restart failed during warm-up");
-                        // Force the next supervisor pass to retry. The failed
-                        // worker may still own its receiver, so merely dropping
-                        // this sender would not make the channel appear closed.
-                        *cmd_tx.write().await = closed_command_channel();
-                        worker_ready.store(false, Ordering::Release);
-                        backoff = next_browser_worker_restart_backoff(backoff);
-                    }
-                    Ok(Err(_)) => {
-                        tracing::warn!("browser worker exited before restart warm-up completed");
-                        *cmd_tx.write().await = closed_command_channel();
-                        worker_ready.store(false, Ordering::Release);
-                        backoff = next_browser_worker_restart_backoff(backoff);
-                    }
-                    Err(_) => {
-                        tracing::warn!("browser worker restart warm-up timed out");
-                        // Close the timed-out worker's channel so the next
-                        // supervisor pass can retry instead of remaining stuck.
-                        *cmd_tx.write().await = closed_command_channel();
-                        worker_ready.store(false, Ordering::Release);
-                        backoff = next_browser_worker_restart_backoff(backoff);
-                    }
-                }
-            }
-        });
-        Ok(pool)
+    /// The shard that owns `provider`; the shared shard for any provider
+    /// without a dedicated thread (including disabled or unknown ones).
+    fn shard_for(&self, provider: Provider) -> &WorkerShard {
+        let name = provider.name();
+        self.shards
+            .iter()
+            .find(|shard| shard.providers.iter().any(|owned| owned == name))
+            .unwrap_or(&self.shards[0])
+    }
+
+    async fn command_tx(&self, provider: Provider) -> mpsc::Sender<Command> {
+        self.shard_for(provider).cmd_tx.read().await.clone()
     }
 
     /// Clone the per-gateway provider pacing and challenge guard.
@@ -489,24 +797,51 @@ impl ObscuraPool {
     /// must fail closed in that state instead of advertising the configured
     /// providers as usable.
     pub fn worker_alive(&self) -> bool {
-        self.worker_ready.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .all(|shard| shard.worker_ready.load(Ordering::Acquire))
+    }
+
+    /// Liveness of the browser thread that owns `provider` (#1917).
+    pub fn provider_worker_alive(&self, provider: &str) -> bool {
+        Provider::from_name(provider).is_some_and(|provider| {
+            self.shard_for(provider)
+                .worker_ready
+                .load(Ordering::Acquire)
+        })
+    }
+
+    /// Restart generation of the browser thread that owns `provider`; a
+    /// restart of any other shard leaves it unchanged.
+    pub fn provider_worker_generation(&self, provider: &str) -> u64 {
+        Provider::from_name(provider).map_or(0, |provider| {
+            self.shard_for(provider)
+                .worker_generation
+                .load(Ordering::Acquire)
+        })
     }
 
     /// Monotonic count of successful worker generations after the initial worker.
     /// The value changes only after a replacement worker has completed warm-up.
     pub fn worker_generation(&self) -> u64 {
-        self.worker_generation.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .map(|shard| shard.worker_generation.load(Ordering::Acquire))
+            .sum()
     }
 
     /// Await browser build + per-provider warm-up (v2 ordering: session
     /// cookies restored into the browser store BEFORE the first goto,
     /// localStorage after goto, then a reload-equivalent second goto).
     pub async fn warm_all(&self) -> Result<()> {
-        let mut slot = self.ready.lock().await;
-        if let Some(rx) = slot.take() {
-            rx.await
-                .map_err(|_| anyhow::anyhow!("browser thread died during warm-up"))??;
-            self.worker_ready.store(true, Ordering::Release);
+        for shard in &self.shards {
+            let mut slot = shard.ready.lock().await;
+            if let Some(rx) = slot.take() {
+                rx.await.map_err(|_| {
+                    anyhow::anyhow!("browser thread {} died during warm-up", shard.label)
+                })??;
+                shard.worker_ready.store(true, Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -546,8 +881,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::Discover {
                 provider,
@@ -564,6 +898,7 @@ impl ObscuraPool {
     /// requested model (for UI selection on new conversations only)
     /// and `has_history` marks a returning conversation (selection
     /// skipped — the model is already fixed by the prior turns).
+    #[allow(dead_code)] // Compatibility for callers that do not consume thread evidence.
     pub async fn send_stream(
         &self,
         name: &str,
@@ -572,6 +907,24 @@ impl ObscuraPool {
         has_history: bool,
         thread_url: Option<String>,
     ) -> Result<mpsc::Receiver<Result<ProviderChunk>>> {
+        self.send_stream_correlated(name, prompt, model, has_history, thread_url, None)
+            .await
+            .map(|(events, _, _)| events)
+    }
+
+    pub(crate) async fn send_stream_correlated(
+        &self,
+        name: &str,
+        prompt: String,
+        model: String,
+        has_history: bool,
+        thread_url: Option<String>,
+        correlation: Option<crate::chat_backend::AttemptCorrelation>,
+    ) -> Result<(
+        mpsc::Receiver<Result<ProviderChunk>>,
+        oneshot::Receiver<crate::chat_backend::RemoteThreadObservation>,
+        mpsc::Receiver<crate::chat_backend::WorkerReceipt>,
+    )> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let timeout = Duration::from_secs(
@@ -587,10 +940,12 @@ impl ObscuraPool {
                 .unwrap_or(15_000),
         );
         let (tx, rx) = mpsc::channel(32);
-        self.cmd_tx
-            .read()
+        let (observation_tx, observation_rx) = oneshot::channel();
+        let (receipt_tx, receipt_rx) = mpsc::channel(2);
+        self.command_tx(provider)
             .await
             .send(Command::Send {
+                queued_at: Instant::now(),
                 provider,
                 prompt,
                 model,
@@ -600,19 +955,22 @@ impl ObscuraPool {
                 completion_idle,
                 provider_guard: self.provider_guard.clone(),
                 chunks: tx,
+                thread_observation: observation_tx,
+                correlation,
+                worker_receipts: receipt_tx,
             })
             .await
             .map_err(|_| browser_worker_unavailable())?;
-        Ok(rx)
+        Ok((rx, observation_rx, receipt_rx))
     }
 
-    /// Read the active provider page URL after a completed send.
+    /// Diagnostic only: never use a separate active-page read as send evidence.
+    #[allow(dead_code)]
     pub async fn current_url(&self, name: &str) -> Result<String> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::CurrentUrl {
                 provider,
@@ -624,16 +982,40 @@ impl ObscuraPool {
             .map_err(|_| anyhow::anyhow!("browser thread dropped current URL reply"))?
     }
 
-    /// Read-only authentication probe on the warmed page. The browser worker
-    /// serializes it with sends through the provider's page lock.
+    /// Legacy read-only URL/composer readiness probe on the warmed page,
+    /// NOT first-party account authentication. Use the separate source-backed
+    /// verify_first_party_account command when account proof is required.
     pub async fn verify_session(&self, name: &str) -> Result<bool> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::VerifySession {
+                provider,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| browser_worker_unavailable())?;
+        rx.await.map_err(|_| browser_worker_unavailable())?
+    }
+
+    /// Operator-triggered first-party verification of the *existing* warm
+    /// Obscura page. This never refreshes a snapshot, navigates, sends chat,
+    /// or changes the owner vault. Unverified/unavailable stays Unknown and
+    /// only source-supported ChatGPT can produce Verified/Unauthenticated.
+    /// Pairing, context generation and source/image proof are separate #1328.
+    #[allow(dead_code)] // Paired relay/extension action is a later gated child.
+    pub(crate) async fn verify_first_party_account(
+        &self,
+        name: &str,
+    ) -> Result<FirstPartyAccountObservation> {
+        let provider =
+            Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider"))?;
+        let (tx, rx) = oneshot::channel();
+        self.command_tx(provider)
+            .await
+            .send(Command::VerifyFirstPartyAccount {
                 provider,
                 reply: tx,
             })
@@ -649,8 +1031,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::TestAdapter {
                 provider,
@@ -663,13 +1044,23 @@ impl ObscuraPool {
     }
 
     pub async fn refresh_session(&self, name: &str) -> Result<()> {
+        self.refresh_session_inner(name, false).await
+    }
+
+    /// Embedded login requests readiness publication by the actual refresh
+    /// worker, not by a later HTTP/WebSocket continuation.
+    pub(crate) async fn refresh_session_for_login(&self, name: &str) -> Result<()> {
+        self.refresh_session_inner(name, true).await
+    }
+
+    async fn refresh_session_inner(&self, name: &str, publish_ready: bool) -> Result<()> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::RefreshSession {
                 provider,
+                publish_ready,
                 reply: tx,
             })
             .await
@@ -683,8 +1074,7 @@ impl ObscuraPool {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::UnlinkSession {
                 provider,
@@ -711,8 +1101,7 @@ impl ObscuraPool {
     pub async fn login_start(&self, name: &str) -> Result<String> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginStart {
                 provider,
@@ -728,8 +1117,7 @@ impl ObscuraPool {
     pub async fn login_cancel(&self, name: &str) -> Result<()> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginCancel {
                 provider,
@@ -748,8 +1136,7 @@ impl ObscuraPool {
     pub async fn login_complete(&self, name: &str) -> Result<LoginCompleted> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginComplete {
                 provider,
@@ -763,23 +1150,29 @@ impl ObscuraPool {
 
     /// Login UI: live info for all providers with an active login page.
     pub async fn login_status_all(&self) -> Result<Vec<LoginActiveInfo>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
-            .await
-            .send(Command::LoginStatusAll { reply: tx })
-            .await
-            .map_err(|_| browser_worker_unavailable())?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("browser thread dropped login status"))
+        let mut all = Vec::new();
+        for shard in &self.shards {
+            let (tx, rx) = oneshot::channel();
+            shard
+                .cmd_tx
+                .read()
+                .await
+                .send(Command::LoginStatusAll { reply: tx })
+                .await
+                .map_err(|_| browser_worker_unavailable())?;
+            all.extend(
+                rx.await
+                    .map_err(|_| anyhow::anyhow!("browser thread dropped login status"))?,
+            );
+        }
+        Ok(all)
     }
 
     /// Login UI: full live view of one provider's login page.
     pub async fn login_view(&self, name: &str) -> Result<LoginView> {
         let provider = self.login_provider(name)?;
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginView {
                 provider,
@@ -800,8 +1193,7 @@ impl ObscuraPool {
             login::validate_navigation_url_for_provider(name, url)?;
         }
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
+        self.command_tx(provider)
             .await
             .send(Command::LoginAct {
                 provider,
@@ -817,18 +1209,134 @@ impl ObscuraPool {
     /// Stop the browser worker after HTTP requests have drained.
     pub async fn shutdown(&self) -> Result<()> {
         self.shutting_down.store(true, Ordering::Release);
-        self.worker_ready.store(false, Ordering::Release);
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .read()
-            .await
-            .send(Command::Shutdown { reply: tx })
-            .await
-            .map_err(|_| anyhow::anyhow!("browser thread gone during shutdown"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("browser thread dropped shutdown reply"))?;
-        Ok(())
+        for shard in &self.shards {
+            shard.worker_ready.store(false, Ordering::Release);
+        }
+        // Ask every shard before failing, so one gone thread cannot leave
+        // the others running.
+        let mut first_error = None;
+        for shard in &self.shards {
+            let (tx, rx) = oneshot::channel();
+            let sent = shard
+                .cmd_tx
+                .read()
+                .await
+                .send(Command::Shutdown { reply: tx })
+                .await;
+            let result = match sent {
+                Err(_) => Err(anyhow::anyhow!("browser thread gone during shutdown")),
+                Ok(()) => rx
+                    .await
+                    .map_err(|_| anyhow::anyhow!("browser thread dropped shutdown reply")),
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
+}
+
+/// Recreate a shard's thread-affine engine after a crash; never move Page
+/// values between threads. The worker performs the same browser build and
+/// warm-up sequence before it is advertised as ready again.
+#[allow(clippy::too_many_arguments)]
+fn spawn_shard_supervisor(
+    shard: String,
+    cfg: Arc<AppConfig>,
+    worker_spawner: BrowserWorkerSpawner,
+    worker_handle: std::thread::JoinHandle<()>,
+    cmd_tx: Arc<tokio::sync::RwLock<mpsc::Sender<Command>>>,
+    worker_ready: Arc<AtomicBool>,
+    worker_generation: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
+    provider_sessions: ProviderSessionRegistry,
+    metrics: MetricsRegistry,
+    session_writes: SessionWriteTracker,
+) {
+    let mut worker_handle = Some(worker_handle);
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if shutting_down.load(Ordering::Acquire) {
+                join_worker_on_shutdown(worker_handle.take()).await;
+                return;
+            }
+            if !cmd_tx.read().await.is_closed() {
+                continue;
+            }
+            worker_ready.store(false, Ordering::Release);
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = wait_for_worker_shutdown(&shutting_down) => {
+                    join_worker_on_shutdown(worker_handle.take()).await;
+                    return;
+                }
+            }
+            if shutting_down.load(Ordering::Acquire) {
+                join_worker_on_shutdown(worker_handle.take()).await;
+                return;
+            }
+            if !cmd_tx.read().await.is_closed() {
+                continue;
+            }
+            // The receiver closes as the worker exits. Retain and join the
+            // thread handle before creating a replacement so a slow or
+            // stuck worker cannot be silently orphaned on every retry.
+            if !join_finished_worker(&mut worker_handle) {
+                continue;
+            }
+            let (next_tx, next_rx) = mpsc::channel::<Command>(64);
+            *cmd_tx.write().await = next_tx;
+            let (next_ready_tx, next_ready_rx) = oneshot::channel::<Result<()>>();
+            worker_handle = Some(worker_spawner(
+                cfg.clone(),
+                next_rx,
+                next_ready_tx,
+                worker_ready.clone(),
+                provider_sessions.clone(),
+                metrics.clone(),
+                session_writes.clone(),
+            ));
+            match tokio::time::timeout(Duration::from_secs(90), next_ready_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    worker_ready.store(true, Ordering::Release);
+                    worker_generation.fetch_add(1, Ordering::AcqRel);
+                    metrics.record_browser_worker_restart();
+                    tracing::info!(shard = %shard, "browser worker restarted and warmed successfully");
+                    backoff = Duration::from_secs(1);
+                }
+                Ok(Ok(Err(error))) => {
+                    tracing::warn!(
+                        shard = %shard,
+                        failure_category = browser_worker_restart_failure_category(&error),
+                        "browser worker restart failed during warm-up"
+                    );
+                    // Force the next supervisor pass to retry. The failed
+                    // worker may still own its receiver, so merely dropping
+                    // this sender would not make the channel appear closed.
+                    *cmd_tx.write().await = closed_command_channel();
+                    worker_ready.store(false, Ordering::Release);
+                    backoff = next_browser_worker_restart_backoff(backoff);
+                }
+                Ok(Err(_)) => {
+                    tracing::warn!(shard = %shard, "browser worker exited before restart warm-up completed");
+                    *cmd_tx.write().await = closed_command_channel();
+                    worker_ready.store(false, Ordering::Release);
+                    backoff = next_browser_worker_restart_backoff(backoff);
+                }
+                Err(_) => {
+                    tracing::warn!(shard = %shard, "browser worker restart warm-up timed out");
+                    // Close the timed-out worker's channel so the next
+                    // supervisor pass can retry instead of remaining stuck.
+                    *cmd_tx.write().await = closed_command_channel();
+                    worker_ready.store(false, Ordering::Release);
+                    backoff = next_browser_worker_restart_backoff(backoff);
+                }
+            }
+        }
+    });
 }
 
 struct WorkerReadyGuard(Arc<AtomicBool>);
@@ -836,5 +1344,110 @@ struct WorkerReadyGuard(Arc<AtomicBool>);
 impl Drop for WorkerReadyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod worker_shard_tests {
+    use super::*;
+
+    fn config(yaml: &str) -> AppConfig {
+        serde_yaml::from_str(yaml).expect("test config should parse")
+    }
+
+    fn enabled(cfg: &AppConfig) -> Vec<String> {
+        cfg.providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn chatgpt_gets_its_own_thread_by_default_and_others_share_one() {
+        let cfg = config(
+            "providers:\n  - name: chatgpt\n  - name: metaai\n  - name: grok\n    enabled: false\n",
+        );
+        let plan = shard_plan(&cfg);
+        assert_eq!(plan.len(), 2);
+        let (label, shared_cfg, owned) = &plan[0];
+        assert_eq!(label, SHARED_SHARD);
+        assert_eq!(owned, &vec!["metaai".to_owned()]);
+        assert_eq!(enabled(shared_cfg), vec!["metaai".to_owned()]);
+        assert_eq!(shard_label(shared_cfg), SHARED_SHARD);
+        let (label, chatgpt_cfg, owned) = &plan[1];
+        assert_eq!(label, "chatgpt");
+        assert_eq!(owned, &vec!["chatgpt".to_owned()]);
+        assert_eq!(enabled(chatgpt_cfg), vec!["chatgpt".to_owned()]);
+        assert_eq!(shard_label(chatgpt_cfg), "chatgpt");
+    }
+
+    #[test]
+    fn disabled_unknown_or_empty_dedicated_entries_keep_a_single_shared_thread() {
+        for yaml in [
+            "obscura:\n  dedicated_provider_threads: []\nproviders:\n  - name: chatgpt\n  - name: metaai\n",
+            "obscura:\n  dedicated_provider_threads: [nope]\nproviders:\n  - name: chatgpt\n",
+            "providers:\n  - name: chatgpt\n    enabled: false\n  - name: metaai\n",
+        ] {
+            let plan = shard_plan(&config(yaml));
+            assert_eq!(plan.len(), 1, "{yaml}");
+            assert_eq!(plan[0].0, SHARED_SHARD);
+        }
+    }
+
+    /// Each injected worker answers Discover with the providers its own
+    /// restricted config enables, so the reply shows which thread served it.
+    fn echo_shard_spawner() -> BrowserWorkerSpawner {
+        Arc::new(
+            move |cfg: Arc<AppConfig>,
+                  mut commands,
+                  ready,
+                  worker_ready,
+                  _provider_sessions,
+                  _metrics,
+                  _session_writes| {
+                std::thread::spawn(move || {
+                    let _ready_guard = WorkerReadyGuard(worker_ready);
+                    let _ = ready.send(Ok(()));
+                    let owned = enabled(&cfg);
+                    while let Some(command) = commands.blocking_recv() {
+                        match command {
+                            Command::Discover { reply, .. } => {
+                                let _ = reply.send(Ok(owned.clone()));
+                            }
+                            Command::LoginStatusAll { reply } => {
+                                let _ = reply.send(Vec::new());
+                            }
+                            Command::Shutdown { reply } => {
+                                let _ = reply.send(());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn commands_reach_the_thread_that_owns_the_provider() {
+        let cfg = config("providers:\n  - name: chatgpt\n  - name: metaai\n");
+        let pool = ObscuraPool::new_with_worker_spawner(
+            Arc::new(cfg),
+            Default::default(),
+            echo_shard_spawner(),
+        )
+        .await
+        .unwrap();
+        pool.warm_all().await.unwrap();
+        assert!(pool.worker_alive());
+        assert_eq!(pool.discover("chatgpt").await.unwrap(), vec!["chatgpt"]);
+        assert_eq!(pool.discover("metaai").await.unwrap(), vec!["metaai"]);
+        // Providers without a dedicated thread (here disabled) go to shared.
+        assert_eq!(pool.discover("grok").await.unwrap(), vec!["metaai"]);
+        assert!(pool.login_status_all().await.unwrap().is_empty());
+        pool.shutdown().await.unwrap();
+        assert!(!pool.worker_alive());
     }
 }

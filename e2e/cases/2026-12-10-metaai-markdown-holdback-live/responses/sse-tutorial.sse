@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-a5dbd443-8a93-47f6-aa50-1634ba7f6cba","object":"chat.completion.chunk","created":1796874317,"model":"metaai/meta-ai","choices":[{"delta":{"role":"assistant"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-a5dbd443-8a93-47f6-aa50-1634ba7f6cba","object":"chat.completion.chunk","created":1796874317,"model":"metaai/meta-ai","choices":[{"delta":{"content":"How to Write Your First Python Function\n\n"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-a5dbd443-8a93-47f6-aa50-1634ba7f6cba","object":"chat.completion.chunk","created":1796874317,"model":"metaai/meta-ai","choices":[{"delta":{"content":"Learning to write functions is one of the most important steps in becoming comfortable with Python, because it lets you package reusable logic instead of copying and pasting the same code over and over again. A function is simply a named block of code that can take inputs, do something useful with them, and optionally return a result. Once you understand this idea, you can build much larger programs from small, testable pieces that are easier to read, debug, and share with other people.\n\n"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-a5dbd443-8a93-47f6-aa50-1634ba7f6cba","object":"chat.completion.chunk","created":1796874317,"model":"metaai/meta-ai","choices":[{"delta":{"content":"In this short tutorial, you will create a simple function called hello that prints a friendly greeting. It does not require any special libraries or setup, just a basic Python installation and a text editor or interactive shell. By the end, you will know how to define a function, call it, pass it an argument, and see its output.\n\n"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-a5dbd443-8a93-47f6-aa50-1634ba7f6cba","object":"chat.completion.chunk","created":1796874317,"model":"metaai/meta-ai","choices":[{"delta":{"content":"Open your Python environment: Launch your terminal, open a Python file in your editor, or start an interactive Python session with python3.\nDefine the function: Use the def keyword, give the function the name hello, and add a parameter for the person's name inside the parentheses.\nAdd the greeting logic: Inside the function body, use print() with an f-string to build a personalized message that includes the name.\nCall the function: Outside the function definition, call hello(\"World\") to run the code and check that the greeting appears correctly in your output."},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-a5dbd443-8a93-47f6-aa50-1634ba7f6cba","object":"chat.completion.chunk","created":1796874317,"model":"metaai/meta-ai","choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":204,"completion_tokens":358,"total_tokens":562},"x_usage_estimated":true,"x_request_id":"75bf0187-1cb2-448f-a6df-bc56f82685e4"}
+
+data: [DONE]
+

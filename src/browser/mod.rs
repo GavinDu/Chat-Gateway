@@ -1,3 +1,6 @@
+mod chatgpt_websocket;
 mod network_tap;
 pub mod pool;
-mod pool_policy;
+pub(crate) mod pool_policy;
+mod raw_capture;
+pub(crate) use raw_capture::capture_excerpt;

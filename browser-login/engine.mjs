@@ -89,6 +89,9 @@ export class LoginEngine {
     this.emit({ type: 'ready' });
     await page.goto(m.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await this.status();
+    // Chromium can emit only the initial blank screencast frame on startup.
+    // Request the committed document once without blocking browser controls.
+    void this.captureInitialFrame(first);
     this.timer = setInterval(() => this.status().catch(() => {}), 1500);
     this.timer.unref();
   }
@@ -100,16 +103,16 @@ export class LoginEngine {
       throw new Error('page_limit');
     }
     const promise = (async () => {
-      const e = { id: String(++this.nextId), page };
+      const e = { id: String(++this.nextId), page, frameRevision: 0 };
       this.entries.set(e.id, e);
+      page.on('framenavigated', frame => {
+        if (frame === page.mainFrame()) e.frameRevision++;
+      });
       page.on('download', d => d.cancel().catch(() => {}));
       e.cdp = await this.context.newCDPSession(page);
       await e.cdp.send('Page.enable');
       e.cdp.on('Page.screencastFrame', event => {
-        if (!this.closed && this.activeId === e.id) {
-          this.emit({ type: 'frame', data: event.data, pageId: e.id,
-            width: this.viewport.width, height: this.viewport.height });
-        }
+        this.publishFrame(e, event.data);
         void e.cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => {});
       });
       page.on('close', () => {
@@ -126,6 +129,24 @@ export class LoginEngine {
     this.registration.set(page, promise);
     return promise;
   }
+  publishFrame(entry, data) {
+    if (this.closed || this.activeId !== entry.id || this.entries.get(entry.id) !== entry) return;
+    entry.frameRevision++;
+    this.emit({ type: 'frame', data, pageId: entry.id,
+      width: this.viewport.width, height: this.viewport.height });
+  }
+  async captureInitialFrame(entry) {
+    if (this.closed || this.activeId !== entry.id) return;
+    const revision = entry.frameRevision;
+    try {
+      const { data } = await entry.cdp.send('Page.captureScreenshot', {
+        format: 'jpeg', quality: 75, fromSurface: true
+      });
+      if (revision === entry.frameRevision) this.publishFrame(entry, data);
+    } catch {
+      // The regular screencast remains available if the snapshot fails.
+    }
+  }
   pages() {
     if (!this.closed) this.emit({ type: 'pages', activePage: this.activeId,
       pages: [...this.entries.values()].map(e => ({
@@ -137,6 +158,7 @@ export class LoginEngine {
     if (!e?.cdp || e.page.isClosed()) throw new Error('invalid_input');
     const previous = this.entries.get(this.activeId);
     this.activeId = id;
+    e.frameRevision++;
     this.pages();
     if (previous && previous !== e)
       await previous.cdp.send('Page.stopScreencast').catch(() => {});

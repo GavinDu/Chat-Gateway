@@ -2,7 +2,7 @@
 //! Authentication owner identity and conversation IDs are resolved before
 //! memory reads, routing, or backend dispatch.
 use crate::{
-    api::{api_error, validate_chat_req, ChatReq},
+    api::{api_error, validate_chat_req, ChatReq, ConversationMode},
     app_state::AuthKeyContext,
 };
 use axum::{
@@ -27,7 +27,10 @@ pub(crate) fn prepare_chat_request(
     // Bytes extraction happens before the handler; preserve the structured
     // OpenAI error envelope on oversized payloads.
     let body = body.map_err(|_| Box::new(oversized_chat_body_error()))?;
-    let req = parse_and_validate_chat_req(&body).map_err(Box::new)?;
+    let mut req = parse_and_validate_chat_req(&body).map_err(Box::new)?;
+    let allowed_tools =
+        auth_context.and_then(|Extension(context)| context.tool_allowlist.as_deref());
+    select_tools(&mut req, allowed_tools).map_err(Box::new)?;
     let owner_key_id = auth_context
         .map(|Extension(context)| context.key_id.as_str())
         .unwrap_or("local")
@@ -65,11 +68,39 @@ pub(crate) fn prepare_chat_request(
             Some(value.to_owned())
         }
     };
+    if req.conversation_mode == Some(ConversationMode::Canonical) && conversation_id.is_none() {
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "conversation_id_required",
+            "canonical mode requires X-Conversation-Id",
+        )));
+    }
     Ok(PreparedChatRequest {
         req,
         owner_key_id,
         conversation_id,
     })
+}
+
+/// Reduce the offered tools to those this key may use and the catalog has
+/// room for. Whole tools only: a schema is never shortened to fit.
+#[allow(clippy::result_large_err)]
+fn select_tools(req: &mut ChatReq, allowed: Option<&[String]>) -> Result<(), Response> {
+    let Some(tools) = req.tool_set.take() else {
+        return Ok(());
+    };
+    let (tools, selection) = tools.select(allowed, &req.messages).map_err(|message| {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "authentication_error",
+            "tool_not_allowed",
+            message,
+        )
+    })?;
+    req.tool_set = tools;
+    req.tool_selection = Some(selection);
+    Ok(())
 }
 
 pub(crate) fn valid_conversation_id(value: &str) -> bool {
@@ -92,7 +123,7 @@ pub(crate) fn oversized_chat_body_error() -> Response {
 // Returning a ready-to-send Axum response keeps validation errors consistent at the handler boundary.
 #[allow(clippy::result_large_err)]
 fn parse_and_validate_chat_req(body: &[u8]) -> Result<ChatReq, Response> {
-    let req = serde_json::from_slice::<ChatReq>(body).map_err(|error| {
+    let mut req = serde_json::from_slice::<ChatReq>(body).map_err(|error| {
         api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -105,6 +136,19 @@ fn parse_and_validate_chat_req(body: &[u8]) -> Result<ChatReq, Response> {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             code,
+            message,
+        )
+    })?;
+    req.tool_set = crate::tool_calls::ToolSet::from_request(
+        req.tools.as_ref(),
+        req.tool_choice.as_ref(),
+        req.parallel_tool_calls,
+    )
+    .map_err(|message| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_tools",
             message,
         )
     })?;

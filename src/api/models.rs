@@ -66,6 +66,31 @@ fn retain_model_owners(model_list: &mut serde_json::Value, available: impl Fn(&s
     }
 }
 
+/// State what each model's provider can do, with the evidence for it.
+fn add_capabilities(model_list: &mut serde_json::Value, chatgpt_uses_oauth: bool) {
+    let Some(models) = model_list
+        .get_mut("data")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for model in models {
+        let owner = model.get("owned_by").and_then(serde_json::Value::as_str);
+        let by_account = chatgpt_uses_oauth && owner == Some("chatgpt");
+        let capabilities = owner.and_then(crate::providers::capabilities_json);
+        if let Some(mut capabilities) = capabilities {
+            if by_account {
+                // The evidence is for the website; it says nothing about
+                // the models behind account sign-in.
+                capabilities["client_tools"] = "unknown".into();
+                capabilities["client_tools_evidence"] =
+                    "account sign-in transport: no live evidence yet".into();
+            }
+            model["x_gateway_capabilities"] = capabilities;
+        }
+    }
+}
+
 pub(crate) async fn models(
     State(state): State<Arc<AppState>>,
     auth_context: Option<Extension<AuthKeyContext>>,
@@ -90,6 +115,13 @@ pub(crate) async fn models(
             }
         }
     }
+    add_capabilities(
+        &mut model_list,
+        state
+            .cfg
+            .provider("chatgpt")
+            .is_some_and(|provider| provider.uses_oauth()),
+    );
     Json(model_list)
 }
 
@@ -131,12 +163,36 @@ mod model_list_tests {
     }
 
     #[test]
+    fn model_list_states_capabilities_by_evidence() {
+        let mut list = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "model-a", "owned_by": "chatgpt" },
+                { "id": "model-b", "owned_by": "metaai" },
+                { "id": "model-c", "owned_by": "not-an-adapter" }
+            ]
+        });
+        add_capabilities(&mut list, false);
+        let tools = |index: usize| &list["data"][index]["x_gateway_capabilities"]["client_tools"];
+        assert_eq!(tools(0), "supported");
+        assert_eq!(tools(1), "unknown");
+        assert!(list["data"][2].get("x_gateway_capabilities").is_none());
+        // Website evidence does not carry over to account sign-in.
+        add_capabilities(&mut list, true);
+        assert_eq!(
+            list["data"][0]["x_gateway_capabilities"]["client_tools"],
+            "unknown"
+        );
+    }
+
+    #[test]
     fn excludes_configured_and_discovered_models_for_disabled_providers() {
         let cfg = AppConfig {
             server: config::ServerConfig::default(),
             memory: config::MemoryConfig::default(),
             obscura: config::ObscuraConfig::default(),
             auth: config::AuthConfig::default(),
+            audit: Default::default(),
             providers: vec![
                 provider("chatgpt", true, &["gpt-live"]),
                 provider("claude", false, &["claude-disabled"]),
@@ -164,6 +220,7 @@ mod model_list_tests {
             memory: config::MemoryConfig::default(),
             obscura: config::ObscuraConfig::default(),
             auth: config::AuthConfig::default(),
+            audit: Default::default(),
             providers: vec![provider("chatgpt", true, &["gpt-live"])],
         };
         let cache = HashMap::from([(

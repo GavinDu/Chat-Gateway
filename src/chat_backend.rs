@@ -1,5 +1,10 @@
 //! Canonical chat execution contract independent of the browser engine.
-use crate::providers::common::{ProviderComposerInputRejectedError, ProviderTimeoutError};
+
+pub mod multimodal;
+use crate::providers::common::{
+    ProviderComposerInputRejectedError, ProviderTimeoutError, ProviderUnsupportedOutputError,
+};
+use crate::providers::metaai::MetaAiDocumentDeniedError;
 use crate::providers::mistral::MistralAssetBlockedError;
 use crate::{
     browser::pool::{
@@ -9,7 +14,7 @@ use crate::{
 };
 use anyhow::Result;
 use std::{error::Error, fmt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRequest {
@@ -108,6 +113,73 @@ pub struct BackendCapabilities {
 pub struct ChatEvent {
     pub content: String,
     pub done: bool,
+    /// On the terminal event: calls the provider made to its own tools
+    /// during the attempt (#1984). Zero otherwise.
+    pub provider_tool_calls: u32,
+}
+
+/// Opaque gateway-owned correlation, never provider account or thread data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptCorrelation {
+    pub(crate) request_id: uuid::Uuid,
+    pub(crate) attempt_id: uuid::Uuid,
+}
+
+impl AttemptCorrelation {
+    pub(crate) fn new(request_id: &str, attempt_id: uuid::Uuid) -> Option<Self> {
+        let id = uuid::Uuid::parse_str(request_id).ok()?;
+        if id.is_nil() || id.to_string() != request_id || attempt_id.is_nil() {
+            return None;
+        }
+        Some(Self {
+            request_id: id,
+            attempt_id,
+        })
+    }
+}
+
+/// A worker-local ownership boundary, not proof of provider authentication,
+/// remote submission, or a live credential generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerReceiptStage {
+    CommandReceived,
+    ExecutionAdmitted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerReceipt {
+    pub(crate) correlation: AttemptCorrelation,
+    pub(crate) worker_id: uuid::Uuid,
+    pub(crate) provider: &'static str,
+    pub(crate) stage: WorkerReceiptStage,
+    pub(crate) execution_epoch: Option<crate::provider_state::ExecutionEpoch>,
+}
+
+/// Internal evidence from the same backend attempt, not an active-page lookup.
+/// Do not serialize or log the raw remote URL.
+pub struct RemoteThreadObservation {
+    provider: String,
+    url: String,
+}
+
+impl RemoteThreadObservation {
+    pub(crate) fn new(provider: String, url: String) -> Self {
+        Self { provider, url }
+    }
+
+    pub(crate) fn url_for(&self, provider: &str) -> Option<&str> {
+        (self.provider == provider).then_some(self.url.as_str())
+    }
+
+    pub(crate) fn into_url_for(self, provider: &str) -> Option<String> {
+        (self.provider == provider).then_some(self.url)
+    }
+}
+
+pub struct ObservedChatStream {
+    pub(crate) events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
+    pub(crate) thread_observation: Option<oneshot::Receiver<RemoteThreadObservation>>,
+    pub(crate) worker_receipts: Option<mpsc::Receiver<WorkerReceipt>>,
 }
 
 impl From<ProviderChunk> for ChatEvent {
@@ -115,6 +187,7 @@ impl From<ProviderChunk> for ChatEvent {
         Self {
             content: chunk.content,
             done: chunk.done,
+            provider_tool_calls: chunk.provider_tool_calls,
         }
     }
 }
@@ -133,7 +206,16 @@ pub enum GatewayErrorKind {
     Memory,
     ProviderFailure,
     ProviderAssetBlocked,
+    ProviderDocumentDenied,
     ProviderInputRejected,
+    UnsupportedOutput,
+    /// The provider declined this request (e.g. a safety filter). Not a
+    /// health signal; another provider may still answer it.
+    ProviderRefused,
+    /// Send was clicked but the provider never confirmed the turn: the
+    /// prompt may have been delivered. Never fail over or invite a retry,
+    /// which would deliver it again (#1870).
+    DeliveryUnknown,
     BackendUnavailable,
 }
 
@@ -267,11 +349,36 @@ impl axum::response::IntoResponse for GatewayError {
                 "provider_asset_blocked",
                 "provider JavaScript assets are blocked; check provider network, browser compatibility and authentication",
             ),
+            GatewayErrorKind::ProviderDocumentDenied => (
+                StatusCode::BAD_GATEWAY,
+                "provider_error",
+                "provider_document_denied",
+                "provider document was denied by HTTP 403; check network and browser access",
+            ),
+            GatewayErrorKind::DeliveryUnknown => (
+                StatusCode::FAILED_DEPENDENCY,
+                "provider_error",
+                "provider_delivery_unknown",
+                "the provider did not confirm the prompt, which may still have been delivered; \
+                 check the provider before re-sending",
+            ),
             GatewayErrorKind::ProviderInputRejected => (
                 StatusCode::BAD_GATEWAY,
                 "provider_error",
                 "provider_input_rejected",
                 "provider composer did not accept the prompt; check browser compatibility",
+            ),
+            GatewayErrorKind::UnsupportedOutput => (
+                StatusCode::BAD_GATEWAY,
+                "provider_error",
+                "unsupported_output",
+                "provider returned output that the text chat API cannot represent",
+            ),
+            GatewayErrorKind::ProviderRefused => (
+                StatusCode::BAD_GATEWAY,
+                "provider_error",
+                "provider_refused",
+                "provider declined to answer this request (for example a safety filter); rephrase it or use another provider",
             ),
             GatewayErrorKind::ProviderFailure | GatewayErrorKind::BackendUnavailable => (
                 StatusCode::BAD_GATEWAY,
@@ -302,10 +409,39 @@ pub trait ChatBackend: Send + Sync {
         BackendCapabilities::default()
     }
 
+    /// A backend opting into worker-owned health publication must provide
+    /// execution receipts for the selected providers. Missing is not legacy.
+    fn requires_execution_receipt(&self, _provider: &str) -> bool {
+        false
+    }
+
     async fn send_stream(
         &self,
         request: ChatRequest,
     ) -> std::result::Result<mpsc::Receiver<Result<ChatEvent, GatewayError>>, GatewayError>;
+
+    /// Backends without attempt-bound evidence may still complete canonical
+    /// turns, but cannot certify a remote provider-thread mapping.
+    async fn send_stream_with_thread_observation(
+        &self,
+        request: ChatRequest,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        Ok(ObservedChatStream {
+            events: self.send_stream(request).await?,
+            thread_observation: None,
+            worker_receipts: None,
+        })
+    }
+
+    /// Optional correlation for backends that observe actual execution.
+    /// Default implementations preserve the existing stream contract.
+    async fn send_stream_correlated(
+        &self,
+        request: ChatRequest,
+        _correlation: Option<AttemptCorrelation>,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        self.send_stream_with_thread_observation(request).await
+    }
 
     /// Discover models through the selected provider adapter.
     async fn models(&self, provider: ProviderId) -> std::result::Result<Vec<String>, GatewayError>;
@@ -345,6 +481,23 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
             false,
         );
     }
+    if error.downcast_ref::<MetaAiDocumentDeniedError>().is_some() {
+        return GatewayError::typed(
+            GatewayErrorKind::ProviderDocumentDenied,
+            "provider first-party document was denied by HTTP 403",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<crate::providers::common::ProviderSubmissionUnacknowledgedError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::DeliveryUnknown,
+            "provider did not confirm the submitted prompt; it may have been delivered",
+            false,
+        );
+    }
     if error
         .downcast_ref::<ProviderComposerInputRejectedError>()
         .is_some()
@@ -352,6 +505,26 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
         return GatewayError::typed(
             GatewayErrorKind::ProviderInputRejected,
             "provider composer rejected input after framework render",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<crate::providers::common::ProviderRefusedError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::ProviderRefused,
+            "provider declined to answer this request",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<ProviderUnsupportedOutputError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::UnsupportedOutput,
+            "provider returned output unsupported by the text chat API",
             false,
         );
     }
@@ -387,6 +560,10 @@ fn forward_provider_stream(
 
 #[async_trait::async_trait]
 impl ChatBackend for crate::browser::pool::ObscuraPool {
+    fn requires_execution_receipt(&self, provider: &str) -> bool {
+        matches!(provider, "chatgpt" | "metaai")
+    }
+
     fn id(&self) -> BackendId {
         BackendId::new("browser").expect("static backend id is valid")
     }
@@ -413,19 +590,42 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         &self,
         request: ChatRequest,
     ) -> std::result::Result<mpsc::Receiver<Result<ChatEvent, GatewayError>>, GatewayError> {
-        let source = crate::browser::pool::ObscuraPool::send_stream(
-            self,
-            request.provider.as_str(),
-            request.prompt,
-            request.model,
-            request.has_history,
-            request.thread_url,
-        )
-        .await
-        .map_err(map_backend_error)?;
+        <Self as ChatBackend>::send_stream_with_thread_observation(self, request)
+            .await
+            .map(|stream| stream.events)
+    }
+
+    async fn send_stream_with_thread_observation(
+        &self,
+        request: ChatRequest,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        <Self as ChatBackend>::send_stream_correlated(self, request, None).await
+    }
+
+    async fn send_stream_correlated(
+        &self,
+        request: ChatRequest,
+        correlation: Option<AttemptCorrelation>,
+    ) -> std::result::Result<ObservedChatStream, GatewayError> {
+        let (source, observation, worker_receipts) =
+            crate::browser::pool::ObscuraPool::send_stream_correlated(
+                self,
+                request.provider.as_str(),
+                request.prompt,
+                request.model,
+                request.has_history,
+                request.thread_url,
+                correlation,
+            )
+            .await
+            .map_err(map_backend_error)?;
         let (tx, rx) = mpsc::channel(32);
         forward_provider_stream(source, tx);
-        Ok(rx)
+        Ok(ObservedChatStream {
+            events: rx,
+            thread_observation: Some(observation),
+            worker_receipts: Some(worker_receipts),
+        })
     }
 }
 
@@ -433,7 +633,11 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
 /// HTTP handler is decomposed, the production router without an Obscura page.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{ChatBackend, ChatEvent, ChatRequest, GatewayError, ProviderId};
+    use super::{
+        AttemptCorrelation, ChatBackend, ChatEvent, ChatRequest, GatewayError, ObservedChatStream,
+        ProviderId, RemoteThreadObservation, WorkerReceipt, WorkerReceiptStage,
+    };
+    use crate::provider_state::ExecutionEpoch;
     use std::{collections::VecDeque, time::Duration};
     use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -444,6 +648,12 @@ pub(crate) mod test_support {
         HangOnAdmission(oneshot::Sender<()>),
         /// Emit events in order, including incomplete or errored streams.
         Events(Vec<Result<ChatEvent, GatewayError>>),
+        /// Supply synthetic attempt-owned evidence with the scripted events.
+        /// Deliberately supports errors too, to test that proof alone cannot commit.
+        ObservedEvents(
+            Vec<Result<ChatEvent, GatewayError>>,
+            RemoteThreadObservation,
+        ),
         /// Simulate delayed first content without blocking the HTTP worker.
         Delay(Duration, Vec<Result<ChatEvent, GatewayError>>),
         /// Simulate a backend that holds request admission open before
@@ -453,18 +663,40 @@ pub(crate) mod test_support {
         Hold(oneshot::Sender<()>),
         /// Emit first content then hold the stream; notify on client drop.
         PartialThenHold(ChatEvent, oneshot::Sender<()>),
+        /// Emit a partial delta and error, then wait for receiver closure.
+        PartialErrorThenHold(oneshot::Sender<()>),
+        /// Emit first content, then wait for an explicit test release.
+        PartialThenRelease(
+            ChatEvent,
+            oneshot::Receiver<()>,
+            Option<oneshot::Sender<()>>,
+        ),
+        /// Emit multiple content events before an explicitly released terminal.
+        ContentThenRelease(Vec<ChatEvent>, oneshot::Receiver<()>),
+        /// Emit attempt-bound synthetic worker receipts before a held terminal
+        /// event. The test supplies the execution epoch from its own registry.
+        ReceiptThenRelease {
+            epoch: oneshot::Receiver<Option<ExecutionEpoch>>,
+            release: oneshot::Receiver<Result<ChatEvent, GatewayError>>,
+            started: oneshot::Sender<()>,
+        },
     }
 
     pub(crate) struct ScriptedBackend {
         sends: Mutex<VecDeque<ScriptedSend>>,
         requests: Mutex<Vec<ChatRequest>>,
+        requires_receipts: bool,
     }
 
     impl ScriptedBackend {
         pub(crate) fn new(sends: Vec<ScriptedSend>) -> Self {
+            let requires_receipts = sends
+                .iter()
+                .any(|send| matches!(send, ScriptedSend::ReceiptThenRelease { .. }));
             Self {
                 sends: Mutex::new(sends.into()),
                 requests: Mutex::new(Vec::new()),
+                requires_receipts,
             }
         }
 
@@ -475,6 +707,10 @@ pub(crate) mod test_support {
 
     #[async_trait::async_trait]
     impl ChatBackend for ScriptedBackend {
+        fn requires_execution_receipt(&self, provider: &str) -> bool {
+            self.requires_receipts && matches!(provider, "chatgpt" | "metaai")
+        }
+
         async fn models(&self, provider: ProviderId) -> Result<Vec<String>, GatewayError> {
             Ok(vec![format!("{}-test-model", provider.as_str())])
         }
@@ -483,6 +719,29 @@ pub(crate) mod test_support {
             &self,
             request: ChatRequest,
         ) -> Result<mpsc::Receiver<Result<ChatEvent, GatewayError>>, GatewayError> {
+            Ok(self
+                .send_stream_with_thread_observation(request)
+                .await?
+                .events)
+        }
+
+        async fn send_stream_with_thread_observation(
+            &self,
+            request: ChatRequest,
+        ) -> Result<ObservedChatStream, GatewayError> {
+            self.send_stream_correlated(request, None).await
+        }
+
+        async fn send_stream_correlated(
+            &self,
+            request: ChatRequest,
+            correlation: Option<AttemptCorrelation>,
+        ) -> Result<ObservedChatStream, GatewayError> {
+            let provider = match request.provider.as_str() {
+                "chatgpt" => Some("chatgpt"),
+                "metaai" => Some("metaai"),
+                _ => None,
+            };
             self.requests.lock().await.push(request);
             let scripted = self
                 .sends
@@ -505,7 +764,26 @@ pub(crate) mod test_support {
                             .await
                             .expect("scripted receiver is still held by this function");
                     }
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
+                }
+                ScriptedSend::ObservedEvents(events, observation) => {
+                    let (proof_tx, proof_rx) = oneshot::channel();
+                    let _ = proof_tx.send(observation);
+                    let (tx, rx) = mpsc::channel(events.len().max(1));
+                    for event in events {
+                        tx.send(event)
+                            .await
+                            .expect("scripted receiver is still held by this function");
+                    }
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: Some(proof_rx),
+                        worker_receipts: None,
+                    })
                 }
                 ScriptedSend::Delay(delay, events) => {
                     let (tx, rx) = mpsc::channel(8);
@@ -521,7 +799,11 @@ pub(crate) mod test_support {
                             }
                         }
                     });
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
                 }
                 ScriptedSend::DelayAdmission(delay, events) => {
                     tokio::time::sleep(delay).await;
@@ -531,7 +813,11 @@ pub(crate) mod test_support {
                             .await
                             .expect("scripted receiver is still held by this function");
                     }
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
                 }
                 ScriptedSend::Hold(cancelled) => {
                     let (tx, rx) = mpsc::channel::<Result<ChatEvent, GatewayError>>(1);
@@ -539,7 +825,130 @@ pub(crate) mod test_support {
                         tx.closed().await;
                         let _ = cancelled.send(());
                     });
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
+                }
+                ScriptedSend::PartialThenRelease(first, release, started) => {
+                    let (tx, rx) = mpsc::channel(1);
+                    tokio::spawn(async move {
+                        if tx.send(Ok(first)).await.is_err() {
+                            return;
+                        }
+                        if let Some(started) = started {
+                            let _ = started.send(());
+                        }
+                        tokio::select! {
+                            _ = tx.closed() => {}
+                            released = release => {
+                                if released.is_ok() {
+                                    let _ = tx.send(Ok(ChatEvent {
+                                        content: String::new(),
+                                        done: true, provider_tool_calls: 0, })).await;
+                                }
+                            }
+                        }
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
+                }
+                ScriptedSend::ContentThenRelease(content, release) => {
+                    let (tx, rx) = mpsc::channel(content.len().max(1));
+                    for event in content {
+                        assert!(!event.done, "fixture content must be non-terminal");
+                        tx.send(Ok(event)).await.unwrap();
+                    }
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tx.closed() => {}
+                            released = release => {
+                                if released.is_ok() {
+                                    let _ = tx.send(Ok(ChatEvent {
+                                        content: String::new(),
+                                        done: true, provider_tool_calls: 0, })).await;
+                                }
+                            }
+                        }
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
+                }
+                ScriptedSend::ReceiptThenRelease {
+                    epoch,
+                    release,
+                    started,
+                } => {
+                    let execution_epoch = epoch.await.expect("test supplies epoch");
+                    let (receipt_tx, receipt_rx) = mpsc::channel(2);
+                    let command = WorkerReceipt {
+                        correlation: correlation.expect("router supplies attempt correlation"),
+                        worker_id: uuid::Uuid::new_v4(),
+                        provider: provider.expect("receipt fixture uses active provider"),
+                        stage: WorkerReceiptStage::CommandReceived,
+                        execution_epoch: None,
+                    };
+                    receipt_tx.try_send(command).unwrap();
+                    receipt_tx
+                        .try_send(WorkerReceipt {
+                            stage: WorkerReceiptStage::ExecutionAdmitted,
+                            execution_epoch,
+                            ..command
+                        })
+                        .unwrap();
+                    drop(receipt_tx);
+                    let (tx, rx) = mpsc::channel(2);
+                    tx.try_send(Ok(ChatEvent {
+                        content: "synthetic receipt response".to_owned(),
+                        done: false,
+                        provider_tool_calls: 0,
+                    }))
+                    .unwrap();
+                    tokio::spawn(async move {
+                        let _ = started.send(());
+                        tokio::select! {
+                            _ = tx.closed() => {}
+                            released = release => {
+                                if let Ok(event) = released {
+                                    let _ = tx.send(event).await;
+                                }
+                            }
+                        }
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: Some(receipt_rx),
+                    })
+                }
+                ScriptedSend::PartialErrorThenHold(cancelled) => {
+                    let (tx, rx) = mpsc::channel(2);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(ChatEvent {
+                                content: "discarded partial".to_owned(),
+                                done: false,
+                                provider_tool_calls: 0,
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Err(GatewayError::provider_failure("synthetic failure")))
+                            .await;
+                        tx.closed().await;
+                        let _ = cancelled.send(());
+                    });
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
                 }
                 ScriptedSend::PartialThenHold(first, cancelled) => {
                     let (tx, rx) = mpsc::channel(1);
@@ -549,7 +958,11 @@ pub(crate) mod test_support {
                         }
                         let _ = cancelled.send(());
                     });
-                    Ok(rx)
+                    Ok(ObservedChatStream {
+                        events: rx,
+                        thread_observation: None,
+                        worker_receipts: None,
+                    })
                 }
             }
         }
@@ -589,12 +1002,14 @@ mod tests {
             tx.send(Ok(ChatEvent {
                 content: format!("{}:{}", request.provider.as_str(), request.prompt),
                 done: false,
+                provider_tool_calls: 0,
             }))
             .await
             .expect("receiver should be alive");
             tx.send(Ok(ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }))
             .await
             .expect("receiver should be alive");
@@ -640,6 +1055,15 @@ mod tests {
             "provider JavaScript assets blocked by HTTP 403"
         );
 
+        let metaai_denied =
+            super::map_backend_error(anyhow::Error::new(super::MetaAiDocumentDeniedError));
+        assert_eq!(metaai_denied.kind, GatewayErrorKind::ProviderDocumentDenied);
+        assert!(!metaai_denied.is_retryable());
+        assert_eq!(
+            metaai_denied.message,
+            "provider first-party document was denied by HTTP 403"
+        );
+
         let input_rejected = super::map_backend_error(anyhow::Error::new(
             super::ProviderComposerInputRejectedError,
         ));
@@ -650,11 +1074,18 @@ mod tests {
             "provider composer rejected input after framework render"
         );
 
+        let unconfirmed = super::map_backend_error(anyhow::Error::new(
+            crate::providers::common::ProviderSubmissionUnacknowledgedError,
+        ));
+        assert_eq!(unconfirmed.kind, GatewayErrorKind::DeliveryUnknown);
+        assert!(!unconfirmed.is_retryable());
+
         let ordinary = super::map_backend_error(anyhow::anyhow!("provider rejected request"));
         assert_eq!(ordinary.kind, GatewayErrorKind::ProviderFailure);
         assert!(!ordinary.is_retryable());
         for phase in [
             crate::providers::common::ProviderTimeoutPhase::Submission,
+            crate::providers::common::ProviderTimeoutPhase::FirstContent,
             crate::providers::common::ProviderTimeoutPhase::Generation,
         ] {
             let timed_out = super::map_backend_error(anyhow::Error::new(
@@ -725,6 +1156,11 @@ mod tests {
                 "provider_asset_blocked",
             ),
             (
+                GatewayErrorKind::ProviderDocumentDenied,
+                StatusCode::BAD_GATEWAY,
+                "provider_document_denied",
+            ),
+            (
                 GatewayErrorKind::ProviderInputRejected,
                 StatusCode::BAD_GATEWAY,
                 "provider_input_rejected",
@@ -750,6 +1186,9 @@ mod tests {
             assert_eq!(
                 response.headers().get(header::RETRY_AFTER).is_some(),
                 kind == GatewayErrorKind::ProviderBusy,
+                // Scoped to the typed error boundary: the pool routing layer
+                // may additionally advertise a degraded cooldown on its
+                // exhaustion response (see the pool Retry-After handler tests).
                 "Retry-After must be exclusive to the provider-busy response",
             );
             let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
@@ -808,6 +1247,7 @@ mod tests {
             ChatEvent {
                 content: "chatgpt:hello".to_owned(),
                 done: false,
+                provider_tool_calls: 0,
             }
         );
         assert_eq!(
@@ -815,6 +1255,7 @@ mod tests {
             ChatEvent {
                 content: String::new(),
                 done: true,
+                provider_tool_calls: 0,
             }
         );
         assert!(events.recv().await.is_none());
@@ -856,5 +1297,27 @@ mod tests {
         let unavailable = GatewayError::backend_unavailable("worker restarting");
         assert_eq!(unavailable.kind, GatewayErrorKind::BackendUnavailable);
         assert!(unavailable.retryable);
+    }
+}
+
+#[cfg(test)]
+mod unsupported_output_mapping_tests {
+    use super::{map_backend_error, GatewayErrorKind};
+    use crate::providers::common::ProviderUnsupportedOutputError;
+
+    #[test]
+    fn image_only_output_maps_to_stable_nonretryable_api_error() {
+        let mapped = map_backend_error(anyhow::Error::new(
+            ProviderUnsupportedOutputError::image_only("metaai"),
+        ));
+        assert_eq!(mapped.kind, GatewayErrorKind::UnsupportedOutput);
+        assert!(!mapped.retryable);
+        assert_eq!(
+            mapped.message,
+            "provider returned output unsupported by the text chat API"
+        );
+        for private in ["metaai", "image", "https://", "alt"] {
+            assert!(!mapped.message.contains(private));
+        }
     }
 }

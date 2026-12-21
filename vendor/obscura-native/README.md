@@ -1,0 +1,53 @@
+# Pinned native cookie snapshot correction
+
+This Apache-2.0 crate is copied from `h4ckf0r0day/obscura` commit
+`0e2ee76383b95a14e51203799c4abc6790d6c7df`. All other Obscura crates
+remain Git dependencies at that revision.
+
+`UPSTREAM_SHA256.json` records the original source bytes. `changes.patch`
+contains the exact correction and explicit crate metadata. CI verifies both
+against the pinned upstream checkout. The original license is included.
+
+The cookie jar internally records host-only scope, but its public export
+previously discarded that distinction. The gateway then saved Domain cookies
+as host-only cookies, breaking saved-session recovery on provider subdomains.
+Exported domain-scoped cookies now retain their leading dot; host-only cookies
+remain unprefixed. The export reads the actual jar scope and never guesses from
+an older snapshot, cookie name, or credential value.
+
+`tests/native_cookie_snapshot.rs` checks two export/replay generations: Domain
+cookies continue to reach a subdomain, while host-only cookies never do. No
+provider accounts or network requests are used. Expiry and SameSite visibility
+in the gateway wrapper remain separate limitations; this change makes no claim
+of verified provider login.
+
+## obscura-render: linear inline boundary-edge handling
+
+`obscura-render` is carried from the same pinned commit so one line-breaking
+correction can ship before it lands upstream. A live ChatGPT page held one
+inline formatting context with ~900 inline owners. Three per-line helpers
+scanned every boundary event and, for each, linearly searched every owner
+box, and owner line fragments were merged through a linear search over all
+earlier fragments. A full layout took ~15 s, the V8 watchdog terminated the
+page task, and the chat turn failed (gateway issue #1864).
+
+The correction keeps results identical: each boundary event records whether
+its owner box is empty (computed once, after final clamping, from the first
+box of that owner, exactly as the old lookup did); per-line event scans use
+a binary-searched position range (events are recorded in non-decreasing
+position); and fragment merging uses a keyed index. The captured page now
+lays out in ~0.25 s, and 600 inline owners take ~1.3 s in a debug build
+versus ~50 s before (`inline_layout_cost_tests`).
+
+## obscura-net: stealth transport idle timeout instead of a total deadline
+
+The stealth (wreq) client used a 30 s *total* request timeout, which also
+covered the response body. Page `fetch()` calls go through this client, so
+every ChatGPT reply stream was cut 30 s after it started. ChatGPT resumes a
+cut stream, but a cut inside its rich-markup (DIL) answer leaves the page
+showing "This response couldn't load" (#1933, #1944). The client now bounds
+connecting and every read (response headers, then each body frame) at 30 s,
+so a stream that keeps sending data or keepalives completes, and a silent
+server is still cut at the same bound. `stream_longer_than_idle_bound_completes`
+fails with the old total deadline; `stalled_stream_times_out_at_idle_bound`
+keeps the stall bound.

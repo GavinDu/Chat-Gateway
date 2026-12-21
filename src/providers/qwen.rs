@@ -10,14 +10,19 @@ pub struct QwenAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/qwen.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/qwen.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://chat.qwen.ai",
-    picker: &["text:button=Qwen", "div.model-selector", "[data-testid=\"model-picker\"]"],
-    input: &["textarea[placeholder*=\"Ask\"]", "textarea[data-testid=\"chat-input\"]", "div[contenteditable=\"true\"][role=\"textbox\"]"],
-    send: &["button[aria-label*=\"Send\"]", "button[data-testid=\"send-button\"]"],
-    response: &["div.markdown-body", "div[data-role=\"assistant\"]", "div.message-content"],
-    model_keywords: "qwen",
-    model_pairs: &[("[role='button'][aria-label*='select model' i], button[aria-label*='model' i], .model-selector button, [data-model-selector]", "[role='listbox'] [role='option'], [role='menuitem'], [role='option'], [data-model-option], .ant-select-item"), (".ant-select-selector", ".ant-select-item, [role='option']")],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]
@@ -44,7 +49,13 @@ impl SiteAdapter for QwenAdapter {
     }
 
     async fn send_prompt(&self, page: &mut Page, prompt: &str) -> Result<()> {
-        common::send_prompt(page, &SELECTORS.effective(&self.cfg.selectors), prompt).await
+        common::send_prompt(
+            self.name(),
+            page,
+            &SELECTORS.effective(&self.cfg.selectors),
+            prompt,
+        )
+        .await
     }
 
     fn response_text(&self, page: &Page) -> Option<String> {

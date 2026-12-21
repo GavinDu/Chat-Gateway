@@ -1,0 +1,47 @@
+# ChatGPT (chatgpt.com) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order.
+selectors:
+  picker:
+    - 'button[data-testid="model-switcher"]'
+    - 'text:button=ChatGPT'
+    - 'div#model-switcher'
+  input:
+    - '#prompt-textarea'
+    - 'div#prompt-textarea[contenteditable="true"]'
+    - 'textarea[data-id="root"]'
+    - 'textarea#mobile-composer-prompt[name="prompt"]'
+    - 'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]'
+  send:
+    - 'form[data-chatgpt-composer] button[aria-label="Send"]'
+    - 'button[data-testid="send-button"]'
+    - 'button[aria-label="Send prompt"]'
+    - 'form:has(textarea#mobile-composer-prompt[name="prompt"]) button[aria-label="Send message"]'
+  response:
+    - '[class*="DilResponseRoot-"]'
+    - '[data-message-author-role="assistant"] div.markdown'
+    - '[data-message-author-role="assistant"] .prose'
+    - '[data-message-author-role="assistant"] [class*="markdown"]'
+    - '[data-message-author-role="assistant"] [data-message-content]'
+    - '[data-turn="assistant"] div.markdown'
+    - '[data-turn="assistant"] .prose'
+    - '[data-message-author-role="assistant"]'
+    - 'article div.markdown'
+    - 'div[data-message-id] div.markdown'
+    - 'div.markdown'
+    - '[class*="prose"]'
+    - '[data-testid*="message"]'
+    - '[data-testid*="assistant"]'
+    - 'div[data-message-author-role="assistant"]'
+model_keywords: 'chatgpt|gpt|o1|o3|o4'
+model_pairs:
+  - trigger: "button[data-testid='model-switcher-dropdown-button'], button[aria-label*='model' i], [data-testid='model-switcher-dropdown-button']"
+    options: "[role='menuitem'], [role='option'], [data-testid*='model' i]"
+extras:
+  # The redesigned first-party composer: a ProseMirror editor inside the
+  # chat form. Sends through it must find exactly one actionable editor.
+  form_composer: 'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]'
+  composer_form: 'form[data-chatgpt-composer]'
+  # A reply rendered as one root holding several markdown blocks; text is
+  # read block by block so controls and hidden clones are skipped.
+  response_root: '[class*="DilResponseRoot-"]'
+  markdown_block: '[class*="MarkdownRoot-"]'

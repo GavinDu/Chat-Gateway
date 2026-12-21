@@ -1,0 +1,47 @@
+# TYPE gateway_provider_queue_duration_ms histogram
+# TYPE gateway_provider_page_lock_duration_ms histogram
+# TYPE gateway_provider_ttft_ms histogram
+# TYPE gateway_provider_work_duration_ms histogram
+# TYPE gateway_provider_tail_ms histogram
+# TYPE gateway_chat_total_duration_ms histogram
+# TYPE gateway_request_ttft_ms histogram
+# TYPE gateway_chat_phase_duration_ms histogram
+# TYPE gateway_chat_input_requests_total counter
+# TYPE gateway_provider_completion_decisions_total counter
+# TYPE gateway_provider_requests_total counter
+# TYPE gateway_provider_timeout_total counter
+# TYPE gateway_browser_worker_restarts_total counter
+gateway_browser_worker_restarts_total 0
+# TYPE gateway_provider_session_state gauge
+gateway_provider_session_state{provider="qwen",state="unknown"} 1
+gateway_provider_session_state{provider="qwen",state="ready"} 0
+gateway_provider_session_state{provider="qwen",state="needs_login"} 0
+gateway_provider_session_state{provider="qwen",state="degraded"} 0
+gateway_provider_session_state{provider="metaai",state="unknown"} 1
+gateway_provider_session_state{provider="metaai",state="ready"} 0
+gateway_provider_session_state{provider="metaai",state="needs_login"} 0
+gateway_provider_session_state{provider="metaai",state="degraded"} 0
+gateway_provider_session_state{provider="claude",state="unknown"} 1
+gateway_provider_session_state{provider="claude",state="ready"} 0
+gateway_provider_session_state{provider="claude",state="needs_login"} 0
+gateway_provider_session_state{provider="claude",state="degraded"} 0
+gateway_provider_session_state{provider="chatgpt",state="unknown"} 1
+gateway_provider_session_state{provider="chatgpt",state="ready"} 0
+gateway_provider_session_state{provider="chatgpt",state="needs_login"} 0
+gateway_provider_session_state{provider="chatgpt",state="degraded"} 0
+gateway_provider_session_state{provider="gemini",state="unknown"} 1
+gateway_provider_session_state{provider="gemini",state="ready"} 0
+gateway_provider_session_state{provider="gemini",state="needs_login"} 0
+gateway_provider_session_state{provider="gemini",state="degraded"} 0
+gateway_provider_session_state{provider="grok",state="unknown"} 1
+gateway_provider_session_state{provider="grok",state="ready"} 0
+gateway_provider_session_state{provider="grok",state="needs_login"} 0
+gateway_provider_session_state{provider="grok",state="degraded"} 0
+gateway_provider_session_state{provider="mistral",state="unknown"} 1
+gateway_provider_session_state{provider="mistral",state="ready"} 0
+gateway_provider_session_state{provider="mistral",state="needs_login"} 0
+gateway_provider_session_state{provider="mistral",state="degraded"} 0
+gateway_provider_session_state{provider="perplexity",state="unknown"} 1
+gateway_provider_session_state{provider="perplexity",state="ready"} 0
+gateway_provider_session_state{provider="perplexity",state="needs_login"} 0
+gateway_provider_session_state{provider="perplexity",state="degraded"} 0

@@ -1,0 +1,23 @@
+# Claude (claude.ai) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order.
+selectors:
+  picker:
+    - 'text:button=Claude'
+    - 'div[data-testid="model-selector"]'
+    - 'button.model-selector'
+  input:
+    - 'div[contenteditable="true"][data-placeholder]'
+    - 'div.ProseMirror'
+    - 'div[contenteditable="true"]'
+  # Keep this specific: click_send_or_enter scopes candidates to the composer
+  # and falls back to Enter when Claude's send button is not discoverable.
+  send:
+    - 'button[aria-label="Send Message"]'
+  response:
+    - 'div[data-testid="assistant-message"]'
+    - 'div.font-claude-response'
+    - 'div[data-is-streaming] .prose'
+model_keywords: 'claude|sonnet|opus|haiku'
+model_pairs:
+  - trigger: "button[aria-haspopup='menu'][data-testid*='model' i], button[aria-label*='model' i], [data-testid='model-selector-dropdown']"
+    options: "[role='menuitem'], [role='option'], [data-testid*='model-option' i]"

@@ -5,12 +5,64 @@ auth:
 server:
   port: 8080
   gateway_poll_tick_ms: 350 # allowed range: 50-5000; default 350
+  # Pool recovery wait: when no provider is routable, hold chat requests up to
+  # this long for a cooldown to expire (higher-rank providers recover first by
+  # priority order) instead of failing fast. Range 0-600s; default 30; 0 = fast-fail.
+  # When the budget is exhausted with recovery still expected, the 502 carries
+  # a Retry-After hint (earliest pool cooldown); login-gated pools fail fast
+  # with no hint. Debug a single provider with a pinned model + 0 here.
+  availability_wait_seconds: 30
+  # Pool candidate order: "priority" tries providers by configured priority
+  # every request; "round_robin" rotates the starting provider across requests
+  # so sustained load spreads over the pool instead of hammering the rank head
+  # (useful when a provider rate-limits a hot account). Conversation affinity
+  # still pins follow-ups to their provider; admission still skips unroutable entries.
+  pool_strategy: priority
   chrome_profile_dir: ""
+  # End every delivered answer (and pool failure message) with a response
+  # reference `<provider>-s<session>-r<request>`, e.g. chatgpt-s6761c3a2-r53889bc0.
+  # session = provider conversation id (or gateway conversation id); request =
+  # gateway request id. GET /v1/audit/requests/<reference> opens that request.
+  # Removed from assistant history before prompts are built. Default true.
+  response_reference: true
+  # After a provider refuses a request (e.g. a security filter), wait up to
+  # this long for another provider's cooldown instead of
+  # availability_wait_seconds (never shorter; ignored when that is 0).
+  refusal_wait_seconds: 120
+  # When every candidate is only busy with another in-flight request, queue
+  # for the slot up to this long instead of failing with 429 after
+  # availability_wait_seconds (an agent's compaction during a long turn).
+  # 0-900; never shorter than the availability budget.
+  busy_wait_seconds: 300
+  # Remember for this long that a provider refused a conversation or system
+  # prompt, and try other providers first on later turns. Only content-free
+  # hashes are kept, in memory. 0 disables.
+  refusal_memory_seconds: 1800
+  # Follow-up for an answer that stopped partway (stall, timeout, incomplete
+  # stream): the context, the partial answer and `prompt` go to the same
+  # provider; the continuation is appended. Refusals are never followed up.
+  # Set follow_up.enabled to false to turn it off (default on).
+  follow_up:
+    prompt: "continue"     # 1-500 characters
+    max_attempts: 1        # 1-3 follow-ups per answer
+    providers: []          # empty = every provider
 
 memory:
   max_tokens: 8000
   strategy: "sliding_window"
   retention_days: 0  # 0 disables automatic conversation expiry
+
+# Request-chain audit (docs/REQUEST_AUDIT.md): every /v1 request is stored
+# with the response the client received and each provider attempt
+# (prompt sent, provider error text, partial output). Owner-only SQLite file
+# next to the conversation database (CHAT_GATEWAY_AUDIT_PATH overrides).
+audit:
+  enabled: true
+  capture_content: true   # false keeps metadata, timings and spans only
+  retention_days: 14      # 0 keeps records forever
+  max_requests: 50000     # newest records kept; 0 is unbounded
+  max_body_bytes: 4194304 # per captured body
+  max_bytes: 1073741824   # ring bound on stored content; oldest evicted first, 0 is unbounded
 
 obscura:
   stealth: true
@@ -20,13 +72,16 @@ obscura:
   # storage_dir: ""  # persistent cookie/storage dir for the embedded browser
                      # (defaults to server.chrome_profile_dir when set)
 
+  # Providers with their own browser thread (#1912): their page work (layout,
+  # scripts) then cannot stall other providers. Others share one thread.
+  dedicated_provider_threads: [chatgpt]
 # Conservative provider pacing defaults; adjust only within each provider's rules.
 providers:
   - name: qwen
     enabled: false
     priority: 1
     timeout_seconds: 120
-    completion_idle_ms: 15000 # fallback after stable text; valid range: 1000-60000
+    completion_idle_ms: 15000 # stable-text fallback + mid-response stall cutoff (only after first content); valid range: 1000-60000
     queue_timeout_seconds: 30
     session_pool_size: 1
     min_request_interval_ms: 5000
@@ -35,7 +90,7 @@ providers:
   - name: metaai
     enabled: false
     priority: 2
-    timeout_seconds: 120
+    timeout_seconds: 300 # absolute cap only; long generations need headroom (stalls fail fast via the completion_idle cutoff, not here)
     queue_timeout_seconds: 30
     session_pool_size: 1
     min_request_interval_ms: 5000
@@ -57,12 +112,13 @@ providers:
     # oauth_model: <slug from the connected account's model catalog>
     enabled: false
     priority: 4
-    timeout_seconds: 150
+    timeout_seconds: 300 # Thinking turns reach first content after ~144 s; absolute cap only (#1937)
     queue_timeout_seconds: 30
     session_pool_size: 1
     min_request_interval_ms: 5000
     daily_request_cap: 100
     models: [gpt, chatgpt, gpt-5, gpt-4o, gpt-4o-mini, o1, o3-mini]
+    # Built-in selectors live in provider-dom/<provider>.yaml (compiled in).
     # Optional: override each selector role independently, without rebuilding.
     # A role's list replaces its built-in fallback list. Other roles retain defaults.
     # selectors:
@@ -106,10 +162,11 @@ providers:
     min_request_interval_ms: 5000
     daily_request_cap: 100
     models: [perplexity, sonar, sonar-pro, sonar-reasoning, pplx-8b, pplx-70b]
-  # Manus agent runs can take significantly longer than chat replies.
-  # Opt in only after reviewing current Manus web automation terms.
+  # Manus is enabled in this example per owner request; a linked, policy-permitted
+  # browser session and authenticated live acceptance are still required.
+  # Agent tasks may take longer than synchronous chat replies.
   - name: manus
-    enabled: false
+    enabled: true
     priority: 9
     timeout_seconds: 300
     queue_timeout_seconds: 30

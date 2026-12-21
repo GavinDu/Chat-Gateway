@@ -1,0 +1,3 @@
+case: e2e/cases/2026-12-08-metaai-stall-long-task
+origin: http://127.0.0.1:8080
+window: last 120 minutes

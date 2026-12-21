@@ -17,6 +17,9 @@ pub struct AppConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Request-chain audit (#1935).
+    #[serde(default)]
+    pub audit: crate::audit::AuditConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -34,6 +37,10 @@ pub struct ApiKeyConfig {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub provider_allowlist: Option<Vec<String>>,
+    /// Client tools this key may offer to a provider. Absent means every
+    /// tool the client declares; an empty list means none.
+    #[serde(default)]
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,8 +50,88 @@ pub struct ServerConfig {
     /// Browser response polling interval in milliseconds (50-5000).
     #[serde(default = "default_gateway_poll_tick_ms")]
     pub gateway_poll_tick_ms: u64,
+    /// Server-side wait budget in seconds for provider pool recovery (0-600).
+    /// When no candidate provider is routable, chat requests wait up to this
+    /// long for a cooldown to expire (higher-rank providers recover first by
+    /// priority order) instead of failing fast. Zero restores fast-fail.
+    #[serde(default = "default_availability_wait_seconds")]
+    pub availability_wait_seconds: u64,
+    /// Pool candidate order: "priority" tries providers by configured
+    /// priority every request; "round_robin" rotates the starting provider
+    /// across requests so sustained load spreads instead of hammering the
+    /// rank head (useful when a provider rate-limits a hot account).
+    /// Conversation affinity still pins follow-ups to their provider.
+    #[serde(default = "default_pool_strategy")]
+    pub pool_strategy: String,
     #[serde(default)]
     pub chrome_profile_dir: String,
+    /// Append the response reference `<provider>-s<session>-r<request>` to
+    /// every delivered answer for tracing and audit lookup.
+    #[serde(default = "default_true")]
+    pub response_reference: bool,
+    /// Wait budget in seconds (0-600) once a provider has refused the
+    /// request: the pool waits this long for another candidate's cooldown
+    /// instead of `availability_wait_seconds`, so a refused turn is answered
+    /// by the next provider rather than failing. Never shorter than the
+    /// availability budget; ignored when `availability_wait_seconds` is 0.
+    #[serde(default = "default_refusal_wait_seconds")]
+    pub refusal_wait_seconds: u64,
+    /// Wait budget in seconds (0-900) when every candidate is only busy
+    /// with another in-flight request: the request queues for the slot
+    /// instead of failing with 429 after `availability_wait_seconds`. An
+    /// agent client sending a compaction during a long turn otherwise
+    /// retries it every 30 s. Never shorter than the availability budget;
+    /// ignored when `availability_wait_seconds` is 0.
+    #[serde(default = "default_busy_wait_seconds")]
+    pub busy_wait_seconds: u64,
+    /// How long (seconds, 0-86400) the gateway remembers that a provider
+    /// refused a conversation or prompt shape, and tries other providers
+    /// first for later turns. Only content-free hashes are kept, in memory.
+    /// Zero disables refusal-aware routing.
+    #[serde(default = "default_refusal_memory_seconds")]
+    pub refusal_memory_seconds: u64,
+    /// Follow-up request sent when an answer stops partway.
+    #[serde(default)]
+    pub follow_up: FollowUpConfig,
+}
+
+/// Follow-up for an answer that stopped after partial output (stall, idle
+/// timeout, incomplete stream). The gateway sends the conversation context,
+/// the partial answer and `prompt` to the same provider, appends the
+/// continuation to the answer and commits the whole answer. A provider
+/// refusal is never followed up.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FollowUpConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Text of the follow-up user message (1-500 characters).
+    #[serde(default = "default_follow_up_prompt")]
+    pub prompt: String,
+    /// Follow-ups per answer (1-3).
+    #[serde(default = "default_follow_up_max_attempts")]
+    pub max_attempts: u32,
+    /// Providers that get follow-ups; empty means every provider.
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
+
+impl Default for FollowUpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prompt: default_follow_up_prompt(),
+            max_attempts: default_follow_up_max_attempts(),
+            providers: Vec::new(),
+        }
+    }
+}
+
+impl FollowUpConfig {
+    /// Whether a follow-up may be sent to `provider`.
+    pub fn applies_to(&self, provider: &str) -> bool {
+        self.enabled
+            && (self.providers.is_empty() || self.providers.iter().any(|name| name == provider))
+    }
 }
 
 impl Default for ServerConfig {
@@ -52,7 +139,14 @@ impl Default for ServerConfig {
         Self {
             port: default_port(),
             gateway_poll_tick_ms: default_gateway_poll_tick_ms(),
+            availability_wait_seconds: default_availability_wait_seconds(),
+            pool_strategy: default_pool_strategy(),
             chrome_profile_dir: String::new(),
+            response_reference: true,
+            refusal_wait_seconds: default_refusal_wait_seconds(),
+            busy_wait_seconds: default_busy_wait_seconds(),
+            refusal_memory_seconds: default_refusal_memory_seconds(),
+            follow_up: FollowUpConfig::default(),
         }
     }
 }
@@ -94,10 +188,19 @@ pub struct ObscuraConfig {
     /// (falls back to server.chrome_profile_dir when unset).
     #[serde(default)]
     pub storage_dir: Option<String>,
+    /// Providers that get their own browser thread (#1912). A provider's
+    /// synchronous page work (layout, scripts) then blocks only itself; all
+    /// other enabled providers share one thread.
+    #[serde(default = "default_dedicated_provider_threads")]
+    pub dedicated_provider_threads: Vec<String>,
 }
 
 fn default_cached_provider_pages() -> usize {
     2
+}
+
+fn default_dedicated_provider_threads() -> Vec<String> {
+    vec!["chatgpt".to_owned()]
 }
 
 impl Default for ObscuraConfig {
@@ -108,6 +211,7 @@ impl Default for ObscuraConfig {
             stealth: true,
             user_agent: None,
             storage_dir: None,
+            dedicated_provider_threads: default_dedicated_provider_threads(),
         }
     }
 }
@@ -212,6 +316,7 @@ impl AppConfig {
             secret_hash: format!("{:x}", sha2::Sha256::digest(key.as_bytes())),
             scopes: vec!["admin".into(), "chat".into()],
             provider_allowlist: None,
+            tool_allowlist: None,
         });
         Ok(())
     }
@@ -225,12 +330,35 @@ impl AppConfig {
         if !(50..=5_000).contains(&self.server.gateway_poll_tick_ms) {
             anyhow::bail!("server.gateway_poll_tick_ms must be between 50 and 5000 milliseconds");
         }
+        if self.server.availability_wait_seconds > 600 {
+            anyhow::bail!("server.availability_wait_seconds must be between 0 and 600 seconds");
+        }
+        if self.server.refusal_wait_seconds > 600 {
+            anyhow::bail!("server.refusal_wait_seconds must be between 0 and 600 seconds");
+        }
+        if self.server.busy_wait_seconds > 900 {
+            anyhow::bail!("server.busy_wait_seconds must be between 0 and 900 seconds");
+        }
+        if self.server.refusal_memory_seconds > 86_400 {
+            anyhow::bail!("server.refusal_memory_seconds must be between 0 and 86400 seconds");
+        }
+        let follow_up = &self.server.follow_up;
+        if follow_up.prompt.trim().is_empty() || follow_up.prompt.chars().count() > 500 {
+            anyhow::bail!("server.follow_up.prompt must be 1 to 500 characters");
+        }
+        if !(1..=3).contains(&follow_up.max_attempts) {
+            anyhow::bail!("server.follow_up.max_attempts must be between 1 and 3");
+        }
+        if !["priority", "round_robin"].contains(&self.server.pool_strategy.as_str()) {
+            anyhow::bail!("server.pool_strategy must be \"priority\" or \"round_robin\"");
+        }
         if self.memory.max_tokens == 0 {
             anyhow::bail!("memory.max_tokens must be greater than zero");
         }
         if self.memory.retention_days > 36_500 {
             anyhow::bail!("memory.retention_days must be 0 (disabled) or at most 36500 days");
         }
+        self.audit.validate()?;
         if self.memory.strategy != "sliding_window" {
             anyhow::bail!(
                 "unsupported memory.strategy '{}'; supported value: sliding_window",
@@ -279,6 +407,17 @@ impl AppConfig {
             {
                 anyhow::bail!(
                     "auth key '{}' scopes must contain chat and/or admin",
+                    key.name
+                );
+            }
+            if let Some(tool) = key
+                .tool_allowlist
+                .iter()
+                .flatten()
+                .find(|tool| !crate::tool_calls::valid_tool_name(tool))
+            {
+                anyhow::bail!(
+                    "auth key '{}' has an invalid tool name '{tool}' in tool_allowlist",
                     key.name
                 );
             }
@@ -418,6 +557,27 @@ fn default_port() -> u16 {
 fn default_gateway_poll_tick_ms() -> u64 {
     350
 }
+fn default_availability_wait_seconds() -> u64 {
+    30
+}
+fn default_refusal_wait_seconds() -> u64 {
+    120
+}
+fn default_busy_wait_seconds() -> u64 {
+    300
+}
+fn default_refusal_memory_seconds() -> u64 {
+    1800
+}
+fn default_follow_up_prompt() -> String {
+    "continue".to_owned()
+}
+fn default_follow_up_max_attempts() -> u32 {
+    1
+}
+fn default_pool_strategy() -> String {
+    "priority".to_owned()
+}
 fn default_priority() -> u32 {
     99
 }
@@ -450,6 +610,26 @@ fn default_strategy() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn example_configuration_enables_manus_without_changing_other_providers() {
+        let example: AppConfig = serde_yaml::from_str(include_str!("../config.example.yaml"))
+            .expect("example YAML parses");
+        example.validate().expect("example configuration validates");
+        let manus = example.provider("manus").expect("Manus configured");
+        assert!(manus.enabled);
+        assert_eq!(manus.models, vec!["manus".to_owned()]);
+        assert_eq!(manus.timeout_seconds, 300);
+        assert_eq!(manus.queue_timeout_seconds, 30);
+        assert_eq!(manus.session_pool_size, 1);
+        assert_eq!(manus.min_request_interval_ms, 5_000);
+        assert_eq!(manus.daily_request_cap, 100);
+        assert!(example
+            .providers
+            .iter()
+            .filter(|provider| provider.name != "manus")
+            .all(|provider| !provider.enabled));
+    }
+
     fn config(yaml: &str) -> AppConfig {
         serde_yaml::from_str(yaml).expect("test config parses")
     }
@@ -474,6 +654,63 @@ mod tests {
         let configured = config("server:\n  gateway_poll_tick_ms: 200\nproviders: []\n");
         assert_eq!(configured.server.gateway_poll_tick_ms, 200);
         assert!(configured.validate().is_ok());
+    }
+
+    #[test]
+    fn availability_wait_has_safe_default_and_validates_bounds() {
+        let defaults = config("providers: []\n");
+        assert_eq!(defaults.server.availability_wait_seconds, 30);
+        assert_eq!(defaults.server.refusal_wait_seconds, 120);
+        assert_eq!(defaults.server.refusal_memory_seconds, 1800);
+        assert_eq!(defaults.server.busy_wait_seconds, 300);
+        assert!(defaults.server.follow_up.applies_to("chatgpt"));
+        assert_eq!(defaults.server.follow_up.prompt, "continue");
+        assert_eq!(defaults.server.follow_up.max_attempts, 1);
+        assert!(defaults.validate().is_ok());
+
+        let legacy = config("server:\n  availability_wait_seconds: 0\nproviders: []\n");
+        assert_eq!(legacy.server.availability_wait_seconds, 0);
+        assert!(legacy.validate().is_ok());
+        let configured = config("server:\n  availability_wait_seconds: 120\nproviders: []\n");
+        assert_eq!(configured.server.availability_wait_seconds, 120);
+        assert!(configured.validate().is_ok());
+        let too_long = config("server:\n  availability_wait_seconds: 601\nproviders: []\n");
+        assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    fn follow_up_and_refusal_settings_validate_bounds() {
+        let configured = config(
+            "server:\n  refusal_wait_seconds: 300\n  refusal_memory_seconds: 0\n  follow_up:\n    prompt: go on\n    max_attempts: 2\n    providers: [metaai]\nproviders: []\n",
+        );
+        assert!(configured.validate().is_ok());
+        assert_eq!(configured.server.follow_up.prompt, "go on");
+        assert!(configured.server.follow_up.applies_to("metaai"));
+        assert!(!configured.server.follow_up.applies_to("chatgpt"));
+        let disabled = config("server:\n  follow_up:\n    enabled: false\nproviders: []\n");
+        assert!(!disabled.server.follow_up.applies_to("metaai"));
+        for bad in [
+            "server:\n  refusal_wait_seconds: 601\nproviders: []\n",
+            "server:\n  refusal_memory_seconds: 86401\nproviders: []\n",
+            "server:\n  busy_wait_seconds: 901\nproviders: []\n",
+            "server:\n  follow_up:\n    prompt: '  '\nproviders: []\n",
+            "server:\n  follow_up:\n    max_attempts: 0\nproviders: []\n",
+            "server:\n  follow_up:\n    max_attempts: 4\nproviders: []\n",
+        ] {
+            assert!(config(bad).validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pool_strategy_defaults_to_priority_and_validates_names() {
+        let defaults = config("providers: []\n");
+        assert_eq!(defaults.server.pool_strategy, "priority");
+        assert!(defaults.validate().is_ok());
+        let round_robin = config("server:\n  pool_strategy: round_robin\nproviders: []\n");
+        assert_eq!(round_robin.server.pool_strategy, "round_robin");
+        assert!(round_robin.validate().is_ok());
+        let unknown = config("server:\n  pool_strategy: random\nproviders: []\n");
+        assert!(unknown.validate().is_err());
     }
 
     #[test]
@@ -651,6 +888,12 @@ mod tests {
         let bad_scope = config("auth:\n  keys:\n    - name: local-client\n      secret_hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n      scopes: [root]\n");
         assert!(bad_scope.validate().is_err());
 
+        let tools = |list: &str| {
+            config(&format!("auth:\n  keys:\n    - name: local-client\n      secret_hash: {}\n      scopes: [chat]\n      tool_allowlist: {list}\n", "a".repeat(64)))
+        };
+        assert!(tools("[read, grep]").validate().is_ok());
+        assert!(tools("[]").validate().is_ok());
+        assert!(tools("['rm -rf']").validate().is_err());
         let bad_provider = config("auth:\n  keys:\n    - name: local-client\n      secret_hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n      scopes: [chat]\n      provider_allowlist: [unknown]\n");
         assert!(bad_provider.validate().is_err());
     }

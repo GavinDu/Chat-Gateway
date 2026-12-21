@@ -1,0 +1,5 @@
+# Tests that also fail at the pristine pinned Obscura revision, so a failure
+# here is not caused by changes.patch. One <test target>::<test name> per line.
+# Remove a line when the test starts passing (the runner reports it).
+# Empty: with the features the gateway builds (render paint, net stealth),
+# every vendored test passes.

@@ -1,0 +1,3 @@
+case: e2e/cases/2026-12-10-metaai-markdown-holdback-live
+origin: http://127.0.0.1:8080
+window: last 60 minutes

@@ -74,6 +74,17 @@ fn is_metaai_document_response(
         )
 }
 
+/// First-party Meta AI document HTTP 403 is a bootstrap-access denial,
+/// not proof of a login expiry. Do not classify CSS/scripts or lookalike hosts.
+fn is_metaai_document_denial(
+    provider: Provider,
+    resource_type: obscura_core::ResourceType,
+    host: &str,
+    status: u16,
+) -> bool {
+    status == 403 && is_metaai_document_response(provider, resource_type, host)
+}
+
 fn safe_hostname(host: &str) -> &str {
     if !host.is_empty()
         && host.len() <= 128
@@ -87,11 +98,81 @@ fn safe_hostname(host: &str) -> &str {
     }
 }
 
+fn chatgpt_endpoint_kind(value: &str) -> &'static str {
+    // Reuse the already linked HTTP URI parser; no new client dependency.
+    let value = value.split('#').next().unwrap_or_default();
+    let Ok(url) = value.parse::<axum::http::Uri>() else {
+        return "other";
+    };
+    let Some(authority) = url.authority() else {
+        return "other";
+    };
+    let Some(host) = url.host() else {
+        return "other";
+    };
+    let host = host.to_ascii_lowercase();
+    let authority = authority.as_str().to_ascii_lowercase();
+    if url.scheme_str() != Some("https")
+        || !matches!(host.as_str(), "chatgpt.com" | "www.chatgpt.com")
+        || (authority != host && authority != format!("{host}:443"))
+    {
+        return "other";
+    }
+    let path = url.path();
+    match path {
+        "/api/auth/session" => "auth_session",
+        "/backend-api/me" => "account",
+        "/backend-api/conversation" | "/backend-api/f/conversation" => "conversation_submit",
+        "/backend-api/conversation/prepare" | "/backend-api/f/conversation/prepare" => {
+            "conversation_prepare"
+        }
+        "/backend-api/conversation/resume" | "/backend-api/f/conversation/resume" => {
+            "conversation_resume"
+        }
+        "/.well-known/chat-gateway-websocket" => "websocket_bridge",
+        _ => {
+            if path.ends_with(".js") || path.ends_with(".mjs") {
+                "static_asset"
+            } else {
+                "first_party_other"
+            }
+        }
+    }
+}
+
+fn method_kind(method: &str) -> &'static str {
+    match method {
+        "GET" => "get",
+        "POST" => "post",
+        _ => "other",
+    }
+}
+
+fn content_type_kind(value: Option<&str>) -> &'static str {
+    let Some(value) = value else {
+        return "absent";
+    };
+    let mime = value.split(';').next().unwrap_or_default().trim();
+    if mime.eq_ignore_ascii_case("text/event-stream") {
+        "event_stream"
+    } else if mime.eq_ignore_ascii_case("application/json") {
+        "json"
+    } else if mime.eq_ignore_ascii_case("text/html") {
+        "html"
+    } else if mime.eq_ignore_ascii_case("text/javascript")
+        || mime.eq_ignore_ascii_case("application/javascript")
+    {
+        "javascript"
+    } else {
+        "other"
+    }
+}
+
 fn provider_network_tap_reported_bytes(body_len: usize) -> usize {
     body_len.min(MAX_PROVIDER_NETWORK_TAP_REPORTED_BYTES)
 }
 
-fn provider_network_tap_enabled(provider: Provider) -> bool {
+pub(super) fn provider_network_tap_enabled(provider: Provider) -> bool {
     provider_network_tap_provider_supported(provider)
         && std::env::var("CHAT_GATEWAY_PROVIDER_NETWORK_TAP")
             .map(|value| provider_network_tap_flag_enabled(&value))
@@ -102,6 +183,8 @@ pub(super) fn attach_provider_network_tap(
     page: &mut obscura_core::Page,
     provider: Provider,
 ) -> Option<Arc<AtomicBool>> {
+    // Owner-directed raw capture is independent of the metadata tap.
+    super::raw_capture::attach(page, provider);
     let verbose_enabled = provider_network_tap_enabled(provider);
     // Script HTTP failures on the Mistral provider are security-safe default
     // diagnostics. The existing Fetch/XHR tap remains opt-in for other sites.
@@ -109,41 +192,79 @@ pub(super) fn attach_provider_network_tap(
         return None;
     }
 
+    // Dispatch events are bounded per page. Endpoint labels are a closed
+    // vocabulary: paths/queries/IDs and header values never leave the callback.
+    // These events cannot pair concurrent requests or prove remote delivery.
+    if verbose_enabled && provider == Provider::ChatGPT {
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        page.on_request(Arc::new(move |info| {
+            if !matches!(
+                info.resource_type,
+                obscura_core::ResourceType::Fetch | obscura_core::ResourceType::Xhr
+            ) {
+                return;
+            }
+            let Ok(previous) =
+                dispatched.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < 256).then_some(count.saturating_add(1))
+                })
+            else {
+                return;
+            };
+            tracing::debug!(
+                provider = "chatgpt",
+                scope = "page_request",
+                observation_sequence = previous + 1,
+                observation_limit = 256,
+                endpoint_kind = chatgpt_endpoint_kind(info.url.as_str()),
+                method_kind = method_kind(&info.method),
+                "ChatGPT request dispatched (fixed metadata only)"
+            );
+        }));
+    }
     let provider_name = provider.name();
     let script_errors_seen = Arc::new(AtomicUsize::new(0));
     let metaai_documents_seen = Arc::new(AtomicUsize::new(0));
-    let mistral_403_seen = Arc::new(AtomicBool::new(false));
-    let observed_403 = Arc::clone(&mistral_403_seen);
+    let bootstrap_403_seen = Arc::new(AtomicBool::new(false));
+    let observed_403 = Arc::clone(&bootstrap_403_seen);
     let metaai_seen = Arc::clone(&metaai_documents_seen);
     page.on_response(Arc::new(move |info, response| {
         if is_metaai_document_response(
             provider,
             info.resource_type,
             response.url.host_str().unwrap_or(""),
-        ) && metaai_seen.fetch_add(1, Ordering::Relaxed)
-            < MAX_META_AI_DOCUMENT_LOGS_PER_PAGE
-        {
-            // HTTP status and bounded body length only. Do not log the
-            // address/path, cookies, headers, response body or script text.
-            let status = response.status;
-            if status >= 400 {
-                tracing::warn!(
-                    provider = "metaai",
-                    resource_type = "document",
-                    status,
-                    response_bytes_observed = provider_network_tap_reported_bytes(response.body.len()),
-                    redirect_hops = response.redirected_from.len().min(8),
-                    "Meta AI document HTTP response observed (metadata only)"
-                );
-            } else {
-                tracing::info!(
-                    provider = "metaai",
-                    resource_type = "document",
-                    status,
-                    response_bytes_observed = provider_network_tap_reported_bytes(response.body.len()),
-                    redirect_hops = response.redirected_from.len().min(8),
-                    "Meta AI document HTTP response observed (metadata only)"
-                );
+        ) {
+            // Preserve the directly observed first-party document status even
+            // after bounded log cap. Never retain URL paths, query or body.
+            if is_metaai_document_denial(
+                provider,
+                info.resource_type,
+                response.url.host_str().unwrap_or(""),
+                response.status,
+            ) {
+                observed_403.store(true, Ordering::Relaxed);
+            }
+            if metaai_seen.fetch_add(1, Ordering::Relaxed) < MAX_META_AI_DOCUMENT_LOGS_PER_PAGE {
+                let status = response.status;
+                if status >= 400 {
+                    tracing::warn!(
+                        provider = "metaai",
+                        resource_type = "document",
+                        status,
+                        response_bytes_observed = provider_network_tap_reported_bytes(response.body.len()),
+                        redirect_hops = response.redirected_from.len().min(8),
+                        "Meta AI document HTTP response observed (metadata only)"
+                    );
+                } else {
+                    tracing::info!(
+                        provider = "metaai",
+                        resource_type = "document",
+                        status,
+                        response_bytes_observed = provider_network_tap_reported_bytes(response.body.len()),
+                        redirect_hops = response.redirected_from.len().min(8),
+                        "Meta AI document HTTP response observed (metadata only)"
+                    );
+                }
             }
         }
         let javascript_asset_path = is_javascript_asset_path(info.url.path())
@@ -197,10 +318,15 @@ pub(super) fn attach_provider_network_tap(
             status = response.status,
             response_bytes_observed = provider_network_tap_reported_bytes(response.body.len()),
             response_bytes_truncated = response.body.len() > MAX_PROVIDER_NETWORK_TAP_REPORTED_BYTES,
+            scope = "page_response",
+            request_endpoint_kind = if provider == Provider::ChatGPT { chatgpt_endpoint_kind(info.url.as_str()) } else { "not_applicable" },
+            response_endpoint_kind = if provider == Provider::ChatGPT { chatgpt_endpoint_kind(response.url.as_str()) } else { "not_applicable" },
+            method_kind = method_kind(&info.method),
+            content_type_kind = content_type_kind(response.content_type()),
             "provider network response observed (metadata only)"
         );
     }));
-    (provider == Provider::Mistral).then_some(mistral_403_seen)
+    matches!(provider, Provider::Mistral | Provider::MetaAI).then_some(bootstrap_403_seen)
 }
 
 #[cfg(test)]
@@ -244,6 +370,47 @@ mod tests {
             Provider::ChatGPT,
             ResourceType::Document,
             "www.meta.ai"
+        ));
+    }
+
+    #[test]
+    fn metaai_document_denial_requires_observed_first_party_http_403() {
+        use obscura_core::ResourceType;
+        for host in ["meta.ai", "www.meta.ai", "WWW.META.AI"] {
+            assert!(is_metaai_document_denial(
+                Provider::MetaAI,
+                ResourceType::Document,
+                host,
+                403,
+            ));
+        }
+        for host in ["meta.ai.attacker.invalid", "login.meta.ai", "fake-meta.ai"] {
+            assert!(!is_metaai_document_denial(
+                Provider::MetaAI,
+                ResourceType::Document,
+                host,
+                403,
+            ));
+        }
+        for status in [200, 302, 401, 404, 500] {
+            assert!(!is_metaai_document_denial(
+                Provider::MetaAI,
+                ResourceType::Document,
+                "www.meta.ai",
+                status,
+            ));
+        }
+        assert!(!is_metaai_document_denial(
+            Provider::MetaAI,
+            ResourceType::Script,
+            "www.meta.ai",
+            403,
+        ));
+        assert!(!is_metaai_document_denial(
+            Provider::ChatGPT,
+            ResourceType::Document,
+            "www.meta.ai",
+            403,
         ));
     }
 
@@ -361,5 +528,77 @@ mod tests {
         assert!(provider_network_tap_provider_supported(Provider::ChatGPT));
         assert!(provider_network_tap_provider_supported(Provider::Claude));
         assert!(!provider_network_tap_provider_supported(Provider::Gemini));
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_network_metadata_tests {
+    use super::*;
+    #[test]
+    fn diagnostics_classify_protocol_roles_without_exporting_secrets() {
+        for (path, expected) in [
+            ("/api/auth/session", "auth_session"),
+            ("/backend-api/me", "account"),
+            ("/backend-api/conversation", "conversation_submit"),
+            ("/backend-api/f/conversation", "conversation_submit"),
+            ("/backend-api/conversation/prepare", "conversation_prepare"),
+            (
+                "/backend-api/f/conversation/prepare",
+                "conversation_prepare",
+            ),
+            ("/backend-api/conversation/resume", "conversation_resume"),
+            ("/backend-api/f/conversation/resume", "conversation_resume"),
+            ("/.well-known/chat-gateway-websocket", "websocket_bridge"),
+            ("/assets/fixture.js", "static_asset"),
+            ("/assets/fixture.mjs", "static_asset"),
+            ("/c/synthetic-private-thread", "first_party_other"),
+            (
+                "/backend-api/conversation/synthetic-private-thread",
+                "first_party_other",
+            ),
+            ("/backend-api/me/extra", "first_party_other"),
+        ] {
+            for origin in ["https://chatgpt.com", "https://www.chatgpt.com:443"] {
+                let url = format!("{origin}{path}?token=synthetic-private#private");
+                assert_eq!(chatgpt_endpoint_kind(&url), expected);
+                assert!(!chatgpt_endpoint_kind(&url).contains("private"));
+            }
+        }
+    }
+    #[test]
+    fn foreign_insecure_credentialed_and_lookalike_urls_are_other() {
+        for value in [
+            "http://chatgpt.com/backend-api/me",
+            "https://chatgpt.com:8443/backend-api/me",
+            "https://chatgpt.com.evil.invalid/backend-api/me",
+            "https://other.invalid/backend-api/me",
+            "https://chatgpt.com@evil.invalid/backend-api/me",
+            "https://synthetic:private@chatgpt.com/backend-api/me",
+            "https://ws.chatgpt.com/backend-api/me",
+            "https://meta.ai/backend-api/me",
+            "data:text/plain,synthetic-private",
+            "https://127.0.0.1/backend-api/me",
+        ] {
+            assert_eq!(chatgpt_endpoint_kind(value), "other");
+        }
+    }
+    #[test]
+    fn arbitrary_header_values_and_methods_never_become_diagnostic_labels() {
+        for (value, expected) in [
+            (None, "absent"),
+            (Some(" Text/Event-Stream; charset=utf-8"), "event_stream"),
+            (Some("application/json; private=synthetic"), "json"),
+            (Some("text/html"), "html"),
+            (Some("application/javascript"), "javascript"),
+            (Some("text/javascript"), "javascript"),
+            (Some("synthetic-private"), "other"),
+            (Some("application/json-synthetic"), "other"),
+            (Some(""), "other"),
+        ] {
+            assert_eq!(content_type_kind(value), expected);
+        }
+        assert_eq!(method_kind("GET"), "get");
+        assert_eq!(method_kind("POST"), "post");
+        assert_eq!(method_kind("SYNTHETIC-PRIVATE"), "other");
     }
 }

@@ -7,6 +7,7 @@ const { TextEncoder } = require("node:util");
 
 function loadShared(cookieFixtures = [], hasAllPermissions = true, storageValues = {}, hooks = {}) {
   let cookieReads = 0;
+  const cookieQueries = [];
   const fetchCalls = [];
   const context = {
     URL,
@@ -14,6 +15,7 @@ function loadShared(cookieFixtures = [], hasAllPermissions = true, storageValues
     crypto: webcrypto,
     TextEncoder,
     AbortController,
+    performance: hooks.performance || {now: () => Date.now()},
     setTimeout: hooks.setTimeout || setTimeout,
     clearTimeout: hooks.clearTimeout || clearTimeout,
     fetch: async (url, options) => {
@@ -25,10 +27,12 @@ function loadShared(cookieFixtures = [], hasAllPermissions = true, storageValues
       cookies: {
         // Return the full fixture set to simulate a permissive/misbehaving
         // browser API; providerCookieSnapshot must still enforce its own scope.
-        getAll: async ({domain}) => {
+        getAll: async query => {
+          const {domain,partitionKey}=query;
           cookieReads += 1;
+          cookieQueries.push({domain,partitionKey});
           if (hooks.onCookieRead) await hooks.onCookieRead(storageValues, domain);
-          return cookieFixtures;
+          return hooks.cookieQueryResponse ? hooks.cookieQueryResponse(query, cookieFixtures) : cookieFixtures;
         }
       },
       permissions: {
@@ -39,14 +43,18 @@ function loadShared(cookieFixtures = [], hasAllPermissions = true, storageValues
       },
       storage: { local: {
         get: async () => storageValues,
-        set: async update => Object.assign(storageValues, update)
+        set: async update => {
+          if (hooks.onStorageSet) return hooks.onStorageSet(update, storageValues);
+          Object.assign(storageValues, update);
+        }
       } }
     }
   };
   vm.createContext(context);
   const source = fs.readFileSync(require.resolve("../shared.js"), "utf8");
-  vm.runInContext(source + "\nglobalThis.__testApi = { normalizeGateway, providerCookieSnapshot, relayFetch, syncProvider, PROVIDERS };", context);
-  return { ...context.__testApi, getCookieReads: () => cookieReads, fetchCalls };
+  vm.runInContext(source + "\nglobalThis.__testApi = { normalizeGateway, providerCookieSnapshot, relayFetch, syncProvider, PROVIDERS, classifyChatgptPartitionKey };", context);
+  return { ...context.__testApi, getCookieReads: () => cookieReads,
+    getCookieQueries: () => cookieQueries, fetchCalls };
 }
 
 test("gateway normalization accepts local HTTP and explicit HTTPS origins", () => {
@@ -111,6 +119,57 @@ test("relayFetch supports an HTTPS gateway without weakening the HTTP loopback r
   assert.equal(api.fetchCalls[0].options.redirect, "error");
 });
 
+test("relayFetch refuses authority-confused and non-API paths before credential dispatch", async () => {
+  const api = loadShared([], true, {
+    gateway:"https://gateway.example.com", token:"synthetic-install-token",
+    connectionMode:"remote"
+  });
+  const invalid = [
+    "@attacker.example/relay/v1/status",
+    "//attacker.example/relay/v1/status",
+    "https://attacker.example/relay/v1/status",
+    "/outside/relay",
+    "/relay/v1/../admin",
+    "/relay/v1/%2e%2e/admin",
+    "/relay/v1/status?token=secret",
+    "/relay/v1/status#fragment",
+    "/relay/v1/status\\unexpected",
+    "/relay/v1/status" + String.fromCharCode(0),
+    null
+  ];
+  for (const path of invalid) {
+    await assert.rejects(
+      () => api.relayFetch(path, {method:"POST", body:"synthetic-cookie-snapshot"}),
+      /Invalid relay API path/,
+      String(path)
+    );
+  }
+  assert.equal(api.fetchCalls.length, 0,
+    "invalid path must not dispatch a bearer token or cookie snapshot");
+});
+
+test("strict relay API path keeps valid status and session calls on configured origin", async () => {
+  const api = loadShared([], true, {
+    gateway:"https://gateway.example.com", token:"synthetic-install-token",
+    connectionMode:"remote"
+  });
+  await api.relayFetch("/relay/v1/diagnostics", {method:"POST",body:"{}"});
+  await api.relayFetch("/relay/v1/session/chatgpt", {
+    method:"DELETE",body:"{}"
+  });
+  assert.equal(api.fetchCalls.length, 2);
+  assert.deepEqual(api.fetchCalls.map(call => call.url), [
+    "https://gateway.example.com/relay/v1/diagnostics",
+    "https://gateway.example.com/relay/v1/session/chatgpt"
+  ]);
+  for (const call of api.fetchCalls) {
+    assert.equal(new URL(call.url).origin, "https://gateway.example.com");
+    assert.equal(call.options.headers.get("Authorization"),
+      "Bearer synthetic-install-token");
+    assert.equal(call.options.redirect, "error");
+  }
+});
+
 test("a caller cannot override the no-redirect policy on credentialed relay requests", async () => {
   const api = loadShared([], true, {
     gateway: "https://gateway.example.com",
@@ -119,6 +178,54 @@ test("a caller cannot override the no-redirect policy on credentialed relay requ
   await api.relayFetch("/relay/v1/status", {method:"POST", body:"{}", redirect:"follow"});
   assert.equal(api.fetchCalls.length, 1);
   assert.equal(api.fetchCalls[0].options.redirect, "error");
+});
+
+test("an already-cancelled owner never dispatches a relay cookie snapshot", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const api = loadShared([], true, {
+    gateway: "http://127.0.0.1:8080", connectionMode: "local"
+  });
+  await assert.rejects(
+    () => api.relayFetch("/relay/v1/session/chatgpt", {
+      method:"POST", body:"private-cookie-snapshot", signal:controller.signal
+    }),
+    error => {
+      assert.match(error.message, /Gateway request cancelled/);
+      assert.doesNotMatch(error.message, /cookie|private-cookie-snapshot|timed out/i);
+      return true;
+    }
+  );
+  assert.equal(api.fetchCalls.length, 0, "an aborted owner may not dispatch even a single fetch");
+});
+
+test("owner cancellation aborts one pending relay POST without a false timeout or secret leak", async () => {
+  const controller = new AbortController();
+  const api = loadShared([], true, {
+    gateway: "http://127.0.0.1:8080", connectionMode: "local"
+  }, {
+    onFetch(_url, options) {
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener("abort", () =>
+          reject(new Error("raw upstream failure cookie=private-secret")), {once:true});
+      });
+    }
+  });
+  const pending = api.relayFetch("/relay/v1/session/chatgpt", {
+    method:"POST", body:"private-cookie-snapshot", signal:controller.signal
+  });
+  for (let i = 0; i < 8 && !api.fetchCalls.length; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(api.fetchCalls.length, 1);
+  controller.abort();
+  await assert.rejects(pending, error => {
+    assert.match(error.message, /Gateway request cancelled/);
+    assert.doesNotMatch(error.message, /timed out|private-secret|cookie=/i);
+    return true;
+  });
+  assert.equal(api.fetchCalls.length, 1, "ambiguous POST must never auto-replay");
+  assert.equal(api.fetchCalls[0].options.signal.aborted, true);
 });
 
 test("relay fetch aborts a stalled credential import without replaying it", async () => {
@@ -361,6 +468,81 @@ test("unlinked provider sync does not read or transmit cookies", async () => {
   assert.equal(api.fetchCalls.length, 0);
 });
 
+test("same-gateway unlink/relink during cookie read rejects old link epoch", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:["chatgpt"], providerLinkEpochs:{chatgpt:"consent-old"}
+  };
+  const api = loadShared([
+    {name:"session",value:"synthetic",domain:".chatgpt.com",path:"/",secure:true}
+  ], true, storage, {
+    onCookieRead: () => {
+      storage.linkedProviders = [];
+      storage.providerLinkEpochs = {chatgpt:"revoked"};
+      storage.linkedProviders = ["chatgpt"];
+      storage.providerLinkEpochs = {chatgpt:"consent-new"};
+    }
+  });
+  assert.equal(await api.syncProvider("chatgpt"),"skipped");
+  assert.equal(api.fetchCalls.length,0,
+    "old snapshot cannot upload even when same gateway and consent list reappear");
+});
+
+test("same-gateway consent revocation at final relay host permission check blocks POST", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080",connectionMode:"local",
+    linkedProviders:["chatgpt"],providerLinkEpochs:{chatgpt:"consent-old"}
+  };
+  const api = loadShared([
+    {name:"session",value:"synthetic",domain:".chatgpt.com",path:"/",secure:true}
+  ], true, storage, {
+    onPermissionCheck: origins => {
+      if (origins.some(origin => origin.startsWith("http://127.0.0.1"))) {
+        storage.providerLinkEpochs = {chatgpt:"consent-new"};
+      }
+    }
+  });
+  await assert.rejects(() => api.syncProvider("chatgpt"),
+    /consent or gateway connection changed/);
+  assert.equal(api.fetchCalls.length,0,
+    "gateway host permission await must not let stale cookies cross the upload boundary");
+});
+
+test("same cookies after re-link require fresh upload rather than inherited digest", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080",connectionMode:"local",
+    linkedProviders:["chatgpt"],providerLinkEpochs:{chatgpt:"link-a"}
+  };
+  const api = loadShared([
+    {name:"session",value:"synthetic",domain:".chatgpt.com",path:"/",secure:true}
+  ], true, storage);
+  assert.equal(await api.syncProvider("chatgpt"),"uploaded");
+  const first = storage.relaySnapshotVersions.chatgpt;
+  assert.equal(await api.syncProvider("chatgpt"),"unchanged");
+  storage.providerLinkEpochs = {chatgpt:"link-b"};
+  assert.equal(await api.syncProvider("chatgpt"),"uploaded");
+  assert.notEqual(storage.relaySnapshotVersions.chatgpt,first);
+  assert.equal(api.fetchCalls.length,2);
+});
+
+test("post-POST old consent response cannot replace new provider digest", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080",connectionMode:"local",
+    linkedProviders:["chatgpt"],providerLinkEpochs:{chatgpt:"link-a"}
+  };
+  const api = loadShared([
+    {name:"session",value:"synthetic",domain:".chatgpt.com",path:"/",secure:true}
+  ], true, storage, {
+    onFetch: async () => {
+      storage.providerLinkEpochs = {chatgpt:"link-b"};
+      return {ok:true,status:200};
+    }
+  });
+  assert.equal(await api.syncProvider("chatgpt"),"uploaded");
+  assert.equal(storage.relaySnapshotVersions,undefined,
+    "a completed old HTTP request is not a current-link snapshot cache hit");
+});
+
 test("provider sync never uploads old cookies to a newly paired gateway", async () => {
   const storage = {
     gateway: "http://127.0.0.1:8080",
@@ -458,6 +640,56 @@ test("revoked provider permission at upload boundary blocks previously captured 
   assert.equal(api.fetchCalls.length, 0, "revoked consent must block credential uploads");
 });
 
+test("provider host permission revoked during gateway check prevents cookie POST", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:["chatgpt"], providerLinkEpochs:{chatgpt:"owner-consent"}
+  };
+  let providerPermission = true;
+  const api = loadShared([
+    {name:"session", value:"synthetic-only", domain:".chatgpt.com", path:"/", secure:true}
+  ], true, storage, {
+    onPermissionCheck: origins => {
+      // Capture, cookie reads, digest and the earlier pre-upload provider
+      // check all succeeded. Revocation happens in the awaited GATEWAY
+      // origin check inside relayFetch, before its final POST dispatch.
+      if (origins.some(origin => origin.startsWith("http://127.0.0.1"))) {
+        providerPermission = false;
+      }
+    },
+    hasPermissions: origins => origins.every(origin => origin.startsWith("https://"))
+      ? providerPermission : true
+  });
+  await assert.rejects(() => api.syncProvider("chatgpt"),
+    /Provider host permissions were revoked before relay upload/);
+  assert.equal(api.getCookieReads() > 0, true,
+    "consent revocation here must occur after a real snapshot was collected");
+  assert.equal(api.fetchCalls.length, 0,
+    "revoked browser host permission cannot authorize later cookie POST");
+  assert.equal(storage.relaySnapshotVersions, undefined,
+    "a rejected POST must not cache a session snapshot digest");
+});
+
+test("final provider host permission fence does not block session DELETE or status", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:["chatgpt"], providerLinkEpochs:{chatgpt:"owner-consent"}
+  };
+  const api = loadShared([], true, storage, {
+    hasPermissions: origins => !origins.some(origin => origin.startsWith("https://"))
+  });
+  const expected = {
+    gateway:storage.gateway, connectionMode:storage.connectionMode,
+    provider:"chatgpt", linkEpoch:"owner-consent"
+  };
+  await api.relayFetch("/relay/v1/session/chatgpt", {
+    method:"DELETE", body:"{}"
+  }, expected);
+  await api.relayFetch("/relay/v1/diagnostics", {method:"POST", body:"{}"});
+  assert.equal(api.fetchCalls.length, 2,
+    "permission revocation must not break cleanup or safe diagnostics");
+});
+
 test("token-bound logout can run after provider consent is removed", async () => {
   const state = {
     gateway:"http://127.0.0.1:8080",
@@ -509,6 +741,14 @@ test("unknown unprocessable-session errors retain generic guidance without forwa
   await assert.rejects(()=>api.syncProvider("gemini"), e=> e.message.includes("Gateway rejected session update (422)") && !e.message.includes("private upstream data"));
 });
 
+
+test("a gateway that manages the ChatGPT sign-in refuses cookies without an error", async () => {
+  const api = loadShared([{name:"fixture",value:"dummy",domain:".chatgpt.com",path:"/",secure:true,httpOnly:true}], true,
+    {gateway:"http://127.0.0.1:8080",token:"fixture-token",linkedProviders:["chatgpt"]},
+    {fetchResponse:{ok:false,status:409,json:async()=>({error:{code:"provider_uses_oauth"}})}});
+  assert.equal(await api.syncProvider("chatgpt"), "oauth_managed");
+  assert.equal(api.fetchCalls.length, 1);
+});
 
 test("typed missing-cookie import error gives login guidance without leaking gateway response", async () => {
   const api = loadShared([{name:"fixture",value:"dummy",domain:".google.com",path:"/",secure:true,httpOnly:true}], true,
@@ -565,6 +805,53 @@ test("invalid browser cookie attributes fail the complete relay upload before pe
   }
 });
 
+test("partitioned provider cookies fail closed before upload without erasing saved relay state", async () => {
+  for (const partitionKey of [
+    {topLevelSite:"https://private.example"},
+    {topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:true},
+    {},
+    "forged-partition-shape",
+    0
+  ]) {
+    const storage = {
+      gateway:"http://127.0.0.1:8080",
+      token:"synthetic-install-token",
+      linkedProviders:["chatgpt"],
+      relaySnapshotVersions:{chatgpt:"prior-version"}
+    };
+    const api = loadShared([
+      {name:"plain",value:"fixture",domain:".chatgpt.com",path:"/",secure:true},
+      {name:"partitioned-private-name",value:"private-credential",domain:".chatgpt.com",
+        path:"/",secure:true,partitionKey}
+    ], true, storage);
+    await assert.rejects(
+      () => api.syncProvider("chatgpt"),
+      error => error.message ===
+        "Unsupported browser cookie partition scope; existing gateway session was preserved."
+    );
+    assert.equal(api.fetchCalls.length, 0, "partial provider snapshot must never be transmitted");
+    assert.deepEqual(storage.linkedProviders, ["chatgpt"], "owner consent is unchanged");
+    assert.equal(storage.relaySnapshotVersions.chatgpt, "prior-version");
+  }
+});
+
+test("irrelevant partitioned cookies are excluded while ordinary active cookies remain usable", async () => {
+  const api = loadShared([
+    {name:"non-partitioned",value:"fixture",domain:".chatgpt.com",path:"/",secure:true},
+    {name:"null-partition",value:"fixture",domain:".chatgpt.com",path:"/",secure:true,partitionKey:null},
+    {name:"out-of-scope",value:"private",domain:".gmail.com",path:"/",secure:true,
+      partitionKey:{topLevelSite:"https://private.example"}}
+  ]);
+  const snapshot = await api.providerCookieSnapshot("chatgpt");
+  const names = JSON.parse(JSON.stringify(snapshot.cookies.map(cookie => cookie.name).sort()));
+  assert.deepEqual(names, ["non-partitioned","null-partition"]);
+  const queries = api.getCookieQueries();
+  assert.ok(queries.length > 0);
+  assert.ok(queries.every(query => query.partitionKey === undefined),
+    "ChatGPT query must select the supported unpartitioned profile");
+  assert.ok(snapshot.cookies.every(cookie => !Object.hasOwn(cookie, "partitionKey")));
+});
+
 test("automatic sync skips unchanged snapshots but manual sync always refreshes", async () => {
   const storage = {gateway:"http://127.0.0.1:8080",token:"install-1",linkedProviders:["chatgpt"]};
   const fixtures = [{name:"session",value:"first",domain:".chatgpt.com",path:"/",secure:true,httpOnly:true}];
@@ -619,4 +906,354 @@ test("local relay mode cannot be used for a remote HTTP or HTTPS gateway", async
     assert.equal(await api.syncProvider("chatgpt"), "skipped");
     assert.equal(api.fetchCalls.length, 0);
   }
+});
+
+test("sync stopwatch reports only fixed monotonic bounded stages and durations", async () => {
+  let clock = 0;
+  const progress = [];
+  const api = loadShared([
+    { name:"session",value:"cookie-private-value",domain:".chatgpt.com",path:"/",secure:true,httpOnly:true }
+  ], true, {
+    gateway:"http://127.0.0.1:8080",connectionMode:"local",
+    linkedProviders:["chatgpt"],providerLinkEpochs:{chatgpt:"private-epoch"}
+  }, {
+    performance:{now:()=>{clock+=5;return clock;}}
+  });
+  const result = await api.syncProvider("chatgpt", {
+    force:true,onProgress:sample=>progress.push(sample)
+  });
+  assert.equal(result,"uploaded");
+  assert.deepEqual(progress.map(e=>e.phase),
+    ["permission","cookie_read","digest","upload",null]);
+  assert.deepEqual(JSON.parse(JSON.stringify(progress.at(-1).durations_ms)), {
+    permission:5,cookie_read:5,digest:5,upload:5
+  });
+  assert.ok(!JSON.stringify(progress).includes("cookie-private-value"));
+  assert.ok(!JSON.stringify(progress).includes("private-epoch"));
+  assert.ok(!JSON.stringify(progress).includes("127.0.0.1"));
+  assert.equal(api.fetchCalls.length,1);
+});
+
+test("missing permission and absent cookies do not invent later sync phases", async () => {
+  const state = {
+    gateway:"http://127.0.0.1:8080",connectionMode:"local",
+    linkedProviders:["manus"],providerLinkEpochs:{manus:"private-consent"}
+  };
+  const deniedEvents = [];
+  const denied = loadShared([], false, {...state}, {
+    performance:{now:()=>6}
+  });
+  await assert.rejects(() => denied.syncProvider("manus",{
+    onProgress:step=>deniedEvents.push(step)
+  }),/Missing provider host permissions/);
+  assert.deepEqual(deniedEvents.map(x=>x.phase),["permission",null]);
+  assert.deepEqual(JSON.parse(JSON.stringify(deniedEvents.at(-1).durations_ms)),{permission:0});
+  assert.equal(denied.getCookieReads(),0);
+  assert.equal(denied.fetchCalls.length,0);
+
+  const emptyEvents = [];
+  const empty = loadShared([], true, {...state}, {performance:{now:()=>9}});
+  assert.equal(await empty.syncProvider("manus",{
+    onProgress:step=>emptyEvents.push(step)
+  }),"no_cookies");
+  assert.deepEqual(emptyEvents.map(x=>x.phase),
+    ["permission","cookie_read","digest",null]);
+  assert.equal(empty.fetchCalls.length,0);
+});
+
+test("sync stopwatch clamps unexpected timer jumps and ignores failing reporters", async () => {
+  const state = {gateway:"http://127.0.0.1:8080",connectionMode:"local",
+    linkedProviders:["chatgpt"],providerLinkEpochs:{chatgpt:"private-consent"}};
+  let clock = -500;
+  const seen = [];
+  const api = loadShared([], true, state, {
+    performance:{now:()=>{clock+=200_000;return clock;}}
+  });
+  assert.equal(await api.syncProvider("chatgpt",{
+    onProgress:step=>{
+      seen.push(step);
+      if (step.phase === "cookie_read") throw new Error("private reporter exception");
+    }
+  }),"no_cookies");
+  assert.ok(seen.length>=3);
+  for (const sample of seen) for (const value of Object.values(sample.durations_ms)) {
+    assert.equal(value,120_000);
+  }
+});
+
+
+test("concurrent cross-provider uploads preserve both snapshot digests", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:["chatgpt","claude"],
+    providerLinkEpochs:{chatgpt:"epoch-a",claude:"epoch-b"}
+  };
+  let entered;
+  let release;
+  const started = new Promise(resolve => {entered = resolve;});
+  const held = new Promise(resolve => {release = resolve;});
+  let writes = 0;
+  const api = loadShared([
+    {name:"session-a",value:"redacted-a",domain:".chatgpt.com",path:"/",secure:true,httpOnly:true},
+    {name:"session-b",value:"redacted-b",domain:".claude.ai",path:"/",secure:true,httpOnly:true}
+  ], true, storage, {
+    onStorageSet: async (patch, current) => {
+      writes++;
+      if (writes === 1) {entered(); await held;}
+      Object.assign(current, patch);
+    }
+  });
+  const first = api.syncProvider("chatgpt");
+  await started;
+  const second = api.syncProvider("claude");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes, 1, "a second provider cannot read/write stale digest state");
+  release();
+  assert.deepEqual(await Promise.all([first,second]), ["uploaded","uploaded"]);
+  assert.match(storage.relaySnapshotVersions.chatgpt, /^[a-f0-9]{64}$/);
+  assert.match(storage.relaySnapshotVersions.claude, /^[a-f0-9]{64}$/);
+  assert.notEqual(storage.relaySnapshotVersions.chatgpt, storage.relaySnapshotVersions.claude);
+  assert.equal(await api.syncProvider("chatgpt"), "unchanged");
+  assert.equal(await api.syncProvider("claude"), "unchanged");
+});
+
+test("failed snapshot-version write releases cross-provider mutation queue", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:["chatgpt","claude"],
+    providerLinkEpochs:{chatgpt:"epoch-a",claude:"epoch-b"}
+  };
+  let failFirst = true;
+  const api = loadShared([
+    {name:"session-a",value:"redacted-a",domain:".chatgpt.com",path:"/",secure:true,httpOnly:true},
+    {name:"session-b",value:"redacted-b",domain:".claude.ai",path:"/",secure:true,httpOnly:true}
+  ], true, storage, {
+    onStorageSet: async (patch, current) => {
+      if (failFirst) {failFirst = false; throw new Error("simulated storage failure");}
+      Object.assign(current, patch);
+    }
+  });
+  await assert.rejects(() => api.syncProvider("chatgpt"), /simulated storage failure/);
+  assert.equal(await api.syncProvider("claude"), "uploaded");
+  assert.match(storage.relaySnapshotVersions.claude, /^[a-f0-9]{64}$/);
+  assert.equal(storage.relaySnapshotVersions.chatgpt, undefined);
+});
+
+
+test("prototype property names cannot authorize cookie collection or sync", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:["constructor","toString","__proto__",["chatgpt"]]
+  };
+  const api = loadShared([
+    {name:"session", value:"private-fixture", domain:".chatgpt.com", path:"/", secure:true}
+  ], true, storage);
+  for (const invalid of ["constructor","toString","__proto__",["chatgpt"],null]) {
+    await assert.rejects(() => api.providerCookieSnapshot(invalid), /Unsupported provider/);
+    await assert.rejects(() => api.syncProvider(invalid), /Unsupported provider/);
+  }
+  assert.equal(api.getCookieReads(), 0, "prototype names must never read browser cookies");
+  assert.equal(api.fetchCalls.length, 0, "prototype names must never upload cookie material");
+  assert.equal(api.PROVIDERS.chatgpt[0], "chatgpt.com");
+});
+
+
+test("malformed linked-provider storage cannot authorize Manus cookie sync", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:"prefix-manus-suffix", providerLinkEpochs:{manus:"consent-a"}
+  };
+  const api = loadShared([
+    {name:"session",value:"private-fixture",domain:".manus.im",path:"/",secure:true,httpOnly:true}
+  ], true, storage);
+  for (const malformed of [
+    "prefix-manus-suffix", "manus", "chatgpt,manus", {}, null, 42, {includes:()=>true}
+  ]) {
+    storage.linkedProviders = malformed;
+    assert.equal(await api.syncProvider("manus"), "skipped");
+    assert.equal(api.getCookieReads(), 0, "malformed consent must fail before cookie collection");
+    assert.equal(api.fetchCalls.length, 0, "malformed consent must never POST cookies");
+  }
+  storage.linkedProviders = ["manus"];
+  assert.equal(await api.syncProvider("manus"), "uploaded");
+  assert.ok(api.getCookieReads() > 0, "genuine linked Manus can use existing permitted browser login");
+  assert.equal(api.fetchCalls.length, 1);
+  assert.equal(api.fetchCalls[0].url, "http://127.0.0.1:8080/relay/v1/session/manus");
+});
+
+test("relay upload rechecks exact array consent after an awaited owner transition", async () => {
+  const storage = {
+    gateway:"http://127.0.0.1:8080", connectionMode:"local",
+    linkedProviders:["manus"],providerLinkEpochs:{manus:"consent-a"}
+  };
+  const api = loadShared([
+    {name:"session",value:"private-fixture",domain:".manus.im",path:"/",secure:true,httpOnly:true}
+  ], true, storage, {
+    onCookieRead: async current => {current.linkedProviders = "prefix-manus-suffix";}
+  });
+  assert.equal(await api.syncProvider("manus"), "skipped");
+  assert.equal(api.fetchCalls.length, 0);
+  await assert.rejects(() => api.relayFetch("/relay/v1/session/manus", {
+    method:"POST", body:"{}"
+  }, {
+    gateway:storage.gateway, token:undefined, connectionMode:"local",
+    provider:"manus", linkEpoch:"consent-a"
+  }), /Provider consent or gateway connection changed/);
+  assert.equal(api.fetchCalls.length, 0, "pre-POST consent fence must reject string membership");
+});
+
+
+test("exact typed persistence-success activation failures remain pending without caching a digest", async () => {
+  for (const [status, code] of [[504, "session_activation_timeout"], [500, "session_refresh_failed"]]) {
+    const storage = {gateway:"http://127.0.0.1:8080",connectionMode:"local",
+      linkedProviders:["chatgpt"],providerLinkEpochs:{chatgpt:"consent-epoch"}};
+    const api = loadShared([{name:"session",value:"private-test-cookie",
+      domain:".chatgpt.com",path:"/",secure:true}],true,storage,{
+      fetchResponse:{ok:false,status,json:async()=>({error:{code,message:"private token=secret"}})}
+    });
+    assert.equal(await api.syncProvider("chatgpt"), "saved_activation_pending");
+    assert.deepEqual(storage.linkedProviders, ["chatgpt"]);
+    assert.equal(storage.relaySnapshotVersions, undefined,
+      "activation-pending must not falsely mark a cookie version as activated");
+    assert.equal(api.fetchCalls.length,1,"do not automatically replay uncertain uploads");
+  }
+});
+
+test("untyped or status-mismatched activation responses cannot claim persisted consent", async () => {
+  for (const [status, code] of [
+    [504,"unrelated_timeout"],[500,"session_activation_timeout"],
+    [504,"session_refresh_failed"],[403,"session_refresh_failed"],
+  ]) {
+    const storage = {gateway:"http://127.0.0.1:8080",connectionMode:"local",
+      linkedProviders:["chatgpt"],providerLinkEpochs:{chatgpt:"consent-epoch"}};
+    const api = loadShared([{name:"session",value:"private-test-cookie",
+      domain:".chatgpt.com",path:"/",secure:true}],true,storage,{
+      fetchResponse:{ok:false,status,json:async()=>({error:{code,message:"private token=secret"}})}
+    });
+    await assert.rejects(() => api.syncProvider("chatgpt"),
+      /Gateway rejected session update/);
+    assert.equal(storage.relaySnapshotVersions,undefined);
+    assert.equal(api.fetchCalls.length,1);
+  }
+});
+
+test("ChatGPT partition metadata classifier returns fixed categories only", () => {
+  const api=loadShared();
+  for (const [key, expected] of [
+    [undefined,"unpartitioned"], [null,"unpartitioned"],
+    [{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:false},"current_site"],
+    [{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:true},"current_cross_site_ancestor"],
+    [{topLevelSite:"https://chatgpt.com"},"current_ancestor_unspecified"],
+    [{topLevelSite:"https://unrelated.example",hasCrossSiteAncestor:false},"foreign_site"],
+    [{},"unknown"], ["https://private.invalid","unknown"], [[],"unknown"],
+    [{topLevelSite:"https://sub.chatgpt.com",hasCrossSiteAncestor:false},"unknown"],
+    [{topLevelSite:"http://chatgpt.com",hasCrossSiteAncestor:false},"unknown"],
+    [{topLevelSite:"https://chatgpt.com:8443",hasCrossSiteAncestor:false},"unknown"],
+    [{topLevelSite:"https://chatgpt.com/",hasCrossSiteAncestor:false},"unknown"],
+    [{topLevelSite:"https://chatgpt.com/private?token=secret",hasCrossSiteAncestor:false},"unknown"],
+    [{topLevelSite:"https://user:secret@chatgpt.com",hasCrossSiteAncestor:false},"unknown"],
+    [{topLevelSite:"data:text/html,secret",hasCrossSiteAncestor:false},"unknown"],
+    [{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:"secret"},"unknown"],
+    [{topLevelSite:"https://chatgpt.com",futureScope:"secret"},"unknown"],
+  ]) assert.equal(api.classifyChatgptPartitionKey(key),expected);
+});
+test("partition rejection reports deduplicated bounded counts while upload remains blocked", async () => {
+  const keys=[undefined,{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:false},
+    {topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:true},
+    {topLevelSite:"https://chatgpt.com"},{topLevelSite:"https://unrelated.example"},{}];
+  const cookies=keys.map((partitionKey,i)=>({name:"private-name-"+i,value:"private-value",domain:".chatgpt.com",path:"/",secure:true,partitionKey}));
+  const storage={gateway:"http://127.0.0.1:8080",connectionMode:"local",linkedProviders:["chatgpt"],relaySnapshotVersions:{chatgpt:"prior"}};
+  const api=loadShared(cookies,true,storage);
+  await assert.rejects(()=>api.syncProvider("chatgpt",{force:true}),error=>{
+    assert.equal(error.message,"Unsupported browser cookie partition scope; existing gateway session was preserved.");
+    assert.deepEqual(JSON.parse(JSON.stringify(error.partitionCounts)),{unpartitioned:1,current_site:1,current_cross_site_ancestor:1,current_ancestor_unspecified:1,foreign_site:1,unknown:1,limited:false});
+    assert.doesNotMatch(JSON.stringify(error.partitionCounts),/private|unrelated|chatgpt.com/);
+    return true;
+  });
+  assert.equal(api.fetchCalls.length,0);
+  assert.equal(storage.relaySnapshotVersions.chatgpt,"prior");
+});
+test("partition diagnostics bound large captures and are unavailable after permission revocation", async () => {
+  const cookies=Array.from({length:513},(_,i)=>({name:"private-"+i,value:"private-value",domain:".chatgpt.com",path:"/",secure:true,partitionKey:{topLevelSite:"https://unrelated.example"}}));
+  const limited=loadShared(cookies);
+  await assert.rejects(()=>limited.providerCookieSnapshot("chatgpt"),error=>{
+    assert.equal(error.partitionCounts.foreign_site,512);assert.equal(error.partitionCounts.limited,true);return true;
+  });
+  let allowed=true;
+  const revoked=loadShared(cookies,true,{}, {hasPermissions:()=>allowed,onCookieRead:()=>{allowed=false;}});
+  await assert.rejects(()=>revoked.providerCookieSnapshot("chatgpt"),error=>{
+    assert.match(error.message,/revoked/);assert.equal(error.partitionCounts,undefined);return true;
+  });
+});
+
+test('host only openai cookies are filtered before partition check', async () => {
+const storage = {gateway:'http://127.0.0.1:8080', connectionMode:'local', linkedProviders:['chatgpt']};
+const fixtures = [{name:'primary', value:'primary-value', domain:'.chatgpt.com', path:'/', secure:true}, {name:'skipped-current', value:'skipped-current-value', domain:'openai.com', path:'/', secure:true, partitionKey:{topLevelSite:'https://chatgpt.com', hasCrossSiteAncestor:false}}, {name:'skipped-foreign', value:'skipped-foreign-value', domain:'openai.com', path:'/', secure:true, partitionKey:{topLevelSite:'https://unrelated.example', hasCrossSiteAncestor:false}}, {name:'skipped-malformed', value:'skipped-malformed-value', domain:'openai.com', path:'/', secure:true, partitionKey:{}}];
+const shared = loadShared(fixtures, true, storage, {});
+assert.equal(await shared.syncProvider('chatgpt', {force:true}), 'uploaded');
+assert.equal(shared.fetchCalls.length, 1);
+const parsed = JSON.parse(shared.fetchCalls[0].options.body);
+assert.deepEqual(parsed.cookies.map((cookie) => cookie.name), ['primary']);
+assert.equal(JSON.stringify(parsed).includes('skipped'), false);
+assert.equal(JSON.stringify(parsed).includes('partitionKey'), false);
+const snapshot = await shared.providerCookieSnapshot('chatgpt');
+assert.deepEqual(Array.from(snapshot.cookies, (cookie) => cookie.name), ['primary']);
+});
+test('partitioned eligible cookies still reject and retain prior snapshot version', async () => {
+for (const domain of ['chatgpt.com', '.chatgpt.com', '.openai.com', 'auth.openai.com']) {
+const storage = {gateway:'http://127.0.0.1:8080', connectionMode:'local', linkedProviders:['chatgpt'], relaySnapshotVersions:{chatgpt:'prior'}};
+const shared = loadShared([{name:'blocked', value:'blocked-value', domain:domain, path:'/', secure:true, partitionKey:{topLevelSite:'https://unrelated.example', hasCrossSiteAncestor:true}}], true, storage, {});
+await assert.rejects(() => shared.syncProvider('chatgpt', {force:true}), /partition/);
+assert.equal(shared.fetchCalls.length, 0);
+assert.equal(storage.relaySnapshotVersions.chatgpt, 'prior');
+}
+});
+
+test("partition diagnostic counts exclude the same unusable host-only roots as capture", async () => {
+  const api=loadShared([
+    {name:"plain",value:"fixture",domain:".chatgpt.com",path:"/",secure:true},
+    {name:"excluded",value:"private-excluded",domain:"openai.com",path:"/",secure:true,partitionKey:{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:false}},
+    {name:"eligible",value:"private-kept",domain:".chatgpt.com",path:"/",secure:true,partitionKey:{topLevelSite:"https://unrelated.example"}}
+  ]);
+  await assert.rejects(()=>api.providerCookieSnapshot("chatgpt"),error=>{
+    assert.equal(error.partitionCounts.unpartitioned,1);
+    assert.equal(error.partitionCounts.current_site,0);
+    assert.equal(error.partitionCounts.foreign_site,1);
+    assert.equal(error.partitionCounts.unknown,0);
+    assert.doesNotMatch(JSON.stringify(error.partitionCounts),/private|excluded|unrelated/);
+    return true;
+  });
+});
+
+test("partition details identify app/auxiliary scopes and fixed unknown reasons only",async()=>{
+  const cookies=[
+    {name:"a",value:"PRIVATE",domain:".chatgpt.com",path:"/",secure:true,partitionKey:{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:false}},
+    {name:"b",value:"PRIVATE",domain:".openai.com",path:"/",secure:true,partitionKey:{topLevelSite:"chrome-extension://private"}},
+    {name:"c",value:"PRIVATE",domain:".chatgpt.com",path:"/",secure:true,partitionKey:{}},
+    {name:"d",value:"PRIVATE",domain:"openai.com",path:"/",secure:true,partitionKey:{}}
+  ];
+  const api=loadShared(cookies);
+  await assert.rejects(()=>api.providerCookieSnapshot("chatgpt"),error=>{
+    const d=error.partitionDetails;assert.equal(d.app_partitioned,2);assert.equal(d.auxiliary_partitioned,1);assert.equal(d.extension_site,1);assert.equal(d.missing_site,1);assert.equal(Object.keys(d).length,13);assert.doesNotMatch(JSON.stringify(d),/PRIVATE|chatgpt.com|openai.com|chrome-extension/);return true;
+  });
+});
+
+test("ChatGPT supported profile queries never request other partitions, and preserve cookie metadata",async()=>{
+  const fixtures=[{name:"session",value:"PRIVATE",domain:".chatgpt.com",path:"/",secure:true,httpOnly:true,sameSite:"strict",expirationDate:2000000000},
+    {name:"partition-current",value:"PRIVATE",domain:".chatgpt.com",path:"/",secure:true,partitionKey:{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:false}},
+    {name:"partition-extension",value:"PRIVATE",domain:".chatgpt.com",path:"/",secure:true,partitionKey:{topLevelSite:"chrome-extension://private"}}];
+  const queries=[];const api=loadShared(fixtures,true,{}, {cookieQueryResponse:(query,all)=>{queries.push(query);return Object.hasOwn(query,"partitionKey")?all:all.filter(c=>c.partitionKey==null);}});
+  const snapshot=await api.providerCookieSnapshot("chatgpt");assert.equal(snapshot.cookies.length,1);assert.equal(snapshot.cookies[0].same_site,"Strict");assert.equal(snapshot.cookies[0].http_only,true);assert.equal(snapshot.cookies[0].expires,2000000000);
+  assert.ok(queries.length>0);assert.ok(queries.every(q=>!Object.hasOwn(q,"partitionKey")));assert.doesNotMatch(JSON.stringify(snapshot),/partition-current|partition-extension|partitionKey|chrome-extension/);
+});
+test("unexpected partitioned browser return still rejects ChatGPT profile before any upload",async()=>{
+  const state={gateway:"http://127.0.0.1:8080",connectionMode:"local",linkedProviders:["chatgpt"],relaySnapshotVersions:{chatgpt:"prior"}};
+  const api=loadShared([{name:"PRIVATE",value:"PRIVATE",domain:".chatgpt.com",path:"/",secure:true,partitionKey:{topLevelSite:"https://chatgpt.com",hasCrossSiteAncestor:false}}],true,state);
+  await assert.rejects(()=>api.syncProvider("chatgpt",{force:true}),/Unsupported browser cookie partition scope/);assert.equal(api.fetchCalls.length,0);assert.equal(state.relaySnapshotVersions.chatgpt,"prior");
+});
+
+test("non-ChatGPT capture continues inspecting every partition scope",async()=>{
+  const api=loadShared([{name:"PRIVATE",value:"PRIVATE",domain:".meta.ai",path:"/",secure:true,partitionKey:{topLevelSite:"https://meta.ai",hasCrossSiteAncestor:false}}]);
+  await assert.rejects(()=>api.providerCookieSnapshot("metaai"),/Unsupported browser cookie partition scope/);
+  assert.ok(api.getCookieQueries().every(q=>q.partitionKey&&Object.keys(q.partitionKey).length===0));
 });

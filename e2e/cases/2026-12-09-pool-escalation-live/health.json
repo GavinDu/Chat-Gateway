@@ -1,0 +1,160 @@
+{
+  "status": "ok",
+  "build": {
+    "version": "2.0.0-obscura-native",
+    "source_sha": "5f772ae1d457a4773d52e4abf845569c2015ce5a",
+    "build_timestamp_utc": "2026-12-09T12:40:22Z",
+    "config_note": "local config.yaml: pool_strategy=round_robin, availability_wait_seconds=300, metaai timeout_seconds=300"
+  },
+  "engine": "obscura-native (embedded)",
+  "sessions_loaded": "sessions/<provider> (restored on demand)",
+  "providers": [
+    {
+      "name": "qwen",
+      "enabled": false,
+      "routable": false,
+      "priority": 1,
+      "models": [
+        "qwen",
+        "qwen3",
+        "qwen-plus",
+        "qwen-max"
+      ],
+      "session_state": "unknown",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    },
+    {
+      "name": "metaai",
+      "enabled": true,
+      "routable": true,
+      "priority": 2,
+      "models": [
+        "meta-ai",
+        "llama",
+        "llama-4",
+        "llama-3.3"
+      ],
+      "session_state": "ready",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    },
+    {
+      "name": "claude",
+      "enabled": false,
+      "routable": false,
+      "priority": 3,
+      "models": [
+        "claude",
+        "claude-sonnet-4",
+        "claude-opus-4",
+        "claude-haiku-3.5",
+        "claude-sonnet",
+        "claude-opus"
+      ],
+      "session_state": "unknown",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    },
+    {
+      "name": "chatgpt",
+      "enabled": true,
+      "routable": true,
+      "priority": 4,
+      "models": [
+        "gpt",
+        "chatgpt",
+        "gpt-5",
+        "gpt-4o",
+        "gpt-4o-mini",
+        "o1",
+        "o3-mini"
+      ],
+      "session_state": "unknown",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    },
+    {
+      "name": "gemini",
+      "enabled": false,
+      "routable": false,
+      "priority": 5,
+      "models": [
+        "gemini",
+        "gemini-2.0-flash",
+        "gemini-1.5-pro",
+        "gemini-1.5-flash",
+        "gemini-pro"
+      ],
+      "session_state": "unknown",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    },
+    {
+      "name": "grok",
+      "enabled": false,
+      "routable": false,
+      "priority": 6,
+      "models": [
+        "grok",
+        "grok-3",
+        "grok-3-mini",
+        "grok-2",
+        "grok-beta"
+      ],
+      "session_state": "unknown",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    },
+    {
+      "name": "mistral",
+      "enabled": false,
+      "routable": false,
+      "priority": 7,
+      "models": [
+        "mistral",
+        "mistral-large",
+        "mistral-small",
+        "mixtral",
+        "codestral",
+        "pixtral"
+      ],
+      "session_state": "unknown",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    },
+    {
+      "name": "perplexity",
+      "enabled": false,
+      "routable": false,
+      "priority": 8,
+      "models": [
+        "perplexity",
+        "sonar",
+        "sonar-pro",
+        "sonar-reasoning",
+        "pplx-8b",
+        "pplx-70b"
+      ],
+      "session_state": "unknown",
+      "successful_chat_observed": false,
+      "last_session_error": null,
+      "challenge_disabled": false,
+      "challenge_disabled_reason": null
+    }
+  ]
+}

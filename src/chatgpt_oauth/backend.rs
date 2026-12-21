@@ -2,8 +2,8 @@ use super::{auth, bounded_json, failure, http_client, protocol::Decoder, status_
 use crate::{
     browser::pool::ObscuraPool,
     chat_backend::{
-        BackendCapabilities, BackendId, ChatBackend, ChatEvent, ChatRequest, GatewayError,
-        GatewayErrorKind, ProviderId,
+        AttemptCorrelation, BackendCapabilities, BackendId, ChatBackend, ChatEvent, ChatRequest,
+        GatewayError, GatewayErrorKind, ObservedChatStream, ProviderId,
     },
     config::{AppConfig, ProviderConfig, ProviderTransport},
 };
@@ -32,12 +32,7 @@ impl ChatBackend for RoutedBackend {
         BackendId::new("provider_router").expect("static id")
     }
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            streaming: true,
-            model_selection: true,
-            system_role: false,
-            addressable_threads: false,
-        }
+        ChatBackend::capabilities(self.browser.as_ref())
     }
     async fn send_stream(
         &self,
@@ -49,6 +44,34 @@ impl ChatBackend for RoutedBackend {
             }
         }
         ChatBackend::send_stream(self.browser.as_ref(), request).await
+    }
+    /// Browser attempts keep their worker receipts and thread evidence. An
+    /// account sign-in attempt has neither.
+    async fn send_stream_with_thread_observation(
+        &self,
+        request: ChatRequest,
+    ) -> Result<ObservedChatStream, GatewayError> {
+        self.send_stream_correlated(request, None).await
+    }
+    async fn send_stream_correlated(
+        &self,
+        request: ChatRequest,
+        correlation: Option<AttemptCorrelation>,
+    ) -> Result<ObservedChatStream, GatewayError> {
+        if request.provider.as_str() == "chatgpt" {
+            if let Some(oauth) = &self.oauth {
+                return Ok(ObservedChatStream {
+                    events: oauth.send_stream(request).await?,
+                    thread_observation: None,
+                    worker_receipts: None,
+                });
+            }
+        }
+        ChatBackend::send_stream_correlated(self.browser.as_ref(), request, correlation).await
+    }
+    fn requires_execution_receipt(&self, provider: &str) -> bool {
+        !(provider == "chatgpt" && self.oauth.is_some())
+            && ChatBackend::requires_execution_receipt(self.browser.as_ref(), provider)
     }
     async fn models(&self, provider: ProviderId) -> Result<Vec<String>, GatewayError> {
         if provider.as_str() == "chatgpt" {

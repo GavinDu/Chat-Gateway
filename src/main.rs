@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 mod api;
 mod app;
 mod app_state;
+mod audit;
 mod browser;
 pub mod chat_backend;
 mod chat_handler;
@@ -30,20 +31,29 @@ mod chatgpt_oauth;
 mod cli;
 mod config;
 mod context;
+mod conversation_harness;
+pub mod conversation_ir;
+mod credential_diagnosis;
 mod diagnostics;
 mod embedded_login;
 mod login;
 mod memory;
 mod memory_api;
 mod memory_egress;
+mod metaai_timing;
 mod metrics;
 mod provider_guard;
 mod provider_state;
 mod providers;
+mod refusal_memory;
 mod relay;
 mod request_security;
+mod response_ref;
 mod router;
 mod session;
+mod telemetry_detectors;
+mod tool_calls;
+mod turn_outcome;
 
 #[cfg(test)]
 use api::{add_gateway_headers, validate_chat_req, ChatReq};
@@ -60,7 +70,9 @@ use chat_service::{completed_chat_outcome, FirstEvent};
 use chat_service::{first_event, record_attempt_error, ChatService};
 use cli::Cli;
 use config::AppConfig;
-use memory::{ChatMessage, ConversationStore, ProviderThread, UnifiedMemory};
+#[cfg(test)]
+use memory::ConversationStore;
+use memory::{ChatConversationStore, ChatMessage, ProviderThread, UnifiedMemory};
 use request_security::{
     local_request_authority_is_safe, login_origin_is_same_authority, remote_gateway_origin,
     remote_request_is_allowed, validate_remote_gateway_config, RemoteProxyTrust,
@@ -69,16 +81,27 @@ use router::ProviderRouter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "info,obscura_browser::page=error,obscura::console=error".into()
-            }),
+    use tracing_subscriber::prelude::*;
+
+    let metrics = metrics::MetricsRegistry::default();
+    let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,obscura_browser::page=error,obscura::console=error".into());
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(log_filter))
+        .with(
+            providers::chatgpt::attempt_diagnostics::ReceiptLayer(metrics.chatgpt_receipts.clone())
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.target() == "chat_gateway::native_stream_receipt"
+                })),
         )
         .init();
 
-    let remote_proxy_trust = validate_remote_gateway_config()?;
     let cli = Cli::parse();
+    if let Some(path) = cli.diagnose_credential_evidence.as_deref() {
+        // Offline evidence only: no gateway, browser, vault or network startup.
+        println!("{}", credential_diagnosis::diagnose_file(path)?);
+        return Ok(());
+    }
     if cli.chatgpt_connect {
         return chatgpt_oauth::connect(
             cli.chatgpt_callback_port,
@@ -93,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
     if cli.chatgpt_auth_status {
         return chatgpt_oauth::status().await;
     }
+    let remote_proxy_trust = validate_remote_gateway_config()?;
     if cli.show_memory_egress_policy {
         let policy = memory_egress::MemoryEgressPolicy::from_env()
             .map_err(|_| anyhow::anyhow!("provider memory egress policy is invalid"))?;
@@ -184,7 +208,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("API-key authentication is disabled; the listener remains loopback-only");
     }
 
-    let pool = ObscuraPool::new(cfg.clone()).await?;
+    let pool = ObscuraPool::new(cfg.clone(), metrics).await?;
     pool.warm_all().await?;
 
     if cli.all || cli.test_adapter.is_some() {
@@ -232,24 +256,21 @@ async fn main() -> anyhow::Result<()> {
                         })
                         .await;
                     match events {
-                        Ok(events) => {
-                            let service = ChatService::new(Arc::new(
-                                chatgpt_oauth::RoutedBackend::new(&cfg, pool.clone())?,
-                            ));
-                            let result = service
-                                .collect_with_timeout(
-                                    events,
-                                    Instant::now(),
-                                    std::time::Duration::from_secs(
-                                        cfg.provider(&provider)
-                                            .expect("configured")
-                                            .timeout_seconds,
-                                    ),
-                                )
-                                .await;
-                            healthy = result.error.is_none() && !result.content.is_empty();
-                            if let Some(error) = result.error {
-                                errors.push(error.to_string());
+                        Ok(mut events) => {
+                            // The backend applies the provider timeout itself.
+                            let mut text = String::new();
+                            while let Some(event) = events.recv().await {
+                                match event {
+                                    Ok(event) => {
+                                        text.push_str(&event.content);
+                                        healthy = event.done && !text.is_empty();
+                                    }
+                                    Err(error) => {
+                                        healthy = false;
+                                        errors.push(error.to_string());
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Err(error) => errors.push(error.to_string()),
@@ -365,6 +386,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         println!("Browser relay: connect from the extension and approve locally.");
     }
+    let memory = Arc::new(UnifiedMemory::from_env(cfg.memory.max_tokens)?);
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool: pool.clone(),
@@ -372,7 +394,8 @@ async fn main() -> anyhow::Result<()> {
             &cfg,
             pool.clone(),
         )?)),
-        memory: Arc::new(UnifiedMemory::from_env(cfg.memory.max_tokens)?),
+        chat_store: memory.clone(),
+        memory,
         router: ProviderRouter::new(cfg.clone()),
         models_cache: Arc::new(RwLock::new(HashMap::new())),
         relay: Arc::new(relay_state),
@@ -380,6 +403,8 @@ async fn main() -> anyhow::Result<()> {
         provider_guard: pool.provider_guard(),
         provider_sessions: pool.provider_sessions(),
         metrics: pool.metrics(),
+        audit: audit::AuditStore::open(&cfg.audit, &audit::default_path())?,
+        refusal_memory: refusal_memory::RefusalMemory::new(cfg.server.refusal_memory_seconds),
     });
 
     app::start_background_workers(&state);
@@ -398,6 +423,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/v1/models", get(api::models::models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/audit/requests", get(audit::list_handler))
+        .route("/v1/audit/requests/:id", get(audit::get_handler))
+        .route("/v1/audit/findings", get(audit::findings_handler))
+        .route(
+            "/v1/audit/findings/:fingerprint",
+            get(audit::finding_handler),
+        )
         .route("/v1/conversations", get(list_conversations))
         .route(
             "/v1/memory/settings",
@@ -464,6 +496,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/relay/v1/mode", get(relay::relay_mode))
         .route("/relay/v1/status", get(relay::status).post(relay::status))
+        // Explicit authorized extension request only, never polled by status.
+        .route(
+            "/relay/v1/account-verification/:provider",
+            post(relay::verify_first_party_account),
+        )
         .route(
             "/relay/v1/diagnostics",
             get(relay::status).post(relay::status),
@@ -478,6 +515,12 @@ async fn main() -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(
             state.cfg.auth.clone(),
             authenticate_api_key,
+        ))
+        // Request-chain audit (#1935): outside auth so rejections are
+        // recorded too, inside request-id assignment so records join logs.
+        .layer(middleware::from_fn_with_state(
+            state.audit.clone(),
+            audit::middleware,
         ))
         // Semantic message limits run after JSON parsing; cap the raw body too
         // so an oversized payload cannot consume unbounded memory before
@@ -741,7 +784,11 @@ async fn login_complete(
         Ok(r) => {
             // Successful human re-authentication must make the provider routable
             // again; otherwise needs_login is sticky because routing skips sends.
-            state.provider_sessions.record_success(&provider);
+            // Active providers publish readiness inside the worker's
+            // mutation gates; deferred adapters retain legacy behavior.
+            if !matches!(provider.as_str(), "chatgpt" | "metaai") {
+                state.provider_sessions.record_success(&provider);
+            }
             Json(serde_json::json!({
                 "ok": true, "provider": provider,
                 "session_path": r.session_path,
@@ -1108,11 +1155,113 @@ async fn reset_provider_for_retry(
     .into_response()
 }
 
+/// Stable request logging policy, independent of request bodies and credentials.
+/// HTTP metrics are recorded for every request regardless of the log level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpRequestLogLevel {
+    Debug,
+    Warn,
+    Info,
+}
+
+fn http_request_log_level(route: &str, status: StatusCode) -> HttpRequestLogLevel {
+    if matches!(route, "/relay/v1/status" | "/relay/v1/diagnostics") && status.is_success() {
+        HttpRequestLogLevel::Debug
+    } else if status.is_client_error() || status.is_server_error() {
+        HttpRequestLogLevel::Warn
+    } else {
+        HttpRequestLogLevel::Info
+    }
+}
+
+#[cfg(test)]
+mod relay_http_log_level_tests {
+    use super::{http_request_log_level, HttpRequestLogLevel};
+    use axum::http::StatusCode;
+
+    #[test]
+    fn successful_relay_status_reads_are_quiet_without_hiding_failures() {
+        for route in ["/relay/v1/status", "/relay/v1/diagnostics"] {
+            assert_eq!(
+                http_request_log_level(route, StatusCode::OK),
+                HttpRequestLogLevel::Debug
+            );
+            assert_eq!(
+                http_request_log_level(route, StatusCode::NO_CONTENT),
+                HttpRequestLogLevel::Debug
+            );
+            assert_eq!(
+                http_request_log_level(route, StatusCode::UNAUTHORIZED),
+                HttpRequestLogLevel::Warn
+            );
+            assert_eq!(
+                http_request_log_level(route, StatusCode::INTERNAL_SERVER_ERROR),
+                HttpRequestLogLevel::Warn
+            );
+            assert_eq!(
+                http_request_log_level(route, StatusCode::TEMPORARY_REDIRECT),
+                HttpRequestLogLevel::Info
+            );
+        }
+    }
+
+    #[test]
+    fn chat_and_mutation_requests_preserve_existing_failure_visibility() {
+        assert_eq!(
+            http_request_log_level("/v1/chat/completions", StatusCode::OK),
+            HttpRequestLogLevel::Info
+        );
+        assert_eq!(
+            http_request_log_level("/relay/v1/session/:provider", StatusCode::OK),
+            HttpRequestLogLevel::Info
+        );
+        assert_eq!(
+            http_request_log_level("/relay/v1/session/:provider", StatusCode::BAD_REQUEST),
+            HttpRequestLogLevel::Warn
+        );
+        assert_eq!(
+            http_request_log_level("/relay/v1/session/:provider", StatusCode::GATEWAY_TIMEOUT),
+            HttpRequestLogLevel::Warn
+        );
+    }
+}
+
+/// Client-supplied idempotency key for cross-retry correlation. The gateway
+/// stays stateless (no dedup or replay): a valid key is normalized, logged,
+/// and echoed so retries sharing one key can be grouped in logs and evidence.
+/// Anything outside the bounded charset is ignored, never logged or forwarded.
+pub(crate) fn normalize_idempotency_key(value: &str) -> Option<String> {
+    let key = value.trim();
+    if !(8..=128).contains(&key.len()) || !key.is_ascii() {
+        return None;
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(key.to_owned())
+}
+
 /// Add a gateway-generated request ID to every response, including security
 /// middleware rejections, so callers can correlate failures with server logs
-/// without trusting arbitrary client-supplied IDs.
+/// without trusting arbitrary client-supplied IDs. A valid client
+/// `Idempotency-Key` (or `X-Idempotency-Key` alias) is echoed back as
+/// `x-idempotency-key` for the same purpose.
 async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
+    let idempotency_key = req
+        .headers()
+        .get("idempotency-key")
+        .or_else(|| req.headers().get("x-idempotency-key"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(normalize_idempotency_key);
+    if let Some(key) = idempotency_key.as_deref() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(key) {
+            req.headers_mut().insert("x-idempotency-key", value);
+        }
+    }
     let method = req.method().to_string();
     let route = metrics::normalize_route(req.uri().path());
     let metrics_registry = req.extensions().get::<metrics::MetricsRegistry>().cloned();
@@ -1126,37 +1275,36 @@ async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
     if let Some(registry) = metrics_registry {
         registry.record_http_request(&route, response.status().as_u16(), duration_ms);
     }
-    // Routine successful relay dashboards are sampled by HTTP metrics, not
-    // emitted every poll. Preserve detailed logs for all failures.
-    if (route == "/relay/v1/status" || route == "/relay/v1/diagnostics")
-        && response.status().is_success()
-    {
-        tracing::debug!(
+    // Keep successful read-only dashboard polls out of INFO while preserving
+    // per-request HTTP metrics and WARN visibility for errors.
+    match http_request_log_level(&route, response.status()) {
+        HttpRequestLogLevel::Debug => tracing::debug!(
             request_id = %request_id,
+            idempotency_key = ?idempotency_key,
             method = %method,
             route = %route,
             status = response.status().as_u16(),
             duration_ms,
             "relay status request handled"
-        );
-    } else if response.status().is_server_error() || response.status().is_client_error() {
-        tracing::warn!(
+        ),
+        HttpRequestLogLevel::Warn => tracing::warn!(
             request_id = %request_id,
+            idempotency_key = ?idempotency_key,
             method = %method,
             route = %route,
             status = response.status().as_u16(),
             duration_ms,
             "http request failed"
-        );
-    } else {
-        tracing::info!(
+        ),
+        HttpRequestLogLevel::Info => tracing::info!(
             request_id = %request_id,
+            idempotency_key = ?idempotency_key,
             method = %method,
             route = %route,
             status = response.status().as_u16(),
             duration_ms,
             "http request handled"
-        );
+        ),
     }
 
     // Axum's DefaultBodyLimit rejection happens before the Bytes handler is
@@ -1174,7 +1322,49 @@ async fn attach_request_id(mut req: Request<Body>, next: Next) -> Response {
     if let Ok(value) = axum::http::HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
     }
+    if let Some(key) = idempotency_key.as_deref() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(key) {
+            response.headers_mut().insert("x-idempotency-key", value);
+        }
+    }
     response
+}
+
+#[cfg(test)]
+mod idempotency_key_tests {
+    use super::normalize_idempotency_key;
+
+    #[test]
+    fn valid_keys_are_preserved_verbatim() {
+        for key in [
+            "123e4567-e89b-42d3-a456-426614174000",
+            "opencode-retry-0001",
+            "session.42_attempt-7",
+        ] {
+            assert_eq!(normalize_idempotency_key(key).as_deref(), Some(key));
+        }
+    }
+
+    #[test]
+    fn invalid_keys_are_ignored_not_logged_or_forwarded() {
+        for key in [
+            "",
+            "short",
+            &"k".repeat(129),
+            "has space inside",
+            "semi;colon",
+            "quote\"break",
+            "back\\slash",
+            "unicode-é-key",
+            "bearer secret-token",
+        ] {
+            assert_eq!(normalize_idempotency_key(key), None, "key: {key}");
+        }
+        assert_eq!(
+            normalize_idempotency_key("  padded-ok-key-123  ").as_deref(),
+            Some("padded-ok-key-123")
+        );
+    }
 }
 
 fn hash_api_key(secret: &str) -> String {
@@ -1237,6 +1427,7 @@ fn authorize_api_request(
         || path == "/metrics"
         || path.starts_with("/v1/admin/")
         || path.starts_with("/v1/memory/")
+        || path.starts_with("/v1/audit/")
         || path == "/v1/conversations"
         || path.contains("/provider-threads/")
         || (path.starts_with("/v1/conversations/")
@@ -1248,6 +1439,7 @@ fn authorize_api_request(
     Ok(Some(AuthKeyContext {
         key_id: format!("key:{}", key.name),
         provider_allowlist: key.provider_allowlist.clone(),
+        tool_allowlist: key.tool_allowlist.clone(),
     }))
 }
 
@@ -1537,7 +1729,7 @@ async fn list_conversations(
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = query.offset.unwrap_or(0);
     match state
-        .memory
+        .chat_store
         .clone()
         .list_conversations_async(owner_key_id.to_owned(), limit, offset)
         .await
@@ -1560,6 +1752,34 @@ async fn list_conversations(
     }
 }
 
+/// Never render provider-thread failures into logs: browser failures may contain
+/// bearer-bearing page URLs and storage failures may contain private owner paths.
+/// Only a stable source-owned category is retained at this structured boundary.
+fn provider_thread_failure_log_category(_error: &anyhow::Error) -> &'static str {
+    "provider_thread_operation_failed"
+}
+
+#[cfg(test)]
+mod provider_thread_log_redaction_tests {
+    use super::provider_thread_failure_log_category;
+
+    #[test]
+    fn provider_thread_log_category_ignores_wrapped_secret_bearing_errors() {
+        for raw in [
+            "sqlite /Users/owner/private/memory.db SQL=INSERT INTO threads",
+            "https://chatgpt.com/c/secret?token=opaque&cookie=private",
+            "provider session bearer secret in query or error chain",
+        ] {
+            let error = anyhow::anyhow!("{raw}")
+                .context("wrapped private conversation and account details");
+            assert_eq!(
+                provider_thread_failure_log_category(&error),
+                "provider_thread_operation_failed"
+            );
+        }
+    }
+}
+
 async fn get_provider_thread(
     State(state): State<Arc<AppState>>,
     Path((conversation_id, provider)): Path<(String, String)>,
@@ -1578,7 +1798,7 @@ async fn get_provider_thread(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .get_provider_thread_async(
             owner_key_id.to_owned(),
@@ -1595,7 +1815,10 @@ async fn get_provider_thread(
             "no provider thread is stored for this conversation and provider",
         ),
         Err(error) => {
-            tracing::error!(%error, "provider thread lookup failed");
+            tracing::error!(
+                failure_category = provider_thread_failure_log_category(&error),
+                "provider thread lookup failed"
+            );
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1636,20 +1859,27 @@ async fn upsert_provider_thread(
             "thread_url must be an HTTPS URL on the expected provider domain",
         );
     }
+    // An imported mapping is not proof that the remote thread contains the
+    // canonical transcript. Only gateway-owned completion may set a marker.
+    // In particular, a PUT must never re-arm a marker consumed by a Delta.
+    thread.synced_through_message_id = None;
     thread.updated_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
         .min(i64::MAX as u64) as i64;
     match state
-        .memory
+        .chat_store
         .clone()
         .upsert_provider_thread_async(owner_key_id.to_owned(), thread.clone())
         .await
     {
         Ok(()) => Json(thread).into_response(),
         Err(error) => {
-            tracing::error!(%error, conversation_id, provider, "provider thread persistence failed");
+            tracing::error!(
+                failure_category = provider_thread_failure_log_category(&error),
+                "provider thread persistence failed"
+            );
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1670,71 +1900,133 @@ async fn persist_provider_thread(
     conversation_id: &str,
     provider: &str,
     model: &str,
-    synced_marker: String,
+    receipt: memory::CommitReceipt,
+    observation: chat_backend::RemoteThreadObservation,
 ) {
-    if state.cfg.provider(provider).is_some_and(|p| p.uses_oauth()) {
+    let Some(thread_url) = observation
+        .into_url_for(provider)
+        .filter(|url| is_reopenable_provider_thread_url(provider, url))
+    else {
         return;
-    }
-    let thread_url = match state.pool.current_url(provider).await {
-        Ok(url) if is_reopenable_provider_thread_url(provider, &url) => url,
-        Ok(_) => return,
-        Err(error) => {
-            tracing::debug!(provider, %error, "provider thread URL unavailable after successful send");
-            return;
-        }
     };
     let thread = ProviderThread {
         conversation_id: conversation_id.to_owned(),
         provider: provider.to_owned(),
         thread_url,
-        synced_through_message_id: Some(synced_marker),
+        synced_through_message_id: Some(receipt.marker().to_owned()),
         model: Some(model.to_owned()),
         updated_at: chrono::Utc::now().timestamp(),
     };
-    if let Err(error) = state
-        .memory
+    match state
+        .chat_store
         .clone()
-        .upsert_provider_thread_async(owner_key_id.to_owned(), thread)
+        .publish_provider_thread_if_current_async(owner_key_id.to_owned(), thread, receipt)
         .await
     {
-        tracing::warn!(provider, %error, "provider thread mapping could not be persisted");
+        Ok(true) => {}
+        Ok(false) => tracing::debug!("provider thread synchronization claim is no longer current"),
+        Err(error) => tracing::warn!(
+            failure_category = provider_thread_failure_log_category(&error),
+            "provider thread mapping could not be persisted"
+        ),
     }
 }
 
 async fn persist_completed_turn(
     state: &AppState,
-    owner_key_id: &str,
-    conversation_id: &str,
-    user_messages: Vec<ChatMessage>,
-    assistant_content: String,
-    provider: &str,
+    turn: memory::SnapshotTurn,
     model: &str,
+    observation: Option<chat_backend::RemoteThreadObservation>,
 ) -> anyhow::Result<()> {
-    let synced_marker = state
-        .memory
+    let owner_key_id = turn.owner_key_id.clone();
+    let conversation_id = turn.conversation_id.clone();
+    let provider = turn.provider.clone();
+    let receipt = state
+        .chat_store
         .clone()
-        .persist_turn(
-            owner_key_id.to_owned(),
-            conversation_id.to_owned(),
-            user_messages,
-            ChatMessage {
-                role: "assistant".to_owned(),
-                content: assistant_content,
-            },
-            provider.to_owned(),
-            None,
-        )
+        .persist_turn_from_snapshot(turn)
         .await?;
-    persist_provider_thread(
-        state,
-        owner_key_id,
-        conversation_id,
-        provider,
-        model,
-        synced_marker,
-    )
-    .await;
+    if let (Some(receipt), Some(observation)) = (receipt, observation) {
+        persist_provider_thread(
+            state,
+            &owner_key_id,
+            &conversation_id,
+            &provider,
+            model,
+            receipt,
+            observation,
+        )
+        .await;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod attempt_thread_publication_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn canonical_turn_does_not_certify_unobserved_or_wrong_provider_thread() {
+        let (_, state) =
+            super::real_chat_router_scripted_backend_tests::fixture(&["chatgpt"], vec![], None);
+        for (id, observation, expected) in [
+            ("no-proof", None, false),
+            (
+                "wrong-provider",
+                Some(chat_backend::RemoteThreadObservation::new(
+                    "claude".to_owned(),
+                    "https://chatgpt.com/c/synthetic-thread".to_owned(),
+                )),
+                false,
+            ),
+            (
+                "observed",
+                Some(chat_backend::RemoteThreadObservation::new(
+                    "chatgpt".to_owned(),
+                    "https://chatgpt.com/c/synthetic-thread".to_owned(),
+                )),
+                true,
+            ),
+        ] {
+            persist_completed_turn(
+                &state,
+                memory::SnapshotTurn {
+                    owner_key_id: "local".to_owned(),
+                    conversation_id: id.to_owned(),
+                    user_msgs: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "synthetic question".to_owned(),
+                    }],
+                    assistant_msg: ChatMessage {
+                        role: "assistant".to_owned(),
+                        content: "synthetic answer".to_owned(),
+                    },
+                    provider: "chatgpt".to_owned(),
+                    expected_marker: transcript_marker(&[]),
+                    expected_identity: memory::AdmissionIdentity::Generated,
+                },
+                "fake-model",
+                observation,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                state
+                    .memory
+                    .export_conversation_for_owner("local", id)
+                    .unwrap()
+                    .unwrap()
+                    .messages
+                    .len(),
+                2
+            );
+            let mapping = state.memory.get_provider_thread(id, "chatgpt").unwrap();
+            assert_eq!(mapping.is_some(), expected);
+            if let Some(mapping) = mapping {
+                assert!(mapping.synced_through_message_id.is_some());
+            }
+        }
+    }
 }
 
 fn is_reopenable_provider_thread_url(provider: &str, value: &str) -> bool {
@@ -1844,7 +2136,7 @@ async fn export_conversation(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .export_conversation_async(owner_key_id.to_owned(), conversation_id.clone())
         .await
@@ -1886,7 +2178,7 @@ async fn export_conversation_markdown(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .export_conversation_async(owner_key_id.to_owned(), conversation_id.clone())
         .await
@@ -2014,7 +2306,7 @@ async fn delete_conversation(
         );
     }
     match state
-        .memory
+        .chat_store
         .clone()
         .delete_conversation_async(owner_key_id.to_owned(), conversation_id.clone())
         .await
@@ -2061,14 +2353,14 @@ fn read_conversation_context(
 }
 
 async fn read_conversation_context_with_transcript_for_owner(
-    memory: Arc<dyn memory::ConversationStore>,
+    memory: Arc<dyn ChatConversationStore>,
     owner_key_id: String,
     conversation_id: Option<String>,
     messages: Vec<ChatMessage>,
     token_budget: usize,
-) -> anyhow::Result<(String, Vec<ChatMessage>, bool, Vec<ChatMessage>)> {
+) -> anyhow::Result<memory::ContextSnapshot> {
     memory
-        .build_context_with_transcript(owner_key_id, conversation_id, messages, token_budget)
+        .build_context_snapshot_async(owner_key_id, conversation_id, messages, token_budget)
         .await
 }
 
@@ -2078,15 +2370,19 @@ fn budget_personal_memory_items(
 ) -> (Vec<memory_egress::PersonalMemoryItem>, usize) {
     let mut used = 0usize;
     let mut selected = Vec::new();
+    // Retrieval is capped at 20 items. Re-render the bounded candidate set
+    // so the estimator accounts for the exact envelope and escaped fields.
     for item in items {
-        let content = format!("{}: {}", item.memory_key, item.value);
-        let cost = context::estimate_message_tokens(&content).saturating_add(8);
-        if cost <= token_budget.saturating_sub(used) {
-            used = used.saturating_add(cost);
-            selected.push(memory_egress::PersonalMemoryItem {
-                id: item.id,
-                content,
-            });
+        selected.push(memory_egress::PersonalMemoryItem {
+            id: item.id,
+            content: format!("{}: {}", item.memory_key, item.value),
+        });
+        let rendered = memory_egress::render_personal_memory(&selected);
+        let cost = context::estimate_message_tokens(&rendered);
+        if cost <= token_budget {
+            used = cost;
+        } else {
+            selected.pop();
         }
     }
     (selected, used)
@@ -2101,13 +2397,48 @@ async fn chat_completions(
     chat_handler::run(state, headers, auth_context, body).await
 }
 
-fn unavailable_provider_response(_last_upstream_error: Option<&str>) -> Response {
-    api_error(
-        axum::http::StatusCode::BAD_GATEWAY,
-        "provider_error",
-        "provider_unavailable",
-        "all configured providers failed; check provider session status",
-    )
+fn unavailable_provider_response(
+    _last_upstream_error: Option<&str>,
+    retry_after_secs: Option<u64>,
+    pool_trail: Option<&str>,
+    reference: Option<&str>,
+) -> Response {
+    // Name every provider that held a permit for this request, with its
+    // terminal stage and reason, so clients and operators can see the
+    // failover path. Provider names are configuration, never credentials
+    // or account data; stage/reason use only fixed safe categories.
+    let mut message = "all configured providers failed; check provider session status".to_owned();
+    if let Some(trail) = pool_trail {
+        message =
+            format!("all configured providers failed ({trail}); check provider session status");
+    }
+    if let Some(reference) = reference {
+        message = format!("{message} [ref {reference}]");
+    }
+    // Pool exhaustion with a known recovery horizon is rate limiting, not a
+    // backend failure: 429 makes OpenAI-compatible clients honor the
+    // Retry-After hint (their 5xx path has no retry-after extraction), so a
+    // retry lands after the cooldown instead of hot-looping against it.
+    // Without a recovery horizon (login-gated), keep the 502: waiting cannot
+    // help and must not be invited.
+    let status = if retry_after_secs.is_some() {
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    } else {
+        axum::http::StatusCode::BAD_GATEWAY
+    };
+    let mut response = api_error(status, "provider_error", "provider_unavailable", &message);
+    // Tell OpenAI-compatible clients when to come back instead of letting
+    // them hot-loop. The value is advisory: the earliest pool cooldown
+    // observed at failure time, so a retry then has the best chance of
+    // admission. No header means waiting cannot help (login required).
+    if let Some(secs) = retry_after_secs {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&secs.min(600).to_string()) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
+    }
+    response
 }
 
 #[cfg(test)]
@@ -2120,7 +2451,7 @@ mod provider_failure_redaction_tests {
         let raw_upstream_error = "cookie=session-secret; Authorization: Bearer sensitive-token";
         // The public response must never serialize an arbitrary upstream
         // error, even if it resembles a credential or cookie.
-        let response = unavailable_provider_response(Some(raw_upstream_error));
+        let response = unavailable_provider_response(Some(raw_upstream_error), None, None, None);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2208,6 +2539,35 @@ mod api_contract_tests {
     }
 
     #[test]
+    fn oversized_history_message_is_accepted_when_the_newest_fits() {
+        // OpenCode compaction resends the whole history (#1928); an old turn
+        // over 128 KiB is cut by the memory budget, not pasted.
+        let req: ChatReq = serde_json::from_value(serde_json::json!({
+            "model": "auto",
+            "messages": [
+                {"role":"system","content":"be concise"},
+                {"role":"user","content":"x".repeat(200 * 1024)},
+                {"role":"assistant","content":"ok"},
+                {"role":"user","content":"Summarize the conversation."}
+            ]
+        }))
+        .unwrap();
+        assert!(validate_chat_req(&req).is_ok());
+        let newest_too_large: ChatReq = serde_json::from_value(serde_json::json!({
+            "model": "auto",
+            "messages": [
+                {"role":"user","content":"short"},
+                {"role":"user","content":"x".repeat(128 * 1024 + 1)}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_chat_req(&newest_too_large).unwrap_err().0,
+            "message_too_large"
+        );
+    }
+
+    #[test]
     fn rejects_total_content_over_limit_even_when_each_message_is_valid() {
         let req: ChatReq = serde_json::from_value(serde_json::json!({
             "model": "auto",
@@ -2257,14 +2617,47 @@ mod api_contract_tests {
     }
 
     #[test]
-    fn explicitly_rejects_unsupported_stream_options_include_usage() {
+    fn accepts_the_parameters_every_standard_client_sends() {
+        // Captured from an unmodified OpenCode 2.5 (#1999).
+        let parse = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": true
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ChatReq>(body).unwrap()
+        };
+        let req = parse(serde_json::json!({
+            "stream_options": {"include_usage": true}, "max_completion_tokens": 4096
+        }));
+        assert!(validate_chat_req(&req).is_ok());
+        assert!(req.include_usage());
+        assert_eq!(req.ignored_parameters(), vec!["max_completion_tokens"]);
+        assert!(!parse(serde_json::json!({})).include_usage());
+
+        for (extra, code) in [
+            (
+                serde_json::json!({"stream": false, "stream_options": {"include_usage": true}}),
+                "invalid_stream_options",
+            ),
+            (serde_json::json!({"max_tokens": 0}), "invalid_max_tokens"),
+        ] {
+            assert_eq!(validate_chat_req(&parse(extra)).unwrap_err().0, code);
+        }
+    }
+
+    #[test]
+    fn explicitly_rejects_unsupported_stream_options() {
         let req = serde_json::from_value::<ChatReq>(serde_json::json!({
             "model": "auto",
             "messages": [{"role": "user", "content": "hello"}],
             "stream": true,
-            "stream_options": {"include_usage": true}
+            "stream_options": {"include_obfuscation": true}
         }))
-        .expect("stream_options should deserialize into the unsupported-field map");
+        .expect("stream_options is validated after parsing");
         let error = validate_chat_req(&req).unwrap_err();
         assert_eq!(error.0, "unsupported_parameter");
         assert!(error.1.contains("stream_options"));
@@ -2275,13 +2668,14 @@ mod api_contract_tests {
         let req = serde_json::from_value::<ChatReq>(serde_json::json!({
             "model": "auto",
             "messages": [{"role": "user", "content": "hello"}],
-            "tools": [],
+            "logit_bias": {},
             "top_p": 0.5
         }))
         .expect("unknown parameters should be captured for validation");
         let error = validate_chat_req(&req).unwrap_err();
         assert_eq!(error.0, "unsupported_parameter");
-        assert!(error.1.contains("tools"));
+        // `tools` is supported since #1980; other unknown fields still fail.
+        assert!(error.1.contains("logit_bias"));
         assert!(error.1.contains("top_p"));
     }
 
@@ -2579,7 +2973,7 @@ mod http_api_regression_tests {
                     .uri("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"tools":[]}"#,
+                        r#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"logit_bias":{}}"#,
                     ))
                     .unwrap(),
             )
@@ -2604,6 +2998,97 @@ mod http_api_regression_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(json_body(response).await["error"]["code"], "invalid_json");
+    }
+
+    #[tokio::test]
+    async fn http_chat_refuses_non_text_parts_before_json_or_sse_provider_dispatch() {
+        let cases = [
+            (
+                serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": "https://private.example/secret-image.png"}
+                }),
+                "image_url",
+            ),
+            (
+                serde_json::json!({
+                    "type": "file",
+                    "file": {"filename": "private-notes.txt", "file_data": "PRIVATE_ATTACHMENT"}
+                }),
+                "file",
+            ),
+            (
+                serde_json::json!({
+                    "type": "input_audio",
+                    "input_audio": {"data": "PRIVATE_AUDIO", "format": "wav"}
+                }),
+                "input_audio",
+            ),
+            (
+                serde_json::json!({"type": "future_binary_part", "payload": "PRIVATE_PAYLOAD"}),
+                "future_binary_part",
+            ),
+        ];
+
+        // The same request boundary must reject attachments before provider
+        // dispatch for both OpenAI JSON and SSE clients. Put the part in a
+        // later message and after a valid text part to verify exact indexing.
+        for stream in [false, true] {
+            for (part, part_type) in &cases {
+                let (app, _, backend) =
+                    super::real_chat_router_scripted_backend_tests::fixture_with_memory(
+                        &["chatgpt"],
+                        vec![],
+                        None,
+                        Arc::new(UnifiedMemory::new(8000)),
+                    );
+                let payload = serde_json::json!({
+                    "model": "auto",
+                    "stream": stream,
+                    "messages": [
+                        {"role": "user", "content": "prior context"},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": "latest request"},
+                            part
+                        ]}
+                    ]
+                });
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = json_body(response).await;
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert_eq!(body["error"]["code"], "invalid_json");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("messages[1].content[1]"),
+                    "missing exact content-part index: {message}"
+                );
+                assert!(
+                    message.contains(part_type),
+                    "missing refused part type {part_type}: {message}"
+                );
+                let serialized = body.to_string();
+                assert!(!serialized.contains("private.example"));
+                assert!(!serialized.contains("PRIVATE_ATTACHMENT"));
+                assert!(!serialized.contains("PRIVATE_AUDIO"));
+                assert!(!serialized.contains("PRIVATE_PAYLOAD"));
+                assert!(
+                    backend.observed_requests().await.is_empty(),
+                    "invalid attachment request reached provider dispatch"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -2778,6 +3263,7 @@ mod api_key_auth_tests {
                 secret_hash: hash_api_key("test-secret"),
                 scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
                 provider_allowlist: Some(vec!["chatgpt".into()]),
+                tool_allowlist: None,
             }],
         }
     }
@@ -3293,7 +3779,12 @@ mod first_event_tests {
         record_attempt_error(
             &provider_sessions,
             &metrics_registry,
-            provider,
+            &mut crate::chat_service::AttemptDiagnostics::new(
+                uuid::Uuid::new_v4().to_string(),
+                provider.to_owned(),
+                Instant::now(),
+                crate::chat_service::AttemptTransport::Sse,
+            ),
             Some(&error),
             0,
             Instant::now(),
@@ -3321,7 +3812,12 @@ mod first_event_tests {
         record_attempt_error(
             &registry,
             &metrics,
-            provider,
+            &mut crate::chat_service::AttemptDiagnostics::new(
+                uuid::Uuid::new_v4().to_string(),
+                provider.to_owned(),
+                Instant::now(),
+                crate::chat_service::AttemptTransport::Sse,
+            ),
             Some(&upstream),
             0,
             Instant::now(),
@@ -3342,7 +3838,12 @@ mod first_event_tests {
         record_attempt_error(
             &registry,
             &metrics,
-            untouched,
+            &mut crate::chat_service::AttemptDiagnostics::new(
+                uuid::Uuid::new_v4().to_string(),
+                untouched.to_owned(),
+                Instant::now(),
+                crate::chat_service::AttemptTransport::Sse,
+            ),
             Some(&caller_error),
             0,
             Instant::now(),
@@ -3443,6 +3944,62 @@ mod long_term_memory_export_tests {
 #[cfg(test)]
 mod personal_memory_budget_tests {
     use super::*;
+
+    fn item(id: &str, value: &str) -> memory::LongTermMemoryItem {
+        memory::LongTermMemoryItem {
+            id: id.into(),
+            memory_key: "key".into(),
+            value: value.into(),
+            source_conversation_id: None,
+            confidence: 1.0,
+            created_at: 1,
+            updated_at: 1,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn personal_memory_budget_matches_rendered_suffix_and_exact_boundaries() {
+        let items = vec![item("id<&\"", "&\"'<>世界"), item("second", "Unicode 🦀")];
+        let (all, cost) = budget_personal_memory_items(items.clone(), usize::MAX);
+        assert_eq!(all.len(), 2);
+        let suffix = memory_egress::render_personal_memory(&all);
+        assert_eq!(cost, context::estimate_message_tokens(&suffix));
+        assert!(suffix.contains("&amp;&quot;&apos;&lt;&gt;世界"));
+        assert!(suffix.contains("id&lt;&amp;&quot;"));
+        let (exact, used) = budget_personal_memory_items(items.clone(), cost);
+        assert_eq!(exact, all);
+        assert_eq!(used, cost);
+        let (smaller, used) = budget_personal_memory_items(items, cost - 1);
+        assert_eq!(smaller.len(), 1);
+        assert_eq!(
+            used,
+            context::estimate_message_tokens(&memory_egress::render_personal_memory(&smaller))
+        );
+        let policy = memory_egress::MemoryEgressPolicy::from_allowlist("chatgpt").unwrap();
+        let original = "latest user request";
+        let mut prompt = original.to_owned();
+        policy
+            .append_personal_memory_to_prompt("chatgpt", &mut prompt, &all)
+            .unwrap();
+        assert_eq!(prompt, format!("{original}{suffix}"));
+        let mut denied = original.to_owned();
+        policy
+            .append_personal_memory_to_prompt("claude", &mut denied, &all)
+            .unwrap();
+        assert_eq!(denied, original);
+    }
+
+    #[test]
+    fn escaping_expansion_and_framing_are_budgeted_before_selection() {
+        let escaped = item("id", &"&\"".repeat(200));
+        let (selected, used) = budget_personal_memory_items(vec![escaped], 512);
+        assert!(selected.is_empty());
+        assert_eq!(used, 0);
+        let (selected, used) = budget_personal_memory_items(vec![item("id", "x")], 1);
+        assert!(selected.is_empty());
+        assert_eq!(used, 0);
+    }
 
     #[test]
     fn personal_memory_selection_never_exceeds_its_reserved_token_budget() {

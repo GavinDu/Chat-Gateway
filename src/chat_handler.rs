@@ -6,9 +6,14 @@
 //! extractor stays in `main.rs` and is exercised by the existing real-router
 //! scripted-backend tests.
 use super::*;
-use crate::chat_render::{completion_response_headers, json_completion_body, sse_completion_chunk};
+use crate::api::ConversationMode;
+use crate::chat_render::{
+    completion_response_headers, json_completion_body, sse_completion_chunk, CompletionIdentity,
+};
 use crate::chat_request::{prepare_chat_request, PreparedChatRequest};
+use crate::turn_outcome::TurnOutcome;
 
+mod follow_up;
 mod json;
 mod streaming;
 use json::json_provider_response;
@@ -20,41 +25,547 @@ struct StreamingAttempt {
     state: Arc<AppState>,
     owner_key_id: String,
     windowed: Vec<ChatMessage>,
+    snapshot_marker: String,
+    snapshot_identity: memory::AdmissionIdentity,
     provider: String,
     model: String,
     provider_model: String,
     conversation_id: String,
     request_id: String,
+    idempotency_key: Option<String>,
+    /// Rendered pool trail at dispatch (earlier skips + this admission).
+    attempt_trail: Option<String>,
+    /// Providers tried including this dispatched admission.
+    attempt_count: usize,
     request_started: Instant,
     provider_started: Instant,
     completion_timeout: std::time::Duration,
+    /// OpenAI-visible model identity. Equals the requested model except for
+    /// `auto`, which resolves to the serving provider and its default alias
+    /// so the client can see who actually served the request. Persistence
+    /// keeps the-requested model; only wire rendering uses this.
+    response_model: String,
     queue_ms: u64,
     prompt_tokens: u64,
     permit: browser::pool::ObscuraPermit,
     receiver:
         tokio::sync::mpsc::Receiver<Result<chat_backend::ChatEvent, chat_backend::GatewayError>>,
+    thread_observation:
+        Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
     first_chunk: chat_backend::ChatEvent,
+    diagnostics: chat_service::AttemptDiagnostics,
+    diagnostic_epoch: Option<uuid::Uuid>,
+    /// Mid-response stall cutoff (provider completion_idle_ms); only arms
+    /// after the first content so slow first bytes never trip it.
+    idle_timeout: std::time::Duration,
+    /// Configured follow-up for an answer that stops partway (#1951).
+    follow_up: Option<follow_up::FollowUpPlan>,
+    /// Client tools offered on this request (#1980).
+    tools: Option<crate::tool_calls::ToolSet>,
+    /// One corrective follow-up for a tool request (#1984).
+    tool_nudge: Option<follow_up::FollowUpPlan>,
+    /// Accepted request parameters the provider cannot apply.
+    ignored_parameters: Vec<&'static str>,
+    /// End the stream with OpenAI's usage chunk.
+    include_usage: bool,
 }
 
 /// One non-streaming provider attempt. A failure before any content may be
 /// retried on another candidate; a partial response is never committed.
 struct JsonAttempt<'a> {
+    request_kind: &'static str,
     state: &'a AppState,
     owner_key_id: &'a str,
     windowed: &'a [ChatMessage],
+    snapshot_marker: &'a str,
+    snapshot_identity: &'a memory::AdmissionIdentity,
     provider: &'a str,
     model: &'a str,
     provider_model: &'a str,
     conversation_id: &'a str,
     request_id: &'a str,
+    idempotency_key: Option<&'a str>,
     request_started: Instant,
     provider_started: Instant,
     completion_timeout: std::time::Duration,
+    /// OpenAI-visible model identity (see StreamingAttempt).
+    response_model: String,
     queue_ms: u64,
     prompt_tokens: u64,
     receiver:
         tokio::sync::mpsc::Receiver<Result<chat_backend::ChatEvent, chat_backend::GatewayError>>,
-    preserve_backend_error: bool,
+    thread_observation:
+        Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
+    diagnostics: chat_service::AttemptDiagnostics,
+    diagnostic_epoch: Option<uuid::Uuid>,
+    /// Mid-response stall cutoff (provider completion_idle_ms); only arms
+    /// after the first content so slow first bytes never trip it.
+    idle_timeout: std::time::Duration,
+    /// Configured follow-up for an answer that stops partway (#1951).
+    follow_up: Option<follow_up::FollowUpPlan>,
+    /// Client tools offered on this request (#1980).
+    tools: Option<crate::tool_calls::ToolSet>,
+    /// One corrective follow-up for a tool request (#1984).
+    tool_nudge: Option<follow_up::FollowUpPlan>,
+    /// Accepted request parameters the provider cannot apply.
+    ignored_parameters: Vec<&'static str>,
+}
+
+/// Classify a finished answer once for both transports and audit it on tool
+/// requests (#1995).
+fn resolve_turn(
+    tools: Option<&crate::tool_calls::ToolSet>,
+    answer: String,
+    provider_tool_calls: u32,
+    diagnostics: &chat_service::AttemptDiagnostics,
+) -> TurnOutcome {
+    let outcome = TurnOutcome::from_answer(tools, answer, provider_tool_calls);
+    if let Some(tools) = tools {
+        let (label, reason) = match &outcome {
+            TurnOutcome::ClientToolCalls { .. } => ("calls", None),
+            TurnOutcome::MalformedOutput { reason, .. } => ("invalid", Some(*reason)),
+            _ => ("text", None),
+        };
+        diagnostics.audit_tool_reply(tools.len(), label, outcome.calls().len(), reason);
+    }
+    outcome
+}
+
+/// One provider's last outcome in the pool loop, for the human-readable
+/// failover trail. Stage and reason use only fixed safe categories — never
+/// upstream text, which can carry credentials or account data.
+#[derive(Debug, Clone)]
+struct PoolAttemptOutcome {
+    provider: String,
+    stage: &'static str,
+    reason: &'static str,
+    admitted: bool,
+}
+
+/// Record a pool outcome, keeping the most informative one per provider:
+/// an admitted attempt is never overwritten by a later skip, so a provider
+/// that failed and then cooled down still reports its real failure.
+fn note_pool_attempt(
+    outcomes: &mut Vec<PoolAttemptOutcome>,
+    provider: &str,
+    stage: &'static str,
+    reason: &'static str,
+    admitted: bool,
+) {
+    if let Some(existing) = outcomes.iter_mut().find(|o| o.provider == provider) {
+        if admitted {
+            *existing = PoolAttemptOutcome {
+                provider: provider.to_owned(),
+                stage,
+                reason,
+                admitted,
+            };
+        }
+        return;
+    }
+    outcomes.push(PoolAttemptOutcome {
+        provider: provider.to_owned(),
+        stage,
+        reason,
+        admitted,
+    });
+}
+
+/// Render the tried/skipped trail for the final error message, e.g.
+/// `tried: metaai[timeout@json_completion]; skipped: chatgpt[needs_login@candidate_admission]`.
+fn pool_attempt_trail(outcomes: &[PoolAttemptOutcome]) -> Option<String> {
+    let mut tried = Vec::new();
+    let mut skipped = Vec::new();
+    for outcome in outcomes {
+        let entry = format!("{}[{}@{}]", outcome.provider, outcome.reason, outcome.stage);
+        if outcome.admitted {
+            tried.push(entry);
+        } else {
+            skipped.push(entry);
+        }
+    }
+    match (tried.is_empty(), skipped.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!("tried: {}", tried.join(", "))),
+        (true, false) => Some(format!("skipped: {}", skipped.join(", "))),
+        (false, false) => Some(format!(
+            "tried: {}; skipped: {}",
+            tried.join(", "),
+            skipped.join(", ")
+        )),
+    }
+}
+
+/// One terminal gateway chat request: the join key between the
+/// gateway-generated `x-request-id` and a client-supplied idempotency key,
+/// plus the pool outcome trail and elapsed time. Retries sharing one
+/// idempotency key group by `idempotency_key`; every attempt shares the
+/// `request_id` only within one HTTP request.
+struct ChatLifecycle<'a> {
+    metrics: &'a crate::metrics::MetricsRegistry,
+    audit: &'a crate::audit::AuditStore,
+    request_id: &'a str,
+    idempotency_key: Option<&'a str>,
+    model: &'a str,
+    stream: bool,
+    outcome: &'a str,
+    attempts: usize,
+    trail: Option<&'a str>,
+    total_ms: u64,
+}
+
+fn log_chat_lifecycle(lifecycle: ChatLifecycle<'_>) {
+    lifecycle.metrics.record_chat_lifecycle(lifecycle.outcome);
+    lifecycle
+        .audit
+        .annotate(lifecycle.request_id, |annotation| {
+            annotation.model = Some(lifecycle.model.to_owned());
+            annotation.stream = Some(lifecycle.stream);
+            annotation.outcome = Some(lifecycle.outcome.to_owned());
+            annotation.attempts = Some(lifecycle.attempts);
+            annotation.trail = lifecycle.trail.map(str::to_owned);
+        });
+    tracing::info!(
+        request_id = lifecycle.request_id,
+        idempotency_key = ?lifecycle.idempotency_key,
+        model = lifecycle.model,
+        stream = lifecycle.stream,
+        outcome = lifecycle.outcome,
+        attempts = lifecycle.attempts,
+        trail = ?lifecycle.trail,
+        total_ms = lifecycle.total_ms,
+        "chat request lifecycle completed"
+    );
+}
+
+// Stable fixed labels only: never put untrusted browser/provider error text
+// in request-correlated logs, even if an upstream response contains secrets.
+fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static str {
+    use chat_backend::GatewayErrorKind;
+    match kind {
+        Some(GatewayErrorKind::InvalidRequest) => "invalid_request",
+        Some(GatewayErrorKind::ModelNotFound) => MODEL_NOT_FOUND_REASON,
+        Some(GatewayErrorKind::ProviderBusy) => "provider_busy",
+        Some(GatewayErrorKind::ProviderUsageLimited) => USAGE_LIMITED_REASON,
+        Some(GatewayErrorKind::ProviderAccessDenied) => ACCESS_DENIED_REASON,
+        Some(GatewayErrorKind::SessionExpired) => "session_expired",
+        Some(GatewayErrorKind::Challenge) => "challenge",
+        Some(GatewayErrorKind::Timeout) => TIMEOUT_REASON,
+        Some(GatewayErrorKind::Memory) => "memory",
+        Some(GatewayErrorKind::ProviderFailure) => "provider_failure",
+        Some(GatewayErrorKind::ProviderAssetBlocked) => "asset_blocked",
+        Some(GatewayErrorKind::ProviderDocumentDenied) => "document_denied",
+        Some(GatewayErrorKind::ProviderInputRejected) => "input_rejected",
+        Some(GatewayErrorKind::UnsupportedOutput) => "unsupported_output",
+        Some(GatewayErrorKind::ProviderRefused) => "provider_refused",
+        Some(GatewayErrorKind::DeliveryUnknown) => DELIVERY_UNKNOWN_REASON,
+        Some(GatewayErrorKind::BackendUnavailable) => "backend_unavailable",
+        None => "unclassified",
+    }
+}
+
+/// Safe reason label of a provider that declined the request.
+const REFUSED_REASON: &str = "provider_refused";
+/// Safe reason label of a provider whose composer would not hold this prompt.
+const INPUT_REJECTED_REASON: &str = "input_rejected";
+/// Safe reason labels of an account sign-in (OAuth) request that the account
+/// itself does not allow. Sending it again cannot help.
+const USAGE_LIMITED_REASON: &str = "usage_limited";
+const ACCESS_DENIED_REASON: &str = "access_denied";
+const MODEL_NOT_FOUND_REASON: &str = "model_not_found";
+/// Safe reason label of a provider attempt that ran out of time.
+const TIMEOUT_REASON: &str = "timeout";
+/// Safe reason label of a send whose delivery could not be confirmed.
+const DELIVERY_UNKNOWN_REASON: &str = "delivery_unknown";
+
+/// Request-scoped provider outcomes that a retry of the SAME request cannot
+/// change: an explicit refusal, or a composer that would not hold this exact
+/// prompt (live: ChatGPT drops a 15 KB OpenCode build-agent prompt every
+/// time). Provider health is tracked separately; this only stops the pool
+/// from re-sending one request to a provider that already rejected it.
+#[derive(Default)]
+struct RequestRejections {
+    refused: std::collections::HashSet<String>,
+    rejected: std::collections::HashSet<String>,
+    /// A send may have reached a provider: the request must end now.
+    delivery_unknown: bool,
+}
+
+impl RequestRejections {
+    fn note(&mut self, provider: &str, reason: &str) {
+        if reason == REFUSED_REASON {
+            self.refused.insert(provider.to_owned());
+            self.rejected.insert(provider.to_owned());
+        } else if [
+            INPUT_REJECTED_REASON,
+            USAGE_LIMITED_REASON,
+            ACCESS_DENIED_REASON,
+            MODEL_NOT_FOUND_REASON,
+        ]
+        .contains(&reason)
+        {
+            self.rejected.insert(provider.to_owned());
+        } else if reason == DELIVERY_UNKNOWN_REASON {
+            self.delivery_unknown = true;
+        }
+    }
+
+    /// Record a failure of an attempt the backend already admitted. By then
+    /// the prompt may be with the provider: a timeout there (no first
+    /// content, or an unfinished answer) is a possibly delivered send, so it
+    /// ends the request like an unconfirmed send (#1880). Re-sending it would
+    /// put the prompt into the provider conversation twice and repeat any
+    /// connector side effects. Admission-stage timeouts never reach a
+    /// provider page and keep using [`Self::note`].
+    fn note_after_admission(&mut self, provider: &str, reason: &str) {
+        if reason == TIMEOUT_REASON {
+            self.delivery_unknown = true;
+        } else {
+            self.note(provider, reason);
+        }
+    }
+
+    fn contains(&self, provider: &str) -> bool {
+        self.rejected.contains(provider)
+    }
+
+    /// Every candidate already rejected this request: waiting cannot help.
+    fn covers_all(&self, candidates: &[String]) -> bool {
+        !candidates.is_empty() && candidates.iter().all(|name| self.contains(name))
+    }
+
+    /// A provider declined the request and no other candidate produced a
+    /// real attempt that a retry could repeat: each one either rejected this
+    /// request too or was never admitted (cooling down, needs login). A 5xx
+    /// here made OpenCode re-send the refused prompt every ~30 s for minutes
+    /// (live: 9 retries, each refused by Meta AI while ChatGPT cooled down).
+    fn refusal_is_final(&self, candidates: &[String], attempted: &[PoolAttemptOutcome]) -> bool {
+        !self.refused.is_empty()
+            && candidates.iter().all(|name| {
+                self.contains(name)
+                    || attempted
+                        .iter()
+                        .find(|outcome| &outcome.provider == name)
+                        .is_none_or(|outcome| !outcome.admitted)
+            })
+    }
+}
+
+/// HTTP 400 for a request a provider declined while no other provider could
+/// take it. The trail holds only provider names and fixed reason labels,
+/// never upstream text.
+fn all_providers_refused_response(
+    trail: Option<&str>,
+    reference: Option<&str>,
+    tools_offered: bool,
+) -> Response {
+    let mut message = String::from(
+        "a provider declined to answer this request (for example a safety filter) and no other \
+         provider could take it; rephrase or shorten the request, or remove instructions the \
+         provider may reject",
+    );
+    if tools_offered {
+        message.push_str(
+            "; the request offered tools, which not every provider accepts: ordinary chat without \
+             tools may still work (see x_gateway_capabilities in /v1/models)",
+        );
+    }
+    if let Some(trail) = trail {
+        message.push_str(" (");
+        message.push_str(trail);
+        message.push(')');
+    }
+    if let Some(reference) = reference {
+        message.push_str(" [ref ");
+        message.push_str(reference);
+        message.push(']');
+    }
+    crate::api::api_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        REFUSED_REASON,
+        message,
+    )
+}
+
+/// The exact cause when the only candidate is ChatGPT account sign-in: the
+/// user can act on it (sign in, review usage or access, pick a model), so it
+/// is not hidden behind the generic pool error.
+fn account_error(
+    state: &AppState,
+    candidates: &[String],
+    attempted: &[PoolAttemptOutcome],
+) -> Option<chat_backend::GatewayError> {
+    use chat_backend::GatewayErrorKind as Kind;
+    let [provider] = candidates else { return None };
+    if !state.cfg.provider(provider)?.uses_oauth() {
+        return None;
+    }
+    let kind = match attempted.last()?.reason {
+        USAGE_LIMITED_REASON => Kind::ProviderUsageLimited,
+        ACCESS_DENIED_REASON => Kind::ProviderAccessDenied,
+        MODEL_NOT_FOUND_REASON => Kind::ModelNotFound,
+        "session_expired" | "needs_login" => Kind::SessionExpired,
+        _ => return None,
+    };
+    Some(chat_backend::GatewayError::typed(
+        kind,
+        "ChatGPT account request failed",
+        false,
+    ))
+}
+
+/// Persistence failures can carry SQLite statements, owner filesystem paths
+/// and wrapped credentials. The structured log boundary deliberately ignores
+/// the raw anyhow error while retaining one fixed failure category.
+fn persistence_failure_log_category(_error: &anyhow::Error) -> &'static str {
+    "memory_persistence_failed"
+}
+
+/// One failed provider attempt, grouped so the failure logger stays under
+/// the argument-count lint as lifecycle fields grow.
+struct AttemptFailure<'a> {
+    provider_sessions: &'a crate::provider_state::ProviderSessionRegistry,
+    audit: &'a crate::audit::AuditStore,
+    diagnostic_epoch: Option<uuid::Uuid>,
+    request_id: &'a str,
+    idempotency_key: Option<&'a str>,
+    provider: &'a str,
+    stage: &'static str,
+    reason: &'static str,
+    /// Typed cause; `None` when the provider was skipped, not tried.
+    kind: Option<chat_backend::GatewayErrorKind>,
+    provider_started: Instant,
+}
+
+/// The request id is gateway-generated by attach_request_id. Record only
+/// the fixed provider, stage and category, never prompt/message/account data.
+fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
+    let duration_ms = failure
+        .provider_started
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let published = failure.provider_sessions.record_request_failure_in_epoch(
+        failure.diagnostic_epoch,
+        failure.provider,
+        failure.request_id,
+        failure.stage,
+        failure.reason,
+        duration_ms,
+    );
+    tracing::warn!(
+        request_id = failure.request_id,
+        idempotency_key = ?failure.idempotency_key,
+        provider = failure.provider,
+        stage = failure.stage,
+        reason = failure.reason,
+        duration_ms,
+        diagnostic_epoch = ?failure.diagnostic_epoch,
+        published,
+        "provider attempt failed"
+    );
+    failure.audit.span(
+        failure.request_id,
+        "attempt_failed",
+        Some(failure.provider),
+        None,
+        serde_json::json!({
+            "stage": failure.stage,
+            "reason": failure.reason,
+            "outcome": failure.kind.map(|kind| {
+                TurnOutcome::from_error(kind, failure.stage != "backend_admission").label()
+            }),
+            "duration_ms": duration_ms,
+        }),
+    );
+}
+
+#[cfg(test)]
+mod safe_attempt_phase_tests {
+    use super::{
+        persistence_failure_log_category, safe_backend_reason, RequestRejections,
+        INPUT_REJECTED_REASON, TIMEOUT_REASON,
+    };
+    use crate::chat_backend::{GatewayError, GatewayErrorKind};
+
+    #[test]
+    fn persistence_log_category_never_copies_database_or_owner_error() {
+        for source in [
+            "sqlite error: /Users/owner/private/chat.db token=private",
+            "SQL=INSERT INTO messages VALUES ('private user message')",
+            "https://private.example/chat?cookie=secret",
+        ] {
+            let error = anyhow::anyhow!("{source}")
+                .context("owner stored conversation encountered a private error");
+            assert_eq!(
+                persistence_failure_log_category(&error),
+                "memory_persistence_failed"
+            );
+            assert!(!persistence_failure_log_category(&error).contains("private"));
+            assert!(!persistence_failure_log_category(&error).contains("SQL"));
+        }
+    }
+
+    #[test]
+    fn only_post_admission_timeouts_end_the_request_as_delivery_unknown() {
+        let mut admission = RequestRejections::default();
+        admission.note("chatgpt", TIMEOUT_REASON);
+        assert!(
+            !admission.delivery_unknown,
+            "admission never reached a page"
+        );
+        assert!(!admission.contains("chatgpt"));
+
+        let mut admitted = RequestRejections::default();
+        admitted.note_after_admission("chatgpt", TIMEOUT_REASON);
+        assert!(admitted.delivery_unknown);
+
+        let mut other = RequestRejections::default();
+        other.note_after_admission("chatgpt", "backend_unavailable");
+        assert!(!other.delivery_unknown);
+        other.note_after_admission("chatgpt", INPUT_REJECTED_REASON);
+        assert!(other.contains("chatgpt"));
+    }
+
+    #[test]
+    fn typed_backend_labels_never_depend_on_untrusted_message() {
+        let raw = "cookie=secret-session; authorization: bearer secret-token";
+        let error = GatewayError::typed(GatewayErrorKind::ProviderDocumentDenied, raw, false);
+        assert_eq!(safe_backend_reason(Some(error.kind)), "document_denied");
+        let label = safe_backend_reason(Some(GatewayErrorKind::Timeout));
+        assert_eq!(label, "timeout");
+        assert_eq!(safe_backend_reason(None), "unclassified");
+        for kind in [
+            GatewayErrorKind::ProviderAssetBlocked,
+            GatewayErrorKind::ProviderInputRejected,
+            GatewayErrorKind::SessionExpired,
+            GatewayErrorKind::Challenge,
+            GatewayErrorKind::BackendUnavailable,
+            GatewayErrorKind::ProviderBusy,
+        ] {
+            let category = safe_backend_reason(Some(kind));
+            assert!(category.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+            assert!(!category.contains(raw));
+            assert!(!category.contains("secret"));
+        }
+    }
+}
+
+/// OpenAI-visible model identity: the requested model, except `auto`,
+/// which resolves to the serving provider and its default alias so the
+/// client can see who actually served the request. Headers already carry
+/// the provider; the body echo is what clients (and retry logs) display.
+fn serving_model(state: &AppState, provider: &str, req_model: &str) -> String {
+    if req_model.trim().eq_ignore_ascii_case("auto") {
+        let alias = state
+            .cfg
+            .provider(provider)
+            .and_then(|config| config.models.first().cloned())
+            .unwrap_or_else(|| "auto".to_owned());
+        return format!("{provider}/{alias}");
+    }
+    req_model.to_owned()
 }
 
 pub(super) async fn run(
@@ -68,16 +579,114 @@ pub(super) async fn run(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("unknown")
         .to_owned();
+    let idempotency_key = headers
+        .get("x-idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let request_started = Instant::now();
+    // Capture before any request-level await. A worker replacement may occur
+    // while context or candidate admission is waiting; never retag that work.
+    let diagnostic_epoch = state.provider_sessions.request_diagnostic_epoch();
     let PreparedChatRequest {
         req,
         owner_key_id,
         conversation_id,
     } = match prepare_chat_request(&headers, auth_context.as_ref(), body) {
         Ok(prepared) => prepared,
-        Err(response) => return *response,
+        Err(response) => {
+            log_chat_lifecycle(ChatLifecycle {
+                metrics: &state.metrics,
+                audit: &state.audit,
+                request_id: &request_id,
+                idempotency_key: idempotency_key.as_deref(),
+                model: "unknown",
+                stream: false,
+                outcome: "validation_error",
+                attempts: 0,
+                trail: None,
+                total_ms: request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            });
+            return *response;
+        }
     };
 
+    let reported_kind = headers
+        .get("x-chat-gateway-request-kind")
+        .and_then(|value| value.to_str().ok());
+    let request_kind = crate::metrics::chat_request_kind(reported_kind);
+    state.metrics.record_chat_request(reported_kind, req.stream);
+    let input_bytes: usize = req
+        .messages
+        .iter()
+        .map(|message| message.content.len())
+        .sum();
+    tracing::info!(request_id = %request_id, idempotency_key = ?idempotency_key, request_kind, stream = req.stream, message_count = req.messages.len(), input_bytes, "chat request accepted");
+    state.audit.annotate(&request_id, |annotation| {
+        annotation.owner_key_id = Some(owner_key_id.clone());
+        annotation.model = Some(req.model.clone());
+        annotation.request_kind = Some(request_kind.to_owned());
+        annotation.stream = Some(req.stream);
+    });
+    let log_lifecycle =
+        |model: &str, stream: bool, outcome: &'static str, attempts: usize, trail: Option<&str>| {
+            log_chat_lifecycle(ChatLifecycle {
+                metrics: &state.metrics,
+                audit: &state.audit,
+                request_id: &request_id,
+                idempotency_key: idempotency_key.as_deref(),
+                model,
+                stream,
+                outcome,
+                attempts,
+                trail,
+                total_ms: request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            });
+        };
+
+    if let Some(selection) = req.tool_selection.filter(|selection| selection.reduced()) {
+        state.audit.span(
+            &request_id,
+            "tool_selection",
+            None,
+            None,
+            serde_json::json!({
+                "offered": selection.offered,
+                "not_allowed": selection.not_allowed,
+                "over_budget": selection.over_budget,
+                "parameter_notes_dropped": selection.notes_dropped,
+            }),
+        );
+    }
+
+    let canonical_only = req.conversation_mode == Some(ConversationMode::Canonical);
+    let max_context_budget = chat_service::context_budget_for(request_kind, &req.messages);
+    let context_token_budget = match crate::conversation_harness::context_budget_for_request(
+        max_context_budget,
+        req.tool_set.as_ref(),
+        &req.messages,
+        canonical_only,
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            state.audit.span(
+                &request_id,
+                "context_budget_rejected",
+                None,
+                None,
+                serde_json::json!({
+                    "required_tokens": error.required_tokens,
+                    "available_tokens": error.available_tokens,
+                }),
+            );
+            log_lifecycle(&req.model, req.stream, "validation_error", 0, None);
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "context_budget_exceeded",
+                "the current request and required conversation instructions exceed the context limit; start a new session or send less in one turn",
+            );
+        }
+    };
     let chat_service::PreparedChatContext {
         memory_egress_policy,
         personal_memory_items,
@@ -85,19 +694,26 @@ pub(super) async fn run(
         prompt,
         windowed,
         has_history,
-        stored_messages,
+        dispatch_evidence,
+        snapshot_identity,
     } = match chat_service::prepare_chat_context(
         &state,
         &owner_key_id,
         conversation_id.as_deref(),
         &req.messages,
+        canonical_only,
+        context_token_budget,
     )
     .await
     {
         Ok(prepared) => prepared,
-        Err(response) => return *response,
+        Err(response) => {
+            log_lifecycle(&req.model, req.stream, "validation_error", 0, None);
+            return *response;
+        }
     };
 
+    let snapshot_marker = dispatch_evidence.marker.clone();
     let (candidates, provider_model) = match chat_service::resolve_chat_candidates(
         &state,
         &owner_key_id,
@@ -108,188 +724,651 @@ pub(super) async fn run(
     .await
     {
         Ok(result) => result,
-        Err(response) => return *response,
+        Err(response) => {
+            log_lifecycle(&req.model, req.stream, "validation_error", 0, None);
+            return *response;
+        }
+    };
+
+    // Refusal-aware routing (#1951): a provider that refused this
+    // conversation or prompt shape recently is tried after the others.
+    let refusal_keys = crate::refusal_memory::RefusalMemory::keys(
+        &owner_key_id,
+        conversation_id.as_deref(),
+        &req.messages,
+    );
+    let mut candidates = candidates;
+    let demoted = state.refusal_memory.demote(&refusal_keys, &mut candidates);
+    if !demoted.is_empty() {
+        state.audit.span(
+            &request_id,
+            "refusal_routing",
+            None,
+            None,
+            serde_json::json!({ "demoted": demoted }),
+        );
+        tracing::info!(
+            request_id = %request_id,
+            idempotency_key = ?idempotency_key,
+            demoted = ?demoted,
+            "providers that recently refused this conversation are tried last"
+        );
+    }
+    let remember_refusal = |provider: &str, reason: &str| {
+        if reason == REFUSED_REASON {
+            state.refusal_memory.remember(&refusal_keys, provider);
+        }
     };
 
     let candidate_count = candidates.len();
-    let mut busy_count = 0usize;
-    let mut last_err: Option<String> = None;
-    for provider_name in candidates {
-        let preserve_backend_error = candidate_count == 1
-            && state
-                .cfg
-                .provider(&provider_name)
-                .is_some_and(|p| p.uses_oauth());
-        if preserve_backend_error
-            && state.provider_sessions.status(&provider_name).state
-                == crate::provider_state::ProviderSessionState::NeedsLogin
-        {
-            return chat_backend::GatewayError::session_expired(
-                "ChatGPT account connection required",
-            )
-            .into_response();
-        }
-        let chat_service::CandidateAttempt {
-            permit,
-            queue_ms,
-            prompt: provider_prompt,
-            thread_url,
-            timeout: provider_timeout,
-        } = match chat_service::prepare_candidate_attempt(chat_service::CandidateAttemptRequest {
-            state: &state,
-            provider: &provider_name,
-            owner_key_id: &owner_key_id,
-            conversation_id: conversation_id.as_deref(),
-            model: &req.model,
-            stored_messages: &stored_messages,
-            incoming_messages: &req.messages,
-            token_budget: context_token_budget,
-            replay_prompt: &prompt,
-            policy: &memory_egress_policy,
-            personal_memory_items: &personal_memory_items,
-        })
-        .await
-        {
-            Ok(attempt) => attempt,
-            Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
-                if busy {
-                    busy_count += 1;
-                }
-                last_err = Some(message);
+    // Pool loop: when a full candidate pass admits nothing, wait for the
+    // earliest recoverable provider instead of failing fast, up to the
+    // configured availability budget. Candidates stay in rank order, so the
+    // next pass retries the highest-rank recovered provider first and the
+    // pool head fails back to it automatically.
+    let availability_budget =
+        std::time::Duration::from_secs(state.cfg.server.availability_wait_seconds);
+    let availability_deadline = request_started + availability_budget;
+    // Once a provider refused this request, wait longer for another
+    // candidate's cooldown instead of failing the refused turn (#1951).
+    let refusal_deadline = if state.cfg.server.availability_wait_seconds == 0 {
+        availability_deadline
+    } else {
+        request_started
+            + availability_budget.max(std::time::Duration::from_secs(
+                state.cfg.server.refusal_wait_seconds,
+            ))
+    };
+    // Only busy slots (held by in-flight requests, which will finish): queue
+    // for them up to busy_wait_seconds instead of failing with 429.
+    let busy_deadline = if state.cfg.server.availability_wait_seconds == 0 {
+        availability_deadline
+    } else {
+        request_started
+            + availability_budget.max(std::time::Duration::from_secs(
+                state.cfg.server.busy_wait_seconds,
+            ))
+    };
+    // Assigned at the top of every pool pass before any break; the loop
+    // always executes its body at least once. `attempted` accumulates the
+    // per-provider trail across passes (admissions win over later skips).
+    let mut busy_count: usize;
+    let mut last_err: Option<String>;
+    let mut attempted: Vec<PoolAttemptOutcome> = Vec::new();
+    // Providers that explicitly declined or could not take THIS request.
+    // Both are deterministic for the same prompt, so without this the
+    // availability loop re-sent it to the same provider every second until
+    // the budget expired (live: 4 refusals in 30 s).
+    let mut rejections = RequestRejections::default();
+    let pool_all_busy = 'pool: loop {
+        busy_count = 0;
+        last_err = None;
+        for provider_name in candidates.clone() {
+            if rejections.contains(&provider_name) {
                 continue;
             }
-            Err(chat_service::CandidateAttemptError::Fatal(response)) => return *response,
-        };
-
-        let provider_started = Instant::now();
-        let mut rx = match state
-            .chat_service
-            .stream_with_timeout(
-                BackendRequest {
-                    provider: match ProviderId::new(provider_name.clone()) {
-                        Some(provider) => provider,
-                        None => {
-                            last_err = Some(
-                                "provider router returned an invalid provider identifier"
-                                    .to_owned(),
-                            );
-                            continue;
-                        }
-                    },
-                    prompt: provider_prompt.clone(),
-                    model: provider_model.clone(),
-                    has_history: has_history && thread_url.is_some(),
-                    thread_url,
+            // Newer request IDs fence late failures from older same-provider work.
+            // No upstream text or credential values are used for diagnostics.
+            state.provider_sessions.begin_request_attempt_in_epoch(
+                diagnostic_epoch,
+                &provider_name,
+                &request_id,
+            );
+            let chat_service::CandidateAttempt {
+                permit,
+                queue_ms,
+                prompt: provider_prompt,
+                thread_url,
+                timeout: provider_timeout,
+                idle_timeout: provider_idle_timeout,
+            } = match chat_service::prepare_candidate_attempt(
+                chat_service::CandidateAttemptRequest {
+                    state: &state,
+                    provider: &provider_name,
+                    owner_key_id: &owner_key_id,
+                    conversation_id: conversation_id.as_deref(),
+                    admission_identity: &snapshot_identity,
+                    model: &req.model,
+                    dispatch_evidence: &dispatch_evidence,
+                    token_budget: context_token_budget,
+                    replay_prompt: &prompt,
+                    policy: &memory_egress_policy,
+                    personal_memory_items: &personal_memory_items,
                 },
-                provider_timeout,
             )
             .await
-        {
-            Ok(rx) => rx,
-            Err(e) => {
-                chat_service::record_backend_admission_error(
-                    &state.provider_sessions,
-                    &state.metrics,
-                    &provider_name,
-                    &e,
-                    queue_ms,
-                    provider_started,
-                    request_started,
-                );
-                if preserve_backend_error {
-                    return e.into_response();
+            {
+                Ok(attempt) => attempt.with_tool_protocol(req.tool_set.as_ref()),
+                Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
+                    if busy {
+                        busy_count += 1;
+                    }
+                    // Distinguish a login-gated skip from a cooling-down one:
+                    // the former can never recover by waiting.
+                    let skip_reason = if busy {
+                        "provider_busy"
+                    } else if state.provider_sessions.status(&provider_name).state
+                        == crate::provider_state::ProviderSessionState::NeedsLogin
+                    {
+                        "needs_login"
+                    } else {
+                        "candidate_skipped"
+                    };
+                    note_pool_attempt(
+                        &mut attempted,
+                        &provider_name,
+                        "candidate_admission",
+                        skip_reason,
+                        false,
+                    );
+                    record_safe_attempt_failure(AttemptFailure {
+                        provider_sessions: &state.provider_sessions,
+                        audit: &state.audit,
+                        diagnostic_epoch,
+                        request_id: &request_id,
+                        idempotency_key: idempotency_key.as_deref(),
+                        provider: &provider_name,
+                        stage: "candidate_admission",
+                        reason: if busy {
+                            "provider_busy"
+                        } else {
+                            "candidate_skipped"
+                        },
+                        kind: busy.then_some(chat_backend::GatewayErrorKind::ProviderBusy),
+                        provider_started: request_started,
+                    });
+                    last_err = Some(message);
+                    continue;
                 }
-                last_err = Some(e.to_string());
-                continue;
-            }
-        };
+                Err(chat_service::CandidateAttemptError::Fatal(response)) => {
+                    log_lifecycle(
+                        &req.model,
+                        req.stream,
+                        "error",
+                        attempted.len() + 1,
+                        pool_attempt_trail(&attempted).as_deref(),
+                    );
+                    return *response;
+                }
+            };
+            // A claimed permit means this provider was genuinely tried
+            // (backend admission may still fail after this point).
 
-        let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
-        if req.stream {
-            let first_chunk_timeout = provider_timeout.saturating_sub(provider_started.elapsed());
-            let first = match chat_service::classify_initial_stream_event(
-                first_event(&mut rx, first_chunk_timeout).await,
-            ) {
-                Ok(chunk) => chunk,
-                Err((message, gateway_error)) => {
-                    record_attempt_error(
+            let provider_started = Instant::now();
+            let mut diagnostics = chat_service::AttemptDiagnostics::new(
+                request_id.clone(),
+                provider_name.clone(),
+                provider_started,
+                if req.stream {
+                    chat_service::AttemptTransport::Sse
+                } else {
+                    chat_service::AttemptTransport::Json
+                },
+            )
+            .with_diagnostic_epoch(diagnostic_epoch)
+            .with_idempotency_key(idempotency_key.clone())
+            .with_execution_receipt_required(
+                state
+                    .chat_service
+                    .requires_execution_receipt(&provider_name),
+            )
+            .with_audit(state.audit.sink(&request_id));
+            let harness = crate::conversation_harness::diagnostics(req.tool_set.as_ref());
+            diagnostics.audit_dispatch(
+                &provider_prompt,
+                serde_json::json!({
+                    "queue_ms": queue_ms,
+                    "model": provider_model,
+                    "continues_thread": has_history && thread_url.is_some(),
+                    "timeout_ms": provider_timeout.as_millis().min(u64::MAX as u128) as u64,
+                    "harness_version": harness.version,
+                    "harness_contract_sha256": harness.contract_hash,
+                    "harness_contract_bytes": harness.contract_bytes,
+                    "tool_catalog_bytes": harness.tool_catalog_bytes,
+                    "harness_instruction_bytes": harness.total_instruction_bytes,
+                }),
+            );
+            state.audit.annotate(&request_id, |annotation| {
+                annotation.provider = Some(provider_name.clone());
+            });
+            let follow_up_base = if thread_url.is_some() {
+                crate::tool_calls::with_protocol(req.tool_set.as_ref(), prompt.clone())
+            } else {
+                provider_prompt.clone()
+            };
+            // Only an agent turn is steered back to tool use: a compaction,
+            // title or generate request must keep its text answer even when
+            // the conversation holds tool results (#1984).
+            let nudge_eligible = matches!(request_kind, "primary" | "unspecified");
+            let tool_nudge_plan = req.tool_set.as_ref().filter(|_| nudge_eligible).map(|_| {
+                follow_up::FollowUpPlan::tool_nudge(
+                    follow_up_base.clone(),
+                    &provider_model,
+                    provider_timeout,
+                    // Only while results are being returned: a later user turn
+                    // (or an unlabelled summary request) may end in text.
+                    req.messages
+                        .last()
+                        .is_some_and(|message| message.role == "tool"),
+                )
+            });
+            let follow_up_plan = follow_up::FollowUpPlan::for_attempt(
+                &state,
+                &provider_name,
+                follow_up_base,
+                &provider_model,
+                provider_timeout,
+            );
+            let backend_admission_started = Instant::now();
+            let backend_admission = state
+                .chat_service
+                .observed_stream_with_timeout(
+                    BackendRequest {
+                        provider: match ProviderId::new(provider_name.clone()) {
+                            Some(provider) => provider,
+                            None => {
+                                last_err = Some(
+                                    "provider router returned an invalid provider identifier"
+                                        .to_owned(),
+                                );
+                                continue;
+                            }
+                        },
+                        prompt: provider_prompt.clone(),
+                        model: provider_model.clone(),
+                        has_history: has_history && thread_url.is_some(),
+                        thread_url,
+                    },
+                    provider_timeout,
+                    diagnostics.correlation(),
+                )
+                .await;
+            state.metrics.record_chat_phase(
+                &provider_name,
+                "backend_admission",
+                backend_admission_started
+                    .elapsed()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            );
+            let chat_backend::ObservedChatStream {
+                events: mut rx,
+                thread_observation,
+                worker_receipts,
+            } = match backend_admission {
+                Ok(stream) => stream,
+                Err(e) => {
+                    diagnostics.backend_admission_failed(&e);
+                    chat_service::record_backend_admission_error(
                         &state.provider_sessions,
                         &state.metrics,
-                        &provider_name,
-                        gateway_error.as_ref(),
+                        &mut diagnostics,
+                        &e,
                         queue_ms,
                         provider_started,
                         request_started,
                     );
-                    if preserve_backend_error {
-                        if let Some(error) = gateway_error {
-                            return error.into_response();
-                        }
-                    }
-                    last_err = Some(message);
+                    let admission_reason = safe_backend_reason(Some(e.kind));
+                    rejections.note(&provider_name, admission_reason);
+                    remember_refusal(&provider_name, admission_reason);
+                    note_pool_attempt(
+                        &mut attempted,
+                        &provider_name,
+                        "backend_admission",
+                        admission_reason,
+                        true,
+                    );
+                    record_safe_attempt_failure(AttemptFailure {
+                        provider_sessions: &state.provider_sessions,
+                        audit: &state.audit,
+                        diagnostic_epoch,
+                        request_id: &request_id,
+                        idempotency_key: idempotency_key.as_deref(),
+                        provider: &provider_name,
+                        stage: "backend_admission",
+                        reason: admission_reason,
+                        kind: Some(e.kind),
+                        provider_started,
+                    });
+                    last_err = Some(e.to_string());
                     continue;
                 }
             };
-            first_stream_chunk = Some(first);
-        }
+            // Current OpenCode instructions are replayed from gateway history on
+            // every turn; never certify or reuse an upstream thread for this mode.
+            let thread_observation = if canonical_only {
+                None
+            } else {
+                thread_observation
+            };
 
-        let new_conv_id = conversation_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            diagnostics.attach_worker_receipts(worker_receipts);
+            diagnostics.backend_admitted();
 
-        if req.stream {
-            return streamed_provider_response(StreamingAttempt {
-                state: state.clone(),
-                owner_key_id: owner_key_id.clone(),
-                windowed: windowed.clone(),
-                provider: provider_name.clone(),
-                model: req.model.clone(),
-                provider_model: provider_model.clone(),
-                conversation_id: new_conv_id,
-                request_id: request_id.clone(),
+            let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
+            if req.stream {
+                let first_chunk_timeout =
+                    provider_timeout.saturating_sub(provider_started.elapsed());
+                let first_event = first_event(&mut rx, first_chunk_timeout).await;
+                let first_failure_reason = match &first_event {
+                    chat_service::FirstEvent::Timeout => TIMEOUT_REASON,
+                    chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
+                    chat_service::FirstEvent::EmptyCompletion => "empty_completion",
+                    chat_service::FirstEvent::Closed => "stream_closed_before_content",
+                    chat_service::FirstEvent::Chunk(_) => "unclassified",
+                };
+                let first_failure_kind = match &first_event {
+                    chat_service::FirstEvent::Timeout => {
+                        Some(chat_backend::GatewayErrorKind::Timeout)
+                    }
+                    chat_service::FirstEvent::Error(error) => Some(error.kind),
+                    chat_service::FirstEvent::EmptyCompletion
+                    | chat_service::FirstEvent::Closed => {
+                        Some(chat_backend::GatewayErrorKind::ProviderFailure)
+                    }
+                    chat_service::FirstEvent::Chunk(_) => None,
+                };
+                diagnostics.observe_first_event(&first_event);
+                let first = match chat_service::classify_initial_stream_event(first_event) {
+                    Ok(chunk) => chunk,
+                    Err((message, gateway_error)) => {
+                        record_attempt_error(
+                            &state.provider_sessions,
+                            &state.metrics,
+                            &mut diagnostics,
+                            gateway_error.as_ref(),
+                            queue_ms,
+                            provider_started,
+                            request_started,
+                        );
+                        rejections.note_after_admission(&provider_name, first_failure_reason);
+                        remember_refusal(&provider_name, first_failure_reason);
+                        note_pool_attempt(
+                            &mut attempted,
+                            &provider_name,
+                            "first_stream_event",
+                            first_failure_reason,
+                            true,
+                        );
+                        record_safe_attempt_failure(AttemptFailure {
+                            provider_sessions: &state.provider_sessions,
+                            audit: &state.audit,
+                            diagnostic_epoch,
+                            request_id: &request_id,
+                            idempotency_key: idempotency_key.as_deref(),
+                            provider: &provider_name,
+                            stage: "first_stream_event",
+                            reason: first_failure_reason,
+                            kind: first_failure_kind,
+                            provider_started,
+                        });
+                        last_err = Some(message);
+                        if rejections.delivery_unknown {
+                            break 'pool false;
+                        }
+                        continue;
+                    }
+                };
+                state.metrics.record_request_first_content(
+                    &provider_name,
+                    request_kind,
+                    true,
+                    request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                );
+                first_stream_chunk = Some(first);
+            }
+
+            let new_conv_id = conversation_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+            if req.stream {
+                let mut dispatched = attempted.clone();
+                note_pool_attempt(
+                    &mut dispatched,
+                    &provider_name,
+                    "stream_dispatched",
+                    "success",
+                    true,
+                );
+                let dispatch_trail = pool_attempt_trail(&dispatched);
+                state.refusal_memory.forget(&refusal_keys, &provider_name);
+                tracing::info!(
+                    request_id = %request_id,
+                    idempotency_key = ?idempotency_key,
+                    provider = %provider_name,
+                    attempts = dispatched.len(),
+                    trail = ?dispatch_trail,
+                    "chat request dispatched to stream"
+                );
+                return streamed_provider_response(StreamingAttempt {
+                    state: state.clone(),
+                    owner_key_id: owner_key_id.clone(),
+                    windowed: windowed.clone(),
+                    snapshot_marker: snapshot_marker.clone(),
+                    snapshot_identity: snapshot_identity.clone(),
+                    provider: provider_name.clone(),
+                    model: req.model.clone(),
+                    provider_model: provider_model.clone(),
+                    conversation_id: new_conv_id,
+                    request_id: request_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    attempt_trail: dispatch_trail,
+                    attempt_count: dispatched.len(),
+                    request_started,
+                    provider_started,
+                    completion_timeout: provider_timeout,
+                    queue_ms,
+                    prompt_tokens: estimate_tokens(&provider_prompt),
+                    permit,
+                    receiver: rx,
+                    thread_observation,
+                    first_chunk: first_stream_chunk
+                        .expect("streaming path prefetches its first chunk"),
+                    diagnostics,
+                    diagnostic_epoch,
+                    idle_timeout: provider_idle_timeout,
+                    response_model: serving_model(&state, &provider_name, &req.model),
+                    follow_up: follow_up_plan,
+                    tools: req.tool_set.clone(),
+                    tool_nudge: tool_nudge_plan,
+                    ignored_parameters: req.ignored_parameters(),
+                    include_usage: req.include_usage(),
+                });
+            }
+
+            // Keep the exclusive provider permit until the JSON attempt has fully
+            // finished. Only an error before the first content can use failover.
+            let response = json_provider_response(JsonAttempt {
+                request_kind,
+                state: &state,
+                owner_key_id: &owner_key_id,
+                windowed: &windowed,
+                snapshot_marker: &snapshot_marker,
+                snapshot_identity: &snapshot_identity,
+                provider: &provider_name,
+                model: &req.model,
+                provider_model: &provider_model,
+                conversation_id: &new_conv_id,
+                request_id: &request_id,
+                idempotency_key: idempotency_key.as_deref(),
                 request_started,
                 provider_started,
                 completion_timeout: provider_timeout,
                 queue_ms,
                 prompt_tokens: estimate_tokens(&provider_prompt),
-                permit,
                 receiver: rx,
-                first_chunk: first_stream_chunk.expect("streaming path prefetches its first chunk"),
-            });
-        }
-
-        // Keep the exclusive provider permit until the JSON attempt has fully
-        // finished. Only an error before the first content can use failover.
-        let response = json_provider_response(JsonAttempt {
-            state: &state,
-            owner_key_id: &owner_key_id,
-            windowed: &windowed,
-            provider: &provider_name,
-            model: &req.model,
-            provider_model: &provider_model,
-            conversation_id: &new_conv_id,
-            request_id: &request_id,
-            request_started,
-            provider_started,
-            completion_timeout: provider_timeout,
-            queue_ms,
-            prompt_tokens: estimate_tokens(&provider_prompt),
-            receiver: rx,
-            preserve_backend_error,
-        })
-        .await;
-        match response {
-            Ok(response) => return response,
-            Err(message) => {
-                last_err = Some(message);
-                continue;
+                thread_observation,
+                diagnostics,
+                diagnostic_epoch,
+                idle_timeout: provider_idle_timeout,
+                response_model: serving_model(&state, &provider_name, &req.model),
+                follow_up: follow_up_plan,
+                tools: req.tool_set.clone(),
+                tool_nudge: tool_nudge_plan,
+                ignored_parameters: req.ignored_parameters(),
+            })
+            .await;
+            match response {
+                Ok(response) => {
+                    if response.status().is_success() {
+                        state.refusal_memory.forget(&refusal_keys, &provider_name);
+                    }
+                    let mut succeeded = attempted.clone();
+                    note_pool_attempt(
+                        &mut succeeded,
+                        &provider_name,
+                        "json_completion",
+                        "success",
+                        true,
+                    );
+                    log_lifecycle(
+                        &req.model,
+                        false,
+                        "success",
+                        succeeded.len(),
+                        pool_attempt_trail(&succeeded).as_deref(),
+                    );
+                    return response;
+                }
+                Err((message, kind)) => {
+                    rejections.note_after_admission(&provider_name, safe_backend_reason(kind));
+                    remember_refusal(&provider_name, safe_backend_reason(kind));
+                    note_pool_attempt(
+                        &mut attempted,
+                        &provider_name,
+                        "json_completion",
+                        safe_backend_reason(kind),
+                        true,
+                    );
+                    last_err = Some(message);
+                    if rejections.delivery_unknown {
+                        break 'pool false;
+                    }
+                    continue;
+                }
             }
         }
-    }
 
-    if candidate_count > 0 && busy_count == candidate_count {
+        // Every candidate rejected this request: waiting cannot change that.
+        if rejections.covers_all(&candidates) {
+            break 'pool false;
+        }
+        // A full pool pass admitted nothing. Wait for the earliest
+        // recoverable provider while inside the availability budget;
+        // otherwise fall through to the historical error mapping below.
+        let all_busy = candidate_count > 0 && busy_count == candidate_count;
+        let pool_head = candidates.first().map(String::as_str).unwrap_or("pool");
+        // Only providers that can still take THIS request decide the wait: a
+        // provider that already refused it looks available but is skipped,
+        // which made the pool spin 1 s at a time until the budget ran out
+        // instead of waiting for the real cooldown (#1938).
+        let pool_deadline = if rejections.refused.is_empty() {
+            availability_deadline
+        } else {
+            refusal_deadline
+        };
+        let admissible: Vec<String> = candidates
+            .iter()
+            .filter(|name| !rejections.contains(name))
+            .cloned()
+            .collect();
+        match chat_service::availability_decision(&state, &admissible) {
+            chat_service::AvailabilityDecision::Admit => {
+                // Apparent availability but the pass admitted nothing
+                // (permit race, pacing, worker flap). Back off briefly so a
+                // tight loop cannot hot-spin inside the budget. When every
+                // candidate is only busy, the slot frees when its request
+                // ends: queue for it on the longer busy budget.
+                const ADMIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+                let deadline = if all_busy {
+                    pool_deadline.max(busy_deadline)
+                } else {
+                    pool_deadline
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining < ADMIT_BACKOFF {
+                    break 'pool all_busy;
+                }
+                let step = ADMIT_BACKOFF.min(remaining);
+                state.audit.span(
+                    &request_id,
+                    "availability_wait",
+                    None,
+                    None,
+                    serde_json::json!({ "wait_ms": step.as_millis().min(u64::MAX as u128) as u64, "reason": if all_busy { "provider_busy" } else { "admitted_nothing" } }),
+                );
+                state.metrics.record_chat_phase(
+                    pool_head,
+                    "availability_wait",
+                    step.as_millis().min(u64::MAX as u128) as u64,
+                );
+                tokio::time::sleep(step).await;
+            }
+            chat_service::AvailabilityDecision::Wait(wait) => {
+                let remaining = pool_deadline.saturating_duration_since(Instant::now());
+                let step = wait.min(remaining);
+                if step.is_zero() {
+                    break 'pool all_busy;
+                }
+                state.audit.span(
+                    &request_id,
+                    "availability_wait",
+                    None,
+                    None,
+                    serde_json::json!({ "wait_ms": step.as_millis().min(u64::MAX as u128) as u64, "reason": "providers_cooling_down" }),
+                );
+                tracing::info!(
+                    request_id = %request_id,
+                    idempotency_key = ?idempotency_key,
+                    wait_ms = step.as_millis().min(u64::MAX as u128) as u64,
+                    attempted_providers = ?attempted,
+                    "all pool providers cooling down; waiting for recovery before retry"
+                );
+                state.metrics.record_chat_phase(
+                    pool_head,
+                    "availability_wait",
+                    step.as_millis().min(u64::MAX as u128) as u64,
+                );
+                tokio::time::sleep(step).await;
+            }
+            chat_service::AvailabilityDecision::Exhausted => break 'pool all_busy,
+        }
+    };
+    if rejections.delivery_unknown {
+        // The prompt may already be with the provider (live: one OpenCode
+        // prompt reached ChatGPT twice via failover + client retry and its
+        // GitHub connector opened two PRs). End with a non-retryable 424.
+        tracing::warn!(
+            request_id = %request_id,
+            idempotency_key = ?idempotency_key,
+            attempted_providers = ?attempted,
+            "provider delivery unknown; not failing over or inviting a retry"
+        );
+        log_lifecycle(
+            &req.model,
+            req.stream,
+            "delivery_unknown",
+            attempted.len(),
+            pool_attempt_trail(&attempted).as_deref(),
+        );
+        return chat_backend::GatewayError::typed(
+            chat_backend::GatewayErrorKind::DeliveryUnknown,
+            "provider did not confirm or finish the submitted prompt; it may have been delivered",
+            false,
+        )
+        .into_response();
+    }
+    if pool_all_busy {
         // The typed backend boundary preserves the historical OpenAI error
         // code, message, and Retry-After without duplicating HTTP rendering.
+        log_lifecycle(
+            &req.model,
+            req.stream,
+            "busy",
+            attempted.len(),
+            pool_attempt_trail(&attempted).as_deref(),
+        );
         return chat_backend::GatewayError::provider_busy("provider slots exhausted")
             .into_response();
     }
@@ -299,12 +1378,86 @@ pub(super) async fn run(
     // to the API client, since it can contain account/session metadata or
     // credentials. The request ID and per-provider outcome metrics provide
     // safe correlation without exposing raw upstream diagnostics.
+    //
+    // Tell OpenAI-compatible clients when to come back: the pool already
+    // tracks each degraded provider's cooldown, so publish the earliest
+    // one. A retry then has the best chance of admission instead of
+    // hot-looping against a cooling pool.
+    let retry_after_secs = match chat_service::availability_decision(&state, &candidates) {
+        chat_service::AvailabilityDecision::Wait(wait) => {
+            Some(wait.as_secs().saturating_add(1).max(1))
+        }
+        chat_service::AvailabilityDecision::Admit
+        | chat_service::AvailabilityDecision::Exhausted => None,
+    };
+
+    // Same reference shape as a delivered answer, naming the last provider
+    // tried, so a failed turn can be traced in the request audit too.
+    let failure_reference = state.cfg.server.response_reference.then(|| {
+        crate::response_ref::reference(
+            attempted
+                .last()
+                .map(|outcome| outcome.provider.as_str())
+                .unwrap_or("gateway"),
+            None,
+            conversation_id.as_deref().unwrap_or_default(),
+            &request_id,
+        )
+    });
+    if rejections.refusal_is_final(&candidates, &attempted) {
+        // An eligible provider declined this exact request and no other
+        // candidate made an attempt a retry could repeat. Like an
+        // OpenAI content-policy refusal it is a 4xx: retrying the same
+        // request cannot succeed, and clients do not retry 4xx (OpenCode
+        // retried the previous 502 eleven times in seven minutes).
+        tracing::warn!(
+            request_id = %request_id,
+            idempotency_key = ?idempotency_key,
+            attempted_providers = ?attempted,
+            "every eligible provider declined the request"
+        );
+        log_lifecycle(
+            &req.model,
+            req.stream,
+            "refused",
+            attempted.len(),
+            pool_attempt_trail(&attempted).as_deref(),
+        );
+        return all_providers_refused_response(
+            pool_attempt_trail(&attempted).as_deref(),
+            failure_reference.as_deref(),
+            req.tool_set.is_some(),
+        );
+    }
+
+    // The final attempt error may originate from a provider HTML page, a
+    // browser driver, or a transient transport failure. Never echo it back
+    // to the API client, since it can contain account/session metadata or
+    // credentials. The request ID and per-provider outcome metrics provide
+    // safe correlation without exposing raw upstream diagnostics.
     tracing::warn!(
         request_id = %request_id,
+        idempotency_key = ?idempotency_key,
         had_provider_error = last_err.is_some(),
+        attempted_providers = ?attempted,
         "all eligible provider attempts exhausted"
     );
-    unavailable_provider_response(last_err.as_deref())
+    log_lifecycle(
+        &req.model,
+        req.stream,
+        "error",
+        attempted.len(),
+        pool_attempt_trail(&attempted).as_deref(),
+    );
+    if let Some(error) = account_error(&state, &candidates, &attempted) {
+        return error.into_response();
+    }
+    unavailable_provider_response(
+        last_err.as_deref(),
+        retry_after_secs,
+        pool_attempt_trail(&attempted).as_deref(),
+        failure_reference.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -351,6 +1504,7 @@ mod first_stream_admission_tests {
         let chunk = chat_backend::ChatEvent {
             content: "hello".to_owned(),
             done: false,
+            provider_tool_calls: 0,
         };
         assert_eq!(
             chat_service::classify_initial_stream_event(FirstEvent::Chunk(chunk.clone())).unwrap(),
@@ -501,24 +1655,31 @@ mod completion_response_builder_tests {
 
     #[test]
     fn sse_role_content_and_terminal_chunks_share_identity_and_openai_shape() {
-        let conversation = "fixture-conversation-123";
+        let identity = CompletionIdentity::new();
         let model = "fixture-model";
         let role = sse_completion_chunk(
-            conversation,
+            &identity,
             model,
             serde_json::json!({ "role": "assistant" }),
             None,
         );
         let content = sse_completion_chunk(
-            conversation,
+            &identity,
             model,
             serde_json::json!({ "content": "fixture output" }),
             None,
         );
-        let finish = sse_completion_chunk(conversation, model, serde_json::json!({}), Some("stop"));
+        let finish = sse_completion_chunk(&identity, model, serde_json::json!({}), Some("stop"));
 
         for chunk in [&role, &content, &finish] {
-            assert_eq!(chunk["id"], "chatcmpl-fixture-");
+            assert_eq!(chunk["id"], role["id"]);
+            assert_eq!(chunk["created"], role["created"]);
+            let id = chunk["id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("chatcmpl-")
+                .unwrap();
+            assert!(uuid::Uuid::parse_str(id).is_ok());
             assert_eq!(chunk["model"], model);
             assert_eq!(chunk["object"], "chat.completion.chunk");
             assert_eq!(chunk["choices"][0]["index"], 0);
@@ -539,8 +1700,20 @@ mod completion_response_builder_tests {
     fn json_response_preserves_usage_and_conversation_identity() {
         let conversation_id = "fixture-conversation-123";
         let content = "Hello from a fixture";
-        let body = json_completion_body(conversation_id, "fixture-model", content, 11);
-        assert_eq!(body["id"], "chatcmpl-fixture-");
+        let body = json_completion_body(
+            &CompletionIdentity::new(),
+            conversation_id,
+            "fixture-request-123",
+            "fixture-model",
+            content,
+            11,
+        );
+        let id = body["id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("chatcmpl-")
+            .unwrap();
+        assert!(uuid::Uuid::parse_str(id).is_ok());
         assert_eq!(body["conversation_id"], conversation_id);
         assert_eq!(body["model"], "fixture-model");
         assert_eq!(body["choices"][0]["message"]["content"], content);

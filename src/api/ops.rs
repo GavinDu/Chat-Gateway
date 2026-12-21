@@ -33,7 +33,8 @@ pub(crate) async fn memory_egress_policy_status() -> Response {
     }
 }
 
-pub(crate) async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// The full `/metrics` text: gateway metrics plus the audit store's.
+pub(crate) fn metrics_text(state: &AppState) -> String {
     let provider_states = state
         .cfg
         .providers
@@ -50,13 +51,16 @@ pub(crate) async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> impl
             )
         })
         .collect::<Vec<_>>();
+    let mut body = state.metrics.render_with_provider_states(&provider_states);
+    body.push_str(&state.audit.render_metrics());
+    body
+}
+
+pub(crate) async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
-    (
-        headers,
-        state.metrics.render_with_provider_states(&provider_states),
-    )
+    (headers, metrics_text(&state))
 }

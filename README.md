@@ -9,6 +9,11 @@ in-process - no chromiumoxide, no external `obscura serve` CDP process).
 
 ## Quick start
 
+For repeatable provider acceptance, use the
+[provider verification standard](docs/PROVIDER_VERIFICATION_STANDARD.md) and
+[required run inputs](docs/PROVIDER_VERIFICATION_INPUTS.md). They cover Chrome
+capture, Obscura execution, JSON/SSE delivery and recovery for all nine providers.
+
 **Interactive provider login:** the separately supported [Replit-native browser
 runtime](browser-login/README.md) uses sandboxed Playwright Chromium, CDP frames
 and an encrypted vault. The default distroless Docker image does **not** package
@@ -17,9 +22,10 @@ relay remains a separate option. Never expose the native login listener publicly
 
 ```bash
 cp config.example.yaml config.yaml
-# Read docs/PROVIDERS_POLICY.md, then explicitly enable only providers
-# whose terms permit your intended use; all providers start disabled.
-# After enabling at least one provider, configure its session if required.
+# Read docs/PROVIDERS_POLICY.md and enable only providers whose terms
+# permit your intended use. The example enables Manus only; the other
+# eight providers start disabled. Linking a browser session is separate.
+# Existing config.yaml files are never replaced by this copy command.
 cargo run -- --config config.yaml
 ```
 
@@ -64,17 +70,45 @@ passed as an environment value.
 
 ```bash
 bash scripts/docker-run.sh init
-# Edit config.yaml: enable only the providers you are authorized to use.
+# Edit config.yaml: enable only providers you are authorized to use.
+# The example enables Manus, but init never overwrites existing config.yaml.
+# If you already initialized an older copy, set the Manus provider's
+# enabled: true explicitly before restart.
 bash scripts/docker-run.sh build
 bash scripts/docker-run.sh start
 bash scripts/docker-run.sh logs
 ```
 
+To enable Manus in an **already initialized** local `config.yaml` without
+overwriting any other provider, run `bash scripts/docker-run.sh enable-manus`
+and then explicitly `bash scripts/docker-run.sh restart`. The helper only
+accepts a single existing Manus entry in the standard YAML layout; it refuses
+missing/duplicate entries and never logs into Manus or starts the gateway on
+its own. Sign in on the official website and link the browser session through
+the extension separately, after checking your permitted usage.
+
+### Two-provider investigation focus (ChatGPT + Meta AI)
+
+For the owner-requested temporary focus, use the **existing private** `config.yaml`, not `config.example.yaml`. The following commands leave ChatGPT and Meta AI's existing `enabled` values unchanged, disable the other configured providers (including Manus), preserve the encrypted sessions and linked consent, and never restart automatically. Use only when you have reviewed the applicable provider terms and account authorization; this helper **never enables ChatGPT or Meta AI** for you.
+
+```bash
+bash scripts/docker-run.sh focus-chatgpt-metaai-preview
+bash scripts/docker-run.sh focus-chatgpt-metaai
+# Inspect config.yaml: only ChatGPT/Meta AI should be enabled if authorized.
+bash scripts/docker-run.sh restart
+bash scripts/docker-run.sh status
+```
+
+The helper requires exactly one recognized top-level `providers` list containing explicit `enabled: true/false` for every listed provider and both target providers. It rejects unexpected layouts, duplicates and symlinks instead of risking a wrong edit. It saves **only the previous enabled booleans** (not the config file, passwords or cookies) to an owner-private ignored `config.yaml.focus-flags.json`. To restore those flags later, run `bash scripts/docker-run.sh restore-provider-focus`, then explicitly `restart`. Do not remove the private focus snapshot if you want to restore the exact previous enabled settings. Disabling routing does not delete sessions, and linking cookies alone is never proof of authenticated completion.
+
 Load the repository's `extension/` directory from `chrome://extensions`. In its popup,
-enter `http://127.0.0.1:8080`, choose **Connect to gateway**, and approve the local
-confirmation tab once. The gateway remembers the approved extension ID, and the
-extension keeps its connection across restarts. An explicit
-`CHAT_GATEWAY_EXTENSION_ID` can still pin the installation to one ID.
+enter `http://127.0.0.1:8080` and choose **Connect to gateway**. In the
+current local-only Docker mode the extension connects **without a pairing code,
+approval tab, or installation token**. Chrome may request permission to access
+the loopback gateway origin; this browser host permission is not a gateway
+authentication/pairing step. The extension remembers the local connection
+across restarts. An explicit `CHAT_GATEWAY_EXTENSION_ID` can optionally pin
+access to one installed extension ID.
 
 Provider status appears in the extension and refreshes automatically. Choose
 **Connect account** for a provider and grant its required permissions. On the first
@@ -85,14 +119,19 @@ sync automatically. Provider sessions are encrypted in the gateway's vault;
 passwords and MFA values remain on the provider website. A saved session or
 browser cookies are shown separately from a verified login.
 
-A pairing code is not needed for local approval. The legacy
-`bash scripts/docker-run.sh pairing-code` command remains available for compatible
-clients and explicitly configured private remote gateways.
+A pairing code is not needed for a current local-only connection. The legacy
+`bash scripts/docker-run.sh pairing-code` command remains available for older
+compatible clients and explicitly configured private remote gateways, not
+for the current no-pairing local Docker mode. Provider-site sign-in and
+explicit provider cookie permissions still require separate user action.
 
 For example, `bash scripts/docker-run.sh login chatgpt` opens the provider's
 normal sign-in page in the host browser. Supported provider arguments are
 `chatgpt`, `claude`, `gemini`, `grok`, `qwen`, `metaai`, `mistral`,
-and `perplexity`.
+`perplexity`, and `manus`. A Manus browser session still has to be
+linked through the extension; this command only opens the official sign-in
+website. Agent task execution and authenticated chat must be verified before
+considering the provider operational.
 
 The browser extension currently transfers cookies only. Relay localStorage
 import is deliberately disabled until provider-specific storage-key
@@ -152,6 +191,8 @@ curl http://localhost:8080/v1/chat/completions \
 # and on failure the next eligible provider is tried.
 ```
 
+**Request content support:** browser-backed providers accept plain-text message content and arrays containing only `{"type":"text","text":"..."}` parts. Image, file, audio, and unknown non-text content parts are not supported: the gateway returns a structured HTTP 400 error identifying the exact `messages[i].content[j]` location before provider dispatch. This applies to both JSON and SSE chat requests. Attachment payloads, URLs, and filenames are not echoed in the error response. The gateway does not upload, inspect, or claim to process attachments; callers must provide supported text content only. Per-adapter modality declarations and capability status are tracked in [docs/MULTIMODAL_SUPPORT_MATRIX.md](docs/MULTIMODAL_SUPPORT_MATRIX.md).
+
 Pass the `X-Conversation-Id` response header back on later turns to
 continue the conversation: context is rebuilt from the unified memory
 store (sliding window, ~8k tokens by default) and the conversation keeps
@@ -202,11 +243,28 @@ database override, the import source is `data/conversations.json`.
 
 ### JSON import and schema migrations
 
-On first startup, the gateway creates the current schema (currently version 8,
+On first startup, the gateway creates the current schema (currently version 12,
 recorded in `PRAGMA user_version`) and imports the legacy JSON snapshot in the
-**same transaction**. Existing supported schema versions 1–7 are upgraded
+**same transaction**. Existing supported schema versions 1–11 are upgraded
 transactionally at startup. A completion
 marker prevents reimport on later starts, including after conversation deletion.
+Version 9 clears legacy provider-thread synchronization markers once because
+older versions did not establish their provenance. Thread URLs, models and
+canonical transcripts are retained; the next send must use Replay rather than
+trusting the old marker. This does not verify remote thread identity.
+Version 10 adds a private durable conversation incarnation and generation
+counter, used for provider request and mapping publication fencing. Version 11
+adds durable, owner-scoped admission leases for explicit absent IDs. A lease
+expires after one hour and is not extended by reuse. Creating a conversation
+revokes leases for that exact globally unique ID, including competing owners;
+unrelated IDs are unaffected. Expired leases are reclaimed at startup and
+admission; capacity is limited to 128 leases per owner and 8192 globally.
+No empty conversation or permanent tombstone is persisted. A DELETE of an ID
+that is already absent retains its existing not-found semantics.
+Version 12 adds private durable consent epochs and item revisions. These
+advance independently of wall-clock timestamps, remain outside public memory
+API/export payloads, and provide a foundation for later dispatch revalidation.
+Older binaries cannot open v12; preserve a pre-upgrade SQLite backup.
 The import clears legacy synthetic `tab-*` values while preserving real
 provider-thread URLs and message history. The source JSON is never modified,
 renamed, or deleted automatically. Keep it
@@ -289,7 +347,7 @@ for compatibility.
 
 ## Providers
 
-All 8 adapters share one interaction core (`providers/common.rs`):
+All 9 adapters share one interaction core (`providers/common.rs`):
 fallback selector lists for input/send/response/picker, picker-based
 model discovery, evaluate-based typing (focus + `insertText`), and a
 350ms response-poll loop that yields deltas and ends after ~2s without
@@ -308,7 +366,7 @@ cargo run -- --config config.yaml --test-adapter qwen
 
 Open `http://localhost:<port>/login` in a browser to log providers in
 through the gateway itself — the Rust-form successor to Go's dashboard
-login flow. The page lists all 8 providers with session status
+login flow. The page lists all 9 providers with session status
 (`sessions/<provider>.json` present?) and login state, and lets you
 Start / Cancel / Complete a login session per provider.
 
@@ -441,7 +499,7 @@ The HTTP server binds to `127.0.0.1` only. The login relay can control provider 
 
 ## Optional local API-key authentication
 
-The server binds to loopback only. For shared local development environments, configure `auth.keys[]` with a key name, the lowercase SHA-256 hash of its secret, and one or both scopes (`chat`, `admin`). Store only the hash in YAML; generate a one-time secret with `chat-gateway-rs --create-api-key NAME` and save the printed secret immediately. The plaintext is not persisted or logged. 
+The server binds to loopback only. For shared local development environments, configure `auth.keys[]` with a key name, the lowercase SHA-256 hash of its secret, and one or both scopes (`chat`, `admin`). Store only the hash in YAML; optionally limit a key with `provider_allowlist` and `tool_allowlist` (client tools it may offer to a provider); generate a one-time secret with `chat-gateway-rs --create-api-key NAME` and save the printed secret immediately. The plaintext is not persisted or logged. 
 
 When `auth.keys` is non-empty, every route except `/health` requires `Authorization: Bearer <secret>`. Chat routes require the `chat` scope; login/session-control routes and conversation export/deletion require `admin`. An empty key list disables API-key auth for backward-compatible loopback-only use; Host/Origin checks are not authentication and the listener must not be exposed remotely.
 
@@ -479,7 +537,21 @@ Inspect the effective policy with `GET /v1/admin/memory-egress-policy`; when API
 
 Use only destinations you have deliberately authorized. An unset or empty variable denies personal long-term memory to every provider. Invalid provider IDs cause requests to fail with a generic policy error; logs do not include memory contents. Current-turn content and the conversation transcript are separate data classes and are not blocked by this personal-memory setting.
 
-The current chat request path does not yet retrieve or inject personal long-term memory. This guard establishes the default-deny boundary for future gateway-injected memory; it does not classify or redact sensitive text that a user explicitly includes in their current prompt or conversation history.
+Personal long-term memory retrieval is wired into the chat request path, but is **disabled by default for each owner**. Both the owner's explicit opt-in and an explicit allowlist entry for the selected provider are required. The gateway retrieves at most 20 eligible, non-expired owner-scoped items when any provider is allowlisted; the final provider prompt receives only policy-authorized items. The canonical context and Delta/Replay plan use the same estimated 8,000-token budget whether memory is enabled or disabled. Each candidate may include only previously selected, still-authorized personal memory that fits in the residual estimated space after its canonical prompt is rendered, capped at an estimated 512 tokens. Selection uses the same renderer as provider injection, including escaped fields and framing. If no space remains, personal memory is omitted rather than trimming canonical context. Candidate authorization reflects the committed eligibility and version read before dispatch; a later revocation cannot retroactively withdraw content already handed to a provider. This is not an exact provider tokenizer limit or a hard provider character limit. A status of `personal_memory_retrieval_wired: true` means the code path exists, not that an owner has opted in or a provider is allowed.
+
+Owner-scoped controls (require the `admin` scope when API-key authentication is configured):
+
+| Method and route | Purpose |
+| --- | --- |
+| `GET /v1/memory/settings` | Read the owner's opt-in setting. |
+| `PUT /v1/memory/settings` | Set `{"enabled": true}` or `{"enabled": false}`. |
+| `GET /v1/memory/items` | List saved items and the opt-in setting. |
+| `PUT /v1/memory/items` | Explicitly save or replace a memory key/value; requires opt-in. Optional provenance must refer to an owned conversation. |
+| `GET /v1/memory/export` | Export the owner's saved memory as JSON. |
+| `DELETE /v1/memory/items/:item_id` | Delete one owned memory item. |
+| `DELETE /v1/memory/items` | Delete all owned memory items with `{"confirm": true}`. |
+
+There is no automatic extraction of personal memory from chat transcripts. Disabling retrieval does not delete saved items; use the deletion controls to remove them. Changes affect subsequent retrieval, not data already sent to a provider, downloaded exports, backups, or necessarily an in-flight request that has already retrieved memory. This policy does not classify or redact sensitive text explicitly included in the current prompt or conversation history.
  
 ## Metrics and request timing
 

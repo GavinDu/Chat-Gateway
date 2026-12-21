@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-21ebfd63-cfa8-4998-a258-63b235aec498","object":"chat.completion.chunk","created":1796906657,"model":"metaai/meta-ai","choices":[{"delta":{"role":"assistant"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-21ebfd63-cfa8-4998-a258-63b235aec498","object":"chat.completion.chunk","created":1796906657,"model":"metaai/meta-ai","choices":[{"delta":{"content":"Python"},"index":0,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-21ebfd63-cfa8-4998-a258-63b235aec498","object":"chat.completion.chunk","created":1796906657,"model":"metaai/meta-ai","choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":188,"completion_tokens":2,"total_tokens":190},"x_usage_estimated":true,"x_request_id":"fb9be074-9d85-448b-860b-f58a7b659d15"}
+
+data: [DONE]
+

@@ -2,5 +2,9 @@
 /node_modules/
 *.log
 config.yaml
+config.yaml.focus-flags.json
 sessions/
 data/
+
+# Raw E2E evidence contains prompts, responses and conversation history.
+/e2e/private/

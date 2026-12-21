@@ -58,6 +58,10 @@ The upstream request always uses `store: false`, `stream: true` and the complete
 
 An upstream HTTP 401 can renew authorization once before accepted inference. Accepted or partially streamed generation is never automatically replayed. Concurrent refreshes are serialized. Once renewal begins, its bounded credential transaction finishes even if the requesting client disconnects or times out. Transient refresh failures retain credentials; unusable refresh tokens require reconnecting with the retained registration. Policy denial is HTTP 403; usage limits are HTTP 429 without an invented reset time. A streaming error after headers is an error event, not a successful stop.
 
+## Client tools
+
+Client tools work through the gateway's own text protocol, as they do in browser mode: the tool list and the rules are part of the prompt, and the answer is parsed into `tool_calls`. The native function tools of the Responses API are not used yet. `/v1/models` reports `client_tools: "unknown"` for ChatGPT in this mode, because the recorded evidence is for the website.
+
 ## Acceptance before calling this reliable
 
 Fixtures verify protocol behavior, not a live ChatGPT account. Record the exact commit and account-specific results without secrets:

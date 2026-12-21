@@ -10,16 +10,19 @@ pub struct ClaudeAdapter {
     pub cfg: ProviderConfig,
 }
 
+/// Generated from `provider-dom/claude.yaml` by build.rs; edit the YAML.
+pub(crate) mod dom {
+    include!(concat!(env!("OUT_DIR"), "/provider_dom/claude.rs"));
+}
+
 pub const SELECTORS: SelectorSet = SelectorSet {
     url: "https://claude.ai",
-    picker: &["text:button=Claude", "div[data-testid=\"model-selector\"]", "button.model-selector"],
-    input: &["div[contenteditable=\"true\"][data-placeholder]", "div.ProseMirror", "div[contenteditable=\"true\"]"],
-    // Keep this specific: click_send_or_enter scopes candidates to the composer
-    // and falls back to Enter when Claude's send button is not discoverable.
-    send: &["button[aria-label=\"Send Message\"]"],
-    response: &["div[data-testid=\"assistant-message\"]", "div.font-claude-response", "div[data-is-streaming] .prose"],
-    model_keywords: "claude|sonnet|opus|haiku",
-    model_pairs: &[("button[aria-haspopup='menu'][data-testid*='model' i], button[aria-label*='model' i], [data-testid='model-selector-dropdown']", "[role='menuitem'], [role='option'], [data-testid*='model-option' i]")],
+    picker: dom::PICKER,
+    input: dom::INPUT,
+    send: dom::SEND,
+    response: dom::RESPONSE,
+    model_keywords: dom::MODEL_KEYWORDS,
+    model_pairs: dom::MODEL_PAIRS,
 };
 
 #[async_trait(?Send)]
@@ -46,7 +49,13 @@ impl SiteAdapter for ClaudeAdapter {
     }
 
     async fn send_prompt(&self, page: &mut Page, prompt: &str) -> Result<()> {
-        common::send_prompt(page, &SELECTORS.effective(&self.cfg.selectors), prompt).await
+        common::send_prompt(
+            self.name(),
+            page,
+            &SELECTORS.effective(&self.cfg.selectors),
+            prompt,
+        )
+        .await
     }
 
     fn response_text(&self, page: &Page) -> Option<String> {
