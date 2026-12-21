@@ -160,6 +160,14 @@ impl SiteAdapter for MetaAIAdapter {
         )
     }
 
+    fn response_probe(&self, page: &Page, check_body_challenge: bool) -> common::ResponseProbe {
+        without_status_label(common::response_probe(
+            page,
+            &self.effective_selectors().response_refs(),
+            check_body_challenge,
+        ))
+    }
+
     fn selectors(&self) -> AdapterSelectors {
         SELECTORS.effective(&self.cfg.selectors).adapter_selectors()
     }
@@ -168,6 +176,43 @@ impl SiteAdapter for MetaAIAdapter {
     }
     fn effective_selectors(&self) -> common::EffectiveSelectorSet {
         SELECTORS.effective(&self.cfg.selectors)
+    }
+}
+
+/// Between thinking and its answer the page shows only this control. It was
+/// delivered as the whole answer when no answer followed (#2035).
+const THINKING_LABEL: &str = "Show thinking";
+
+fn without_status_label(mut probe: common::ResponseProbe) -> common::ResponseProbe {
+    if probe
+        .text
+        .as_deref()
+        .is_some_and(|text| text.trim() == THINKING_LABEL)
+    {
+        probe.text = None;
+    }
+    probe
+}
+
+#[cfg(test)]
+mod status_label_tests {
+    use super::{common::ResponseProbe, without_status_label};
+
+    #[test]
+    fn only_the_bare_thinking_label_is_dropped() {
+        let text = |text: &str| {
+            without_status_label(ResponseProbe {
+                text: Some(text.to_owned()),
+                ..ResponseProbe::default()
+            })
+            .text
+        };
+        assert_eq!(text("Show thinking\n"), None);
+        assert_eq!(
+            text("Show thinking about it").as_deref(),
+            Some("Show thinking about it")
+        );
+        assert_eq!(text("answer").as_deref(), Some("answer"));
     }
 }
 

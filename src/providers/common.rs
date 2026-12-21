@@ -339,6 +339,9 @@ pub struct ResponseProbe {
     /// Count of provider refusal frames the gateway bridge has delivered to
     /// this page (Meta AI). Compared against the pre-send baseline.
     pub provider_refusals: usize,
+    /// Count of replies that finished without an answer (Meta AI, #2035).
+    /// Compared against the pre-send baseline.
+    pub empty_replies: usize,
     /// `(response_id, markdown)`: the latest provider-streamed Markdown the
     /// gateway bridge decoded for this page (Meta AI). Lossless where DOM
     /// extraction is not; adopted only for a response id absent at baseline.
@@ -517,6 +520,11 @@ pub(crate) fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
         reply_controls: decode_code_blindness(value.get("replyControls")),
         provider_refusals: value
             .get("providerRefusals")
+            .and_then(decode_dom_count)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
+        empty_replies: value
+            .get("emptyReplies")
             .and_then(decode_dom_count)
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0),
@@ -1322,6 +1330,7 @@ pub fn response_probe(
             }} catch (_) {{}}
             const providerRefusals = Number(globalThis.__chatGatewayProviderRefusals) || 0;
             const turnCompletes = Number(globalThis.__chatGatewayTurnCompletes) || 0;
+            const emptyReplies = Number(globalThis.__chatGatewayEmptyReplies) || 0;
             let streamReply = null;
             try {{
                 const reply = globalThis.__chatGatewayStreamReply;
@@ -1329,7 +1338,7 @@ pub fn response_probe(
                     streamReply = {{ id: reply.id, text: reply.text, done: reply.done === true }};
                 }}
             }} catch (_) {{}}
-            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals, streamReply, turnCompletes }};
+            return {{ text, count: nodes.size, populatedCount, streaming, postAnswerAffordance, url, challenge, codeNodes, codeTextLen, imageCount, codeBlindness, replyControls, providerRefusals, emptyReplies, streamReply, turnCompletes }};
         }})()"#,
         check_body_challenge = check_body_challenge,
         challenge_text_js = crate::provider_guard::NON_MESSAGE_CHALLENGE_TEXT_JS,
@@ -3156,6 +3165,7 @@ mod response_probe_tests {
                 code_blindness: None,
                 reply_controls: None,
                 provider_refusals: 0,
+                empty_replies: 0,
                 stream_reply: None,
                 stream_reply_done: false,
                 stream_done: false,

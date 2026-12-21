@@ -2982,6 +2982,23 @@ async fn run_send_loop(
                 .await;
             return;
         }
+        // The provider finished this turn without an answer (#2035). Nothing
+        // more will come, so end it now and let the pool retry or fail over.
+        if probe.empty_replies > baseline_probe.empty_replies {
+            tracing::warn!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                polls = poll_count,
+                elapsed_ms = start.elapsed().as_millis(),
+                "provider finished the turn without an answer"
+            );
+            let _ = chunks
+                .send(Err(anyhow::anyhow!(
+                    "provider finished the turn without an answer"
+                )))
+                .await;
+            return;
+        }
         if !response_node_detected
             && has_unpopulated_new_response_placeholder(
                 baseline_response_count,
@@ -5378,6 +5395,8 @@ mod provider_refusal_send_terminal_tests {
     struct RefusingAdapter {
         cfg: crate::config::ProviderConfig,
         placeholder: bool,
+        /// Page counter the bridge raises after Send.
+        counter: &'static str,
     }
 
     #[async_trait::async_trait(?Send)]
@@ -5397,7 +5416,8 @@ mod provider_refusal_send_terminal_tests {
                     r#"document.body.insertAdjacentHTML('beforeend', '<article><div class="answer"></div></article>')"#,
                 );
             }
-            page.evaluate("globalThis.__chatGatewayProviderRefusals = (Number(globalThis.__chatGatewayProviderRefusals) || 0) + 1");
+            let name = format!("globalThis.__chatGateway{}", self.counter);
+            page.evaluate(&format!("{name} = (Number({name}) || 0) + 1"));
             Ok(())
         }
         fn response_text(&self, _page: &Page) -> Option<String> {
@@ -5418,6 +5438,14 @@ mod provider_refusal_send_terminal_tests {
     }
 
     async fn run(placeholder: bool, prior_refusals: u32) -> (anyhow::Error, Duration) {
+        run_with(placeholder, prior_refusals, "ProviderRefusals").await
+    }
+
+    async fn run_with(
+        placeholder: bool,
+        prior_refusals: u32,
+        counter: &'static str,
+    ) -> (anyhow::Error, Duration) {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
             .build()
@@ -5429,11 +5457,12 @@ mod provider_refusal_send_terminal_tests {
         // A refusal from an EARLIER turn on the same page must not end this one
         // by itself; only an increase after the pre-send baseline counts.
         page.evaluate(&format!(
-            "globalThis.__chatGatewayProviderRefusals = {prior_refusals}"
+            "globalThis.__chatGateway{counter} = {prior_refusals}"
         ));
         let adapter: Arc<dyn SiteAdapter> = Arc::new(RefusingAdapter {
             cfg: serde_yaml::from_str("name: metaai").unwrap(),
             placeholder,
+            counter,
         });
         let (sender, mut receiver) = mpsc::channel(8);
         let started = Instant::now();
@@ -5458,6 +5487,18 @@ mod provider_refusal_send_terminal_tests {
             .expect("refused turn must produce a terminal result")
             .expect_err("refused turn must not succeed");
         (error, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_finished_without_an_answer_ends_at_once_and_is_no_refusal() {
+        for (placeholder, prior) in [(false, 0), (true, 2)] {
+            let (error, elapsed) = run_with(placeholder, prior, "EmptyReplies").await;
+            assert!(error.to_string().contains("without an answer"), "{error}");
+            assert!(error
+                .downcast_ref::<common::ProviderRefusedError>()
+                .is_none());
+            assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        }
     }
 
     #[tokio::test]

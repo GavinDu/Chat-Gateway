@@ -407,6 +407,8 @@ struct MetaAiAnswerUpdate {
     id: String,
     markdown: Option<String>,
     done: bool,
+    /// The final frame of a reply that holds no answer (#2035).
+    empty: bool,
 }
 
 fn metaai_answer_update(frame: &[u8]) -> Option<MetaAiAnswerUpdate> {
@@ -422,7 +424,38 @@ fn metaai_answer_update(frame: &[u8]) -> Option<MetaAiAnswerUpdate> {
         .map(str::to_owned);
     let done =
         pb_varint_field(&frame[8..], 8) == Some(1) || pb_varint_field(&frame[8..], 3) == Some(1);
-    (markdown.is_some() || done).then_some(MetaAiAnswerUpdate { id, markdown, done })
+    let empty = markdown.is_none()
+        && pb_varint_field(&frame[8..], 3) == Some(1)
+        && pb_field(content, 10).is_some_and(metaai_layout_has_no_answer);
+    (markdown.is_some() || done).then_some(MetaAiAnswerUpdate {
+        id,
+        markdown,
+        done,
+        empty,
+    })
+}
+
+/// Whether a finished reply's layout shows nothing but its thinking status
+/// or suggested follow-ups. Meta AI ends about one turn in fifteen like this;
+/// without this check the gateway waited 300 s for text that never came, or
+/// returned the page's "Show thinking" label (#2035). Any other section, such
+/// as an image, counts as an answer, and so does a layout that is not
+/// understood.
+fn metaai_layout_has_no_answer(layout: &[u8]) -> bool {
+    let Ok(layout) = serde_json::from_slice::<Value>(layout) else {
+        return false;
+    };
+    let Some(sections) = layout.get("sections").and_then(Value::as_array) else {
+        return false;
+    };
+    sections.iter().all(|section| {
+        matches!(
+            section
+                .pointer("/view_model/primitive/__typename")
+                .and_then(Value::as_str),
+            Some("GenAIBotThinkingStatusPrimitive" | "GenAIClippyFollowUpPrimitive")
+        )
+    })
 }
 
 /// Varint field `number` inside `message`, if present.
@@ -568,7 +601,7 @@ async fn drive_socket<S>(
                             tracing::warn!(provider="metaai", frame_bytes=bytes.len(), "Meta AI declined the turn (stream refusal frame)");
                             json!({"type":"binary","data":STANDARD.encode(bytes),"provider_refusal":true})
                         } else if let Some(update) = metaai.then(|| metaai_answer_update(&bytes)).flatten() {
-                            json!({"type":"binary","data":STANDARD.encode(bytes),"stream_reply":{"id":update.id,"text":update.markdown,"done":update.done}})
+                            json!({"type":"binary","data":STANDARD.encode(bytes),"stream_reply":{"id":update.id,"text":update.markdown,"done":update.done,"empty":update.empty}})
                         } else {
                             json!({"type":"binary","data":STANDARD.encode(bytes)})
                         }
@@ -1912,6 +1945,46 @@ mod metaai_refusal_frame_tests {
         .concat();
         let bare = metaai_answer_update(&frame(&bare)).unwrap();
         assert!(bare.done && bare.markdown.is_none());
+    }
+
+    #[test]
+    fn a_finished_reply_without_an_answer_is_recognized() {
+        let update = |layout: &str, text: &str, last: bool| {
+            // Lengths above 127 need a second varint byte.
+            let field = |number: u8, value: &[u8]| {
+                let mut out = vec![
+                    (number << 3) | 2,
+                    (value.len() & 0x7f) as u8 | 0x80,
+                    (value.len() >> 7) as u8,
+                ];
+                out.extend_from_slice(value);
+                out
+            };
+            let mut content = field(10, layout.as_bytes());
+            if !text.is_empty() {
+                content = [field(2, text.as_bytes()), content].concat();
+            }
+            let mut payload = [field(1, &field(4, &content)), field(4, b"resp-1")].concat();
+            payload.extend(varint_field(if last { 3 } else { 8 }, 1));
+            metaai_answer_update(&frame(&payload)).unwrap()
+        };
+        let layout = |kinds: &[&str]| {
+            let sections: Vec<_> = kinds
+                .iter()
+                .map(|kind| serde_json::json!({"view_model": {"primitive": {"__typename": kind}}}))
+                .collect();
+            serde_json::json!({"response_id": "resp-1", "sections": sections}).to_string()
+        };
+        let thinking = "GenAIBotThinkingStatusPrimitive";
+        assert!(update(&layout(&[]), "", true).empty);
+        assert!(update(&layout(&[thinking]), "", true).empty);
+        // An answer, an image, a frame before the last one or an unknown
+        // layout never counts as empty.
+        assert!(!update(&layout(&[thinking]), "text", true).empty);
+        assert!(!update(&layout(&[thinking, "GenAIImagePrimitive"]), "", true).empty);
+        assert!(!update(&layout(&[]), "", false).empty);
+        assert!(!update("not json", "", true).empty);
+        assert!(!update("{}", "", true).empty);
     }
 
     #[test]
