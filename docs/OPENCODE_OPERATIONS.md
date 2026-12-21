@@ -200,7 +200,8 @@ connector enabled.
 ## Declare a context limit so compaction fits the gateway
 
 The provider sees only a recent window of the conversation: 8,000 tokens for
-an ordinary turn, and 24,000 tokens for a compaction (the OpenCode plugin
+an ordinary turn, 24,000 tokens for an agent turn (one that offers tools,
+#2031), and 24,000 tokens for a compaction (the OpenCode plugin
 labels it with `x-chat-gateway-request-kind: compaction`). Requests are also
 capped at 512 KiB of message text and 128 KiB in the newest message.
 
