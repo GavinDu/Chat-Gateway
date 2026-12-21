@@ -173,6 +173,56 @@ Options: `--min-occurrences`, `--since-hours`, `--max-issues`,
 `--renotify-hours`, `--no-model`, and `--api-key-env` (default
 `CHAT_GATEWAY_API_KEY`, sent as a bearer token).
 
+### Improvement loop from real traffic
+
+Triage covers failures. `scripts/evolve.py` covers how well and how fast
+real work is served, and whether filed problems are still happening.
+
+```sh
+python3 scripts/evolve.py                          # collect, then print the report
+python3 scripts/evolve.py --since-ms A --until-ms B  # report on one task run
+python3 scripts/evolve.py --file                   # also file, comment and close issues
+```
+
+1. **Collect.** Each finished chat request becomes one row in
+   `~/.chat-gateway-evolve/rows.jsonl` (0600). A row holds only numbers and
+   fixed-vocabulary tokens: sizes, durations, providers tried, failure
+   reasons, tool outcome, nudges, routing and waits. Prompt and reply text
+   are never copied. Each row names the build that served it. The current
+   build comes from `/health`; earlier builds are dated by their merge
+   commit on `main`, because every merge is deployed straight away.
+2. **Detect.** Signals for the build that is running now, or for the whole
+   window when it has too little traffic:
+   - `refusal_rate`: share of attempts a provider refused, per prompt size
+     (under 32 KB, 32–64 KB, 64 KB and over); fires at 20 %.
+   - `slow_turns`: median seconds of answered single-attempt turns per
+     provider and prompt size; limits 45, 75 and 120 s.
+   - `nudge_rate`: share of tool turns that needed the tool nudge; 10 %.
+   - `failover_rate`: share of requests that needed another provider; 15 %.
+   - `availability_wait`: requests that waited for a provider; 10 % of
+     requests with a median wait of 10 s or more.
+   - `latency_regression`: time per prompt KB on the latest build against
+     the build before it; 1.3 times or more.
+
+   A detector judges a key only with at least 5 requests (10 for rates over
+   all requests), and a signal needs at least 2 affected requests.
+3. **Evaluate.** Signals are ranked by impact: affected requests weighted by
+   the time they cost. The report also has one line per build (requests,
+   answered share, turns per provider, median seconds, failovers, nudges),
+   so a deploy can be compared with the one before.
+4. **Verify.** With `--file`, at most 3 signals a run become issues labelled
+   `auto-improvement` (a comment at most once a day on an open one). A
+   signal issue is closed when its detector judges the current build and
+   does not fire. An `auto-detected` failure issue is closed when its
+   finding has not recurred for 7 days across at least 100 real requests;
+   triage files a new issue naming it if it comes back.
+
+Fixes still go through the normal pull-request workflow; the loop only
+finds, ranks and verifies.
+
+Options: `--window-hours` (72), `--min-n` (5), `--quiet-days` (7),
+`--min-traffic` (100), `--max-issues` (3), `--store`, and `--api-key-env`.
+
 ## Storage and privacy
 
 - The database is `audit.sqlite3`, next to the conversation database
