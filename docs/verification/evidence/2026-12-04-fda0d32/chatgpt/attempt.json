@@ -1,0 +1,300 @@
+{
+  "baseline": {
+    "challenge": false,
+    "count": 0,
+    "matches_baseline": false,
+    "populated_count": 0,
+    "post_answer_affordance": false,
+    "streaming": false,
+    "text_bytes": 0,
+    "text_present": false
+  },
+  "command_queue_us": 767,
+  "consumer_cancelled": true,
+  "content_evidence": "none",
+  "elapsed_us": 150127161,
+  "first_content_seen": false,
+  "future_returned": true,
+  "javascript_stream_receipts": "not_joined",
+  "last_stage": "first_content",
+  "max_poll_populated_count": 0,
+  "max_poll_response_count": 0,
+  "native_dispatch_token": "dispatch-01",
+  "native_dispatch_token_status": "bound",
+  "native_stream_receipts": "not_joined",
+  "native_stream_summary": null,
+  "observation_incomplete": false,
+  "page_binding": {
+    "attempt_id": "b2857b6b-9786-4f35-8287-9a53dc7fd943",
+    "execution_epoch_at_report": "current",
+    "lease_generation": 2,
+    "page_id": "page_id-02",
+    "request_id": "7dd4f510-46a7-4cf3-b0c0-8255b43e2cff",
+    "worker_id": "worker_id-01"
+  },
+  "page_binding_status": "bound",
+  "phases": {
+    "account_readiness": {
+      "count": 1,
+      "max_us": 102221,
+      "sum_us": 102221
+    },
+    "baseline": {
+      "count": 1,
+      "max_us": 5783,
+      "sum_us": 5783
+    },
+    "composer_ready": {
+      "count": 1,
+      "max_us": 2303253,
+      "sum_us": 2303253
+    },
+    "entry_guards": {
+      "count": 1,
+      "max_us": 1792,
+      "sum_us": 1792
+    },
+    "first_content": {
+      "count": 1,
+      "max_us": 141106179,
+      "sum_us": 141106179
+    },
+    "model_selection": {
+      "count": 1,
+      "max_us": 29,
+      "sum_us": 29
+    },
+    "navigation": {
+      "count": 1,
+      "max_us": 2191612,
+      "sum_us": 2191612
+    },
+    "operation_admission": {
+      "count": 1,
+      "max_us": 145,
+      "sum_us": 145
+    },
+    "page_restore": {
+      "count": 1,
+      "max_us": 42,
+      "sum_us": 42
+    },
+    "submission": {
+      "count": 1,
+      "max_us": 4415853,
+      "sum_us": 4415853
+    }
+  },
+  "poll_affordance_seen": false,
+  "poll_nonbaseline_text_seen": false,
+  "poll_streaming_seen": true,
+  "polls": 348,
+  "provider": "chatgpt",
+  "recent_samples": [
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    },
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    },
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    },
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    },
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    },
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    },
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    },
+    {
+      "challenge": false,
+      "count": 0,
+      "matches_baseline": false,
+      "populated_count": 0,
+      "post_answer_affordance": false,
+      "streaming": false,
+      "text_bytes": 0,
+      "text_present": false
+    }
+  ],
+  "schema_version": 1,
+  "scope": "browser_attempt",
+  "sequence": 1,
+  "sequence_available": true,
+  "steps": {
+    "baseline_probe": {
+      "count": 1,
+      "max_us": 5781,
+      "sum_us": 5781
+    },
+    "browser_settle": {
+      "count": 8,
+      "max_us": 1539041,
+      "sum_us": 3279648
+    },
+    "browser_sleep": {
+      "count": 8,
+      "max_us": 1425,
+      "sum_us": 6526
+    },
+    "composer_probe": {
+      "count": 9,
+      "max_us": 204092,
+      "sum_us": 206705
+    },
+    "composer_ready": {
+      "count": 1,
+      "max_us": 2302827,
+      "sum_us": 2302827
+    },
+    "composer_settle": {
+      "count": 7,
+      "max_us": 1029046,
+      "sum_us": 2296352
+    },
+    "composer_sleep": {
+      "count": 7,
+      "max_us": 1826,
+      "sum_us": 3841
+    },
+    "composer_wait": {
+      "count": 1,
+      "max_us": 204093,
+      "sum_us": 204093
+    },
+    "draft_validation": {
+      "count": 1,
+      "max_us": 178784,
+      "sum_us": 178784
+    },
+    "entry_guards": {
+      "count": 1,
+      "max_us": 1791,
+      "sum_us": 1791
+    },
+    "first_content_probe": {
+      "count": 348,
+      "max_us": 268114,
+      "sum_us": 10098296
+    },
+    "first_content_processing": {
+      "count": 348,
+      "max_us": 22,
+      "sum_us": 2114
+    },
+    "first_content_settle": {
+      "count": 349,
+      "max_us": 5850442,
+      "sum_us": 130697598
+    },
+    "first_content_sleep": {
+      "count": 348,
+      "max_us": 2527,
+      "sum_us": 10534
+    },
+    "input_fill": {
+      "count": 1,
+      "max_us": 400565,
+      "sum_us": 400565
+    },
+    "input_settle": {
+      "count": 1,
+      "max_us": 515941,
+      "sum_us": 515941
+    },
+    "input_settle_engine": {
+      "count": 1,
+      "max_us": 515509,
+      "sum_us": 515509
+    },
+    "input_settle_sleep": {
+      "count": 1,
+      "max_us": 430,
+      "sum_us": 430
+    },
+    "model_selection": {
+      "count": 1,
+      "max_us": 14,
+      "sum_us": 14
+    },
+    "navigation": {
+      "count": 1,
+      "max_us": 2056548,
+      "sum_us": 2056548
+    },
+    "operation_gate": {
+      "count": 1,
+      "max_us": 21,
+      "sum_us": 21
+    },
+    "page_ensure": {
+      "count": 1,
+      "max_us": 5,
+      "sum_us": 5
+    },
+    "submission": {
+      "count": 1,
+      "max_us": 4415852,
+      "sum_us": 4415852
+    }
+  },
+  "submission_returned": true,
+  "terminal_attempted": false,
+  "timing_semantics": "scope_lifetime_including_cancellation",
+  "websocket_receipts": "not_joined"
+}

@@ -1,0 +1,11 @@
+{
+  "canonical_turns": 1,
+  "evidence_kind": "live_copy_of_disposable_candidate_database",
+  "quick_check": "ok",
+  "roles": [
+    "system",
+    "user",
+    "assistant"
+  ],
+  "semantic": "exact_marker_verified_in_durable_assistant"
+}

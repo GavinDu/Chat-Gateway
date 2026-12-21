@@ -1,0 +1,578 @@
+{
+  "run": "20261204T230441Z",
+  "git_head": "6317e49bad9fc48ca107ba53bafd7b9b4062fb4e",
+  "image_id": "sha256:1c6e2d2bee1f9b5d2b12a2b87a0b9ddac74dc12d31a61c713616cbca2a883315",
+  "baseline_status": "FAIL",
+  "test_fix_state": {
+    "ssh_fixture_pr": 1784,
+    "frame_fix_pr": 1785,
+    "frame_fix_final_head": "d47754162fc4fa65c0740150780a49fea38a9c02"
+  },
+  "provider_requests": 0,
+  "exact_image_runtime_smoke": "PASS",
+  "main_ssh": [
+    {
+      "label": "ssh-1",
+      "started_utc": "2026-12-04T23:05:41Z",
+      "failed_assertion": "FAIL stage=embedded Chromium frame type=Error timeout: recovery fixture painted",
+      "exit_code": 1,
+      "finished_utc": "2026-12-04T23:06:17Z"
+    },
+    {
+      "label": "ssh-2",
+      "started_utc": "2026-12-04T23:06:17Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:06:44Z"
+    },
+    {
+      "label": "ssh-3",
+      "started_utc": "2026-12-04T23:06:44Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:07:08Z"
+    },
+    {
+      "label": "ssh-4",
+      "started_utc": "2026-12-04T23:07:08Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:07:33Z"
+    },
+    {
+      "label": "ssh-5",
+      "started_utc": "2026-12-04T23:07:33Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:07:56Z"
+    }
+  ],
+  "control_and_frame_boundaries": [
+    {
+      "label": "boundary-direct",
+      "started_utc": "2026-12-04T23:19:40Z",
+      "failed_assertion": null,
+      "raster": [
+        {
+          "actual": {
+            "w": 1004,
+            "h": 650,
+            "dark": 7042,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 7,
+              "pageId": "1",
+              "bytes": 5924,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1004,
+                "h": 650,
+                "dark": 0,
+                "opaque": 38400
+              }
+            },
+            {
+              "sequence": 8,
+              "pageId": "1",
+              "bytes": 23060,
+              "native": {
+                "w": 1004,
+                "h": 511,
+                "dark": 5671,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1004,
+                "h": 650,
+                "dark": 7042,
+                "opaque": 38400
+              }
+            }
+          ]
+        },
+        {
+          "actual": {
+            "w": 1000,
+            "h": 700,
+            "dark": 5671,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 122,
+              "pageId": "1",
+              "bytes": 5924,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              }
+            },
+            {
+              "sequence": 125,
+              "pageId": "1",
+              "bytes": 24572,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 5671,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 5671,
+                "opaque": 38400
+              }
+            }
+          ]
+        }
+      ],
+      "recovery_boundary": {
+        "uiEvents": [
+          "pages",
+          "pages",
+          "status",
+          "pages",
+          "ready",
+          "frame",
+          "status",
+          "pages",
+          "frame"
+        ],
+        "workerContextStarted": true,
+        "workerDocumentReady": true
+      },
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:19:49Z"
+    },
+    {
+      "label": "boundary-ssh",
+      "started_utc": "2026-12-04T23:19:49Z",
+      "failed_assertion": null,
+      "raster": [
+        {
+          "actual": {
+            "w": 1004,
+            "h": 650,
+            "dark": 7042,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 7,
+              "pageId": "1",
+              "bytes": 5924,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1004,
+                "h": 650,
+                "dark": 0,
+                "opaque": 38400
+              }
+            },
+            {
+              "sequence": 8,
+              "pageId": "1",
+              "bytes": 23060,
+              "native": {
+                "w": 1004,
+                "h": 511,
+                "dark": 5671,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1004,
+                "h": 650,
+                "dark": 7042,
+                "opaque": 38400
+              }
+            }
+          ]
+        },
+        {
+          "actual": {
+            "w": 1000,
+            "h": 700,
+            "dark": 6969,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 126,
+              "pageId": "1",
+              "bytes": 5924,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              }
+            },
+            {
+              "sequence": 129,
+              "pageId": "1",
+              "bytes": 23564,
+              "native": {
+                "w": 1000,
+                "h": 561,
+                "dark": 5671,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 6969,
+                "opaque": 38400
+              }
+            }
+          ]
+        }
+      ],
+      "recovery_boundary": {
+        "uiEvents": [
+          "pages",
+          "pages",
+          "status",
+          "pages",
+          "ready",
+          "frame",
+          "status",
+          "pages",
+          "frame"
+        ],
+        "workerContextStarted": true,
+        "workerDocumentReady": true
+      },
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:20:04Z"
+    },
+    {
+      "label": "boundary-direct",
+      "started_utc": "2026-12-04T23:20:04Z",
+      "failed_assertion": null,
+      "raster": [
+        {
+          "actual": {
+            "w": 1004,
+            "h": 650,
+            "dark": 7042,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 7,
+              "pageId": "1",
+              "bytes": 23060,
+              "native": {
+                "w": 1004,
+                "h": 511,
+                "dark": 5671,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1004,
+                "h": 650,
+                "dark": 7042,
+                "opaque": 38400
+              }
+            }
+          ]
+        },
+        {
+          "actual": {
+            "w": 1000,
+            "h": 700,
+            "dark": 6969,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 124,
+              "pageId": "1",
+              "bytes": 5924,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              }
+            },
+            {
+              "sequence": 127,
+              "pageId": "1",
+              "bytes": 23564,
+              "native": {
+                "w": 1000,
+                "h": 561,
+                "dark": 5671,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 6969,
+                "opaque": 38400
+              }
+            }
+          ]
+        }
+      ],
+      "recovery_boundary": {
+        "uiEvents": [
+          "pages",
+          "pages",
+          "status",
+          "pages",
+          "ready",
+          "frame",
+          "status",
+          "pages",
+          "frame"
+        ],
+        "workerContextStarted": true,
+        "workerDocumentReady": true
+      },
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:20:13Z"
+    },
+    {
+      "label": "boundary-ssh",
+      "started_utc": "2026-12-04T23:20:13Z",
+      "failed_assertion": "FAIL stage=embedded Chromium frame type=Error timeout: recovery fixture painted",
+      "raster": [
+        {
+          "actual": {
+            "w": 1004,
+            "h": 650,
+            "dark": 7042,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 5,
+              "pageId": "1",
+              "bytes": 5924,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              }
+            },
+            {
+              "sequence": 8,
+              "pageId": "1",
+              "bytes": 23060,
+              "native": {
+                "w": 1004,
+                "h": 511,
+                "dark": 5671,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1004,
+                "h": 650,
+                "dark": 7042,
+                "opaque": 38400
+              }
+            }
+          ]
+        },
+        {
+          "actual": {
+            "w": 1000,
+            "h": 700,
+            "dark": 0,
+            "opaque": 38400
+          },
+          "decoded": [
+            {
+              "sequence": 125,
+              "pageId": "1",
+              "bytes": 5924,
+              "native": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              },
+              "scaled": {
+                "w": 1000,
+                "h": 700,
+                "dark": 0,
+                "opaque": 38400
+              }
+            }
+          ]
+        }
+      ],
+      "recovery_boundary": {
+        "uiEvents": [
+          "pages",
+          "pages",
+          "status",
+          "pages",
+          "ready",
+          "frame",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages",
+          "status",
+          "pages"
+        ],
+        "workerContextStarted": true,
+        "workerDocumentReady": true
+      },
+      "exit_code": 1,
+      "finished_utc": "2026-12-04T23:20:48Z"
+    }
+  ],
+  "shutdown_only_fix_actual": [
+    {
+      "label": "verified-fixture-fix-direct",
+      "started_utc": "2026-12-04T23:17:59Z",
+      "failed_assertion": "FAIL stage=embedded Chromium frame type=Error timeout: recovery stream frame",
+      "exit_code": 1,
+      "finished_utc": "2026-12-04T23:18:31Z"
+    },
+    {
+      "label": "verified-fixture-fix-ssh",
+      "started_utc": "2026-12-04T23:18:31Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:18:46Z"
+    }
+  ],
+  "initial_frame_fix_actual": [
+    {
+      "label": "rasterfix-direct",
+      "started_utc": "2026-12-04T23:23:13Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:23:22Z"
+    },
+    {
+      "label": "rasterfix-ssh",
+      "started_utc": "2026-12-04T23:23:22Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:23:37Z"
+    },
+    {
+      "label": "rasterfix-direct",
+      "started_utc": "2026-12-04T23:23:37Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:23:45Z"
+    },
+    {
+      "label": "rasterfix-ssh",
+      "started_utc": "2026-12-04T23:23:45Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:24:04Z"
+    },
+    {
+      "label": "rasterfix-direct",
+      "started_utc": "2026-12-04T23:24:04Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:24:20Z"
+    },
+    {
+      "label": "rasterfix-ssh",
+      "started_utc": "2026-12-04T23:24:20Z",
+      "failed_assertion": null,
+      "exit_code": 0,
+      "finished_utc": "2026-12-04T23:24:38Z"
+    }
+  ],
+  "gated_before_after": {
+    "raster-red": {
+      "exit_code": 1,
+      "passed": 23,
+      "failures": [
+        "FAIL stage=embedded Chromium frame type=Error timeout: recovery stream frame"
+      ],
+      "command": "node browser-login/smoke.mjs <exact-image-binary-wrapper> --through-ssh --stall-recovery-screencast"
+    },
+    "raster-fix": {
+      "exit_code": 0,
+      "passed": 26,
+      "failures": [],
+      "command": "node browser-login/smoke.mjs <exact-image-binary-wrapper> --through-ssh --stall-recovery-screencast"
+    }
+  },
+  "ssh_teardown_regression": {
+    "before": {
+      "passed": 7,
+      "failed": 1
+    },
+    "after": {
+      "passed": 8,
+      "failed": 0
+    }
+  },
+  "draft_branch_node_tests": 22
+}

@@ -1,0 +1,23 @@
+{
+  "budget_used": {
+    "chatgpt": 1,
+    "metaai": 2
+  },
+  "cleanup": {
+    "candidate_exit_code": 0,
+    "candidate_removed": true,
+    "installed_unchanged": true,
+    "temporary_volumes_removed": 4,
+    "test_credentials_removed": true
+  },
+  "installed_gateway": {
+    "source_sha": "9813e9006820b2cb89081d88575b26791d5be7a7",
+    "status": "ok"
+  },
+  "open_code_live": "blocked",
+  "production_installation": "blocked",
+  "remaining": {
+    "chatgpt": 8,
+    "metaai": 7
+  }
+}
