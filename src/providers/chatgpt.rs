@@ -399,6 +399,50 @@ mod current_chatgpt_dom_tests {
         }
     }
 
+    /// Live ChatGPT opens its command menu while the caret is inside a word
+    /// that starts with "/", and the menu refuses the next paste.
+    const COMMAND_MENU_HANDLER: &str = r#"(() => {
+        window.__chunks = [];
+        const editor = document.querySelector('form .ProseMirror');
+        editor.addEventListener('paste', event => {
+            if (/(^|\s)\/\w*$/.test(editor.textContent)) return;
+            event.preventDefault();
+            const part = event.clipboardData.getData('text/plain');
+            window.__chunks.push(part);
+            editor.textContent += part;
+        });
+    })()"#;
+
+    #[tokio::test]
+    async fn chatgpt_paste_chunks_never_end_inside_a_slash_word() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        for tail in ["/pr", "/", "/private"] {
+            let mut page = browser.new_page().await.unwrap();
+            page.goto(&page_url(DIVERTING_EDITOR)).await.unwrap();
+            page.evaluate(COMMAND_MENU_HANDLER);
+            // The old fixed-size cut falls right after `tail`.
+            let filler = "word ".repeat(common::CHATGPT_PASTE_CHUNK_CHARS / 5);
+            let before = &filler[..common::CHATGPT_PASTE_CHUNK_CHARS - tail.len()];
+            let before = format!("{} ", &before[..before.len() - 1]);
+            let prompt = format!(
+                "{before}{tail}ivate/tmp/a.py is the file. {}",
+                filler.trim_end()
+            );
+            common::human_type(&page, &[CHATGPT_EDITOR], &prompt)
+                .await
+                .unwrap_or_else(|error| panic!("{tail}: {error}"));
+            let chunks = pasted_chunks(&page);
+            assert!(chunks.len() > 1, "{tail}");
+            assert_eq!(chunks.concat(), prompt, "{tail}");
+            for chunk in &chunks {
+                assert!(chunk.encode_utf16().count() <= common::CHATGPT_PASTE_CHUNK_CHARS);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn short_chatgpt_prompt_is_still_one_paste() {
         let (_browser, page) = diverting_page().await;

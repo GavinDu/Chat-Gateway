@@ -1229,8 +1229,12 @@ pub(crate) struct CandidateAttempt {
 impl CandidateAttempt {
     /// Put the client's tool protocol (#1980) in front of whichever prompt
     /// this provider is sent: the full replay or a thread delta.
-    pub(crate) fn with_tool_protocol(mut self, tools: Option<&crate::tool_calls::ToolSet>) -> Self {
-        self.prompt = crate::tool_calls::with_protocol(tools, self.prompt);
+    pub(crate) fn with_tool_protocol(
+        mut self,
+        tools: Option<&crate::tool_calls::ToolSet>,
+        agent_turn: bool,
+    ) -> Self {
+        self.prompt = crate::tool_calls::with_protocol(tools, self.prompt, agent_turn);
         self
     }
 }
