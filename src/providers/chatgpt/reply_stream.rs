@@ -301,67 +301,104 @@ fn string_list(value: &Value) -> Vec<String> {
         .collect()
 }
 
-/// DIL answers wrap Markdown in layout tags (`<box ...>`, `<text ...>`) and
-/// indent the wrapped content. Drop the tags and that indentation outside
-/// code fences; plain Markdown answers pass through unchanged.
+/// ChatGPT's layout elements as seen in live answers. Only these are removed:
+/// other tag-like text (`Option<str>`, `<div>`) belongs to the answer.
+const DIL_ELEMENTS: &str = "box|text|row|column|col|stack|grid|card|badge|icon|caption|escape";
+
+/// Some answers wrap Markdown in ChatGPT's layout tags (`<box ...>`,
+/// `<badge ...>`) and indent the wrapped content. Drop those tags and that
+/// indentation, outside code; other answers pass through unchanged. The
+/// content of `<escape>` is verbatim and keeps its indentation.
 fn dil_markup_to_markdown(text: &str) -> String {
-    let tag = regex_lite_tag();
-    if !uses_dil_layout(text) {
-        return text.to_owned();
-    }
+    let tag = dil_tag();
+    let mut found = false;
     let mut output = String::with_capacity(text.len());
-    let mut in_fence = false;
-    let mut blank_run = 0;
+    // The indentation of each open layout element's content, known from its
+    // first line, and the indentation of an open code fence.
+    let mut layers: Vec<Option<usize>> = Vec::new();
+    let mut fence_indent: Option<usize> = None;
+    let mut last_blank = false;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            output.push_str(line.trim_start());
-            output.push('\n');
-            blank_run = 0;
-            continue;
-        }
-        if in_fence {
-            output.push_str(line);
-            output.push('\n');
-            continue;
-        }
-        let stripped = tag.replace_all(line, "");
-        let stripped = stripped.trim();
-        if stripped.is_empty() {
-            blank_run += 1;
-            if blank_run == 1 {
-                output.push('\n');
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if let Some(fence) = fence_indent {
+            let line = &line[fence.min(indent)..];
+            if line.trim_start().starts_with("```") {
+                fence_indent = None;
+                // `</escape>` can follow the closing fence directly.
+                output.push_str(&tag.replace_all(line, ""));
+            } else {
+                output.push_str(line);
             }
+            output.push('\n');
+            last_blank = false;
             continue;
         }
-        blank_run = 0;
-        output.push_str(stripped);
-        output.push('\n');
+        let blank_line = line.trim().is_empty();
+        let dedent = match layers.last_mut() {
+            Some(layer) if !blank_line => indent.min(*layer.get_or_insert(indent)),
+            _ => 0,
+        };
+        if line.trim_start().starts_with("```") {
+            fence_indent = Some(dedent);
+            output.push_str(&line[dedent..]);
+            output.push('\n');
+            last_blank = false;
+            continue;
+        }
+        let mut stripped = String::with_capacity(line.len());
+        let mut line_has_tag = false;
+        // Text between backticks (odd pieces) is code.
+        for (piece, content) in line.split('`').enumerate() {
+            if piece > 0 {
+                stripped.push('`');
+            }
+            if piece % 2 == 1 {
+                stripped.push_str(content);
+                continue;
+            }
+            for element in tag.find_iter(content) {
+                line_has_tag = true;
+                let element = element.as_str();
+                if element.contains("escape") {
+                    continue;
+                }
+                if element.starts_with("</") {
+                    layers.pop();
+                } else if !element.ends_with("/>") {
+                    layers.push(None);
+                }
+            }
+            stripped.push_str(&tag.replace_all(content, ""));
+        }
+        found |= line_has_tag;
+        let kept = if line_has_tag {
+            stripped.trim()
+        } else {
+            &stripped[dedent..]
+        };
+        // `<escape>` can also open right before a fence.
+        if line_has_tag && kept.starts_with("```") {
+            fence_indent = Some(0);
+        }
+        // A line that held only a tag must not add blank lines.
+        let blank = kept.trim().is_empty();
+        if !(blank && last_blank) {
+            output.push_str(kept);
+            output.push('\n');
+        }
+        last_blank = blank;
+    }
+    if !found {
+        return text.to_owned();
     }
     output.trim().to_owned()
 }
 
-/// Whether a line outside code fences opens a DIL layout element. Ordinary
-/// answers also hold tag-like text (`Option<str>`, `<div>` in prose), and
-/// rewriting those would drop it along with list indentation.
-fn uses_dil_layout(text: &str) -> bool {
-    let layout =
-        regex::Regex::new(r"^\s*</?(box|text|row|column|col|stack|grid|card)(\s[^>]*)?/?>")
-            .expect("static DIL layout regex");
-    let mut in_fence = false;
-    text.lines().any(|line| {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            return false;
-        }
-        !in_fence && layout.is_match(line)
-    })
-}
-
-fn regex_lite_tag() -> regex::Regex {
-    // Lowercase element names only, so Markdown autolinks and `<` text stay.
-    regex::Regex::new(r"</?[a-z][a-z0-9-]*(\s+[a-zA-Z_:][-a-zA-Z0-9_:.]*(=(\{[^}]*\}|\x22[^\x22]*\x22|'[^']*'|[^\s>]+))?)*\s*/?>")
-        .expect("static DIL tag regex")
+fn dil_tag() -> regex::Regex {
+    regex::Regex::new(&format!(
+        r"</?(?:{DIL_ELEMENTS})(?:\s+[a-zA-Z_:][-a-zA-Z0-9_:.]*(?:=(?:\{{[^}}]*\}}|\x22[^\x22]*\x22|'[^']*'|[^\s>]+))?)*\s*/?>"
+    ))
+    .expect("static DIL tag regex")
 }
 
 #[cfg(test)]
@@ -508,6 +545,30 @@ mod tests {
         ] {
             assert_eq!(dil_markup_to_markdown(text), text);
         }
+    }
+
+    #[test]
+    fn layout_tags_are_removed_without_flattening_lists_or_code() {
+        let text = "<badge color=\"success\"><icon name=\"check\" size=\"xs\" inline/> Passed</badge>\n\n- one\n    - nested `<badge>`\n\n<box border gap={3}>\n    **Core**\n    - a\n        - b\n    ```py\n    if x:\n        y\n    ```\n</box>\n<escape>{\"a\": 1}</escape>";
+        assert_eq!(
+            dil_markup_to_markdown(text),
+            "Passed\n\n- one\n    - nested `<badge>`\n\n**Core**\n- a\n    - b\n```py\nif x:\n    y\n```\n\n{\"a\": 1}"
+        );
+        // Live shapes: two-space indentation, and verbatim <escape> content.
+        assert_eq!(
+            dil_markup_to_markdown("<box>\n  - a\n    - b\n</box>"),
+            "- a\n  - b"
+        );
+        assert_eq!(
+            dil_markup_to_markdown("<escape>{\n  \"a\": 1\n}</escape>"),
+            "{\n  \"a\": 1\n}"
+        );
+        assert_eq!(
+            dil_markup_to_markdown(
+                "<escape>```tool_call\n{\"newString\":\"<text>\"}\n```</escape>"
+            ),
+            "```tool_call\n{\"newString\":\"<text>\"}\n```"
+        );
     }
 
     #[test]
