@@ -2828,9 +2828,11 @@ async fn run_send_loop(
             && !reply_source_adopted
         {
             reply_source_adopted = true;
-            // The stream belongs to this attempt, so an answer that repeats
-            // the previous one is still a new answer.
+            // The stream belongs to this attempt: this is the new answer, even
+            // if it repeats the previous one. The page may draw it only later,
+            // and that new element must not restart the reply.
             tracker.baseline = None;
+            response_node_detected = true;
             tracing::info!(
                 provider = adapter.name(),
                 request_id = ?loop_request_id,
@@ -5473,7 +5475,12 @@ mod chatgpt_reply_stream_loop_tests {
         cfg: crate::config::ProviderConfig,
         source: Arc<Mutex<ReplyStream>>,
         probes: AtomicU32,
+        /// The page draws the answer only after the stream delivered it.
+        draws_late: bool,
     }
+
+    const DRAW: &str = r#"document.body.insertAdjacentHTML('beforeend',
+        '<div class="x1"><p class="a markdown-prose-text">I will read it.</p><ul><li class="b markdown-prose-text">first</li><li class="b markdown-prose-text">last</li></ul></div>')"#;
 
     #[async_trait::async_trait(?Send)]
     impl SiteAdapter for RenamedPage {
@@ -5488,17 +5495,20 @@ mod chatgpt_reply_stream_loop_tests {
         }
         async fn send_prompt(&self, page: &mut Page, _prompt: &str) -> Result<()> {
             self.source.lock().unwrap().request_started();
-            page.evaluate(
-                r#"document.body.insertAdjacentHTML('beforeend',
-                '<div class="x1"><p class="a markdown-prose-text">I will read it.</p><ul><li class="b markdown-prose-text">first</li><li class="b markdown-prose-text">last</li></ul></div>')"#,
-            );
+            if !self.draws_late {
+                page.evaluate(DRAW);
+            }
             Ok(())
         }
         fn response_text(&self, _page: &Page) -> Option<String> {
             None
         }
         fn response_probe(&self, page: &Page, challenge: bool) -> common::ResponseProbe {
-            if self.probes.fetch_add(1, Ordering::Relaxed) == 30 {
+            let probe = self.probes.fetch_add(1, Ordering::Relaxed);
+            if probe == 32 && self.draws_late {
+                page.evaluate(DRAW);
+            }
+            if probe == 30 {
                 let event = serde_json::json!({"v": {"message": {
                     "id": "m", "author": {"role": "assistant"}, "recipient": "all",
                     "channel": "final",
@@ -5524,6 +5534,15 @@ mod chatgpt_reply_stream_loop_tests {
 
     #[tokio::test]
     async fn the_whole_streamed_answer_is_delivered_not_the_last_page_element() {
+        assert_eq!(delivered(false).await, ANSWER);
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_page_draws_after_the_stream_is_delivered_once() {
+        assert_eq!(delivered(true).await, ANSWER);
+    }
+
+    async fn delivered(draws_late: bool) -> String {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
             .build()
@@ -5537,6 +5556,7 @@ mod chatgpt_reply_stream_loop_tests {
             cfg: serde_yaml::from_str("name: chatgpt").unwrap(),
             source: Arc::clone(&source),
             probes: AtomicU32::new(0),
+            draws_late,
         });
         let (sender, mut receiver) = mpsc::channel(32);
         run_send_loop(
@@ -5560,7 +5580,7 @@ mod chatgpt_reply_stream_loop_tests {
         while let Some(chunk) = receiver.recv().await {
             text.push_str(&chunk.expect("the turn succeeds").content);
         }
-        assert_eq!(text, ANSWER);
+        text
     }
 }
 
