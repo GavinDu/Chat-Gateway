@@ -7,7 +7,7 @@
 //! refusal is never followed up: only timeouts and provider failures after
 //! real output qualify.
 use super::*;
-use crate::tool_calls::{ToolReply, ToolSet};
+use crate::tool_calls::{ToolCall, ToolReply, ToolSet};
 
 /// Everything a follow-up send needs, captured at dispatch.
 #[derive(Clone)]
@@ -21,6 +21,8 @@ pub(super) struct FollowUpPlan {
     pub(super) timeout: std::time::Duration,
     /// Tool nudge only: the conversation already holds tool results.
     pub(super) in_tool_loop: bool,
+    /// Tool nudge only: the calls already made for the current task.
+    pub(super) earlier_calls: Vec<ToolCall>,
 }
 
 impl FollowUpPlan {
@@ -39,6 +41,7 @@ impl FollowUpPlan {
             max_attempts: config.max_attempts,
             timeout,
             in_tool_loop: false,
+            earlier_calls: Vec::new(),
         })
     }
 
@@ -58,6 +61,29 @@ impl FollowUpPlan {
 /// ran its own tools (#1984): those cannot reach the client's machine.
 pub(super) const TOOL_NUDGE: &str = "Your own tools and sandbox cannot reach the user's machine, so nothing you ran there happened for the user. Reply now with only the tool_call block for your next step. If the user's task is already complete, reply only with DONE.";
 
+/// Sent once when a turn that returned tool results was answered with text
+/// and the provider ran no tools of its own. Usually that text is the final
+/// answer, so DONE comes first: asked for "the next step", Meta AI kept a
+/// finished task running for 11 more turns (#2022).
+pub(super) const TOOL_LOOP_NUDGE: &str = "If your last answer completes the user's task, reply only with DONE. Only if a step is still missing, reply with only the tool_call block for that step. Do not repeat a call whose result you already have.";
+
+/// The calls made since the newest user message.
+pub(super) fn calls_in_task(
+    tools: &ToolSet,
+    messages: &[crate::memory::ChatMessage],
+) -> Vec<ToolCall> {
+    messages
+        .iter()
+        .rev()
+        .take_while(|message| message.role != "user")
+        .filter(|message| message.role == "assistant")
+        .flat_map(|message| match tools.parse_reply(&message.content) {
+            ToolReply::Calls { calls, .. } => calls,
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 impl FollowUpPlan {
     /// Always available on a tool request, independent of the configurable
     /// follow-up.
@@ -66,6 +92,7 @@ impl FollowUpPlan {
         provider_model: &str,
         timeout: std::time::Duration,
         in_tool_loop: bool,
+        earlier_calls: Vec<ToolCall>,
     ) -> Self {
         Self {
             base_prompt,
@@ -74,6 +101,7 @@ impl FollowUpPlan {
             max_attempts: 1,
             timeout,
             in_tool_loop,
+            earlier_calls,
         }
     }
 }
@@ -92,14 +120,18 @@ impl FollowUpPlan {
         answer: &str,
         provider_tool_calls: u32,
     ) -> Option<Self> {
-        let text = match tools?.parse_reply(answer) {
+        // Only a possibly final answer is held against the calls already
+        // made: after a correction or a sandbox run, a repeat is progress.
+        let (text, earlier_calls) = match tools?.parse_reply(answer) {
             ToolReply::Calls { .. } => return None,
-            ToolReply::Invalid { .. } => TOOL_CORRECTION,
-            ToolReply::Text if provider_tool_calls > 0 || self.in_tool_loop => TOOL_NUDGE,
+            ToolReply::Invalid { .. } => (TOOL_CORRECTION, Vec::new()),
+            ToolReply::Text if provider_tool_calls > 0 => (TOOL_NUDGE, Vec::new()),
+            ToolReply::Text if self.in_tool_loop => (TOOL_LOOP_NUDGE, self.earlier_calls.clone()),
             ToolReply::Text => return None,
         };
         Some(Self {
             text: text.to_owned(),
+            earlier_calls,
             ..self.clone()
         })
     }
@@ -108,13 +140,23 @@ impl FollowUpPlan {
 /// The answer after a nudge. The nudge's answer is used only when it calls a
 /// tool; anything else (DONE, a summary) keeps the original. An invalid call
 /// is replaced, not extended, so its broken block cannot spoil the new one.
+/// Calls that only repeat the task's earlier ones keep the original too.
 pub(super) fn merge_nudge(
+    plan: &FollowUpPlan,
     tools: Option<&ToolSet>,
     answer: &str,
     nudge_answer: &str,
 ) -> Option<String> {
     let tools = tools?;
-    if !matches!(tools.parse_reply(nudge_answer), ToolReply::Calls { .. }) {
+    let ToolReply::Calls { calls, .. } = tools.parse_reply(nudge_answer) else {
+        return None;
+    };
+    let made_before = |call: &ToolCall| {
+        plan.earlier_calls
+            .iter()
+            .any(|earlier| earlier.name == call.name && earlier.arguments == call.arguments)
+    };
+    if calls.iter().all(made_before) {
         return None;
     }
     Some(match tools.parse_reply(answer) {
@@ -247,6 +289,80 @@ mod tests {
         ] {
             assert!(!eligible(kind), "{kind:?}");
         }
+    }
+
+    fn message(role: &str, content: &str) -> crate::memory::ChatMessage {
+        crate::memory::ChatMessage {
+            role: role.to_owned(),
+            content: content.to_owned(),
+        }
+    }
+
+    const GLOB: &str =
+        "```tool_call\n{\"name\": \"glob\", \"arguments\": {\"pattern\": \"**/a.py\"}}\n```";
+    const OTHER: &str =
+        "```tool_call\n{\"name\": \"glob\", \"arguments\": {\"pattern\": \"**/b.py\"}}\n```";
+
+    fn nudge_plan(messages: &[crate::memory::ChatMessage]) -> (Option<ToolSet>, FollowUpPlan) {
+        let tools = ToolSet::from_request(
+            Some(&serde_json::json!([{"type": "function", "function": {"name": "glob"}}])),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let earlier = calls_in_task(&tools, messages);
+        let plan = FollowUpPlan::tool_nudge(
+            "base".to_owned(),
+            "model",
+            std::time::Duration::from_secs(1),
+            true,
+            earlier,
+        );
+        (Some(tools), plan)
+    }
+
+    #[test]
+    fn a_nudged_repeat_does_not_restart_a_finished_task() {
+        let messages = [
+            message("user", "fix it"),
+            message("assistant", GLOB),
+            message("tool", "a.py"),
+        ];
+        let (tools, plan) = nudge_plan(&messages);
+        let final_answer = "Fixed and verified.";
+        let nudge = plan.nudge_for(tools.as_ref(), final_answer, 0).unwrap();
+        assert_eq!(nudge.text, TOOL_LOOP_NUDGE);
+        let merge = |reply: &str| merge_nudge(&nudge, tools.as_ref(), final_answer, reply);
+        assert_eq!(merge(GLOB), None);
+        assert_eq!(merge("DONE"), None);
+        // A step that was still missing continues the task.
+        assert_eq!(merge(OTHER), Some(format!("{final_answer}\n\n{OTHER}")));
+    }
+
+    #[test]
+    fn repeats_are_allowed_after_a_sandbox_run_a_bad_call_or_a_new_task() {
+        let mut messages = vec![
+            message("user", "fix it"),
+            message("assistant", GLOB),
+            message("tool", "a.py"),
+        ];
+        let (tools, plan) = nudge_plan(&messages);
+        let sandbox = plan.nudge_for(tools.as_ref(), "I ran it.", 1).unwrap();
+        assert_eq!(sandbox.text, TOOL_NUDGE);
+        assert!(merge_nudge(&sandbox, tools.as_ref(), "I ran it.", GLOB).is_some());
+
+        let bad = "```tool_call\n{\"name\": \"glob\", \"argum";
+        let correction = plan.nudge_for(tools.as_ref(), bad, 0).unwrap();
+        assert_eq!(correction.text, TOOL_CORRECTION);
+        assert_eq!(
+            merge_nudge(&correction, tools.as_ref(), bad, GLOB).as_deref(),
+            Some(GLOB)
+        );
+
+        messages.push(message("assistant", "Done."));
+        messages.push(message("user", "look again"));
+        assert!(nudge_plan(&messages).1.earlier_calls.is_empty());
     }
 
     #[test]

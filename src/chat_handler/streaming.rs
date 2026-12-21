@@ -185,7 +185,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                         provider_tool_calls += continued.provider_tool_calls;
                         if let (None, Some(merged)) = (
                             continued.error,
-                            follow_up::merge_nudge(tools.as_ref(), &collected.content, &continued.content),
+                            follow_up::merge_nudge(&plan, tools.as_ref(), &collected.content, &continued.content),
                         ) {
                             collected.content = merged;
                             nudged = true;
