@@ -258,7 +258,7 @@ impl ReplyStream {
 /// code fences; plain Markdown answers pass through unchanged.
 fn dil_markup_to_markdown(text: &str) -> String {
     let tag = regex_lite_tag();
-    if !text.lines().any(|line| tag.is_match(line)) {
+    if !uses_dil_layout(text) {
         return text.to_owned();
     }
     let mut output = String::with_capacity(text.len());
@@ -291,6 +291,23 @@ fn dil_markup_to_markdown(text: &str) -> String {
         output.push('\n');
     }
     output.trim().to_owned()
+}
+
+/// Whether a line outside code fences opens a DIL layout element. Ordinary
+/// answers also hold tag-like text (`Option<str>`, `<div>` in prose), and
+/// rewriting those would drop it along with list indentation.
+fn uses_dil_layout(text: &str) -> bool {
+    let layout =
+        regex::Regex::new(r"^\s*</?(box|text|row|column|col|stack|grid|card)(\s[^>]*)?/?>")
+            .expect("static DIL layout regex");
+    let mut in_fence = false;
+    text.lines().any(|line| {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            return false;
+        }
+        !in_fence && layout.is_match(line)
+    })
 }
 
 fn regex_lite_tag() -> regex::Regex {
@@ -406,6 +423,17 @@ mod tests {
             text,
             "Intro\n\n**Step**\n\nDetail\n\n```rust\n    let x = 1;\n```\nSee <https://example.com>."
         );
+    }
+
+    #[test]
+    fn ordinary_answers_with_tag_like_text_are_unchanged() {
+        for text in [
+            "Use `Option<str>` or Vec<u8>.\n\n- one\n  - nested <div class=\"x\">\n",
+            "<div>\n  <p>hi</p>\n</div>",
+            "```html\n<box padding={2}>\n  <text>x</text>\n</box>\n```",
+        ] {
+            assert_eq!(dil_markup_to_markdown(text), text);
+        }
     }
 
     #[test]

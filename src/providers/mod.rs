@@ -816,48 +816,43 @@ data: [DONE]
         let mut probe = notice_probe();
         // Stream still open: not adoptable yet, and the notice must wait.
         assert!(chatgpt_reply_source_pending(Some(&source)));
-        assert!(!adopt_chatgpt_reply_source(
-            "chatgpt",
-            Some(&source),
-            &mut probe
-        ));
+        assert!(!adopt_chatgpt_reply_source(Some(&source), "", &mut probe));
         source.lock().unwrap().response_finished(ANSWER);
         assert!(!chatgpt_reply_source_pending(Some(&source)));
-        assert!(adopt_chatgpt_reply_source(
-            "chatgpt",
-            Some(&source),
-            &mut probe
-        ));
+        assert!(adopt_chatgpt_reply_source(Some(&source), "", &mut probe));
         assert_eq!(probe.text.as_deref(), Some("The answer."));
         assert!(probe.stream_done);
     }
 
     #[test]
-    fn rendered_answers_and_other_providers_are_left_alone() {
+    fn the_finished_stream_replaces_page_text_it_does_not_contradict() {
         let source = Mutex::new(ReplyStream::default());
         source.lock().unwrap().request_started();
         source.lock().unwrap().response_finished(ANSWER);
         let mut rendered =
             decode_response_probe(serde_json::json!({"text": "Page text", "count": 1}));
+        // The client already has text the stream answer does not continue.
         assert!(!adopt_chatgpt_reply_source(
-            "chatgpt",
             Some(&source),
+            "Page text\n\n",
             &mut rendered
         ));
         assert_eq!(rendered.text.as_deref(), Some("Page text"));
+        assert!(adopt_chatgpt_reply_source(
+            Some(&source),
+            "The ",
+            &mut rendered
+        ));
+        assert_eq!(rendered.text.as_deref(), Some("The answer."));
         let mut probe = notice_probe();
-        assert!(!adopt_chatgpt_reply_source("chatgpt", None, &mut probe));
+        assert!(!adopt_chatgpt_reply_source(None, "", &mut probe));
         assert!(!chatgpt_reply_source_pending(None));
         // A stream that ended without an answer stays a failure.
         let empty = Mutex::new(ReplyStream::default());
         empty.lock().unwrap().request_started();
         empty.lock().unwrap().response_finished(b"data: [DONE]\n\n");
         assert!(!chatgpt_reply_source_pending(Some(&empty)));
-        assert!(!adopt_chatgpt_reply_source(
-            "chatgpt",
-            Some(&empty),
-            &mut probe
-        ));
+        assert!(!adopt_chatgpt_reply_source(Some(&empty), "", &mut probe));
     }
 }
 
@@ -2421,26 +2416,31 @@ pub(crate) async fn run_send_with_terminal_url(
     }
 }
 
-/// How long a "couldn't load" notice may wait for the attempt's still-open
-/// reply stream before it is treated as the provider failure it reads as.
+/// How long a page that stopped generating may wait for the attempt's
+/// still-open reply stream before its own text (or "couldn't load" notice)
+/// counts.
 const CHATGPT_RENDER_FAILURE_STREAM_GRACE: Duration = Duration::from_secs(120);
 
-/// When ChatGPT's page shows its "couldn't load" notice but the attempt's own
-/// conversation stream ended with a final answer, use that answer (#1933).
+/// Once the attempt's own conversation stream ended with a final answer, use
+/// that answer instead of the page's text. It is exact, while the page may
+/// show only a "couldn't load" notice (#1933), and after a class rename the
+/// page text was one paragraph or bullet of the answer (#2026). `emitted` is
+/// what the client already has: an answer that does not continue it is left
+/// alone.
 fn adopt_chatgpt_reply_source(
-    provider: &str,
     source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+    emitted: &str,
     probe: &mut common::ResponseProbe,
 ) -> bool {
     let Some(source) = source else {
         return false;
     };
-    if !is_provider_failure_notice(provider, probe.text.as_deref()) {
-        return false;
-    }
     let Some((_, text)) = source.lock().ok().and_then(|source| source.final_reply()) else {
         return false;
     };
+    if !text.starts_with(emitted) {
+        return false;
+    }
     probe.text = Some(text);
     probe.stream_done = true;
     true
@@ -2462,8 +2462,8 @@ fn reply_source_tool_calls(
         .unwrap_or(0)
 }
 
-/// The attempt's conversation stream is still open, so a "couldn't load"
-/// notice is not yet a final failure.
+/// The attempt's conversation stream is still open: the page's text is not
+/// yet the answer, and a "couldn't load" notice is not yet a final failure.
 fn chatgpt_reply_source_pending(
     source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
 ) -> bool {
@@ -2573,6 +2573,8 @@ async fn run_send_loop(
     // one-second settle (#136). The two-snapshot final check still applies.
     let mut turn_stream_done = false;
     let mut logged_unlabelled_fence = false;
+    let mut reply_source_adopted = false;
+    let mut page_idle_since: Option<Instant> = None;
     let baseline_response_count = baseline_probe.count;
     let baseline_populated_count = baseline_probe.populated_count;
     let baseline = baseline_probe.text.filter(|t| !t.is_empty());
@@ -2821,12 +2823,21 @@ async fn run_send_loop(
             adapter.response_probe(page, check_body_challenge)
         };
         let adopted_stream_reply = probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
-        if adopt_chatgpt_reply_source(adapter.name(), reply_source, &mut probe) {
+        let page_text_len = probe.text.as_deref().map_or(0, str::len);
+        if adopt_chatgpt_reply_source(reply_source, &tracker.emitted, &mut probe)
+            && !reply_source_adopted
+        {
+            reply_source_adopted = true;
+            // The stream belongs to this attempt, so an answer that repeats
+            // the previous one is still a new answer.
+            tracker.baseline = None;
             tracing::info!(
                 provider = adapter.name(),
                 request_id = ?loop_request_id,
                 polls = poll_count,
-                "page could not render the reply; using the provider reply stream"
+                page_text_len,
+                reply_len = probe.text.as_deref().map_or(0, str::len),
+                "using the provider reply stream as the answer"
             );
         }
         // An agentic turn renders narration ("I'm creating ...") before its
@@ -3020,6 +3031,20 @@ async fn run_send_loop(
         );
         previous_post_answer_affordance = current_completed_affordance;
 
+        // Page text is not the answer while the attempt's reply stream is
+        // open (#2026). Bounded, in case the stream outlives a finished page.
+        if chatgpt_reply_source_pending(reply_source) {
+            if streaming {
+                page_idle_since = None;
+            }
+            if page_idle_since.get_or_insert_with(Instant::now).elapsed()
+                < CHATGPT_RENDER_FAILURE_STREAM_GRACE
+            {
+                stable_ticks = 0;
+                continue;
+            }
+        }
+
         if let Some(txt) = probe.text {
             // Changed text with nothing safe to emit yet (held-block churn
             // or a sealed rewrite) still proves the provider is generating.
@@ -3093,7 +3118,11 @@ async fn run_send_loop(
                             adapter.response_probe(page, true)
                         };
                         final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
-                        adopt_chatgpt_reply_source(adapter.name(), reply_source, &mut final_probe);
+                        adopt_chatgpt_reply_source(
+                            reply_source,
+                            &tracker.emitted,
+                            &mut final_probe,
+                        );
                         metrics.record_browser_poll(
                             adapter.name(),
                             1,
@@ -3284,7 +3313,7 @@ async fn run_send_loop(
                     adapter.response_probe(page, true)
                 };
                 final_probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
-                adopt_chatgpt_reply_source(adapter.name(), reply_source, &mut final_probe);
+                adopt_chatgpt_reply_source(reply_source, &tracker.emitted, &mut final_probe);
                 metrics.record_browser_poll(
                     adapter.name(),
                     1,
@@ -5415,6 +5444,123 @@ mod provider_refusal_send_terminal_tests {
                 "must not wait for the generation timeout: {elapsed:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_reply_stream_loop_tests {
+    use super::chatgpt::reply_stream::ReplyStream;
+    use super::{run_send_loop, AdapterSelectors, ProviderSendPolicy, SiteAdapter};
+    use crate::providers::common::{self, EffectiveSelectorSet, SelectorSet};
+    use anyhow::Result;
+    use obscura_core::Page;
+    use std::{
+        sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
+    use tokio::sync::mpsc;
+
+    const ANSWER: &str =
+        "I will read it.\n\n```tool_call\n{\"name\":\"read\"}\n```\n\n- first\n- last";
+
+    /// The page after ChatGPT's class rename (#2026): only single elements of
+    /// the answer match, and generation has visibly ended before the reply
+    /// stream arrives.
+    struct RenamedPage {
+        cfg: crate::config::ProviderConfig,
+        source: Arc<Mutex<ReplyStream>>,
+        probes: AtomicU32,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SiteAdapter for RenamedPage {
+        fn name(&self) -> &str {
+            "chatgpt"
+        }
+        fn aliases(&self) -> &[String] {
+            &self.cfg.models
+        }
+        async fn discover_models(&self, _page: &mut Page) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn send_prompt(&self, page: &mut Page, _prompt: &str) -> Result<()> {
+            self.source.lock().unwrap().request_started();
+            page.evaluate(
+                r#"document.body.insertAdjacentHTML('beforeend',
+                '<div class="x1"><p class="a markdown-prose-text">I will read it.</p><ul><li class="b markdown-prose-text">first</li><li class="b markdown-prose-text">last</li></ul></div>')"#,
+            );
+            Ok(())
+        }
+        fn response_text(&self, _page: &Page) -> Option<String> {
+            None
+        }
+        fn response_probe(&self, page: &Page, challenge: bool) -> common::ResponseProbe {
+            if self.probes.fetch_add(1, Ordering::Relaxed) == 30 {
+                let event = serde_json::json!({"v": {"message": {
+                    "id": "m", "author": {"role": "assistant"}, "recipient": "all",
+                    "channel": "final",
+                    "content": {"content_type": "text", "parts": [ANSWER]}
+                }}});
+                self.source
+                    .lock()
+                    .unwrap()
+                    .response_finished(format!("data: {event}\n\ndata: [DONE]\n\n").as_bytes());
+            }
+            common::response_probe(page, super::chatgpt::SELECTORS.response, challenge)
+        }
+        fn selectors(&self) -> AdapterSelectors {
+            self.effective_selectors().adapter_selectors()
+        }
+        fn selector_set(&self) -> &SelectorSet {
+            &super::chatgpt::SELECTORS
+        }
+        fn effective_selectors(&self) -> EffectiveSelectorSet {
+            super::chatgpt::SELECTORS.effective(&self.cfg.selectors)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_whole_streamed_answer_is_delivered_not_the_last_page_element() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html data-chat-gateway-test-fixture><body></body></html>")
+            .await
+            .unwrap();
+        let source = Arc::new(Mutex::new(ReplyStream::default()));
+        let adapter: Arc<dyn SiteAdapter> = Arc::new(RenamedPage {
+            cfg: serde_yaml::from_str("name: chatgpt").unwrap(),
+            source: Arc::clone(&source),
+            probes: AtomicU32::new(0),
+        });
+        let (sender, mut receiver) = mpsc::channel(32);
+        run_send_loop(
+            adapter,
+            &mut page,
+            "synthetic request".to_owned(),
+            Duration::from_secs(20),
+            Duration::from_millis(10),
+            ProviderSendPolicy {
+                completion_idle: Duration::from_millis(30),
+                provider_guard: crate::provider_guard::ProviderGuard::default(),
+                metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
+            },
+            sender,
+            &mut None,
+            Some(source.as_ref()),
+        )
+        .await;
+        let mut text = String::new();
+        while let Some(chunk) = receiver.recv().await {
+            text.push_str(&chunk.expect("the turn succeeds").content);
+        }
+        assert_eq!(text, ANSWER);
     }
 }
 
