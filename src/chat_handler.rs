@@ -614,6 +614,10 @@ pub(super) async fn run(
         .get("x-chat-gateway-request-kind")
         .and_then(|value| value.to_str().ok());
     let request_kind = crate::metrics::chat_request_kind(reported_kind);
+    // Only an agent turn is steered to tool use: a compaction, title or
+    // generate request must keep its text answer even when the conversation
+    // holds tool results (#1984).
+    let agent_turn = matches!(request_kind, "primary" | "unspecified");
     state.metrics.record_chat_request(reported_kind, req.stream);
     let input_bytes: usize = req
         .messages
@@ -838,7 +842,7 @@ pub(super) async fn run(
             )
             .await
             {
-                Ok(attempt) => attempt.with_tool_protocol(req.tool_set.as_ref()),
+                Ok(attempt) => attempt.with_tool_protocol(req.tool_set.as_ref(), agent_turn),
                 Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
                     if busy {
                         busy_count += 1;
@@ -932,15 +936,11 @@ pub(super) async fn run(
                 annotation.provider = Some(provider_name.clone());
             });
             let follow_up_base = if thread_url.is_some() {
-                crate::tool_calls::with_protocol(req.tool_set.as_ref(), prompt.clone())
+                crate::tool_calls::with_protocol(req.tool_set.as_ref(), prompt.clone(), agent_turn)
             } else {
                 provider_prompt.clone()
             };
-            // Only an agent turn is steered back to tool use: a compaction,
-            // title or generate request must keep its text answer even when
-            // the conversation holds tool results (#1984).
-            let nudge_eligible = matches!(request_kind, "primary" | "unspecified");
-            let tool_nudge_plan = req.tool_set.as_ref().filter(|_| nudge_eligible).map(|_| {
+            let tool_nudge_plan = req.tool_set.as_ref().filter(|_| agent_turn).map(|_| {
                 follow_up::FollowUpPlan::tool_nudge(
                     follow_up_base.clone(),
                     &provider_model,

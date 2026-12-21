@@ -468,8 +468,8 @@ impl ToolSet {
 
 /// The provider prompt with the tool protocol in front, or unchanged for a
 /// text request.
-pub(crate) fn with_protocol(tools: Option<&ToolSet>, prompt: String) -> String {
-    crate::conversation_harness::render(tools, prompt)
+pub(crate) fn with_protocol(tools: Option<&ToolSet>, prompt: String, agent_turn: bool) -> String {
+    crate::conversation_harness::render(tools, prompt, agent_turn)
 }
 
 /// The transcript form of an assistant turn that called tools. Used both for
@@ -722,6 +722,19 @@ fn fenced_blocks(text: &str) -> Vec<Block> {
             }
         }
     }
+    // Meta AI has ended an answer right after a complete call, without the
+    // closing fence. The body still has to parse as a call; a cut-off one is
+    // reported as malformed, not delivered as text.
+    if let Some((start, _, language, body_start)) = open {
+        if language == FENCE_LANGUAGE {
+            blocks.push(Block {
+                language,
+                body: text[body_start..].to_owned(),
+                start,
+                end: text.len(),
+            });
+        }
+    }
     blocks
 }
 
@@ -792,6 +805,30 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn a_call_without_its_closing_fence_is_still_a_call() {
+        let tools = opencode_like();
+        let answer = "Reading it.\n```tool_call\n{\"name\": \"read\", \"arguments\": {\"filePath\": \"a.py\"}}";
+        let ToolReply::Calls { text, calls } = tools.parse_reply(answer) else {
+            panic!("unclosed call was not recognized");
+        };
+        assert_eq!(text, "Reading it.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, json!({"filePath": "a.py"}));
+        // A call that was cut off never runs and is never shown as an answer.
+        assert_eq!(
+            tools.parse_reply("```tool_call\n{\"name\": \"read\", \"argum"),
+            ToolReply::Invalid {
+                reason: "malformed_call"
+            }
+        );
+        // An unclosed ordinary block stays text.
+        assert_eq!(
+            tools.parse_reply("```json\n{\"name\": \"read\", \"arguments\": {}}"),
+            ToolReply::Text
+        );
     }
 
     #[test]
@@ -1008,7 +1045,9 @@ mod tests {
         );
         assert_eq!(
             set.parse_reply("```tool_call\n{\"name\": \"bash\""),
-            ToolReply::Text
+            ToolReply::Invalid {
+                reason: "malformed_call"
+            }
         );
     }
 

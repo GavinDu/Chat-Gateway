@@ -3701,6 +3701,10 @@ async fn prepare_typing<'a>(
             // Each later paste lands at the caret the previous one left.
             // Boundaries never split a surrogate pair or touch a newline,
             // and exact verification of the whole draft still decides.
+            // A chunk ends after a space when one is near: a chunk that
+            // ended inside a word starting with "/" opened ChatGPT's
+            // command menu, which refused the next paste (live: a file path
+            // cut after "/pr"). Coding prompts are full of such paths.
             const pasteChunks = (full, limit) => {{
                 const out = [];
                 let start = 0;
@@ -3708,6 +3712,9 @@ async fn prepare_typing<'a>(
                     let end = start + limit;
                     const unsafe = i => /[\n\r]/.test(full[i - 1]) || /[\n\r]/.test(full[i])
                         || (full.charCodeAt(i) & 0xFC00) === 0xDC00;
+                    for (let cut = end; cut > start + limit / 2; cut--) {{
+                        if (full[cut - 1] === ' ' && !unsafe(cut)) {{ end = cut; break; }}
+                    }}
                     while (end > start + 1 && unsafe(end)) end--;
                     if (end <= start + 1) {{
                         end = start + limit;
