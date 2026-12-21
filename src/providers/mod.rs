@@ -512,6 +512,35 @@ pub const ADAPTERS: &[AdapterSpec] = &[
 /// Whether an adapter can safely resume a conversation by navigating to a
 /// provider-owned thread URL. Sidebar-driven adapters must use replay until
 /// their thread-selection behavior is implemented and fixture-tested.
+/// Largest prompt, in bytes, ChatGPT's page takes in reasonable time. Its
+/// editor measures the whole draft again after every paste, so entering the
+/// text took 5.5 s for 15 KB, 80 s for 64 KB, and 96 KB never got an answer
+/// within 280 s (#2031, #1918). Meta AI answered 125 KB in 26 s.
+const CHATGPT_PROMPT_COMFORT_BYTES: usize = 32_000;
+
+/// Put providers that are slow to take a prompt of this size behind the
+/// others, keeping both orders. They still serve it when nobody else can.
+/// Returns the moved providers.
+pub(crate) fn prefer_for_prompt_size(
+    prompt_bytes: usize,
+    candidates: &mut Vec<String>,
+) -> Vec<String> {
+    if prompt_bytes <= CHATGPT_PROMPT_COMFORT_BYTES {
+        return Vec::new();
+    }
+    let (slow, others): (Vec<String>, Vec<String>) = candidates
+        .drain(..)
+        .partition(|provider| provider == Provider::ChatGPT.name());
+    let moved = if others.is_empty() {
+        Vec::new()
+    } else {
+        slow.clone()
+    };
+    candidates.extend(others);
+    candidates.extend(slow);
+    moved
+}
+
 pub fn supports_url_addressable_threads(provider: Provider) -> bool {
     ADAPTERS
         .iter()

@@ -5891,6 +5891,51 @@ mod refusal_routing_and_follow_up {
     }
 
     #[tokio::test]
+    async fn a_large_prompt_tries_the_provider_that_takes_it_quickly_first() {
+        let large = "synthetic line of text\n".repeat(2_000);
+        let server = || config::ServerConfig {
+            availability_wait_seconds: 0,
+            ..config::ServerConfig::default()
+        };
+        for (providers, prompt, expected) in [
+            (&["chatgpt", "metaai"][..], "short", "chatgpt"),
+            (&["chatgpt", "metaai"][..], large.as_str(), "metaai"),
+            // Alone, the slow provider still serves it.
+            (&["chatgpt"][..], large.as_str(), "chatgpt"),
+        ] {
+            let (app, _, backend) = fixture(providers, vec![response_events("ok")], server());
+            let response = send_prompt(app, false, "fake-model", "prompt_size_001", prompt).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let requests = backend.observed_requests().await;
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].provider.as_str(), expected);
+        }
+
+        // A refusal outranks speed: Meta AI declined this session, so its
+        // next large turn goes to ChatGPT.
+        let (app, _, backend) = fixture(
+            &["chatgpt", "metaai"],
+            vec![refusal(), response_events("one"), response_events("two")],
+            config::ServerConfig {
+                refusal_memory_seconds: 600,
+                ..server()
+            },
+        );
+        for conversation in ["prompt_size_002", "prompt_size_003"] {
+            let response =
+                send_prompt(app.clone(), false, "fake-model", conversation, &large).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let order: Vec<String> = backend
+            .observed_requests()
+            .await
+            .into_iter()
+            .map(|request| request.provider.as_str().to_owned())
+            .collect();
+        assert_eq!(order, ["metaai", "chatgpt", "chatgpt"]);
+    }
+
+    #[tokio::test]
     async fn a_refused_turn_waits_for_the_cooling_provider_instead_of_failing() {
         // Live 888ac2bf: Meta AI refused while ChatGPT cooled down and the
         // turn failed with a 400 after the 30 s availability budget.

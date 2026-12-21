@@ -743,6 +743,21 @@ pub(super) async fn run(
         &req.messages,
     );
     let mut candidates = candidates;
+    // A conversation with stored history may continue in a provider thread
+    // that receives only the new turn, so its full prompt size says nothing.
+    // This runs before the refusal order, which outranks speed.
+    if !has_history {
+        let slow = crate::providers::prefer_for_prompt_size(prompt.len(), &mut candidates);
+        if !slow.is_empty() {
+            state.audit.span(
+                &request_id,
+                "prompt_size_routing",
+                None,
+                None,
+                serde_json::json!({ "demoted": slow, "prompt_bytes": prompt.len() }),
+            );
+        }
+    }
     let demoted = state.refusal_memory.demote(&refusal_keys, &mut candidates);
     if !demoted.is_empty() {
         state.audit.span(

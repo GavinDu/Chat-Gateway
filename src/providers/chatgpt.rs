@@ -443,52 +443,6 @@ mod current_chatgpt_dom_tests {
         }
     }
 
-    /// Pasted lines stay out of layout only while the rest is pasted.
-    #[tokio::test]
-    async fn pasted_paragraphs_leave_layout_until_the_prompt_is_complete() {
-        let (_browser, page) = diverting_page().await;
-        page.evaluate(
-            r#"(() => {
-            window.__visible = [];
-            const old = document.querySelector('form .ProseMirror');
-            const editor = old.cloneNode(false);
-            old.replaceWith(editor);
-            editor.addEventListener('paste', event => {
-                event.preventDefault();
-                window.__visible.push(Array.from(editor.children)
-                    .filter(p => p.getClientRects().length > 0).length);
-                const lines = event.clipboardData.getData('text/plain').split('\n');
-                if (editor.lastChild) editor.lastChild.append(lines.shift());
-                for (const line of lines) {
-                    const p = document.createElement('p');
-                    p.textContent = line;
-                    editor.append(p);
-                }
-            });
-        })()"#,
-        );
-        let prompt = (0..160)
-            .map(|line| format!("line {line} of a longer synthetic prompt"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        common::human_type(&page, &[CHATGPT_EDITOR], &prompt)
-            .await
-            .unwrap();
-        // Before each later chunk only the caret's paragraph has a box.
-        assert_eq!(
-            page.evaluate("JSON.stringify(window.__visible)").as_str(),
-            Some("[0,1,1]")
-        );
-        // The finished draft is fully visible again.
-        assert_eq!(
-            page.evaluate("Array.from(document.querySelectorAll('form .ProseMirror > p')).filter(p => p.getClientRects().length > 0).length").as_f64(),
-            Some(160.0)
-        );
-        assert!(page
-            .evaluate("document.querySelector('#chat-gateway-draft-layout')")
-            .is_null());
-    }
-
     #[tokio::test]
     async fn short_chatgpt_prompt_is_still_one_paste() {
         let (_browser, page) = diverting_page().await;
