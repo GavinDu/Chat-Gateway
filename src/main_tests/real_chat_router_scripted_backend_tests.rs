@@ -6614,6 +6614,42 @@ async fn real_router_nudges_a_text_plan_inside_a_tool_loop() {
 }
 
 #[tokio::test]
+async fn real_router_nudges_a_text_plan_after_a_compaction_checkpoint() {
+    for stream in [false, true] {
+        let checkpoint_messages = serde_json::json!([{
+            "role": "user",
+            "content": "  <conversation-checkpoint>\nSynthetic summary: the repository task is underway; remaining checks are outstanding."
+        }]);
+        let (app, _, backend) = fixture_with_backend(
+            &["chatgpt"],
+            vec![
+                response_events_with_provider_tools(
+                    "I don't have access to the repository tools in this chat.",
+                    0,
+                ),
+                response_events(
+                    "```tool_call\n{\"name\": \"bash\", \"arguments\": {\"command\": \"cargo test\"}}\n```",
+                ),
+            ],
+            None,
+        );
+        let response = app
+            .oneshot(tool_request(stream, checkpoint_messages))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("\"tool_calls\""), "stream={stream}: {text}");
+        assert_eq!(
+            backend.observed_requests().await.len(),
+            2,
+            "stream={stream}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn real_router_keeps_a_final_answer_when_the_nudge_repeats_a_call() {
     // The nudge answer is the call whose result this turn returned (#2022).
     for stream in [false, true] {

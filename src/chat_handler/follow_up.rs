@@ -9,6 +9,18 @@
 use super::*;
 use crate::tool_calls::{ToolCall, ToolReply, ToolSet};
 
+/// Whether the latest message shows that the current task is continuing.
+pub(super) fn continues_task(messages: &[crate::memory::ChatMessage]) -> bool {
+    messages.last().is_some_and(|message| {
+        message.role == "tool"
+            || (message.role == "user"
+                && message
+                    .content
+                    .trim_start()
+                    .starts_with("<conversation-checkpoint>"))
+    })
+}
+
 /// Everything a follow-up send needs, captured at dispatch.
 #[derive(Clone)]
 pub(super) struct FollowUpPlan {
@@ -359,6 +371,24 @@ mod tests {
             role: role.to_owned(),
             content: content.to_owned(),
         }
+    }
+
+    #[test]
+    fn continues_task_recognizes_tool_results_and_checkpoint_messages() {
+        assert!(continues_task(&[message("tool", "result")]));
+        assert!(continues_task(&[message(
+            "user",
+            "<conversation-checkpoint>summary"
+        )]));
+        assert!(continues_task(&[message(
+            "user",
+            "  \n\t<conversation-checkpoint>summary"
+        )]));
+        assert!(!continues_task(&[message("user", "please fix the issue")]));
+        assert!(!continues_task(&[message(
+            "user",
+            "This message mentions a checkpoint but is not one."
+        )]));
     }
 
     const GLOB: &str =
