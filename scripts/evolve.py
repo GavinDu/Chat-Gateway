@@ -446,6 +446,18 @@ def collect(gateway, store, state, now_ms):
     return fresh
 
 
+def select_judged_rows(window, current, min_n, task_run=False):
+    """Choose rows to judge and whether filing is allowed.
+
+    Returns (judged_rows, may_file). Reporting always uses the whole
+    window when the running build has too few rows or this is a single
+    task run; filing only ever uses the running build's own rows.
+    """
+    if task_run or len(chat_rows(current)) < 4 * min_n:
+        return window, False
+    return current, True
+
+
 def gh(*args):
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
 
@@ -482,7 +494,8 @@ def main(argv=None):
     current = [r for r in window if r["build"] == latest]
     # Judge the build that is running now; fall back to the whole window
     # (a task run, or too little traffic yet) and say which one was used.
-    judged_rows = window if args.since_ms or len(chat_rows(current)) < 4 * args.min_n else current
+    judged_rows, may_file = select_judged_rows(window, current, args.min_n,
+                                               task_run=bool(args.since_ms))
     signals, judged = detect(judged_rows, args.min_n)
     scope = "all requests in the window" if judged_rows is window else f"build `{safe(latest)[:8]}` only"
     span = f"{_utc(since)} to {_utc(args.until_ms or now_ms)}"
@@ -495,6 +508,9 @@ def main(argv=None):
               f"{s['affected']} of {s['n']} affected; impact {s['impact']}")
     if not signals:
         print("- none")
+    if args.file and not may_file:
+        print("\nNothing is filed until the running build has enough traffic: "
+              f"{len(chat_rows(current))} current-build requests, need {4 * args.min_n}.")
 
     if args.since_ms or not args.file:
         return 0
@@ -504,7 +520,7 @@ def main(argv=None):
         found = re.search(r"signal:([0-9a-f]{16})", issue.get("body") or "")
         if found:
             issues[found.group(1)] = issue["number"]
-    for s in signals[: args.max_issues]:
+    for s in signals[: args.max_issues] if may_file else []:
         last = reported.get(s["fingerprint"], {})
         if s["fingerprint"] in issues:
             if now_ms - last.get("reported_ms", 0) >= 86_400_000:
