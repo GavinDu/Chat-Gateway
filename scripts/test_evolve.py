@@ -107,6 +107,29 @@ class DetectTests(unittest.TestCase):
         self.assertEqual(self.kinds(rows), (set(), set()))
 
 
+class SelectJudgedRowsTests(unittest.TestCase):
+    def test_few_current_rows_judges_whole_window_without_filing(self):
+        window = [row(f"o{i}", build="old") for i in range(10)]
+        current = [row(f"c{i}", build="new") for i in range(3)]
+        judged, may_file = evolve.select_judged_rows(window, current, 5)
+        self.assertIs(judged, window)
+        self.assertFalse(may_file)
+
+    def test_enough_current_rows_judges_current_rows_with_filing(self):
+        window = [row(f"o{i}", build="old") for i in range(10)]
+        current = [row(f"c{i}", build="new") for i in range(20)]
+        judged, may_file = evolve.select_judged_rows(window, current, 5)
+        self.assertIs(judged, current)
+        self.assertTrue(may_file)
+
+    def test_task_run_judges_whole_window_without_filing(self):
+        window = [row(f"o{i}", build="old") for i in range(10)]
+        current = [row(f"c{i}", build="new") for i in range(20)]
+        judged, may_file = evolve.select_judged_rows(window, current, 5, task_run=True)
+        self.assertIs(judged, window)
+        self.assertFalse(may_file)
+
+
 class VerifyTests(unittest.TestCase):
     def test_failure_issue_closes_only_after_quiet_days_under_real_traffic(self):
         day = 86_400_000
