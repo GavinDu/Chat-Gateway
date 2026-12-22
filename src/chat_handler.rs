@@ -128,7 +128,11 @@ fn resolve_turn(
             _ if declined => ("declined", None),
             _ => ("text", None),
         };
-        diagnostics.audit_tool_reply(tools.len(), label, outcome.calls().len(), reason);
+        let repaired = matches!(
+            &outcome,
+            TurnOutcome::ClientToolCalls { repaired: true, .. }
+        );
+        diagnostics.audit_tool_reply(tools.len(), label, outcome.calls().len(), reason, repaired);
     }
     outcome
 }

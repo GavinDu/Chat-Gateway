@@ -231,6 +231,7 @@ impl AttemptDiagnostics {
         outcome: &'static str,
         calls: usize,
         reason: Option<&'static str>,
+        repaired: bool,
     ) {
         self.audit.span(
             "tool_reply",
@@ -241,6 +242,7 @@ impl AttemptDiagnostics {
                 "outcome": outcome,
                 "calls": calls,
                 "reason": reason,
+                "repaired": repaired.then_some("trailing_brackets"),
             }),
         );
     }

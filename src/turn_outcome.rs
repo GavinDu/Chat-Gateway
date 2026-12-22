@@ -16,6 +16,7 @@ pub(crate) enum TurnOutcome {
     ClientToolCalls {
         text: String,
         calls: Vec<ToolCall>,
+        repaired: bool,
     },
     /// A text answer to a tool request during which the provider ran its own
     /// tools or connectors. Never a client tool call.
@@ -52,7 +53,15 @@ impl TurnOutcome {
             return Self::FinalAnswer(answer);
         };
         match tools.parse_reply(&answer) {
-            ToolReply::Calls { text, calls } => Self::ClientToolCalls { text, calls },
+            ToolReply::Calls {
+                text,
+                calls,
+                repaired,
+            } => Self::ClientToolCalls {
+                text,
+                calls,
+                repaired,
+            },
             ToolReply::Invalid { reason } => Self::MalformedOutput {
                 text: answer,
                 reason,
@@ -127,7 +136,7 @@ impl TurnOutcome {
     /// a client's replayed history is rendered to.
     pub(crate) fn stored_turn(&self) -> String {
         match self {
-            Self::ClientToolCalls { text, calls } => {
+            Self::ClientToolCalls { text, calls, .. } => {
                 crate::tool_calls::render_assistant_turn(text, calls)
             }
             _ => self.text().to_owned(),

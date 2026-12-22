@@ -166,7 +166,13 @@ pub(crate) enum ToolReply {
     /// No tool call: an ordinary answer.
     Text,
     /// One or more calls, plus any text the model wrote around them.
-    Calls { text: String, calls: Vec<ToolCall> },
+    /// `repaired` is true when a call was accepted only after dropping
+    /// trailing bracket characters.
+    Calls {
+        text: String,
+        calls: Vec<ToolCall>,
+        repaired: bool,
+    },
     /// A `tool_call` block that is not a valid call of an offered tool. The
     /// answer is delivered as text; the reason is a fixed, content-free label.
     Invalid { reason: &'static str },
@@ -415,6 +421,7 @@ impl ToolSet {
         let blocks = fenced_blocks(answer);
         let mut calls = Vec::new();
         let mut spans = Vec::new();
+        let mut repaired_any = false;
         for block in &blocks {
             let labelled = block.language == FENCE_LANGUAGE;
             let candidate = labelled || matches!(block.language.as_str(), "" | "json" | "tool");
@@ -422,7 +429,10 @@ impl ToolSet {
                 continue;
             }
             match parse_call(&block.body) {
-                Some((name, arguments)) if self.knows(&name) => {
+                Some((name, arguments, repaired)) if self.knows(&name) => {
+                    if repaired {
+                        repaired_any = true;
+                    }
                     calls.push(ToolCall {
                         id: new_call_id(),
                         name,
@@ -461,6 +471,7 @@ impl ToolSet {
         ToolReply::Calls {
             text: text.trim().to_owned(),
             calls,
+            repaired: repaired_any,
         }
     }
 }
@@ -739,10 +750,9 @@ fn fenced_blocks(text: &str) -> Vec<Block> {
 
 /// `(name, arguments object)` from a block body; tolerant of HTML entities a
 /// provider transcript may have introduced and of `parameters`/`args` keys.
-fn parse_call(body: &str) -> Option<(String, Value)> {
-    let value = serde_json::from_str::<Value>(body.trim())
-        .ok()
-        .or_else(|| serde_json::from_str::<Value>(unescape_entities(body.trim()).as_str()).ok())?;
+fn parse_call(body: &str) -> Option<(String, Value, bool)> {
+    let (value, repaired) = parse_first_value(body.trim())
+        .or_else(|| parse_first_value(unescape_entities(body.trim()).as_str()))?;
     let object = value.as_object()?;
     let name = object.get("name")?.as_str()?.trim().to_owned();
     if !valid_tool_name(&name) {
@@ -762,7 +772,21 @@ fn parse_call(body: &str) -> Option<(String, Value)> {
         Value::Null => Value::Object(Map::new()),
         _ => return None,
     };
-    Some((name, arguments))
+    Some((name, arguments, repaired))
+}
+
+/// First JSON value in `text`; accepts only whitespace plus `}` / `]` after
+/// it, so one complete object with extra closing brackets is repaired while
+/// any other trailing text stays malformed.
+fn parse_first_value(text: &str) -> Option<(Value, bool)> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    let rest = &text[stream.byte_offset()..];
+    if rest.trim().chars().all(|c| c == '}' || c == ']') {
+        Some((value, !rest.trim().is_empty()))
+    } else {
+        None
+    }
 }
 
 fn unescape_entities(text: &str) -> String {
@@ -810,7 +834,7 @@ mod tests {
     fn a_call_without_its_closing_fence_is_still_a_call() {
         let tools = opencode_like();
         let answer = "Reading it.\n```tool_call\n{\"name\": \"read\", \"arguments\": {\"filePath\": \"a.py\"}}";
-        let ToolReply::Calls { text, calls } = tools.parse_reply(answer) else {
+        let ToolReply::Calls { text, calls, .. } = tools.parse_reply(answer) else {
             panic!("unclosed call was not recognized");
         };
         assert_eq!(text, "Reading it.");
@@ -990,7 +1014,7 @@ mod tests {
     #[test]
     fn parses_calls_and_keeps_surrounding_text() {
         let answer = "I'll look first.\n\n```tool_call\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls -la\"}}\n```\n```tool_call\n{\"name\":\"read\",\"arguments\":{\"filePath\":\"a.rs\"}}\n```\n";
-        let ToolReply::Calls { text, calls } = opencode_like().parse_reply(answer) else {
+        let ToolReply::Calls { text, calls, .. } = opencode_like().parse_reply(answer) else {
             panic!("expected calls");
         };
         assert_eq!(text, "I'll look first.");
@@ -1051,6 +1075,38 @@ mod tests {
     }
 
     #[test]
+    fn trailing_closing_brackets_are_repaired() {
+        let set = opencode_like();
+        for answer in [
+            "```tool_call\n{\"name\": \"bash\", \"arguments\": {\"command\": \"pwd\"}}}\n```",
+            "```tool_call\n{\"name\": \"bash\", \"arguments\": {\"command\": \"pwd\"}}}]\n```",
+        ] {
+            let ToolReply::Calls {
+                calls, repaired, ..
+            } = set.parse_reply(answer)
+            else {
+                panic!("expected a repaired call in {answer}");
+            };
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "bash");
+            assert_eq!(calls[0].arguments_json(), r#"{"command":"pwd"}"#);
+            assert!(repaired);
+        }
+        assert_eq!(
+            set.parse_reply("```tool_call\n{\"name\": \"bash\", \"arguments\": {\"command\": \"pwd\"}} oops\n```"),
+            ToolReply::Invalid {
+                reason: "malformed_call"
+            }
+        );
+        assert_eq!(
+            set.parse_reply("```tool_call\n{\"name\": \"bash\", \"arguments\": {"),
+            ToolReply::Invalid {
+                reason: "malformed_call"
+            }
+        );
+    }
+
+    #[test]
     fn serial_mode_keeps_only_the_first_call() {
         let tools = json!([{"type": "function", "function": {"name": "bash"}}]);
         let set = ToolSet::from_request(Some(&tools), None, Some(false))
@@ -1080,7 +1136,7 @@ mod tests {
             rendered,
             "Checking.\n\n```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n```"
         );
-        let ToolReply::Calls { text, calls } = set.parse_reply(&rendered) else {
+        let ToolReply::Calls { text, calls, .. } = set.parse_reply(&rendered) else {
             panic!()
         };
         assert_eq!(text, "Checking.");
