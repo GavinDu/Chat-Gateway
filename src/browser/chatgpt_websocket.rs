@@ -374,16 +374,27 @@ async fn run_until_socket_released(
 }
 
 /// Meta AI's gateway stream frames are an 8-byte header (type `0x0d`)
-/// followed by one protobuf message in field 1. A turn the provider declines
-/// (live: "Your request was blocked by our security system.") carries a
-/// field-10 sub-message holding the error text, which ordinary answer frames
-/// never contain. Structure only: the text itself is never inspected or
-/// logged, so a localized message is detected the same way.
+/// followed by one protobuf message in field 1. A provider refusal can carry
+/// either a field-10 sub-message holding non-empty error text, or a field-1
+/// sub-message holding non-empty text in field 1 with field 2 set to 1 and no
+/// answer content in turn field 4 (the withdrawn-reply shape). Structure only:
+/// the text itself is never inspected or logged, so localized messages are
+/// detected the same way.
 fn is_metaai_refusal_frame(frame: &[u8]) -> bool {
-    metaai_turn(frame)
-        .and_then(|turn| pb_field(turn, 10))
+    let Some(turn) = metaai_turn(frame) else {
+        return false;
+    };
+
+    let typed_refusal = pb_field(turn, 10)
         .and_then(|error| pb_field(error, 1))
-        .is_some_and(|text| !text.is_empty())
+        .is_some_and(|text| !text.is_empty());
+    let withdrawn_reply = pb_field(turn, 1).is_some_and(|withdrawal| {
+        pb_varint_field(withdrawal, 2) == Some(1)
+            && pb_field(withdrawal, 1).is_some_and(|text| !text.is_empty())
+            && pb_field(turn, 4).is_none()
+    });
+
+    typed_refusal || withdrawn_reply
 }
 
 /// Meta AI answer frames carry, under turn field 4, the provider's own
@@ -1851,6 +1862,16 @@ mod metaai_refusal_frame_tests {
     }
 
     #[test]
+    fn withdrawn_reply_frame_is_recognized_as_refusal() {
+        let withdrawal = [len_field(1, b"SYNTHETIC-WITHDRAWAL"), varint_field(2, 1)].concat();
+        let turn = len_field(1, &withdrawal);
+        assert!(is_metaai_refusal_frame(&frame(&len_field(1, &turn))));
+        // The end marker (top-level field 3 = 1) does not change the shape.
+        let payload = [len_field(1, &turn), varint_field(3, 1)].concat();
+        assert!(is_metaai_refusal_frame(&frame(&payload)));
+    }
+
+    #[test]
     fn answer_control_and_malformed_frames_are_not_refusals() {
         // Ordinary delta/cumulative answer frame: field 1 > fields 4/1/2.
         let answer = [len_field(
@@ -1870,6 +1891,27 @@ mod metaai_refusal_frame_tests {
         // Empty error text is not a refusal.
         let empty = len_field(10, &len_field(1, b""));
         assert!(!is_metaai_refusal_frame(&frame(&len_field(1, &empty))));
+        // A turn field 1 without field 2 == 1 is not a withdrawn reply.
+        let no_marker = len_field(1, &len_field(1, b"SYNTHETIC-WITHDRAWAL"));
+        assert!(!is_metaai_refusal_frame(&frame(&len_field(1, &no_marker))));
+        // Field 2 == 1 with an answer (turn field 4) is not a refusal.
+        let answer = [len_field(
+            4,
+            &[len_field(1, b"delta"), len_field(2, b"cumulative")].concat(),
+        )]
+        .concat();
+        let withdrawn_with_answer = [
+            len_field(
+                1,
+                &[len_field(1, b"SYNTHETIC-WITHDRAWAL"), varint_field(2, 1)].concat(),
+            ),
+            answer,
+        ]
+        .concat();
+        assert!(!is_metaai_refusal_frame(&frame(&len_field(
+            1,
+            &withdrawn_with_answer
+        ))));
     }
 
     /// Live answer layout: field 1 (turn) > field 4 (content) > field 1
@@ -1909,6 +1951,14 @@ mod metaai_refusal_frame_tests {
     fn refusal_control_and_incomplete_frames_carry_no_answer_markdown() {
         let error = len_field(10, &len_field(1, b"SYNTHETIC-REFUSAL"));
         assert_eq!(metaai_answer_markdown(&frame(&len_field(1, &error))), None);
+        let withdrawal = len_field(
+            1,
+            &[len_field(1, b"SYNTHETIC-WITHDRAWAL"), varint_field(2, 1)].concat(),
+        );
+        assert_eq!(
+            metaai_answer_markdown(&frame(&len_field(1, &withdrawal))),
+            None
+        );
         assert_eq!(metaai_answer_markdown(&answer_frame(b"", b"text")), None);
         assert_eq!(metaai_answer_markdown(&answer_frame(b"resp-1", b"")), None);
         assert_eq!(metaai_answer_markdown(&[0x0c, 0, 0, 2, 0, 0, 0, 0]), None);
