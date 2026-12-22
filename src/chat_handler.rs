@@ -990,11 +990,7 @@ pub(super) async fn run(
                     follow_up_base.clone(),
                     &provider_model,
                     provider_timeout,
-                    // Only while results are being returned: a later user turn
-                    // (or an unlabelled summary request) may end in text.
-                    req.messages
-                        .last()
-                        .is_some_and(|message| message.role == "tool"),
+                    follow_up::continues_task(&req.messages),
                     follow_up::calls_in_task(tools, &req.messages),
                 )
             });
