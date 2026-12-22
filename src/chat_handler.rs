@@ -815,6 +815,7 @@ pub(super) async fn run(
     // always executes its body at least once. `attempted` accumulates the
     // per-provider trail across passes (admissions win over later skips).
     let mut busy_count: usize;
+    let mut refusal_routing_wait_emitted = false;
     let mut last_err: Option<String>;
     let mut attempted: Vec<PoolAttemptOutcome> = Vec::new();
     // Providers that explicitly declined or could not take THIS request.
@@ -825,9 +826,28 @@ pub(super) async fn run(
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
         last_err = None;
+        let mut busy_non_demoted: Vec<String> = Vec::new();
+        let mut deferred_demoted: Vec<String> = Vec::new();
         for provider_name in candidates.clone() {
             if rejections.contains(&provider_name) {
                 continue;
+            }
+            // Refusal-routing wait (#2044): a non-demoted provider skipped
+            // only because it is busy will free when its request ends, so
+            // do not dispatch to a demoted provider in this pass. End the
+            // pass so the existing wait logic queues for the busy slot.
+            // Once the busy wait has nearly run out, fall back to the
+            // demoted provider as before.
+            if demoted.contains(&provider_name) && !busy_non_demoted.is_empty() {
+                const ADMIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+                let remaining = busy_deadline.saturating_duration_since(Instant::now());
+                if remaining >= ADMIT_BACKOFF {
+                    deferred_demoted.push(provider_name.clone());
+                    // Count the deferred demoted provider as busy so this
+                    // pass takes the busy-wait path below.
+                    busy_count += 1;
+                    continue;
+                }
             }
             // Newer request IDs fence late failures from older same-provider work.
             // No upstream text or credential values are used for diagnostics.
@@ -864,6 +884,9 @@ pub(super) async fn run(
                 Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
                     if busy {
                         busy_count += 1;
+                        if !demoted.contains(&provider_name) {
+                            busy_non_demoted.push(provider_name.clone());
+                        }
                     }
                     // Distinguish a login-gated skip from a cooling-down one:
                     // the former can never recover by waiting.
@@ -1269,6 +1292,16 @@ pub(super) async fn run(
             }
         }
 
+        if !deferred_demoted.is_empty() && !refusal_routing_wait_emitted {
+            refusal_routing_wait_emitted = true;
+            state.audit.span(
+                &request_id,
+                "refusal_routing_wait",
+                None,
+                None,
+                serde_json::json!({ "deferred": deferred_demoted, "waiting_for": busy_non_demoted }),
+            );
+        }
         // Every candidate rejected this request: waiting cannot change that.
         if rejections.covers_all(&candidates) {
             break 'pool false;

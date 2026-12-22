@@ -5891,6 +5891,132 @@ mod refusal_routing_and_follow_up {
     }
 
     #[tokio::test]
+    async fn a_refused_session_waits_for_the_busy_provider_instead_of_the_demoted_one() {
+        let (app, state, backend) = fixture(
+            &["metaai", "chatgpt"],
+            vec![
+                refusal(),
+                response_events("first turn"),
+                response_events("second turn"),
+            ],
+            config::ServerConfig {
+                availability_wait_seconds: 1,
+                busy_wait_seconds: 10,
+                refusal_memory_seconds: 600,
+                ..config::ServerConfig::default()
+            },
+        );
+        let first = send(app.clone(), false, "fake-model", "refusal_busy_wait_001").await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let held = state.pool.acquire("chatgpt").await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let second = send(app, false, "fake-model", "refusal_busy_wait_002").await;
+        let elapsed = started.elapsed();
+        release.await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        assert!(elapsed >= std::time::Duration::from_millis(1_500));
+        let providers: Vec<String> = backend
+            .observed_requests()
+            .await
+            .into_iter()
+            .map(|r| r.provider.as_str().to_owned())
+            .collect();
+        assert_eq!(providers, vec!["metaai", "chatgpt", "chatgpt"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_session_falls_back_to_the_demoted_provider_once_the_busy_wait_runs_out() {
+        let (app, state, backend) = fixture(
+            &["metaai", "chatgpt"],
+            vec![
+                refusal(),
+                response_events("first turn"),
+                response_events("second turn"),
+            ],
+            config::ServerConfig {
+                availability_wait_seconds: 1,
+                busy_wait_seconds: 2,
+                refusal_memory_seconds: 600,
+                ..config::ServerConfig::default()
+            },
+        );
+        let first = send(
+            app.clone(),
+            false,
+            "fake-model",
+            "refusal_busy_fallback_001",
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let held = state.pool.acquire("chatgpt").await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let second = send(app, false, "fake-model", "refusal_busy_fallback_002").await;
+        let elapsed = started.elapsed();
+        release.await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        assert!(elapsed >= std::time::Duration::from_secs(1));
+        let providers: Vec<String> = backend
+            .observed_requests()
+            .await
+            .into_iter()
+            .map(|r| r.provider.as_str().to_owned())
+            .collect();
+        assert_eq!(providers, vec!["metaai", "chatgpt", "metaai"]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_provider_does_not_delay_a_turn_without_refusal_memory() {
+        let (app, state, backend) = fixture(
+            &["metaai", "chatgpt"],
+            vec![
+                refusal(),
+                response_events("first turn"),
+                response_events("second turn"),
+            ],
+            config::ServerConfig {
+                availability_wait_seconds: 1,
+                busy_wait_seconds: 10,
+                refusal_memory_seconds: 0,
+                ..config::ServerConfig::default()
+            },
+        );
+        let first = send(
+            app.clone(),
+            false,
+            "fake-model",
+            "refusal_busy_no_memory_001",
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let held = state.pool.acquire("chatgpt").await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let second = send(app, false, "fake-model", "refusal_busy_no_memory_002").await;
+        let elapsed = started.elapsed();
+        release.await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        assert!(elapsed < std::time::Duration::from_secs(2));
+        let providers: Vec<String> = backend
+            .observed_requests()
+            .await
+            .into_iter()
+            .map(|r| r.provider.as_str().to_owned())
+            .collect();
+        assert_eq!(providers, vec!["metaai", "chatgpt", "metaai"]);
+    }
+
+    #[tokio::test]
     async fn a_large_prompt_tries_the_provider_that_takes_it_quickly_first() {
         let large = "synthetic line of text\n".repeat(2_000);
         let server = || config::ServerConfig {
