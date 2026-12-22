@@ -1,11 +1,17 @@
 # chat-gateway-rs v2.0.0 - Obscura Native
 
-Rust port of Chat-Gateway with **9 providers**: Qwen, Meta AI, Claude,
-ChatGPT, Gemini, Grok, Mistral, Perplexity, Manus.
+An OpenAI-compatible chat API in front of browser chat websites, with a
+unified conversation memory, automatic failover, OpenAI tool calls for coding
+agents, and a request audit that records every request for automatic issue
+detection. It runs on the **embedded Obscura engine** (the `obscura` crate
+linked in-process; no external browser process).
 
-Unified memory layer + OpenAI-compatible API + automatic failover,
-running on the **embedded Obscura engine** (the `obscura` crate linked
-in-process - no chromiumoxide, no external `obscura serve` CDP process).
+Adapters exist for **9 providers**: Qwen, Meta AI, Claude, ChatGPT, Gemini,
+Grok, Mistral, Perplexity and Manus. **ChatGPT and Meta AI** are the ones in
+active use and verified live, including OpenCode agent runs through
+`model: auto`; the others are disabled by default and unverified here
+([OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md#what-each-provider-can-do)).
+All documentation is listed in [Documentation](#documentation) at the end.
 
 ## Quick start
 
@@ -87,19 +93,15 @@ missing/duplicate entries and never logs into Manus or starts the gateway on
 its own. Sign in on the official website and link the browser session through
 the extension separately, after checking your permitted usage.
 
-### Two-provider investigation focus (ChatGPT + Meta AI)
+### ChatGPT and Meta AI only
 
-For the owner-requested temporary focus, use the **existing private** `config.yaml`, not `config.example.yaml`. The following commands leave ChatGPT and Meta AI's existing `enabled` values unchanged, disable the other configured providers (including Manus), preserve the encrypted sessions and linked consent, and never restart automatically. Use only when you have reviewed the applicable provider terms and account authorization; this helper **never enables ChatGPT or Meta AI** for you.
-
-```bash
-bash scripts/docker-run.sh focus-chatgpt-metaai-preview
-bash scripts/docker-run.sh focus-chatgpt-metaai
-# Inspect config.yaml: only ChatGPT/Meta AI should be enabled if authorized.
-bash scripts/docker-run.sh restart
-bash scripts/docker-run.sh status
-```
-
-The helper requires exactly one recognized top-level `providers` list containing explicit `enabled: true/false` for every listed provider and both target providers. It rejects unexpected layouts, duplicates and symlinks instead of risking a wrong edit. It saves **only the previous enabled booleans** (not the config file, passwords or cookies) to an owner-private ignored `config.yaml.focus-flags.json`. To restore those flags later, run `bash scripts/docker-run.sh restore-provider-focus`, then explicitly `restart`. Do not remove the private focus snapshot if you want to restore the exact previous enabled settings. Disabling routing does not delete sessions, and linking cookies alone is never proof of authenticated completion.
+To enable only ChatGPT and Meta AI in an existing private `config.yaml`, run
+`python3 scripts/focus_providers.py --apply`, then `bash scripts/docker-run.sh
+restart`. It changes only the `enabled` flags of a standard-layout config,
+saves the previous flags to an owner-private `config.yaml.focus-flags.json`,
+and never enables ChatGPT or Meta AI unless they are already enabled; `--restore`
+puts the saved flags back. Review the provider terms and your account
+authorization first ([PROVIDERS_POLICY.md](docs/PROVIDERS_POLICY.md)).
 
 Load the repository's `extension/` directory from `chrome://extensions`. In its popup,
 enter `http://127.0.0.1:8080` and choose **Connect to gateway**. In the
@@ -176,11 +178,19 @@ clear a recorded failed-chat cooldown.
 
 ## API (OpenAI compatible)
 
-- `GET /health` - status + configured providers
+- `GET /health` - status, build commit, configured providers and their session state
+- `GET /ready` - 200 when at least one enabled provider is not known to need login
 - `GET /v1/models` - configured aliases + discovered catalog (discovery
   is opt-in with `obscura.discover_models_on_startup: true`; configured aliases
-  remain available without loading every provider app)
-- `POST /v1/chat/completions` - streaming (SSE) or JSON
+  remain available without loading every provider app), with
+  `x_gateway_capabilities` per model
+- `POST /v1/chat/completions` - streaming (SSE) or JSON, with OpenAI function tools
+- `GET /v1/audit/requests`, `GET /v1/audit/requests/:id`, `GET /v1/audit/findings` -
+  the request audit ([REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md))
+- `/v1/conversations…`, `/v1/memory/…` - conversation export and personal memory (below)
+- `GET /metrics` - Prometheus metrics ([METRICS.md](docs/METRICS.md))
+- `POST /v1/admin/providers/:provider/reset` - operator retry: releases a provider's
+  challenge/session circuit breakers (admin key required); it does not assert a healthy login
 
 ```bash
 curl http://localhost:8080/v1/models
@@ -198,25 +208,51 @@ continue the conversation: context is rebuilt from the unified memory
 store (sliding window, ~8k tokens by default) and the conversation keeps
 affinity to its last provider.
 
-Responses include `X-Gateway-Provider` and `X-Gateway-Model` when the selected values are valid HTTP header values. Usage token counts are estimates (`x_usage_estimated: true`), not provider-billed token counts; streaming responses emit the assistant role in the initial chunk and usage in the final chunk.
+Responses include `X-Gateway-Provider` and `X-Gateway-Model` when the selected values are valid HTTP header values. Every answer ends with a reference such as `chatgpt-s6761c3a2-r53889bc0` (errors end with `[ref …]`) that opens the request's audit record. Usage token counts are estimates (`x_usage_estimated: true`), not provider-billed token counts; streaming responses emit the assistant role in the initial chunk and usage in the final chunk.
+
+## Agents and tool calls
+
+The gateway accepts OpenAI function tools (`tools`, `tool_choice`,
+assistant `tool_calls`, `role: tool` results). It adds a short, versioned
+instruction block and a compact tool protocol to the provider prompt, turns
+fenced `tool_call` blocks in the answer into OpenAI `tool_calls`, and never
+runs a tool itself; the client does. Invalid calls get one correction, a text
+plan inside a tool loop gets one nudge, refusals are final for that provider
+and fail over, and prompts are never reworded to pass a provider's filter.
+Details, OpenCode configuration and known gaps:
+[OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md).
+
+## Request audit and automatic issue detection
+
+Every request is recorded with its attempts, spans and outcome (content is
+kept in a bounded local ring; diagnostics stay content-free). The gateway
+raises findings from its own records; `scripts/audit_triage.py` files them as
+GitHub issues, and `scripts/evolve.py` collects content-free rows from real
+traffic, detects regressions per build, files issues and closes them once the
+signal is gone. Both run hourly as local launchd jobs on the owner's machine.
+See [REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md).
 
 ## Architecture
 
 ```
 Axum HTTP side (multi-thread)
-  -> ObscuraPool (command channel + per-provider semaphores)
-    -> browser thread (current-thread runtime + LocalSet)
-      -> embedded Obscura Browser, one pre-warmed Page per provider
-      -> per-provider mutex serializes sends on its page
-      -> provider adapters (selector fallbacks) -> chunk channel back
-  -> UnifiedMemory (SQLite-backed conversation store; sliding-window context)
+  -> router: candidates in priority (or round-robin) order, affinity,
+     prompt-size and refusal demotion, pacing, busy queue, failover
+  -> ObscuraPool (command channel + per-provider permits)
+    -> browser threads (current-thread runtime + LocalSet each):
+       ChatGPT on its own thread, the other providers on a shared one
+      -> embedded Obscura Browser, cached provider pages (LRU, restored
+         from the encrypted session vault on demand)
+      -> provider adapters: type the prompt, read the answer
+  -> UnifiedMemory (SQLite conversation store; sliding-window context)
+  -> Audit (SQLite request records, spans, findings)
 ```
 
-Obscura pages wrap a V8 runtime behind interior mutability and are
-neither `Clone` nor `Send`, so every page lives on the single browser
-thread; the HTTP side only ever sees channels. Provider switch is a
-map lookup + channel send on pre-warmed pages - no process or tab
-spawn per request.
+Obscura pages wrap a V8 runtime behind interior mutability and are neither
+`Clone` nor `Send`, so every page lives on its browser thread; the HTTP side
+only sees channels. Answers are read from the provider's own network traffic
+where the gateway decodes it (ChatGPT's conversation event stream, Meta AI's
+websocket frames), with DOM polling as the general path and fallback.
 
 ## Durable conversation storage (SQLite)
 
@@ -243,9 +279,9 @@ database override, the import source is `data/conversations.json`.
 
 ### JSON import and schema migrations
 
-On first startup, the gateway creates the current schema (currently version 12,
+On first startup, the gateway creates the current schema (currently version 13,
 recorded in `PRAGMA user_version`) and imports the legacy JSON snapshot in the
-**same transaction**. Existing supported schema versions 1–11 are upgraded
+**same transaction**. Existing supported schema versions 1–12 are upgraded
 transactionally at startup. A completion
 marker prevents reimport on later starts, including after conversation deletion.
 Version 9 clears legacy provider-thread synchronization markers once because
@@ -264,7 +300,8 @@ that is already absent retains its existing not-found semantics.
 Version 12 adds private durable consent epochs and item revisions. These
 advance independently of wall-clock timestamps, remain outside public memory
 API/export payloads, and provide a foundation for later dispatch revalidation.
-Older binaries cannot open v12; preserve a pre-upgrade SQLite backup.
+Version 13 adds optional derived message fingerprints.
+Older binaries cannot open a newer schema; preserve a pre-upgrade SQLite backup.
 The import clears legacy synthetic `tab-*` values while preserving real
 provider-thread URLs and message history. The source JSON is never modified,
 renamed, or deleted automatically. Keep it
@@ -347,14 +384,16 @@ for compatibility.
 
 ## Providers
 
-All 9 adapters share one interaction core (`providers/common.rs`):
-fallback selector lists for input/send/response/picker, picker-based
-model discovery, evaluate-based typing (focus + `insertText`), and a
-350ms response-poll loop that yields deltas and ends after ~2s without
-growth and no streaming indicator. Qwen's input list is i18n-robust
-(English + Chinese placeholder, test-id, contenteditable, bare
-`textarea`). Perplexity answers are stripped of `[n]` citation
-markers.
+All 9 adapters share one interaction core (`src/providers/common.rs`):
+fallback selector lists for input/send/response/picker
+([PROVIDER_SELECTORS.md](docs/PROVIDER_SELECTORS.md), `provider-dom/`),
+picker-based model discovery, evaluate-based typing, and a response-poll
+loop that yields deltas and ends on a terminal signal or after
+`completion_idle_ms` without growth. ChatGPT and Meta AI also have
+provider-specific paths (`src/providers/chatgpt/`, `src/providers/metaai.rs`)
+that read the answer from the provider's own stream and recognize refusals.
+Qwen's input list is i18n-robust. Perplexity answers are stripped of `[n]`
+citation markers.
 
 Test one adapter live:
 
@@ -489,12 +528,7 @@ results; live provider behavior and host load can materially affect measurements
 - One persistent page per provider: concurrent sends to the same
   provider are serialized on that page (bounded by
   `session_pool_size` permits on the HTTP side).
-- Provider startup and per-page incremental RSS are not isolated by the SQLite microbenchmark. Use the provider probe below for request-level TTFT, provider-switch samples, and optional process-wide RSS snapshots; it does not claim to isolate per-page memory.
-
-
-## Local security boundary
-
-The HTTP server binds to `127.0.0.1` only. The login relay can control provider pages and capture provider session data, so do not expose this listener through a public interface, reverse proxy, or port-forwarding tunnel. The login API rejects non-loopback `Host` authorities and cross-origin browser requests; these checks are defense in depth, not authentication for remote access. Remote access is not supported unless a future change adds explicit authentication and TLS. Local command-line clients may omit `Origin`; browser-origin requests must match the loopback request authority.
+- Provider startup and per-page incremental RSS are not isolated by the SQLite microbenchmark. Use the provider probe above for request-level TTFT, provider-switch samples, and optional process-wide RSS snapshots; it does not claim to isolate per-page memory.
 
 
 ## Optional local API-key authentication
@@ -555,16 +589,37 @@ There is no automatic extraction of personal memory from chat transcripts. Disab
  
 ## Metrics and request timing
 
-The loopback-only `/metrics` endpoint exposes Prometheus text metrics for HTTP request counts and handler latency, plus provider queue wait, time to first token (TTFT), provider work, total chat duration, estimated gateway overhead, and the one-hot `gateway_provider_session_state` gauge (`unknown`, `ready`, or `needs_login`). When API-key authentication is enabled, `/metrics` requires an `admin` scope. Route labels are normalized to a bounded vocabulary to avoid high-cardinality metrics.
+The loopback-only `/metrics` endpoint exposes Prometheus text metrics for HTTP request counts and handler latency, plus provider queue wait, time to first token (TTFT), provider work, total chat duration, estimated gateway overhead, and the one-hot `gateway_provider_session_state` gauge (`unknown`, `ready`, `degraded` or `needs_login`). When API-key authentication is enabled, `/metrics` requires an `admin` scope. Route labels are normalized to a bounded vocabulary to avoid high-cardinality metrics.
 
 See [docs/METRICS.md](docs/METRICS.md) for metric definitions and interpretation.
 
 ## Provider pacing and challenge protection
 
-Each provider has a configurable `min_request_interval_ms` (default `5000`) and `daily_request_cap` (default `100`) in `config.yaml`. The gateway reserves request slots before sending and applies bounded jitter between sends. A provider that reaches its UTC-day cap is skipped until the counter resets at UTC midnight. A detected CAPTCHA/security challenge disables that provider for the lifetime of the process and requires operator review/restart; the gateway does not attempt to solve or bypass the challenge. These defaults are conservative starting points, not a guarantee that a provider's own policies permit automation.
+Each provider has a configurable `min_request_interval_ms` (default `5000`) and `daily_request_cap` (default `100`) in `config.yaml`. The gateway reserves request slots before sending and applies bounded jitter between sends. A provider that reaches its UTC-day cap is skipped until the counter resets at UTC midnight. The counter lives in memory, so a restart also resets it, and a capped provider currently shows in the audit as `candidate_skipped` (#2058). A detected CAPTCHA/security challenge disables that provider for the lifetime of the process and requires operator review/restart; the gateway does not attempt to solve or bypass the challenge. These defaults are conservative starting points, not a guarantee that a provider's own policies permit automation.
 
 ## Provider session health
 
-`GET /health` reports each configured provider's runtime `session_state`: `unknown` until a successful send, `ready` after a successful response, or `needs_login` after an explicit `session_expired` provider error. `needs_login` providers are skipped by routing and do not count toward `/ready`. After a successful `/login` completion, the gateway clears the expired state immediately and makes the provider routable again; no restart is required. A successful send or session verification then reports the provider as `ready`.
+`GET /health` reports each configured provider's runtime `session_state`: `unknown` until a successful send, `ready` after a successful response, `degraded` after a failed attempt (a cooldown of 15 s, then 120 s, then 300 s for consecutive failures, with one retry when it expires), or `needs_login` after an explicit `session_expired` provider error. `needs_login` providers are skipped by routing and do not count toward `/ready`. After a successful `/login` completion, the gateway clears the expired state immediately and makes the provider routable again; no restart is required. A successful send or session verification then reports the provider as `ready`.
 
 Provider send selectors avoid generic submit buttons and icon-only guesses when possible. If a provider's specific send selector is unavailable, the adapter's bounded Enter-key fallback is used instead of clicking an unrelated control.
+
+## Documentation
+
+| Topic | Document |
+| --- | --- |
+| Development and release gates | [AGENTS.md](AGENTS.md), [docs/DEVELOPMENT_WORKFLOW.md](docs/DEVELOPMENT_WORKFLOW.md), [docs/TESTING_CHECKLIST.md](docs/TESTING_CHECKLIST.md), [docs/CI_PERFORMANCE.md](docs/CI_PERFORMANCE.md) |
+| Working playbooks (develop, debug, verify) and pooling reference | [sdlc/](sdlc/README.md) |
+| Docker install and operation | [docs/DOCKER.md](docs/DOCKER.md) |
+| OpenCode and other agents | [docs/OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md), [integrations/opencode/](integrations/opencode/canonical-session/README.md) |
+| Request audit, findings, triage, improvement loop | [docs/REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md) |
+| Metrics and logs | [docs/METRICS.md](docs/METRICS.md), [docs/PERFORMANCE_TELEMETRY.md](docs/PERFORMANCE_TELEMETRY.md) |
+| Conversation wire format | [docs/GATEWAY_CONVERSATION_IR.md](docs/GATEWAY_CONVERSATION_IR.md) |
+| Browser extension and relay | [docs/BROWSER_EXTENSION.md](docs/BROWSER_EXTENSION.md), [docs/NATIVE_MESSAGING_BRIDGE.md](docs/NATIVE_MESSAGING_BRIDGE.md), [docs/adr/0001-browser-relay.md](docs/adr/0001-browser-relay.md) |
+| Embedded login runtime | [browser-login/README.md](browser-login/README.md) |
+| Sessions and the vault | [docs/SESSION_VAULT_OPERATIONS.md](docs/SESSION_VAULT_OPERATIONS.md), [docs/SESSION_VAULT_DESIGN.md](docs/SESSION_VAULT_DESIGN.md), [docs/adr/ADR-132-fingerprint-replay-boundary.md](docs/adr/ADR-132-fingerprint-replay-boundary.md) |
+| ChatGPT OAuth transport (opt-in) | [docs/CHATGPT_OAUTH.md](docs/CHATGPT_OAUTH.md) |
+| Provider policy, selectors, fixtures, modalities | [docs/PROVIDERS_POLICY.md](docs/PROVIDERS_POLICY.md), [docs/PROVIDER_SELECTORS.md](docs/PROVIDER_SELECTORS.md), [docs/PROVIDER_HTML_FIXTURES.md](docs/PROVIDER_HTML_FIXTURES.md), [docs/MULTIMODAL_SUPPORT_MATRIX.md](docs/MULTIMODAL_SUPPORT_MATRIX.md) |
+| Provider verification and canaries | [docs/PROVIDER_VERIFICATION_STANDARD.md](docs/PROVIDER_VERIFICATION_STANDARD.md), [docs/PROVIDER_VERIFICATION_INPUTS.md](docs/PROVIDER_VERIFICATION_INPUTS.md), [docs/LIVE_PROVIDER_CANARY.md](docs/LIVE_PROVIDER_CANARY.md), [docs/ADAPTER_CANARY.md](docs/ADAPTER_CANARY.md) |
+| Credential diagnosis | [docs/CREDENTIAL_ISOLATION.md](docs/CREDENTIAL_ISOLATION.md), [docs/CREDENTIAL_DIAGNOSIS.md](docs/CREDENTIAL_DIAGNOSIS.md), [docs/verification/opencode-failure-cohorts.md](docs/verification/opencode-failure-cohorts.md) |
+| Benchmarks | [docs/PROVIDER_BENCHMARK.md](docs/PROVIDER_BENCHMARK.md) |
+| Evidence and historical E2E cases | [e2e/README.md](e2e/README.md), [e2e/INDEX.md](e2e/INDEX.md) |

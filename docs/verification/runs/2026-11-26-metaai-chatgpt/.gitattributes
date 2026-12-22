@@ -1,2 +1,0 @@
-# Preserve captured CSV bytes and their manifest hashes, including CRLF.
-measurements/*.csv -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

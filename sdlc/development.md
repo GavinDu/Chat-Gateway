@@ -58,7 +58,8 @@ A revert is a finding, not a failure. Write it down with the evidence.
 
 ## 7. Clean up merged branches
 
-The repo caps concurrent branches (see `docs/BRANCH_FIVE_LIMIT.md`). Delete
-local and remote feature branches once their PR is merged; E2E evidence
+Delete local and remote feature branches once their PR is merged; E2E evidence
 lives on in `chat-gateway-rs:e2e-<sha>` image tags and PR comments, not in
-stale branches.
+stale branches. `gh pr merge --delete-branch` also removes a local worktree
+that has the merged branch checked out; switch such a worktree to another
+branch first.

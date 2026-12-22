@@ -83,8 +83,8 @@ and require the owner's normal manual resolution.
    require explicit run inputs; this document creates no schedule.
 
 The legacy `--test-adapter` command and existing smoke tools provide partial
-coverage. They do not yet implement every requirement here. Track missing
-capabilities in [the implementation roadmap](PROVIDER_VERIFICATION_ROADMAP.md).
+coverage. They do not yet implement every requirement here; file a GitHub
+issue for each missing capability you rely on.
 
 ## Production promotion
 

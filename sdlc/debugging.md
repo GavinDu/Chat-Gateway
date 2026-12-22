@@ -9,6 +9,17 @@ it in order; skipping steps is how hours disappear.
 arc, "reproductions" ran against the old installed image. Until the SHA
 matches, all conclusions are void.
 
+## Step 0.5. Start from the request audit
+
+Every request is recorded with its spans, whatever its outcome
+([REQUEST_AUDIT.md](../docs/REQUEST_AUDIT.md)). Open
+`/v1/audit/requests?limit=50` (add `status=`, `provider=` or `since_ms=`),
+then `/v1/audit/requests/<id>` for one request: `attempt_dispatched`,
+`attempt_failed {stage, reason}`, `tool_reply`, `tool_nudge`,
+`refusal_routing`, `availability_wait` and the trail
+(`tried: provider[reason@stage]`) usually name the cause before any log or
+probe is needed. `/v1/audit/findings` lists problems already detected.
+
 ## Step 1. Classify from `/health`
 
 For each provider read `session_state`, `routable`,
@@ -44,7 +55,7 @@ before the error — it names the broken step:
 |-------------------|---------|
 | `model_selection_failed` | Model picker could not match the requested model. With `model=auto` this was systematic (no UI option is literally named "auto") — fixed by treating `auto` as keep-provider-default. |
 | `input_rejected` / `input_dispatch failed` / `draft_not_retained` | Composer ate the prompt (SPA re-render, modal, stuck generation). Page-state flake; check for concurrent traffic first. |
-| `operation_gate_deadline` → `provider_busy` | The worker's **single global operation gate** (one browser op at a time across ALL providers, 30s deadline) was held — usually by another provider's long generation, not by your code. |
+| `operation_gate_deadline` → `provider_busy` | A browser thread's operation gate (30s deadline) was held. ChatGPT has its own thread (`obscura.dedicated_provider_threads`, #1912); all other providers share one, so a long generation on one of them blocks the rest. |
 | `CompletionDeadline` with `last_observed_ms` far behind elapsed | Provider went silent mid-response (observed: 727 bytes by 38s, then 82s of nothing). Stall, not slowness. Read the worker `provider send timed out without terminal response` snapshot: `last_streaming_seen=true` with frozen text = provider-side stall; `false`/absent = terminal-detection gap, not a stall. |
 | `page_changed` | Readiness probe ran while the SPA navigated. Retryable by design; the exact-URL binding is a security contract (see development.md §6), not a bug to loosen. |
 | `document_denied` (HTTP 403) | Provider bot protection refused the embedded browser. Transient; retry after cooldown. |
@@ -58,8 +69,8 @@ observed + timeout behaves very differently from nothing observed.
 The gateway was under live user traffic for most of this arc. Before
 calling a failure a regression:
 
-1. Check recent `chat request accepted` volume — overlapping requests on
-   the single-slot browser serialize and trip the 30s gate.
+1. Check recent volume in the audit — overlapping requests on a
+   provider's single slot serialize and trip the 30s gate.
 2. Stop probing. Extra probes join the same queue and make everything
    look broken.
 3. Retry once in a quiet window. Two identical failures 20 minutes apart

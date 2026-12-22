@@ -5,11 +5,11 @@ before changing anything in the chat path.
 
 ## Hard limits (not tunable in code)
 
-- **One global browser operation gate.** The worker runs a single provider
-  operation at a time across ALL providers (`worker.rs`, 30s queue
-  deadline → `ProviderBusy`). A 120s MetaAI generation blocks ChatGPT
-  attempts no matter what the pool does; each blocked pass burns up to
-  30s of wait budget.
+- **Browser threads.** Each browser thread runs one provider operation at
+  a time (`worker.rs`, 30s queue deadline → `ProviderBusy`). ChatGPT has
+  its own thread by default (`obscura.dedicated_provider_threads`, #1912);
+  every other enabled provider shares one, so a long generation there
+  blocks the others on that thread.
 - **One permit per provider.** Concurrent requests to the same provider
   serialize on the provider semaphore (`queue_timeout_seconds`, default
   30s).
@@ -21,7 +21,15 @@ before changing anything in the chat path.
 ## Ordering: rank, then affinity (failover and failback are structural)
 
 - Providers sort by `priority` ascending (MetaAI 2 before ChatGPT 4);
-  `model=auto` resolves to all enabled providers in that order.
+  `model=auto` resolves to all enabled providers in that order (or rotates
+  it with `pool_strategy: round_robin`).
+- Then two content-free demotions, each recorded as an audit span:
+  `prompt_size_routing` moves ChatGPT behind the others for a new
+  conversation whose prompt exceeds 32,000 bytes (its editor is slow to take
+  large pastes, #2031); `refusal_routing` moves a provider that refused this
+  conversation or prompt shape within `refusal_memory_seconds` behind the
+  others (#1951). A demoted provider is still tried when nobody else can
+  serve.
 - A conversation's previous provider is moved to the front (affinity),
   but the rest of the list stays — failover still tries the next
   routable candidate on pre-content errors.
@@ -39,9 +47,14 @@ before changing anything in the chat path.
 | `server.availability_wait_seconds` | 30 | 0–600 | Server-side hold when no candidate is routable; retries after the earliest cooldown. `0` = legacy fast-fail (use for provider debugging). |
 | `server.pool_strategy` | `priority` | `priority`, `round_robin` | Candidate order. `priority` tries rank head first every request; `round_robin` rotates the starting provider so sustained load spreads across the pool (useful against per-account provider rate limits). Affinity still pins follow-ups; admission still skips unroutable entries. |
 | `completion_idle_ms` (per provider) | 15000 | 1000–60000 | Stable-text fallback in the worker **plus** gateway stall cutoff (quiet period + 30s margin, only after first content). |
-| `timeout_seconds` (per provider) | 120 / 150 / 300 (metaai) | — | Absolute cap per attempt. Slow-but-alive generations die here, so size it above the longest expected task; a stall dies at the idle cutoff first. |
+| `timeout_seconds` (per provider) | 120; example config: 300 for Meta AI, ChatGPT and Manus, 150 for Claude | — | Absolute cap per attempt. Slow-but-alive generations die here, so size it above the longest expected task; a stall dies at the idle cutoff first. |
 | `queue_timeout_seconds` | 30 | — | Per-acquire wait on the provider permit. |
 | `min_request_interval_ms` | 5000 | — | Pacing between requests to one provider. |
+| `daily_request_cap` (per provider) | 100 | ≥1 | Requests per UTC day, counted in memory (a restart resets it). A capped provider is skipped until UTC midnight; the audit currently records this as `candidate_skipped` (#2058). |
+| `server.busy_wait_seconds` | 300 | 0–900 | How long a request whose candidates are only *busy* queues for a slot (#1984). |
+| `server.refusal_wait_seconds` | 120 | 0–600 | How long a refused turn waits for a cooling alternative instead of failing after the availability budget (#1951). |
+| `server.refusal_memory_seconds` | 1800 | — | How long a refusal demotes that provider for the same conversation or prompt shape. |
+| `obscura.dedicated_provider_threads` | `[chatgpt]` | provider names | Providers that get their own browser thread. |
 
 ## Modes
 
@@ -54,7 +67,10 @@ before changing anything in the chat path.
 
 ## Failure semantics (stable contract)
 
-- All candidates busy → `429 provider_busy` + `Retry-After: 1`.
+- All candidates busy → the request queues up to `busy_wait_seconds`;
+  after that `429 provider_busy` + `Retry-After: 1`. While a non-demoted
+  provider is busy, a refusal-demoted one is not used early
+  (`refusal_routing_wait` span, #2044).
 - Budget exhausted with recovery expected → **`429`** with
   `Retry-After: <earliest pool cooldown, seconds>` (escalated up to 300s
   after consecutive post-admission failures; code stays

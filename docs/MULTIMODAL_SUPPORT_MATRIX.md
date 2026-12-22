@@ -41,7 +41,7 @@ live evidence shows the provider accepts and acknowledges that content.
 | Text input: arrays of `{"type":"text"}` parts | Implemented; fixture-tested. Parts are joined with `\n`. | #1816 |
 | Image, file, audio, video and unknown input parts | **Unsupported.** HTTP 400 naming `messages[i].content[j]`, before provider dispatch, for JSON and SSE. Payloads, URLs and file names are not echoed. | #1819, #1821, #1822 |
 | Image attachment through a provider's browser composer | **Not tested.** Evidence spike only; no gateway files API. | #1826 |
-| Text output | Implemented; fixture-tested. Per-provider live acceptance: [EPIC_807_PROVIDER_ACCEPTANCE.md](EPIC_807_PROVIDER_ACCEPTANCE.md), `e2e/cases/`. | — |
+| Text output | Implemented; fixture-tested. Live evidence: the request audit ([REQUEST_AUDIT.md](REQUEST_AUDIT.md)) and `e2e/cases/`. | — |
 | Image-only assistant output | **Unsupported.** Typed, non-retryable `unsupported_output`; image URLs and alt text never leave the page. Mixed text-and-image replies keep their text. | #1820, #1823 |
 | Audio/video output, realtime sessions | **Unsupported**; deferred pending a backend decision. | #1827, #1828, #146 |
 | Code-block whitespace (newlines, indentation) | Implemented in the pinned Obscura engine (`innerText` honors computed `white-space`); fixture-tested. | #1832, #1840 |
