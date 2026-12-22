@@ -17,16 +17,20 @@ provider at the gateway:
       "package": "@ai-sdk/openai-compatible",
       "settings": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
       "models": {
-        // Runs tools: ChatGPT has live evidence for it.
+        // Both providers, with failover: the recommended model for agents.
+        "auto": {
+          "modelID": "auto",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 24000, "output": 4096 }
+        },
         "chatgpt": {
           "modelID": "chatgpt/gpt-4o",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "limit": { "context": 24000, "output": 4096 }
         },
-        // Conversation only: tool use is not verified on Meta AI.
         "metaai": {
           "modelID": "metaai/meta-ai",
-          "capabilities": { "tools": false, "input": ["text"], "output": ["text"] },
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "limit": { "context": 24000, "output": 4096 }
         }
       }
@@ -43,9 +47,11 @@ provider at the gateway:
 | Gateway | keeps the conversation, adds its own short instructions and the tool list, translates calls and results; never runs a tool |
 | Provider | reasoning and text |
 
-The gateway's instructions (`src/conversation_harness.rs`, versioned and
-hashed in the audit) do not depend on OpenCode's system prompt, which is
-passed on as ordinary conversation.
+The gateway's instructions (`src/conversation_harness.rs`, version 2,
+hashed in the audit) open every agent prompt with an `ABOUT THIS MESSAGE`
+block that says plainly who wrote the message and that the listed tools run
+in the user's app (#2034). OpenCode's system prompt is passed on as ordinary
+conversation after the tool list.
 
 Standard request fields: `stream_options.include_usage` works.
 `max_tokens` and `max_completion_tokens` are accepted but **not applied**: a
@@ -64,8 +70,8 @@ summaries work.
 
 | Provider | Chat | Client tools | Evidence |
 |---|---|---|---|
-| ChatGPT | yes | supported | live OpenCode tool loops on 2026-12-18, account default model (#1984). It often tries its own sandbox first and needs the gateway's follow-up, so turns take 50–150 s |
-| Meta AI | yes | unknown | one small live call on 2026-12-18; it refuses OpenCode's full agent prompt (#1873) |
+| ChatGPT | yes | supported | live OpenCode agent runs since 2026-12-18, account default model (#1984). It sometimes tries its own sandbox first and needs the gateway's follow-up. Prompts above 32,000 bytes are slow to enter and go to Meta AI first (#2031) |
+| Meta AI | yes | supported | live OpenCode agent runs through `auto` since 2026-12-20 with harness version 2 (#2034, #1980). It refuses some long prompts (seen at 50–80 KB, #1873); the refusal is final and the turn fails over |
 | Qwen, Claude, Gemini, Grok, Manus, Mistral, Perplexity | not verified here | unknown | none |
 
 `unknown` means do not rely on it. The gateway still passes tools on, and a
@@ -74,9 +80,8 @@ of the account's default model; the gateway does not select a model (#1984).
 
 ## The tool-less `gateway` agent
 
-For chat without tools (or on providers that refuse agent prompts),
-configure a primary agent that denies all tools and make it the default
-(`default_agent`). For agents that run tools, see "Tool calls" below.
+For chat without tools, configure a primary agent that denies all tools and
+make it the default (`default_agent`). For agents that run tools, see "Tool calls" below.
 
 ```jsonc
 "agents": {
@@ -89,24 +94,23 @@ configure a primary agent that denies all tools and make it the default
 }
 ```
 
-OpenCode's default `build` agent sends a ~13 KB agent-harness system prompt
-with a tool catalog:
+OpenCode's default `build` agent sends a ~13 KB agent system prompt with a
+tool catalog. Both providers take it inside the gateway's harness. When a
+provider refuses ("Your request was blocked by our security system." on Meta
+AI, a typed refusal frame or a withdrawn reply, #2046), the refusal is final
+for that provider: with `chat-gateway/auto` the same prompt goes to the other
+provider, and only when no other provider can take it does the gateway return
+HTTP 400 `provider_refused` (#1873, #1854/#1855). The gateway never rewords a
+prompt to get past a provider's security filter, and never follows up a
+refusal.
 
-- **Meta AI** blocks it at once with "Your request was blocked by our
-  security system." With `chat-gateway/auto` the gateway fails over to
-  ChatGPT; only when no other provider can take it does it return a final
-  HTTP 400 `provider_refused` (#1873, #1854/#1855). The gateway does not
-  reshape prompts to get past a provider's security filter. ChatGPT must
-  therefore be healthy for `build` turns: a ChatGPT page whose login was
-  rejected is now retired so the next attempt restores the newest synced
-  session instead of failing every turn (#1948).
-  After a refusal the gateway remembers it, keyed only by content-free
-  hashes, for `refusal_memory_seconds` (default 30 min). Later turns of the
-  same session, or with the same system prompt, go to ChatGPT first. A
-  refused turn also waits up to `refusal_wait_seconds` (default 120 s) for a
-  cooling ChatGPT instead of failing after the 30 s availability budget
-  (#1951). Refusals are never followed up or retried on Meta AI.
-- **ChatGPT** answers it, but treats it as a task (see the next section).
+After a refusal the gateway remembers it, keyed only by content-free hashes,
+for `refusal_memory_seconds` (default 30 min): later turns of the same
+session, or with the same system prompt, try the other provider first. A
+refused turn waits up to `refusal_wait_seconds` (default 120 s) for a cooling
+alternative, and while the other provider is only busy the refused one is not
+used early (#1951, #2044). A ChatGPT page whose login was rejected is retired
+so the next attempt restores the newest synced session (#1948).
 
 Sessions keep the agent they were created with. Resuming an old `build`
 session keeps using `build`; start a new session or switch with shift+tab.
@@ -130,7 +134,9 @@ tool; OpenCode does.
   request the SSE answer is held until complete, so a call is never streamed
   as text. A `tool_call` block for an unknown tool, or one with invalid
   JSON, gets one corrective follow-up; if that fails too it is delivered as
-  text, never as a call.
+  text, never as a call. A call followed only by extra closing brackets
+  (`}` or `]`) is accepted and marked `repaired: trailing_brackets` in the
+  audit (#2048).
 - **Which tools:** `auth.keys[].tool_allowlist` limits the tools a key may
   offer; others are left out, and requiring one fails with 403
   `tool_not_allowed`. Without it the client's own list applies, and the
@@ -144,8 +150,8 @@ tool; OpenCode does.
 - **History:** earlier calls and their results go back to the provider as
   transcript text in the same fenced form. When the last messages are tool
   results, they are the active request.
-- **Nudge:** ChatGPT sometimes answers a coding task with a plan in text
-  instead of a call. On a large task it first runs its own sandbox
+- **Nudge:** a provider sometimes answers a coding task with a plan in text
+  instead of a call. On a large task ChatGPT first runs its own sandbox
   (`functions.exec`, `container.exec`), which cannot see the user's
   machine. A text answer ends OpenCode's agent loop, so when a tool request
   gets text and either the provider ran its own tools in that turn or the
@@ -157,7 +163,12 @@ tool; OpenCode does.
   `tool_nudge` audit span, #1984). When the provider ran no tools of its
   own, the text is probably final: the follow-up then offers DONE first,
   and a call that exactly repeats one already made for the task is ignored
-  (#2022).
+  (#2022). The first turn of a task is not nudged, and an answer that
+  says it will not use the tool format is never followed up (#2034).
+- **Known gaps:** a text answer that announces more work right after an
+  OpenCode compaction (`<conversation-checkpoint>`) is not nudged and ends
+  the agent loop (#2054); ChatGPT's `input_too_large` error is not yet
+  recognized, so its own message can come back as the answer (#2057).
 - **Queueing:** OpenCode sends a compaction while its long turn holds
   ChatGPT's only slot. A request whose candidates are only busy now queues
   for the slot up to `server.busy_wait_seconds` (default 300) instead of
@@ -179,9 +190,7 @@ model and give the agent permissions (or use the default `build` agent):
 ```
 
 ChatGPT's own connectors still see the prompt. Use tools only on an account
-with connectors and agent tools turned off (see below, #1872). Meta AI
-refuses OpenCode's full `build` harness prompt (#1873); that refusal is
-final, and the gateway does not reshape the prompt.
+with connectors and agent tools turned off (see below, #1872).
 
 ## Answers that stop partway get a follow-up
 
@@ -280,6 +289,7 @@ CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
 | 400 `context_budget_exceeded` | the current request is too large | send less in one turn, or start a new session |
 | 403 `tool_not_allowed` | the key's `tool_allowlist` excludes a required tool | change the key or the request |
 | 424 `provider_delivery_unknown` | the prompt may have been delivered | check, then resend deliberately |
+| 502 after a ~30 s wait, trail `candidate_skipped` for every provider | all providers cooling down or at their `daily_request_cap` (#2058) | check `/v1/audit/requests` and `/health`; a cap clears at UTC midnight |
 | `x_gateway_outcome.outcome: malformed_output` | the model's call was invalid (`reason`) | retry the turn |
 | `x_gateway_outcome.outcome: provider_side_tool_activity` | the provider ran its own tools | check the account's connectors |
 
@@ -293,7 +303,7 @@ CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
   stack frames=…` name the engine operation or page script that hung (#1866,
   #1867).
 - Opt-in raw capture (`CHAT_GATEWAY_PROVIDER_RAW_CAPTURE=1`) records provider
-  traffic and, for a ChatGPT turn that ended without a reply, a DOM snapshot
+  traffic (HTTP bodies, Meta AI websocket frames) and, for a ChatGPT turn that ended without a reply, a DOM snapshot
   for offline replay (#1881–#1883). These files contain private content: keep
   them local and never commit them. The directory is a ring: pages write
   64 MiB segments, and the oldest are deleted once it holds more than

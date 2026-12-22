@@ -1,6 +1,6 @@
-# Spike 0002: Provider response network tap
+# ADR 0002: Provider response network tap
 
-- **Status:** Feasibility confirmed; implementation plan proposed
+- **Status:** Implemented for ChatGPT and Meta AI (see Outcome); DOM polling remains the fallback
 - **Date:** 2026-10-25
 - **Related issue:** [#137](https://github.com/GavinDu/Chat-Gateway/issues/137)
 - **Pinned engine revision:** `09790944a405ba81a7df27bc2577c6b0db283900`
@@ -45,3 +45,21 @@ The pinned API exposes a complete buffered `Response`; this prototype does not c
 ## Decision
 
 Proceed with the prototype, but keep it separate from the existing DOM-based completion path until the pinned API is compiled against directly and a real provider trace demonstrates incremental delivery. If only buffered bodies are available, use the tap for metadata/response correlation and retain DOM polling for streaming.
+
+## Outcome (2026-12)
+
+The tap became an answer source, not only metadata:
+
+- **ChatGPT:** `src/providers/chatgpt/reply_stream.rs` decodes the buffered
+  `POST /backend-api/f/conversation` (and `/resume`) event stream the page
+  observer receives, and returns the final answer as Markdown. It is used
+  when the page cannot render an answer it was sent (#1933) and to count
+  ChatGPT's own tool calls (#1984).
+- **Meta AI:** the page-scoped websocket bridge (`src/browser/chatgpt_websocket.rs`)
+  reads Meta AI's protobuf frames: answers, typed refusals and withdrawn
+  replies (#2046).
+- Bodies are still buffered per response, as found above; DOM polling stays
+  the general path and the fallback. Raw provider traffic can be captured
+  locally for diagnosis with `CHAT_GATEWAY_PROVIDER_RAW_CAPTURE=1`
+  ([DOCKER.md](../DOCKER.md)).
+

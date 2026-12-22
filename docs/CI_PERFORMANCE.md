@@ -2,8 +2,10 @@
 
 ## Baseline (November 6, 2026)
 
-Routine PR and `main` push checks remain required: `test`, `embedded-native`,
-and `docker-build`. The `docker-arm64-low-memory` job is now a **manual-only**
+Routine PR and `main` push checks are required: `test`, `embedded-native`,
+`docker-build` and `obscura-vendor-tests` (the vendored Obscura crates' own
+tests, with known upstream failures listed in
+`scripts/obscura-vendor-tests.known-failures`). The `docker-arm64-low-memory` job is now a **manual-only**
 GitHub Actions workflow, not a routine PR check. Run it explicitly for ARM64
 release deployment or changes affecting the constrained ARM64 build path. Logs from the successful pre-optimization run
 [42243205149](https://github.com/GavinDu/Chat-Gateway/actions/runs/42243205149)
@@ -46,7 +48,7 @@ In each run's `docker-build` job, inspect:
 2. Time between the start and end of the image-build step, and note whether
    the cache exporter completed. Compare cold vs warm builds at the same
    Cargo.lock, vendor revisions and base Rust image.
-3. Confirm **all three** required jobs pass; compare overall workflow
+3. Confirm **all four** required jobs pass; compare overall workflow
    wall-clock time rather than adding parallel job durations.
 
 If cache export frequently times out or storage use becomes excessive,

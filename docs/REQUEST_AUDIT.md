@@ -19,7 +19,7 @@ attempts the client never saw because another provider answered (#1935).
 | `answered` | The client received a complete 2xx response, and the chat handler, where it reports an outcome, recorded success |
 | `outcome`, `provider`, `attempts`, `trail` | Chat handler result, serving provider, and failover trail |
 | `response_body`, `response_text`, `response_errors` | Bytes as delivered (SSE or JSON), the answer text reassembled from them, and the error objects the client saw |
-| spans | `attempt_dispatched` (provider prompt), `attempt_response` (the provider's own output of a completed attempt, before the gateway renders it for the client; `followed_up` when joined across follow-up turns), `backend_admitted`, `first_stream_event_failed`, `reducer_finished`, `attempt_failed` (stage, reason and normalized `outcome`), `attempt_partial_output`, `availability_wait`, `refusal_routing` (providers tried last because they refused this session recently), `prompt_size_routing` (providers tried last because they are slow to take a prompt this large, with its size), `follow_up` (attempt, reason, partial length), `tool_reply` (tool requests: tools offered, `outcome` calls/text/invalid/declined (the model said it will not use the tool format; never followed up), call count, reason), `tool_nudge` (one corrective follow-up; provider tool calls seen before it), `context_budget_rejected` (required and available tokens), `tool_selection` (counts of offered tools left out by the key's allowlist or the catalog limit): each with provider, attempt id (`span_id`), timings, worker receipt and `provider_error` |
+| spans | `attempt_dispatched` (provider prompt), `attempt_response` (the provider's own output of a completed attempt, before the gateway renders it for the client; `followed_up` when joined across follow-up turns), `backend_admitted`, `first_stream_event_failed`, `reducer_finished`, `attempt_failed` (stage, reason and normalized `outcome`), `attempt_partial_output`, `availability_wait`, `refusal_routing` (providers tried last because they refused this session recently), `refusal_routing_wait` (a refused provider held back while a preferred one was only busy, #2044), `prompt_size_routing` (providers tried last because they are slow to take a prompt this large, with its size), `follow_up` (attempt, reason, partial length), `tool_reply` (tool requests: tools offered, `outcome` calls/text/invalid/declined (the model said it will not use the tool format; never followed up), call count, reason, and `repaired: trailing_brackets` when extra closing brackets after a call were dropped, #2048), `tool_nudge` (one corrective follow-up; provider tool calls seen before it), `context_budget_rejected` (required and available tokens), `tool_selection` (counts of offered tools left out by the key's allowlist or the catalog limit): each with provider, attempt id (`span_id`), timings, worker receipt and `provider_error` |
 
 A record is opened when the request arrives and is always closed. If the
 gateway is killed mid-request, the next start marks the record `abandoned`.
@@ -190,9 +190,14 @@ python3 scripts/evolve.py --file                   # also file, comment and clos
    reasons, tool outcome, nudges, routing and waits. Prompt and reply text
    are never copied. Each row names the build that served it. The current
    build comes from `/health`; earlier builds are dated by their merge
-   commit on `main`, because every merge is deployed straight away.
+   commit on `main`. A merge is not always deployed at once, so traffic
+   between a merge and its deploy can be credited to the wrong build
+   (#2055).
 2. **Detect.** Signals for the build that is running now, or for the whole
-   window when it has too little traffic:
+   window when it has too little traffic. Issues are filed only from the
+   running build's own rows, once it has served at least four times the
+   minimum sample (20 requests by default); below that the report says that
+   nothing is filed:
    - `refusal_rate`: share of attempts a provider refused, per prompt size
      (under 32 KB, 32–64 KB, 64 KB and over); fires at 20 %.
    - `slow_turns`: median seconds of answered single-attempt turns per

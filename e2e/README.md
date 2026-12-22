@@ -70,5 +70,3 @@ on a `docs/e2e-...` branch through the normal PR workflow.
 ## Index
 
 [INDEX.md](INDEX.md) lists every case, what it holds and what it showed.
-Older run evidence from 2026-11 and early 2026-12 is under
-[docs/verification/evidence](../docs/verification/evidence/README.md).

@@ -25,7 +25,9 @@ trigger provider verification.
   oriented; there is no gateway-owned, persisted UA/language/timezone tuple
   associated with a provider session.
 - The current integration does not expose a reviewed, provider-independent
-  API for setting all three values on a restored Obscura page.
+  API for setting all three values on a restored Obscura page. Only the
+  user-agent string can be overridden (`obscura.user_agent` in `config.yaml`,
+  applied to every provider page); language and timezone cannot.
 - Obscura stealth behavior may choose browser characteristics internally.
   Matching a user-agent string alone would not prove matching the complete
   fingerprint (client hints, platform, fonts, rendering, WebGL, and other

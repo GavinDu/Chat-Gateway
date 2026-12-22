@@ -4,8 +4,8 @@ Adapter support is not the same as runtime enablement or live verification. Refr
 
 | Provider ID | Adapter exists | Current investigation disposition | Runtime state | Evidence status |
 |---|---:|---|---|---|
-| `chatgpt` | yes | In scope | Capture from live `/health` | Pending fresh run |
-| `metaai` | yes | In scope | Capture from live `/health` | Prior code-block extraction gap; fresh run required |
+| `chatgpt` | yes | In scope | Capture from live `/health` | Live OpenCode agent runs recorded in the request audit since 2026-12-18 |
+| `metaai` | yes | In scope | Capture from live `/health` | Live OpenCode agent runs recorded in the request audit since 2026-12-20; code-block extraction fixed in #1817 |
 | `claude` | yes | Deferred | Do not probe without scope change | Not collected |
 | `gemini` | yes | Deferred | Do not probe without scope change | Not collected |
 | `grok` | yes | Deferred | Do not probe without scope change | Not collected |

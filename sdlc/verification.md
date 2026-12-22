@@ -27,7 +27,7 @@ third-party (vendored) warnings.
 
 ## 3. Required CI on the head commit
 
-`test`, `embedded-native`, `docker-build`. Two lessons:
+`test`, `embedded-native`, `docker-build`, `obscura-vendor-tests`. Two lessons:
 
 - A CI failure can be pre-existing/upstream. The `cargo-deny` advisory
   failure (RUSTSEC against pinned serde_json) reproduced identically on
@@ -51,7 +51,10 @@ Never install a feature-branch build.
 
 Merge (repo convention: merge commit, or fast-forward when main has not
 moved), fast-forward local `main`, confirm clean tree at the merge
-commit, run `docker-main-e2e.sh` with `CHAT_GATEWAY_E2E_COMMIT` set.
+commit, run `docker-main-e2e.sh` with `CHAT_GATEWAY_E2E_COMMIT` set, the
+host suite `scripts/main-e2e.sh <binary> --http-only`, and
+`scripts/verify_obscura_native_vendor.py <pristine upstream clone>` (it
+patches the clone in place; reset it afterwards).
 A green feature E2E does not substitute for merged-main E2E — the merge
 itself is untested code.
 

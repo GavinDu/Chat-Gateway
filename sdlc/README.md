@@ -24,7 +24,7 @@ All work runs through three loops, in order, every time:
 ## Reference
 
 - **[provider-pooling.md](provider-pooling.md)** — the architecture the loops
-  operate on: the single global browser operation gate, per-provider permits,
+  operate on: the browser threads and their operation gates, per-provider permits,
   degraded cooldowns with half-open retry, rank order + affinity, and every
   knob with its range and default. Start here when a provider misbehaves.
 - **[case-log.md](case-log.md)** — the session arc as a worked example:
