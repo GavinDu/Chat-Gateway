@@ -258,11 +258,40 @@ pub struct ProviderConfig {
     /// Maximum provider sends per UTC day; zero is invalid.
     #[serde(default = "default_provider_daily_cap")]
     pub daily_request_cap: u32,
+    /// Observation mode (#2102): an unstable provider is offered to "auto"
+    /// only through a rate-limited rotation of its own.
+    #[serde(default)]
+    pub observation: ProviderObservation,
     #[serde(default)]
     pub models: Vec<String>,
     /// Optional full replacement selector lists for this provider. Omitted roles use defaults.
     #[serde(default)]
     pub selectors: ProviderSelectorOverrides,
+}
+
+/// Per-provider observation settings (#2102). An observed provider stays
+/// enabled and reachable when pinned, but model "auto" offers it at most one
+/// attempt per `min_interval_seconds` and `daily_cap` attempts in any 24
+/// hours, ahead of the normal providers so a failure falls back within the
+/// same request. Outside that budget "auto" skips it without waiting.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderObservation {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_observation_interval_seconds")]
+    pub min_interval_seconds: u64,
+    #[serde(default = "default_observation_daily_cap")]
+    pub daily_cap: u32,
+}
+
+impl Default for ProviderObservation {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_interval_seconds: default_observation_interval_seconds(),
+            daily_cap: default_observation_daily_cap(),
+        }
+    }
 }
 
 /// Declarative selector overrides; an explicitly empty list is rejected.
@@ -358,6 +387,17 @@ impl AppConfig {
         }
         if !(1..=3).contains(&follow_up.max_attempts) {
             anyhow::bail!("server.follow_up.max_attempts must be between 1 and 3");
+        }
+        for provider in &self.providers {
+            let observation = &provider.observation;
+            if observation.enabled
+                && (observation.min_interval_seconds == 0 || observation.daily_cap == 0)
+            {
+                anyhow::bail!(
+                    "providers[{}].observation.min_interval_seconds and daily_cap must be greater than zero",
+                    provider.name
+                );
+            }
         }
         if !["priority", "round_robin"].contains(&self.server.pool_strategy.as_str()) {
             anyhow::bail!("server.pool_strategy must be \"priority\" or \"round_robin\"");
@@ -588,6 +628,12 @@ fn default_follow_up_prompt() -> String {
 fn default_follow_up_max_attempts() -> u32 {
     1
 }
+fn default_observation_interval_seconds() -> u64 {
+    900
+}
+fn default_observation_daily_cap() -> u32 {
+    12
+}
 fn default_pool_strategy() -> String {
     "priority".to_owned()
 }
@@ -666,6 +712,31 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn observation_defaults_off_and_parses_overrides() {
+        let cfg = config(
+            "providers:\n  - name: gemini\n  - name: qwen\n    observation:\n      enabled: true\n      min_interval_seconds: 60\n",
+        );
+        let default = &cfg.providers[0].observation;
+        assert!(!default.enabled);
+        assert_eq!((default.min_interval_seconds, default.daily_cap), (900, 12));
+        let observed = &cfg.providers[1].observation;
+        assert!(observed.enabled);
+        assert_eq!(
+            (observed.min_interval_seconds, observed.daily_cap),
+            (60, 12)
+        );
+    }
+
+    #[test]
+    fn observation_rejects_a_zero_budget() {
+        let cfg = config(
+            "providers:\n  - name: qwen\n    observation:\n      enabled: true\n      daily_cap: 0\n",
+        );
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("providers[qwen].observation"), "{error}");
     }
 
     #[test]

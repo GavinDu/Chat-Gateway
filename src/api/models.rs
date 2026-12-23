@@ -142,6 +142,7 @@ mod model_list_tests {
             session_pool_size: 1,
             min_request_interval_ms: 5_000,
             daily_request_cap: 100,
+            observation: Default::default(),
             models: models.iter().map(|model| (*model).to_owned()).collect(),
             selectors: config::ProviderSelectorOverrides::default(),
         }

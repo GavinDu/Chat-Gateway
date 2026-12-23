@@ -1,10 +1,12 @@
 use crate::chat_backend::multimodal::Modality;
 use crate::config::AppConfig;
 use crate::memory::{ConversationStore, UnifiedMemory};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
 /// Provider priority + failover routing. Explicit model names must resolve;
 /// only "auto" opts into routing across all enabled providers.
@@ -16,7 +18,14 @@ pub struct ProviderRouter {
     /// of hammering the rank head. Only used when
     /// `server.pool_strategy == "round_robin"`.
     rotation: Arc<AtomicUsize>,
+    /// AutoObservationRoutingStrategy state (#2102), per router instance:
+    /// when "auto" offered each observed provider an attempt.
+    observed_offers: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    /// Rotation offset among observed providers.
+    observed_rotation: Arc<AtomicUsize>,
 }
+
+const OBSERVATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Retain candidates only when their declared adapter contract covers the
 /// complete request. A missing/unknown adapter is intentionally rejected.
@@ -46,7 +55,64 @@ impl ProviderRouter {
         Self {
             cfg,
             rotation: Arc::new(AtomicUsize::new(0)),
+            observed_offers: Arc::new(Mutex::new(HashMap::new())),
+            observed_rotation: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn observation_for(&self, name: &str) -> Option<&crate::config::ProviderObservation> {
+        self.cfg
+            .providers
+            .iter()
+            .find(|provider| provider.name.eq_ignore_ascii_case(name))
+            .map(|provider| &provider.observation)
+            .filter(|observation| observation.enabled)
+    }
+
+    /// AutoObservationRoutingStrategy (#2102). Normal providers keep the
+    /// order the pool strategy gave them. Observed providers rotate among
+    /// themselves, and at most one is offered per resolution, only while its
+    /// budget allows (minimum interval since its last offer, at most
+    /// `daily_cap` offers in 24 hours). It goes first so a failure falls back
+    /// to the normal providers within the same request; outside the budget
+    /// it is skipped without waiting.
+    fn apply_observation(&self, candidates: Vec<String>, now: Instant) -> Vec<String> {
+        let (mut observed, normal): (Vec<String>, Vec<String>) = candidates
+            .into_iter()
+            .partition(|name| self.observation_for(name).is_some());
+        if observed.is_empty() {
+            return normal;
+        }
+        let shift = self.observed_rotation.fetch_add(1, Ordering::Relaxed) % observed.len();
+        observed.rotate_left(shift);
+        let mut offers = self
+            .observed_offers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for name in observed {
+            let Some(observation) = self.observation_for(&name) else {
+                continue;
+            };
+            let history = offers.entry(name.to_ascii_lowercase()).or_default();
+            while history
+                .front()
+                .is_some_and(|at| now.saturating_duration_since(*at) >= OBSERVATION_WINDOW)
+            {
+                history.pop_front();
+            }
+            let interval = Duration::from_secs(observation.min_interval_seconds);
+            let rested = history
+                .back()
+                .is_none_or(|last| now.saturating_duration_since(*last) >= interval);
+            if rested && history.len() < observation.daily_cap as usize {
+                history.push_back(now);
+                let mut ordered = Vec::with_capacity(normal.len() + 1);
+                ordered.push(name);
+                ordered.extend(normal);
+                return ordered;
+            }
+        }
+        normal
     }
 
     /// Resolve an explicit model to providers that advertise that exact model.
@@ -211,6 +277,11 @@ impl ProviderRouter {
             let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % candidates.len();
             candidates.rotate_left(shift);
         }
+        // Observed providers reach "auto" only through their own budget;
+        // pinned and model-name requests still reach them for diagnosis.
+        if model_lc == "auto" {
+            candidates = self.apply_observation(candidates, Instant::now());
+        }
         candidates
     }
 
@@ -285,6 +356,7 @@ mod tests {
                     session_pool_size: 1,
                     min_request_interval_ms: 5_000,
                     daily_request_cap: 100,
+                    observation: Default::default(),
                     models: vec!["sonnet".into()],
                     completion_idle_ms: 15_000,
                     selectors: crate::config::ProviderSelectorOverrides::default(),
@@ -300,6 +372,7 @@ mod tests {
                     session_pool_size: 1,
                     min_request_interval_ms: 5_000,
                     daily_request_cap: 100,
+                    observation: Default::default(),
                     models: vec!["gpt-4o".into()],
                     completion_idle_ms: 15_000,
                     selectors: crate::config::ProviderSelectorOverrides::default(),
@@ -566,6 +639,82 @@ mod tests {
         assert_eq!(
             r.resolve("auto", None, &memory).unwrap(),
             vec!["claude", "chatgpt"]
+        );
+    }
+
+    fn observed_router(observed: &[(usize, u64, u32)]) -> ProviderRouter {
+        let mut cfg = (*router().cfg).clone();
+        for &(index, min_interval_seconds, daily_cap) in observed {
+            cfg.providers[index].observation = crate::config::ProviderObservation {
+                enabled: true,
+                min_interval_seconds,
+                daily_cap,
+            };
+        }
+        ProviderRouter::new(Arc::new(cfg))
+    }
+
+    fn both() -> Vec<String> {
+        vec!["claude".to_owned(), "chatgpt".to_owned()]
+    }
+
+    #[test]
+    fn observed_provider_is_offered_once_per_interval_ahead_of_normal_ones() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        assert_eq!(r.apply_observation(both(), t0), vec!["claude", "chatgpt"]);
+        assert_eq!(
+            r.apply_observation(both(), t0 + Duration::from_secs(60)),
+            vec!["chatgpt"]
+        );
+        assert_eq!(
+            r.apply_observation(both(), t0 + Duration::from_secs(901)),
+            vec!["claude", "chatgpt"]
+        );
+    }
+
+    #[test]
+    fn observed_daily_cap_bounds_offers_in_a_rolling_day() {
+        let r = observed_router(&[(0, 1, 2)]);
+        let t0 = Instant::now();
+        let offered = |at: Instant| {
+            r.apply_observation(both(), at)
+                .contains(&"claude".to_owned())
+        };
+        assert!(offered(t0));
+        assert!(offered(t0 + Duration::from_secs(2)));
+        assert!(!offered(t0 + Duration::from_secs(4)));
+        assert!(offered(t0 + OBSERVATION_WINDOW + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn observed_providers_rotate_among_themselves() {
+        let r = observed_router(&[(0, 900, 12), (1, 900, 12)]);
+        let t0 = Instant::now();
+        let first = r.apply_observation(both(), t0);
+        let second = r.apply_observation(both(), t0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_ne!(first, second);
+        assert!(r.apply_observation(both(), t0).is_empty());
+    }
+
+    #[test]
+    fn auto_routes_observed_providers_but_pinned_requests_ignore_the_budget() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let memory = UnifiedMemory::new(1000);
+        assert_eq!(
+            r.resolve("auto", None, &memory).unwrap(),
+            vec!["claude", "chatgpt"]
+        );
+        assert_eq!(r.resolve("auto", None, &memory).unwrap(), vec!["chatgpt"]);
+        assert_eq!(
+            r.resolve("claude/sonnet", None, &memory).unwrap(),
+            vec!["claude"]
+        );
+        assert_eq!(
+            r.resolve("claude/sonnet", None, &memory).unwrap(),
+            vec!["claude"]
         );
     }
 
