@@ -249,7 +249,7 @@ impl PageSession {
         })
         .await;
         if provider == Provider::Qwen {
-            log_qwen_navigation_probe(page, warmup.is_ok());
+            log_qwen_navigation_probe(page, "session_open", warmup.is_ok());
         }
         warmup
     }
@@ -260,7 +260,11 @@ const QWEN_NAVIGATION_PROBE_READ_JS: &str = "(() => { try { const v = sessionSto
 
 /// Log (and clear) the content-free Qwen navigation probe: API names, a
 /// same-address flag, document time origins and public bundle positions.
-fn log_qwen_navigation_probe(page: &obscura_core::Page, opened: bool) {
+pub(super) fn log_qwen_navigation_probe(
+    page: &obscura_core::Page,
+    stage: &'static str,
+    opened: bool,
+) {
     let Some(raw) = page
         .evaluate(QWEN_NAVIGATION_PROBE_READ_JS)
         .as_str()
@@ -271,7 +275,7 @@ fn log_qwen_navigation_probe(page: &obscura_core::Page, opened: bool) {
     let navigations = sanitize_navigation_probe(&raw);
     tracing::warn!(
         provider = "qwen",
-        stage = "session_open",
+        stage,
         opened,
         navigations = navigations.as_str(),
         "provider page initiated its own navigations (content-free probe)"

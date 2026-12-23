@@ -2422,8 +2422,19 @@ pub(super) fn browser_thread(
                                         return;
                                     };
                                     drop(navigation_observer);
+                                    if provider == Provider::Qwen {
+                                        page_session::log_qwen_navigation_probe(&page, "request_navigation", navigation.is_ok());
+                                    }
                                     if let Err(error) = navigation {
                                         trace.record("navigation_failed", page_id);
+                                        // A navigation chain can end on a provider challenge
+                                        // shell (#2095). Trip the same breaker as below so the
+                                        // provider is not retried into the challenge.
+                                        if crate::provider_guard::is_challenge_page(&page) {
+                                            provider_guard.disable_provider(provider.name(), "challenge page detected; manual review required");
+                                            let _ = chunks.send(Err(anyhow::Error::new(providers::ProviderChallengeError::new(provider.name())))).await;
+                                            return;
+                                        }
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
