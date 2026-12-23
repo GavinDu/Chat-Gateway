@@ -28,7 +28,21 @@ impl std::error::Error for ReplayRequiresIsolatedContext {}
 /// so the next relay import remains protected. A newly created page cannot
 /// inherit the previous page's applied-state assertion.
 pub(super) fn retain_applied_after_send(provider: Provider, newly_opened: bool) -> bool {
-    !newly_opened && matches!(provider, Provider::ChatGPT | Provider::MetaAI)
+    !newly_opened && live_session_protected(provider)
+}
+
+/// Providers whose live, applied page is protected from replacement by a
+/// changed relay snapshot. Gemini joins ChatGPT/Meta AI (#2083): Google
+/// rotates cookies continuously, so the extension re-uploads a changed jar
+/// every few seconds to a minute, and each replay replaced the page, even
+/// mid-request (live: both attempts of one probe overlapped a replay and
+/// failed with send_disabled). The live page receives rotated cookies from
+/// Google itself; a cold page still takes the newest snapshot.
+fn live_session_protected(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::ChatGPT | Provider::MetaAI | Provider::Gemini
+    )
 }
 
 /// The pinned Obscura Browser shares a cookie jar across its pages.
@@ -41,7 +55,7 @@ pub(super) fn guard_live_replay(
     candidate_fingerprint: &str,
     live_page_present: bool,
 ) -> Result<()> {
-    if matches!(provider, Provider::ChatGPT | Provider::MetaAI)
+    if live_session_protected(provider)
         && live_page_present
         && applied_fingerprint.is_some_and(|applied| applied != candidate_fingerprint)
     {
@@ -593,6 +607,17 @@ mod live_replay_guard_tests {
         }
         // The other provider recoveries are explicitly deferred by owner.
         assert!(guard_live_replay(Provider::Grok, Some("old"), "changed", true).is_ok());
+    }
+
+    #[test]
+    fn gemini_live_page_is_protected_from_cookie_rotation_replays() {
+        assert!(guard_live_replay(Provider::Gemini, Some("old"), "rotated", true).is_err());
+        assert!(guard_live_replay(Provider::Gemini, Some("old"), "rotated", false).is_ok());
+        assert!(guard_live_replay(Provider::Gemini, None, "first", true).is_ok());
+        assert!(retain_applied_after_send(Provider::Gemini, false));
+        assert!(!retain_applied_after_send(Provider::Gemini, true));
+        // The verified-account branch stays ChatGPT/Meta AI only.
+        assert!(guard_verified_live_replay(Provider::Gemini, None, "new", true, true).is_ok());
     }
 
     #[test]
