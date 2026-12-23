@@ -2571,13 +2571,15 @@ fn nontransparent_ancestors_expression(element: &str) -> String {
 /// A programmatic click bypasses CSS pointer-event hit-testing. Reject a
 /// stale Send control under any CSS pointer-inert ancestor, even when the
 /// button itself overrides the inherited style to pointer-events:auto.
+/// Only the Meta AI and Gemini chat editors have reviewed exceptions.
 /// Keep the JS loop-local distinct from callers' button/input names.
 fn pointer_enabled_ancestors_expression(element: &str) -> String {
     let metaai_editor =
         crate::providers::metaai::page_script(include_str!("metaai_composer_pointer.js"))
             .replace("__ELEMENT__", element);
+    let gemini_editor = include_str!("gemini_composer_pointer.js").replace("__ELEMENT__", element);
     format!(
-        "(() => {{ for (let pointerAncestor = {element}; pointerAncestor; pointerAncestor = pointerAncestor.parentElement) {{ if (window.getComputedStyle(pointerAncestor).pointerEvents === 'none') return {metaai_editor}; }} return true; }})()"
+        "(() => {{ for (let pointerAncestor = {element}; pointerAncestor; pointerAncestor = pointerAncestor.parentElement) {{ if (window.getComputedStyle(pointerAncestor).pointerEvents === 'none') return {metaai_editor} || {gemini_editor}; }} return true; }})()"
     )
 }
 
@@ -2731,6 +2733,27 @@ fn require_unique_actionable_composer(page: &Page, selectors: &[&str]) -> anyhow
 #[cfg(test)]
 mod pointer_inert_composer_ancestors_tests {
     use super::{actionable_composer_count_expression, human_type, visible_composer_exists};
+
+    #[tokio::test]
+    async fn gemini_editor_exception_is_limited_to_the_gemini_origin() {
+        // The Gemini layout (a pointer-inert container whose composer
+        // re-enables pointer events) stays rejected on any other origin.
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div style="pointer-events:none"><div style="pointer-events:auto">
+                <div id="editor" contenteditable="true" role="textbox">x</div>
+            </div></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        assert!(!visible_composer_exists(&page, &["#editor"]));
+    }
 
     #[tokio::test]
     async fn css_pointer_inert_ancestor_never_becomes_actionable_input() {
