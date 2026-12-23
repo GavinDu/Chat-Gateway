@@ -81,17 +81,56 @@ impl SiteAdapter for QwenAdapter {
 /// into the pre-hydration element is discarded when React takes over, so the
 /// draft check then sees an empty composer (#2084). React marks hydrated DOM
 /// nodes with `__reactProps$` keys; wait for that on the textarea, bounded.
-/// On timeout carry on: the draft check still fails closed.
-const HYDRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+///
+/// Signed in, the page also reloads itself shortly after the session restore
+/// (observed live: two extra document loads within ~3 s), which discards a
+/// draft typed into an already hydrated textarea. So the hydrated composer
+/// must also survive a settle window on the same document; a reload is
+/// detected by `performance.timeOrigin` changing, without writing anything
+/// into the page. On timeout carry on: the draft check still fails closed.
+const HYDRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const HYDRATION_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-/// Only Qwen's own origin is waited on; any other document counts as ready.
-pub(crate) const HYDRATED_COMPOSER_JS: &str = "(() => { if (location.origin !== 'https://chat.qwen.ai') return true; const t = document.querySelector('textarea'); return Boolean(t && Object.keys(t).some(k => k.startsWith('__reactProps$'))); })()";
+const HYDRATION_SETTLE: std::time::Duration = std::time::Duration::from_millis(2500);
+/// `off` (not Qwen's origin: fixtures, other providers), `hydrated` or
+/// `pending`, plus the current document's time origin.
+pub(crate) const HYDRATED_COMPOSER_JS: &str = "(() => { const doc = performance.timeOrigin; if (location.origin !== 'https://chat.qwen.ai') return { state: 'off', doc }; const t = document.querySelector('textarea'); return { state: (t && Object.keys(t).some(k => k.startsWith('__reactProps$'))) ? 'hydrated' : 'pending', doc }; })()";
 
 async fn wait_for_hydrated_composer(page: &mut Page) {
     let started = std::time::Instant::now();
+    let mut document: Option<f64> = None;
+    let mut reloads = 0u32;
+    let mut hydrated_since: Option<std::time::Instant> = None;
     while started.elapsed() < HYDRATION_WAIT {
-        if page.evaluate(HYDRATED_COMPOSER_JS).as_bool() == Some(true) {
+        let probe = page.evaluate(HYDRATED_COMPOSER_JS);
+        let state = probe
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
+        if state == "off" {
             return;
+        }
+        let current = probe.get("doc").and_then(|v| v.as_f64());
+        if current != document {
+            if document.is_some() {
+                reloads += 1;
+            }
+            document = current;
+            hydrated_since = None;
+        }
+        if state == "hydrated" {
+            let since = *hydrated_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= HYDRATION_SETTLE {
+                tracing::info!(
+                    provider = "qwen",
+                    stage = "composer_hydration",
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    reloads,
+                    "Qwen composer hydrated and settled"
+                );
+                return;
+            }
+        } else {
+            hydrated_since = None;
         }
         common::drive_page(page, HYDRATION_POLL).await;
     }
@@ -99,7 +138,8 @@ async fn wait_for_hydrated_composer(page: &mut Page) {
         provider = "qwen",
         stage = "composer_hydration",
         waited_ms = started.elapsed().as_millis() as u64,
-        "Qwen composer did not hydrate before typing"
+        reloads,
+        "Qwen composer did not hydrate and settle before typing"
     );
 }
 
@@ -107,8 +147,16 @@ async fn wait_for_hydrated_composer(page: &mut Page) {
 mod hydration_tests {
     use super::HYDRATED_COMPOSER_JS;
 
+    fn state(page: &obscura_core::Page, script: &str) -> (String, Option<f64>) {
+        let probe = page.evaluate(script);
+        (
+            probe["state"].as_str().unwrap_or_default().to_string(),
+            probe["doc"].as_f64(),
+        )
+    }
+
     #[tokio::test]
-    async fn hydration_marker_is_detected_only_on_a_react_owned_textarea() {
+    async fn hydration_probe_reports_marker_state_and_document_identity() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
             .build()
@@ -118,15 +166,29 @@ mod hydration_tests {
             .await
             .unwrap();
         // Off Qwen's origin (fixtures, other providers) there is nothing to wait for.
-        assert_eq!(page.evaluate(HYDRATED_COMPOSER_JS).as_bool(), Some(true));
+        let (off, first_doc) = state(&page, HYDRATED_COMPOSER_JS);
+        assert_eq!(off, "off");
+        assert!(first_doc.is_some(), "time origin identifies the document");
         // The marker check itself, with the origin gate removed.
         let marker_only = HYDRATED_COMPOSER_JS.replace(
-            "if (location.origin !== 'https://chat.qwen.ai') return true; ",
+            "if (location.origin !== 'https://chat.qwen.ai') return { state: 'off', doc }; ",
             "",
         );
         assert_ne!(marker_only, HYDRATED_COMPOSER_JS);
-        assert_eq!(page.evaluate(&marker_only).as_bool(), Some(false));
+        assert_eq!(state(&page, &marker_only).0, "pending");
         page.evaluate("document.querySelector('textarea')['__reactProps$abc'] = {}");
-        assert_eq!(page.evaluate(&marker_only).as_bool(), Some(true));
+        assert_eq!(state(&page, &marker_only).0, "hydrated");
+        // A reload is a new document with a new time origin.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        page.goto("data:text/html,%3Ctextarea%3E%3C%2Ftextarea%3E")
+            .await
+            .unwrap();
+        let (_, second_doc) = state(&page, &marker_only);
+        assert!(second_doc.is_some());
+        assert_ne!(
+            first_doc, second_doc,
+            "navigation must change the document identity"
+        );
+        assert_eq!(state(&page, &marker_only).0, "pending");
     }
 }
