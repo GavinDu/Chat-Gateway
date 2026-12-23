@@ -50,6 +50,12 @@ pub struct ServerConfig {
     /// Browser response polling interval in milliseconds (50-5000).
     #[serde(default = "default_gateway_poll_tick_ms")]
     pub gateway_poll_tick_ms: u64,
+    /// Longest wait in seconds for a streaming attempt's first event (10-3600).
+    /// Kept below common client timeouts (300 s) so a stuck provider is
+    /// recorded as a timeout and the pool fails over before the client
+    /// leaves (#2080).
+    #[serde(default = "default_first_event_timeout_seconds")]
+    pub first_event_timeout_seconds: u64,
     /// Server-side wait budget in seconds for provider pool recovery (0-600).
     /// When no candidate provider is routable, chat requests wait up to this
     /// long for a cooldown to expire (higher-rank providers recover first by
@@ -139,6 +145,7 @@ impl Default for ServerConfig {
         Self {
             port: default_port(),
             gateway_poll_tick_ms: default_gateway_poll_tick_ms(),
+            first_event_timeout_seconds: default_first_event_timeout_seconds(),
             availability_wait_seconds: default_availability_wait_seconds(),
             pool_strategy: default_pool_strategy(),
             chrome_profile_dir: String::new(),
@@ -329,6 +336,9 @@ impl AppConfig {
         }
         if !(50..=5_000).contains(&self.server.gateway_poll_tick_ms) {
             anyhow::bail!("server.gateway_poll_tick_ms must be between 50 and 5000 milliseconds");
+        }
+        if !(10..=3_600).contains(&self.server.first_event_timeout_seconds) {
+            anyhow::bail!("server.first_event_timeout_seconds must be between 10 and 3600 seconds");
         }
         if self.server.availability_wait_seconds > 600 {
             anyhow::bail!("server.availability_wait_seconds must be between 0 and 600 seconds");
@@ -557,6 +567,9 @@ fn default_port() -> u16 {
 fn default_gateway_poll_tick_ms() -> u64 {
     350
 }
+fn default_first_event_timeout_seconds() -> u64 {
+    240
+}
 fn default_availability_wait_seconds() -> u64 {
     30
 }
@@ -632,6 +645,27 @@ mod tests {
 
     fn config(yaml: &str) -> AppConfig {
         serde_yaml::from_str(yaml).expect("test config parses")
+    }
+
+    #[test]
+    fn first_event_timeout_defaults_below_client_timeouts_and_validates_bounds() {
+        let defaults = config("providers: []\n");
+        assert_eq!(defaults.server.first_event_timeout_seconds, 240);
+        assert!(
+            config("server:\n  first_event_timeout_seconds: 9\nproviders: []\n")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            config("server:\n  first_event_timeout_seconds: 3601\nproviders: []\n")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            config("server:\n  first_event_timeout_seconds: 120\nproviders: []\n")
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

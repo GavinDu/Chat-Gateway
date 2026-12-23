@@ -273,6 +273,23 @@ ChatGPT). A client's request or first-byte timeout must therefore be at least
 the provider `timeout_seconds` (default 120 s) plus queueing.
 OpenCode's default (300 s) meets this; don't lower it below that.
 
+The gateway caps its own wait for that first event with
+`server.first_event_timeout_seconds` (default 240 s, #2080), deliberately
+below the 300 s client default. A provider that accepts a prompt and then
+never answers is therefore recorded as a `timeout` and the pool fails over,
+instead of the client disconnecting first and the stuck provider staying
+first in line. Keep the setting below your client's timeout.
+
+## Provider blocks
+
+When a provider reports a temporary block for the account (for example
+ChatGPT's "unusual activity ... try again later" stream error), the attempt
+ends at once with reason `provider_blocked` (HTTP 503 `provider_blocked` if
+no other provider answers). The provider is then skipped for 30 minutes, then
+2 h, 6 h and 24 h as blocks repeat; after each cooldown one request probes it,
+and only a success resets the ladder (#2081, #2082). The gateway never works
+around a block (#1873). Ease off sustained traffic on that provider.
+
 ## Don't build in the gateway's VM during live use
 
 The gateway's embedded browser runs on the same Colima VM CPUs as local

@@ -48,6 +48,16 @@ const POST_ADMISSION_COOLDOWNS: [Duration; 3] = [
     Duration::from_secs(300),
 ];
 
+/// Cooldown ladder for a provider that reported a temporary block (#2081,
+/// #2082): each new block moves one step up, only a success resets it. A
+/// block is honoured with backoff, never worked around (#1873).
+const BLOCK_COOLDOWNS: [Duration; 4] = [
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(2 * 60 * 60),
+    Duration::from_secs(6 * 60 * 60),
+    Duration::from_secs(24 * 60 * 60),
+];
+
 const LAST_FAILED_REQUEST_TTL: Duration = Duration::from_secs(300);
 
 /// Diagnostics for a gateway-generated request, not an upstream session.
@@ -120,6 +130,7 @@ fn safe_failure_reason(reason: &str) -> &'static str {
         "document_denied" => "document_denied",
         "input_rejected" => "input_rejected",
         "send_disabled" => "send_disabled",
+        "provider_blocked" => "provider_blocked",
         "unsupported_output" => "unsupported_output",
         "provider_refused" => "provider_refused",
         "backend_unavailable" => "backend_unavailable",
@@ -188,6 +199,9 @@ struct LifecycleStore {
     /// Consecutive post-admission failures per provider. Admission-stage
     /// failures never touch it; any success or a fresh auth domain clears it.
     consecutive_failures: HashMap<String, u32>,
+    /// Consecutive provider-reported blocks per provider (#2081). Cleared
+    /// only by a success: a re-login does not lift a provider-side block.
+    block_streaks: HashMap<String, u32>,
     credential_proofs: CredentialProofStore,
     execution_epochs: ExecutionEpochs,
 }
@@ -778,18 +792,33 @@ impl ProviderSessionRegistry {
         true
     }
 
-    /// Return the post-admission cooldown without escalating for a Send that
-    /// remained disabled before any click.
+    /// Return the post-admission cooldown: the base pause for a Send that
+    /// remained disabled before any click, the long block ladder for a
+    /// provider-reported block, otherwise the escalating failure ladder.
     fn post_admission_cooldown(
         lifecycle: &mut LifecycleStore,
         provider: &str,
         error: &GatewayError,
     ) -> Duration {
-        if error.kind == GatewayErrorKind::SendNotReady {
-            DEGRADED_RETRY_COOLDOWN
-        } else {
-            Self::escalated_cooldown(lifecycle, provider)
+        match error.kind {
+            GatewayErrorKind::SendNotReady => DEGRADED_RETRY_COOLDOWN,
+            GatewayErrorKind::ProviderBlocked => Self::block_cooldown(lifecycle, provider),
+            _ => Self::escalated_cooldown(lifecycle, provider),
         }
+    }
+
+    /// Bump the provider's block streak and return its long cooldown.
+    fn block_cooldown(lifecycle: &mut LifecycleStore, provider: &str) -> Duration {
+        let streak = lifecycle
+            .block_streaks
+            .get(provider)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        lifecycle.block_streaks.insert(provider.to_owned(), streak);
+        BLOCK_COOLDOWNS[(streak as usize)
+            .saturating_sub(1)
+            .min(BLOCK_COOLDOWNS.len() - 1)]
     }
 
     /// Epoch-gated variant of [`Self::record_post_admission_failure`]:
@@ -844,6 +873,7 @@ impl ProviderSessionRegistry {
             Ok(()) => {
                 // Any success clears the consecutive-failure streak.
                 lifecycle.consecutive_failures.remove(provider);
+                lifecycle.block_streaks.remove(provider);
                 lifecycle.states.insert(
                     provider.to_owned(),
                     ProviderSessionStatus {
@@ -894,6 +924,9 @@ impl ProviderSessionRegistry {
             }
             GatewayErrorKind::ProviderInputRejected => {
                 "provider composer rejected input; check embedded browser compatibility"
+            }
+            GatewayErrorKind::ProviderBlocked => {
+                "provider reported a temporary block; cooling down before one retry"
             }
             GatewayErrorKind::Timeout
             | GatewayErrorKind::ProviderFailure
@@ -1066,6 +1099,43 @@ mod tests {
             registry.record_post_admission_failure("chatgpt", &error);
             assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
         }
+    }
+
+    #[test]
+    fn provider_blocks_climb_the_long_ladder_until_a_success() {
+        // #2081: a block must sideline the provider far longer than the
+        // 5-minute failure cap, so a client retrying every few minutes
+        // stops re-sending into the block.
+        let registry = ProviderSessionRegistry::default();
+        let blocked = GatewayError::typed(GatewayErrorKind::ProviderBlocked, "synthetic", false);
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        assert!((1_790..=1_800).contains(&wait_secs(&registry, "chatgpt")));
+        assert!(!registry.is_routable("chatgpt"));
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        assert!((7_190..=7_200).contains(&wait_secs(&registry, "chatgpt")));
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        assert!((86_390..=86_400).contains(&wait_secs(&registry, "chatgpt")));
+
+        registry.record_success("chatgpt");
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        assert!((1_790..=1_800).contains(&wait_secs(&registry, "chatgpt")));
+    }
+
+    #[test]
+    fn blocks_and_ordinary_failures_keep_separate_streaks() {
+        let registry = ProviderSessionRegistry::default();
+        let failure = GatewayError::provider_failure("synthetic failure");
+        let blocked = GatewayError::typed(GatewayErrorKind::ProviderBlocked, "synthetic", false);
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        registry.record_post_admission_failure("chatgpt", &failure);
+        // The first ordinary failure still earns only the base pause.
+        assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+        // A login does not lift a provider-side block.
+        registry.record_needs_login("chatgpt");
+        registry.record_post_admission_failure("chatgpt", &blocked);
+        assert!((7_190..=7_200).contains(&wait_secs(&registry, "chatgpt")));
     }
 
     #[test]

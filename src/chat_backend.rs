@@ -210,6 +210,10 @@ pub enum GatewayErrorKind {
     ProviderInputRejected,
     /// Send stayed disabled before any click; the prompt was not sent, so another attempt is safe.
     SendNotReady,
+    /// The provider reported a temporary block for this account (#2081).
+    /// A health signal: the provider gets a long cooldown and the pool fails
+    /// over. Never worked around (#1873).
+    ProviderBlocked,
     UnsupportedOutput,
     /// The provider declined this request (e.g. a safety filter). Not a
     /// health signal; another provider may still answer it.
@@ -370,6 +374,12 @@ impl axum::response::IntoResponse for GatewayError {
                 "provider_send_not_ready",
                 "provider Send control stayed disabled; the prompt was not sent",
             ),
+            GatewayErrorKind::ProviderBlocked => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_error",
+                "provider_blocked",
+                "the provider reported a temporary block; it is cooling down",
+            ),
             GatewayErrorKind::ProviderInputRejected => (
                 StatusCode::BAD_GATEWAY,
                 "provider_error",
@@ -503,6 +513,16 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
         return GatewayError::typed(
             GatewayErrorKind::DeliveryUnknown,
             "provider did not confirm the submitted prompt; it may have been delivered",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<crate::providers::common::ProviderBlockedError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::ProviderBlocked,
+            "the provider reported a temporary block; it is cooling down",
             false,
         );
     }
@@ -1087,6 +1107,12 @@ mod tests {
         ));
         assert_eq!(send_not_ready.kind, GatewayErrorKind::SendNotReady);
         assert!(!send_not_ready.is_retryable());
+
+        let blocked = super::map_backend_error(anyhow::Error::new(
+            crate::providers::common::ProviderBlockedError::new("chatgpt"),
+        ));
+        assert_eq!(blocked.kind, GatewayErrorKind::ProviderBlocked);
+        assert!(!blocked.is_retryable());
 
         let input_rejected = super::map_backend_error(anyhow::Error::new(
             super::ProviderComposerInputRejectedError,

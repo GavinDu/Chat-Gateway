@@ -193,6 +193,36 @@ impl std::fmt::Display for ProviderRefusedError {
 
 impl std::error::Error for ProviderRefusedError {}
 
+/// The provider reported a temporary block for this account or client (for
+/// example ChatGPT's "unusual activity ... try again later" stream error,
+/// #2081). Unlike a refusal this is about provider health: the gateway backs
+/// off with a long cooldown and never works around it (#1873). The notice text
+/// is never retained or exposed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderBlockedError {
+    provider: String,
+}
+
+impl ProviderBlockedError {
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderBlockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider '{}' reported a temporary block; backing off",
+            self.provider
+        )
+    }
+}
+
+impl std::error::Error for ProviderBlockedError {}
+
 #[cfg(test)]
 mod unsupported_output_error_tests {
     use super::ProviderUnsupportedOutputError;
