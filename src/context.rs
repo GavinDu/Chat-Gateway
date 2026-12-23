@@ -427,6 +427,87 @@ pub(crate) fn prompt_with_tool_loop_task(
     Some(render_prompt(&messages))
 }
 
+/// Fit a replay to a provider's input limit (#2108) by omitting the oldest
+/// conversation turns. Always kept: the leading system messages (client
+/// instructions), the newest user message (the task), and the newest
+/// assistant turn with the tool results that follow it (what this turn acts
+/// on). Earlier turns are dropped oldest first, an assistant turn together
+/// with its tool results, and a note says how many messages were omitted.
+/// Returns the fitted prompt and the number of omitted messages, or `None`
+/// when even the kept messages do not fit.
+pub(crate) fn fit_replay_messages<F>(
+    messages: &[ChatMessage],
+    max_chars: usize,
+    render: F,
+) -> Option<(String, usize)>
+where
+    F: Fn(&[ChatMessage]) -> String,
+{
+    let fits = |prompt: &String| prompt.chars().count() <= max_chars;
+    let whole = render(messages);
+    if fits(&whole) {
+        return Some((whole, 0));
+    }
+    let is = |index: usize, role: &str| messages[index].role.eq_ignore_ascii_case(role);
+    let lead = (0..messages.len())
+        .take_while(|&index| is(index, "system"))
+        .count();
+    let tail_start = if messages
+        .last()
+        .is_some_and(|m| m.role.eq_ignore_ascii_case("tool"))
+    {
+        (0..messages.len())
+            .rev()
+            .find(|&index| !is(index, "tool"))
+            .unwrap_or(0)
+    } else {
+        messages.len().saturating_sub(1)
+    }
+    .max(lead);
+    let last_user = (lead..messages.len())
+        .rev()
+        .find(|&index| is(index, "user"));
+    // Droppable units, oldest first: a message plus the tool results that
+    // directly follow it.
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    for index in lead..tail_start {
+        if Some(index) == last_user {
+            continue;
+        }
+        match units.last_mut() {
+            Some(unit) if is(index, "tool") && unit.last() == Some(&(index - 1)) => {
+                unit.push(index)
+            }
+            _ => units.push(vec![index]),
+        }
+    }
+    let mut dropped = vec![false; messages.len()];
+    let mut omitted = 0usize;
+    for unit in units {
+        for index in unit {
+            dropped[index] = true;
+            omitted += 1;
+        }
+        let mut kept: Vec<ChatMessage> = messages[..lead].to_vec();
+        kept.push(ChatMessage {
+            role: "system".to_owned(),
+            content: format!(
+                "{omitted} earlier conversation messages were omitted to fit this provider's input limit."
+            ),
+        });
+        kept.extend(
+            (lead..messages.len())
+                .filter(|&index| !dropped[index])
+                .map(|index| messages[index].clone()),
+        );
+        let prompt = render(&kept);
+        if fits(&prompt) {
+            return Some((prompt, omitted));
+        }
+    }
+    None
+}
+
 /// Estimate the mandatory current request separately from replayable history.
 /// Trailing tool results form one active request; otherwise only a final user
 /// message is mandatory. Modality references embedded in content are counted
@@ -1398,5 +1479,65 @@ mod tests {
         assert!(current.starts_with("<conversation_message role=\"tool\">\nResult of tool `bash`"));
         assert!(current.ends_with("fn main() {}\n</conversation_message>\n</latest_tool_results>"));
         assert_eq!(prompt.matches("<latest_tool_results>").count(), 1);
+    }
+}
+
+#[cfg(test)]
+#[allow(unused_imports, dead_code)] // The standalone benchmark includes this module with test cfg enabled.
+mod fit_replay_tests {
+    use super::{fit_replay_messages, render_prompt};
+    use crate::memory::ChatMessage;
+
+    fn message(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_owned(),
+            content: content.to_owned(),
+        }
+    }
+
+    fn agent_loop(turns: usize) -> Vec<ChatMessage> {
+        let mut messages = vec![
+            message("system", "client instructions"),
+            message("user", "the task"),
+        ];
+        for turn in 0..turns {
+            messages.push(message("assistant", &format!("call {turn}")));
+            messages.push(message(
+                "tool",
+                &format!("result {turn} {}", "x".repeat(400)),
+            ));
+        }
+        messages
+    }
+
+    #[test]
+    fn a_prompt_within_the_limit_is_unchanged() {
+        let messages = agent_loop(2);
+        let whole = render_prompt(&messages);
+        let (prompt, omitted) =
+            fit_replay_messages(&messages, whole.chars().count(), render_prompt).unwrap();
+        assert_eq!((prompt, omitted), (whole, 0));
+    }
+
+    #[test]
+    fn oldest_turns_are_dropped_and_task_instructions_and_latest_results_kept() {
+        let messages = agent_loop(10);
+        let limit = render_prompt(&agent_loop(4)).chars().count() + 200;
+        let (prompt, omitted) = fit_replay_messages(&messages, limit, render_prompt).unwrap();
+        assert!(prompt.chars().count() <= limit);
+        assert!(omitted > 0 && omitted % 2 == 0, "{omitted}");
+        assert!(prompt.contains("client instructions"));
+        assert!(prompt.contains("the task"));
+        assert!(prompt.contains("call 9") && prompt.contains("result 9"));
+        assert!(!prompt.contains("call 0") && !prompt.contains("result 0"));
+        assert!(prompt.contains(&format!(
+            "{omitted} earlier conversation messages were omitted"
+        )));
+    }
+
+    #[test]
+    fn a_turn_too_large_for_the_limit_does_not_fit() {
+        let messages = agent_loop(3);
+        assert!(fit_replay_messages(&messages, 200, render_prompt).is_none());
     }
 }
