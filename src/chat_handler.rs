@@ -275,6 +275,17 @@ fn seconds_until_next_utc_midnight(now_unix_secs: u64) -> u64 {
     86_400 - now_unix_secs % 86_400
 }
 
+fn pool_fully_capped(
+    candidates: &[String],
+    capped: &[String],
+    rejected: impl Fn(&str) -> bool,
+) -> bool {
+    !capped.is_empty()
+        && candidates
+            .iter()
+            .all(|name| capped.contains(name) || rejected(name))
+}
+
 /// Safe reason label of a provider that declined the request.
 const REFUSED_REASON: &str = "provider_refused";
 /// Safe reason label of a provider whose composer would not hold this prompt.
@@ -495,8 +506,8 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
 #[cfg(test)]
 mod safe_attempt_phase_tests {
     use super::{
-        persistence_failure_log_category, safe_backend_reason, seconds_until_next_utc_midnight,
-        RequestRejections, INPUT_REJECTED_REASON, TIMEOUT_REASON,
+        persistence_failure_log_category, pool_fully_capped, safe_backend_reason,
+        seconds_until_next_utc_midnight, RequestRejections, INPUT_REJECTED_REASON, TIMEOUT_REASON,
     };
     use crate::chat_backend::{GatewayError, GatewayErrorKind};
 
@@ -505,6 +516,30 @@ mod safe_attempt_phase_tests {
         assert_eq!(seconds_until_next_utc_midnight(0), 86_400);
         assert_eq!(seconds_until_next_utc_midnight(86_399), 1);
         assert_eq!(seconds_until_next_utc_midnight(86_400 * 3 + 100), 86_300);
+    }
+
+    #[test]
+    fn pool_fully_capped_needs_every_candidate_capped_or_rejected() {
+        let candidates = vec!["a".to_string(), "b".to_string()];
+
+        assert!(!pool_fully_capped(
+            &candidates,
+            &["a".to_string()],
+            |name| name == "a",
+        ));
+        assert!(pool_fully_capped(
+            &candidates,
+            &["a".to_string()],
+            |name| name == "b",
+        ));
+        assert!(!pool_fully_capped(&candidates, &[], |name| {
+            name == "a" || name == "b"
+        }));
+        assert!(pool_fully_capped(
+            &candidates,
+            &["a".to_string(), "b".to_string()],
+            |_| false,
+        ));
     }
 
     #[test]
@@ -831,7 +866,7 @@ pub(super) async fn run(
     // always executes its body at least once. `attempted` accumulates the
     // per-provider trail across passes (admissions win over later skips).
     let mut busy_count: usize;
-    let mut capped_count: usize;
+    let mut capped: Vec<String>;
     let mut refusal_routing_wait_emitted = false;
     let mut last_err: Option<String>;
     let mut attempted: Vec<PoolAttemptOutcome> = Vec::new();
@@ -843,7 +878,7 @@ pub(super) async fn run(
     let mut pool_all_capped = false;
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
-        capped_count = 0;
+        capped = Vec::new();
         last_err = None;
         let mut busy_non_demoted: Vec<String> = Vec::new();
         let mut deferred_demoted: Vec<String> = Vec::new();
@@ -906,7 +941,7 @@ pub(super) async fn run(
                     daily_cap,
                 }) => {
                     if daily_cap {
-                        capped_count += 1;
+                        capped.push(provider_name.clone());
                     }
                     if busy {
                         busy_count += 1;
@@ -1328,14 +1363,7 @@ pub(super) async fn run(
                 serde_json::json!({ "deferred": deferred_demoted, "waiting_for": busy_non_demoted }),
             );
         }
-        if capped_count > 0
-            && capped_count
-                + candidates
-                    .iter()
-                    .filter(|name| rejections.contains(name))
-                    .count()
-                >= candidates.len()
-        {
+        if pool_fully_capped(&candidates, &capped, |name| rejections.contains(name)) {
             pool_all_capped = true;
             break 'pool false;
         }
