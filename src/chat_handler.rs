@@ -271,6 +271,10 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
     }
 }
 
+fn seconds_until_next_utc_midnight(now_unix_secs: u64) -> u64 {
+    86_400 - now_unix_secs % 86_400
+}
+
 /// Safe reason label of a provider that declined the request.
 const REFUSED_REASON: &str = "provider_refused";
 /// Safe reason label of a provider whose composer would not hold this prompt.
@@ -491,10 +495,17 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
 #[cfg(test)]
 mod safe_attempt_phase_tests {
     use super::{
-        persistence_failure_log_category, safe_backend_reason, RequestRejections,
-        INPUT_REJECTED_REASON, TIMEOUT_REASON,
+        persistence_failure_log_category, safe_backend_reason, seconds_until_next_utc_midnight,
+        RequestRejections, INPUT_REJECTED_REASON, TIMEOUT_REASON,
     };
     use crate::chat_backend::{GatewayError, GatewayErrorKind};
+
+    #[test]
+    fn seconds_until_next_utc_midnight_counts_to_the_next_day() {
+        assert_eq!(seconds_until_next_utc_midnight(0), 86_400);
+        assert_eq!(seconds_until_next_utc_midnight(86_399), 1);
+        assert_eq!(seconds_until_next_utc_midnight(86_400 * 3 + 100), 86_300);
+    }
 
     #[test]
     fn persistence_log_category_never_copies_database_or_owner_error() {
@@ -820,6 +831,7 @@ pub(super) async fn run(
     // always executes its body at least once. `attempted` accumulates the
     // per-provider trail across passes (admissions win over later skips).
     let mut busy_count: usize;
+    let mut capped_count: usize;
     let mut refusal_routing_wait_emitted = false;
     let mut last_err: Option<String>;
     let mut attempted: Vec<PoolAttemptOutcome> = Vec::new();
@@ -828,8 +840,10 @@ pub(super) async fn run(
     // availability loop re-sent it to the same provider every second until
     // the budget expired (live: 4 refusals in 30 s).
     let mut rejections = RequestRejections::default();
+    let mut pool_all_capped = false;
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
+        capped_count = 0;
         last_err = None;
         let mut busy_non_demoted: Vec<String> = Vec::new();
         let mut deferred_demoted: Vec<String> = Vec::new();
@@ -886,7 +900,14 @@ pub(super) async fn run(
             .await
             {
                 Ok(attempt) => attempt.with_tool_protocol(req.tool_set.as_ref(), agent_turn),
-                Err(chat_service::CandidateAttemptError::Skip { message, busy }) => {
+                Err(chat_service::CandidateAttemptError::Skip {
+                    message,
+                    busy,
+                    daily_cap,
+                }) => {
+                    if daily_cap {
+                        capped_count += 1;
+                    }
                     if busy {
                         busy_count += 1;
                         if !demoted.contains(&provider_name) {
@@ -897,6 +918,8 @@ pub(super) async fn run(
                     // the former can never recover by waiting.
                     let skip_reason = if busy {
                         "provider_busy"
+                    } else if daily_cap {
+                        "daily_cap"
                     } else if state.provider_sessions.status(&provider_name).state
                         == crate::provider_state::ProviderSessionState::NeedsLogin
                     {
@@ -921,6 +944,8 @@ pub(super) async fn run(
                         stage: "candidate_admission",
                         reason: if busy {
                             "provider_busy"
+                        } else if daily_cap {
+                            "daily_cap"
                         } else {
                             "candidate_skipped"
                         },
@@ -1303,6 +1328,17 @@ pub(super) async fn run(
                 serde_json::json!({ "deferred": deferred_demoted, "waiting_for": busy_non_demoted }),
             );
         }
+        if capped_count > 0
+            && capped_count
+                + candidates
+                    .iter()
+                    .filter(|name| rejections.contains(name))
+                    .count()
+                >= candidates.len()
+        {
+            pool_all_capped = true;
+            break 'pool false;
+        }
         // Every candidate rejected this request: waiting cannot change that.
         if rejections.covers_all(&candidates) {
             break 'pool false;
@@ -1411,6 +1447,30 @@ pub(super) async fn run(
             false,
         )
         .into_response();
+    }
+    if pool_all_capped {
+        log_lifecycle(
+            &req.model,
+            req.stream,
+            "daily_cap",
+            attempted.len(),
+            pool_attempt_trail(&attempted).as_deref(),
+        );
+        let mut response = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "daily_cap_reached",
+            "all providers reached their daily request cap",
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(seconds_until_next_utc_midnight(now)),
+        );
+        return response;
     }
     if pool_all_busy {
         // The typed backend boundary preserves the historical OpenAI error
