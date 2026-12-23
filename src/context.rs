@@ -505,6 +505,58 @@ where
             return Some((prompt, omitted));
         }
     }
+    // Still too long: one kept message is itself oversized (an agent read a
+    // large file, #2108). Shorten the largest kept tool result, then
+    // assistant turn, in the middle with a marker; the client instructions
+    // and the task are never shortened.
+    let mut kept: Vec<ChatMessage> = messages[..lead].to_vec();
+    if omitted > 0 {
+        kept.push(ChatMessage {
+            role: "system".to_owned(),
+            content: format!(
+                "{omitted} earlier conversation messages were omitted to fit this provider's input limit."
+            ),
+        });
+    }
+    let first_kept = kept.len();
+    kept.extend(
+        (lead..messages.len())
+            .filter(|&index| !dropped[index])
+            .map(|index| messages[index].clone()),
+    );
+    let task = (first_kept..kept.len())
+        .rev()
+        .find(|&index| kept[index].role.eq_ignore_ascii_case("user"));
+    for _ in 0..8 {
+        let prompt = render(&kept);
+        let excess = prompt.chars().count().saturating_sub(max_chars);
+        if excess == 0 {
+            return Some((prompt, omitted));
+        }
+        let largest = (first_kept..kept.len())
+            .filter(|&index| Some(index) != task)
+            .filter(|&index| {
+                kept[index].role.eq_ignore_ascii_case("tool")
+                    || kept[index].role.eq_ignore_ascii_case("assistant")
+            })
+            .max_by_key(|&index| kept[index].content.chars().count())?;
+        let content = &kept[largest].content;
+        let length = content.chars().count();
+        // Escaping can grow the rendered text; cut a margin beyond the excess.
+        let cut = excess + excess / 4 + 256;
+        if cut + 512 >= length {
+            return None;
+        }
+        let keep = length - cut;
+        let head: String = content.chars().take(keep * 3 / 5).collect();
+        let tail: String = content
+            .chars()
+            .skip(length - (keep - keep * 3 / 5))
+            .collect();
+        kept[largest].content = format!(
+            "{head}\n[... {cut} characters omitted to fit this provider's input limit ...]\n{tail}"
+        );
+    }
     None
 }
 
@@ -1539,5 +1591,32 @@ mod fit_replay_tests {
     fn a_turn_too_large_for_the_limit_does_not_fit() {
         let messages = agent_loop(3);
         assert!(fit_replay_messages(&messages, 200, render_prompt).is_none());
+    }
+
+    #[test]
+    fn an_oversized_latest_tool_result_is_shortened_in_the_middle() {
+        let mut messages = agent_loop(2);
+        let big = format!("HEAD{}TAIL", "y".repeat(20_000));
+        messages.push(message("assistant", "read the big file"));
+        messages.push(message("tool", &big));
+        let limit = 8_000;
+        let (prompt, _) = fit_replay_messages(&messages, limit, render_prompt).unwrap();
+        assert!(
+            prompt.chars().count() <= limit,
+            "{}",
+            prompt.chars().count()
+        );
+        assert!(prompt.contains("client instructions") && prompt.contains("the task"));
+        assert!(prompt.contains("HEAD") && prompt.contains("TAIL"));
+        assert!(prompt.contains("characters omitted to fit this provider"));
+    }
+
+    #[test]
+    fn instructions_and_task_are_never_shortened() {
+        let messages = vec![
+            message("system", &"i".repeat(9_000)),
+            message("user", "the task"),
+        ];
+        assert!(fit_replay_messages(&messages, 5_000, render_prompt).is_none());
     }
 }
