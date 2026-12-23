@@ -214,7 +214,10 @@ impl PageSession {
         if provider == Provider::ChatGPT {
             page.add_preload_script(include_str!("chatgpt_streams.js"));
         }
-        bounded_warmup(SESSION_WARMUP_TIMEOUT, async {
+        if provider == Provider::Qwen {
+            page.add_preload_script(QWEN_NAVIGATION_PROBE_JS);
+        }
+        let warmup = bounded_warmup(SESSION_WARMUP_TIMEOUT, async {
             let cookie_restore = session_file
                 .map(|file| session::restore_cookies(browser, file, provider.name()))
                 .transpose()
@@ -244,8 +247,68 @@ impl PageSession {
             }
             Ok(())
         })
-        .await
+        .await;
+        if provider == Provider::Qwen {
+            log_qwen_navigation_probe(page, warmup.is_ok());
+        }
+        warmup
     }
+}
+
+const QWEN_NAVIGATION_PROBE_JS: &str = include_str!("qwen_navigation_probe.js");
+const QWEN_NAVIGATION_PROBE_READ_JS: &str = "(() => { try { const v = sessionStorage.getItem('__cg_nav_probe'); sessionStorage.removeItem('__cg_nav_probe'); if (v) return v; } catch (_) {} const m = globalThis.__cg_nav_probe; if (Array.isArray(m) && m.length) { try { delete globalThis.__cg_nav_probe; } catch (_) {} return JSON.stringify(m); } return null; })()";
+
+/// Log (and clear) the content-free Qwen navigation probe: API names, a
+/// same-address flag, document time origins and public bundle positions.
+fn log_qwen_navigation_probe(page: &obscura_core::Page, opened: bool) {
+    let Some(raw) = page
+        .evaluate(QWEN_NAVIGATION_PROBE_READ_JS)
+        .as_str()
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let navigations = sanitize_navigation_probe(&raw);
+    tracing::warn!(
+        provider = "qwen",
+        stage = "session_open",
+        opened,
+        navigations = navigations.as_str(),
+        "provider page initiated its own navigations (content-free probe)"
+    );
+}
+
+/// Keep only the expected shape and characters: the probe runs in the
+/// provider's page, so its output is re-validated before it reaches logs.
+fn sanitize_navigation_probe(raw: &str) -> String {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return "unparseable".to_owned();
+    };
+    let clean = |value: &serde_json::Value| -> String {
+        value
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '_' | '-' | '<' | '>' | '?')
+            })
+            .take(64)
+            .collect()
+    };
+    let entries: Vec<serde_json::Value> = items
+        .iter()
+        .take(12)
+        .map(|item| {
+            serde_json::json!({
+                "api": clean(&item["api"]),
+                "same": item["same"].as_bool(),
+                "doc": item["doc"].as_f64().map(|v| v as i64),
+                "at": item["at"].as_f64().map(|v| v as i64),
+                "frames": item["frames"].as_array().map(|frames| frames.iter().take(8).map(&clean).collect::<Vec<_>>()).unwrap_or_default(),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(entries).to_string()
 }
 
 /// Timestamp-only / ordering-only cookie events must not recreate a provider
@@ -913,5 +976,61 @@ mod chatgpt_stream_preload_tests {
             Some("pinned-compat-answer")
         );
         assert_eq!(page.evaluate("globalThis.__pulls").as_f64(), Some(1.0));
+    }
+}
+
+#[cfg(test)]
+mod qwen_navigation_probe_tests {
+    #[test]
+    fn sanitizer_drops_unexpected_fields_and_characters() {
+        let raw = r#"[{"api":"reload","same":true,"doc":1.5,"at":2,"frames":["main.js:1:234","https://x/y?token=secret"],"url":"https://chat.qwen.ai/c/private"}]"#;
+        let clean = super::sanitize_navigation_probe(raw);
+        assert!(!clean.contains("private"));
+        assert!(!clean.contains("url"));
+        assert!(!clean.contains("/"));
+        assert!(!clean.contains("="));
+        assert!(clean.contains("main.js:1:234"));
+        assert_eq!(super::sanitize_navigation_probe("nope"), "unparseable");
+    }
+
+    #[tokio::test]
+    async fn probe_hooks_record_reload_and_href_without_urls() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<p>fixture</p>").await.unwrap();
+        let ungated = super::QWEN_NAVIGATION_PROBE_JS.replace(
+            "if (location.origin !== 'https://chat.qwen.ai') return;",
+            "",
+        );
+        assert_ne!(ungated, super::QWEN_NAVIGATION_PROBE_JS);
+        page.evaluate(&ungated);
+        // Read inside the same evaluation: the reload commits a fresh
+        // document afterwards (the live probe persists in sessionStorage).
+        let raw = page.evaluate(&format!(
+            "(() => {{ location.reload(); location.href = 'data:text/html,<p>private-target</p>'; return {}; }})()",
+            super::QWEN_NAVIGATION_PROBE_READ_JS
+        ));
+        let clean = super::sanitize_navigation_probe(raw.as_str().unwrap());
+        assert!(clean.contains("\"api\":\"reload\""), "{clean}");
+        assert!(clean.contains("\"api\":\"href\""), "{clean}");
+        assert!(!clean.contains("private-target"));
+    }
+
+    #[tokio::test]
+    async fn probe_records_only_on_qwen_origin() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.add_preload_script(super::QWEN_NAVIGATION_PROBE_JS);
+        page.goto("data:text/html,<p>fixture</p>").await.unwrap();
+        page.evaluate("location.assign('data:text/html,<p>next</p>')");
+        assert!(page
+            .evaluate(super::QWEN_NAVIGATION_PROBE_READ_JS)
+            .is_null());
     }
 }
