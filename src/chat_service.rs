@@ -1242,7 +1242,11 @@ impl CandidateAttempt {
 }
 
 pub(crate) enum CandidateAttemptError {
-    Skip { message: String, busy: bool },
+    Skip {
+        message: String,
+        busy: bool,
+        daily_cap: bool,
+    },
     Fatal(Box<Response>),
 }
 
@@ -1269,12 +1273,14 @@ pub(crate) async fn prepare_candidate_attempt(
         return Err(CandidateAttemptError::Skip {
             message: format!("provider '{provider}' not currently routable"),
             busy: false,
+            daily_cap: false,
         });
     }
     let Some(config) = state.cfg.provider(provider) else {
         return Err(CandidateAttemptError::Skip {
             message: format!("provider '{provider}' configuration disappeared"),
             busy: false,
+            daily_cap: false,
         });
     };
     // Reject restricted data egress before consuming pacing quota or a permit.
@@ -1282,6 +1288,7 @@ pub(crate) async fn prepare_candidate_attempt(
         return Err(CandidateAttemptError::Skip {
             message: "provider data-handling policy denied request".to_owned(),
             busy: false,
+            daily_cap: false,
         });
     }
     let permit = match acquire_candidate_permit(state, provider, config).await {
@@ -1290,6 +1297,9 @@ pub(crate) async fn prepare_candidate_attempt(
             return Err(CandidateAttemptError::Skip {
                 busy: error
                     .downcast_ref::<crate::browser::pool::ProviderBusyError>()
+                    .is_some(),
+                daily_cap: error
+                    .downcast_ref::<crate::provider_guard::DailyCapReachedError>()
                     .is_some(),
                 message: error.to_string(),
             });
@@ -1353,6 +1363,7 @@ pub(crate) async fn prepare_candidate_attempt(
             return Err(CandidateAttemptError::Skip {
                 message: "provider memory egress policy denied request".to_owned(),
                 busy: false,
+                daily_cap: false,
             });
         }
     };

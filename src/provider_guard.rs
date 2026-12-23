@@ -6,6 +6,24 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// The configured daily_request_cap was reached; the provider was not contacted.
+#[derive(Debug)]
+pub struct DailyCapReachedError {
+    pub provider: String,
+}
+
+impl std::fmt::Display for DailyCapReachedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "provider '{}' reached its daily request cap",
+            self.provider
+        )
+    }
+}
+
+impl std::error::Error for DailyCapReachedError {}
+
 #[derive(Debug)]
 struct ProviderBudget {
     next_start: Instant,
@@ -78,7 +96,9 @@ impl ProviderGuard {
                 entry.daily_requests = 0;
             }
             if entry.daily_requests >= daily_cap {
-                anyhow::bail!("provider '{provider}' reached its daily request cap");
+                return Err(anyhow::Error::new(DailyCapReachedError {
+                    provider: provider.to_owned(),
+                }));
             }
             entry.daily_requests += 1;
             let scheduled = entry.next_start.max(now);
@@ -365,7 +385,11 @@ mod tests {
         let guard = ProviderGuard::default();
         let provider = "test-daily-cap";
         guard.wait_for_request_slot(provider, 1, 1).await.unwrap();
-        assert!(guard.wait_for_request_slot(provider, 1, 1).await.is_err());
+        let error = guard
+            .wait_for_request_slot(provider, 1, 1)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<DailyCapReachedError>().is_some());
     }
 
     #[tokio::test]

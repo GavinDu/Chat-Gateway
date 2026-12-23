@@ -110,6 +110,7 @@ fn safe_failure_reason(reason: &str) -> &'static str {
         "usage_limited" => "usage_limited",
         "access_denied" => "access_denied",
         "provider_busy" => "provider_busy",
+        "daily_cap" => "daily_cap",
         "session_expired" => "session_expired",
         "challenge" => "challenge",
         "timeout" => "timeout",
@@ -2186,6 +2187,17 @@ mod bounded_request_diagnostic_tests {
         reg.clear_last_request("chatgpt");
         assert!(reg.last_failed_request("chatgpt").is_none());
         assert!(reg.last_failed_request("metaai").is_some());
+    }
+
+    #[test]
+    fn daily_cap_failure_reason_is_preserved() {
+        let reg = ProviderSessionRegistry::default();
+        reg.begin_request_attempt("chatgpt", FIRST);
+        reg.record_request_failure("chatgpt", FIRST, "candidate_admission", "daily_cap", 1);
+        assert_eq!(
+            reg.last_failed_request("chatgpt").unwrap().reason,
+            "daily_cap"
+        );
     }
 
     #[test]
