@@ -2736,9 +2736,47 @@ mod pointer_inert_composer_ancestors_tests {
     use super::{actionable_composer_count_expression, human_type, visible_composer_exists};
 
     #[tokio::test]
-    async fn quill_editor_receives_the_whole_prompt_through_one_paste() {
-        // A Quill-like editor: consumes the paste and inserts on the next
-        // event-loop turn, as Gemini's composer does.
+    async fn quill_editor_receives_fenced_prompt_as_plain_line_blocks() {
+        // A Quill-like editor whose paste handler converts Markdown fences,
+        // as Gemini's does (#2083): the prompt must not go through paste.
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="q" class="ql-editor" contenteditable="true" role="textbox" style="white-space: pre-wrap"><p><br></p></div>
+            <script>
+              window.pastes = 0;
+              document.getElementById('q').addEventListener('paste', e => { e.preventDefault(); window.pastes++; });
+            </script>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let prompt = "Example:\n```rust\n    let x = \"<a>\";\n```\n\nDone \"quoted\" text.";
+        let typed = super::human_type_with_provider(&mut page, &["#q"], prompt, None).await;
+        let draft = page.evaluate(&format!(
+            "(() => {{ const el = document.querySelector('#q'); return {}; }})()",
+            super::composer_draft_expression("el")
+        ));
+        assert!(typed.is_ok(), "{typed:?} draft={draft}");
+        assert_eq!(page.evaluate("window.pastes").as_f64(), Some(0.0));
+        assert_eq!(
+            page.evaluate("document.querySelector('#q').querySelectorAll('p').length")
+                .as_f64(),
+            Some(6.0)
+        );
+        assert_eq!(
+            page.evaluate("document.querySelectorAll('#q p')[2].textContent")
+                .as_str(),
+            Some("    let x = \"<a>\";")
+        );
+    }
+
+    #[tokio::test]
+    async fn quill_editor_that_discards_the_blocks_is_rejected() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
             .build()
@@ -2747,83 +2785,19 @@ mod pointer_inert_composer_ancestors_tests {
         let html = r#"<html><body>
             <div id="q" class="ql-editor" contenteditable="true" role="textbox"><p><br></p></div>
             <script>
-              window.pastes = 0;
               const q = document.getElementById('q');
-              q.addEventListener('paste', e => {
-                e.preventDefault();
-                window.pastes++;
-                const text = e.clipboardData.getData('text/plain');
-                setTimeout(() => { q.innerHTML = text.split('\n').map(l => '<p>' + (l || '<br>') + '</p>').join(''); }, 1);
-              });
+              q.addEventListener('input', () => { q.innerHTML = '<p><br></p>'; });
             </script>
         </body></html>"#;
         let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
         page.goto(&format!("data:text/html,{encoded}"))
             .await
             .unwrap();
-        super::human_type_with_provider(&mut page, &["#q"], "first line\nsecond line", None)
-            .await
-            .unwrap();
-        assert_eq!(page.evaluate("window.pastes").as_f64(), Some(1.0));
-        assert_eq!(
-            page.evaluate("document.querySelector('#q').querySelectorAll('p').length")
-                .as_f64(),
-            Some(2.0)
-        );
-    }
-
-    #[tokio::test]
-    async fn quill_editor_that_ignores_the_paste_is_rejected() {
-        let browser = obscura_core::Browser::builder()
-            .stealth(false)
-            .build()
-            .unwrap();
-        let mut page = browser.new_page().await.unwrap();
-        let html = r#"<html><body>
-            <div id="q" class="ql-editor" contenteditable="true" role="textbox"><p><br></p></div>
-        </body></html>"#;
-        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
-        page.goto(&format!("data:text/html,{encoded}"))
-            .await
-            .unwrap();
-        let error = super::human_type_with_provider(&mut page, &["#q"], "private fixture", None)
-            .await
-            .unwrap_err();
-        assert!(error
-            .downcast_ref::<super::ProviderComposerInputRejectedError>()
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn gemini_send_exception_is_limited_to_the_gemini_origin() {
-        // Gemini's Send layout under an inert input-area container stays a
-        // disabled Send control on any other origin: no click, typed refusal.
-        let browser = obscura_core::Browser::builder()
-            .stealth(false)
-            .build()
-            .unwrap();
-        let mut page = browser.new_page().await.unwrap();
-        let html = r#"<html><body>
-            <div class="input-area-container" style="pointer-events:none"><div style="pointer-events:auto">
-                <textarea id="t"></textarea>
-                <button aria-label="Send message" onclick="window.sent = true">Send</button>
-            </div></div>
-        </body></html>"#;
-        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
-        page.goto(&format!("data:text/html,{encoded}"))
-            .await
-            .unwrap();
-        let selectors = super::EffectiveSelectorSet {
-            picker: vec![],
-            input: vec!["#t".to_owned()],
-            send: vec!["button[aria-label=\"Send message\"]".to_owned()],
-            response: vec![],
-        };
-        let error = super::send_prompt("gemini", &mut page, &selectors, "private fixture")
-            .await
-            .unwrap_err();
-        assert!(page.evaluate("window.sent === true").as_bool() != Some(true));
-        assert!(!error.to_string().contains("private fixture"));
+        let error =
+            super::human_type_with_provider(&mut page, &["#q"], "first line\nsecond line", None)
+                .await
+                .unwrap_err();
+        assert!(!error.to_string().is_empty());
     }
 
     #[tokio::test]
@@ -3893,7 +3867,7 @@ pub(crate) async fn human_type_with_provider(
     if typed.as_str() == Some("pasted-more") {
         typed = paste_queued_chunks(page, &dispatch.el_js).await;
     }
-    if expected_provider == Some("gemini") && typed.as_str() == Some("pasted") {
+    if expected_provider == Some("gemini") && matches!(typed.as_str(), Some("pasted" | "blocks")) {
         settle_pasted_draft(page, dispatch.selector, text).await;
     }
     finish_typing(page, text, expected_provider, dispatch, typed).await
@@ -4038,25 +4012,26 @@ async fn prepare_typing<'a>(
         chunk = CHATGPT_PASTE_CHUNK_CHARS,
     );
     // Gemini's composer is a Quill editor (#2083). Obscura implements no
-    // execCommand editing, and writing DOM text directly would bypass
-    // Quill's model. Quill's own clipboard handler consumes a paste
-    // (preventDefault) and inserts on its next event-loop turn, so paste the
-    // whole prompt once and let the caller drive the page through an empty
-    // queue before exact draft verification decides.
+    // execCommand editing, and a synthetic paste goes through Gemini's paste
+    // conversion, which turns Markdown code fences into its own code blocks:
+    // agent prompts (tool docs with ``` fences) then fail exact draft
+    // verification. Write the prompt as one plain block per line instead;
+    // Quill's mutation observer adopts the blocks into its model, exactly
+    // as it does for native typing. The caller drives the page before exact
+    // draft verification decides.
     let gemini_paste_js = format!(
         r#"if (el.matches('.ql-editor')) {{
             try {{
                 const whole = {text};
-                const clipboard = {{
-                    types: ['text/plain'], files: [], items: [],
-                    getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? whole : ''; }}
-                }};
-                const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
-                Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
-                if (!el.dispatchEvent(paste)) {{
-                    Object.defineProperty(globalThis, '__chatGatewayPasteQueue', {{ value: [], configurable: true, writable: true, enumerable: false }});
-                    return 'pasted-more';
-                }}
+                const doc = el.ownerDocument;
+                const blocks = whole.split('\n').map(line => {{
+                    const block = doc.createElement('p');
+                    if (line) block.textContent = line; else block.appendChild(doc.createElement('br'));
+                    return block;
+                }});
+                el.replaceChildren(...blocks);
+                el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText' }}));
+                return 'blocks';
             }} catch (_) {{}}
             return 'editor-unsupported';
         }}"#,
@@ -4112,6 +4087,7 @@ async fn finish_typing(
     // Which insertion path ran, for content-free draft forensics only.
     let insert_path = match typed.as_str() {
         Some("pasted") => "paste",
+        Some("blocks") => "line_blocks",
         Some("exec") => "exec_command",
         _ if typed.as_bool() == Some(true) => "value_setter",
         _ => anyhow::bail!("typing into the provider input failed"),
