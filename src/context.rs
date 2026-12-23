@@ -467,11 +467,14 @@ where
     let last_user = (lead..messages.len())
         .rev()
         .find(|&index| is(index, "user"));
+    // The session's first request is the task itself; a client that resumes
+    // with "continue" would otherwise lose it to fitting (#2108).
+    let first_user = (lead..messages.len()).find(|&index| is(index, "user"));
     // Droppable units, oldest first: a message plus the tool results that
     // directly follow it.
     let mut units: Vec<Vec<usize>> = Vec::new();
     for index in lead..tail_start {
-        if Some(index) == last_user {
+        if Some(index) == last_user || Some(index) == first_user {
             continue;
         }
         match units.last_mut() {
@@ -524,9 +527,9 @@ where
             .filter(|&index| !dropped[index])
             .map(|index| messages[index].clone()),
     );
-    let task = (first_kept..kept.len())
-        .rev()
-        .find(|&index| kept[index].role.eq_ignore_ascii_case("user"));
+    let tasks: Vec<usize> = (first_kept..kept.len())
+        .filter(|&index| kept[index].role.eq_ignore_ascii_case("user"))
+        .collect();
     for _ in 0..8 {
         let prompt = render(&kept);
         let excess = prompt.chars().count().saturating_sub(max_chars);
@@ -534,7 +537,7 @@ where
             return Some((prompt, omitted));
         }
         let largest = (first_kept..kept.len())
-            .filter(|&index| Some(index) != task)
+            .filter(|index| !tasks.contains(index))
             .filter(|&index| {
                 kept[index].role.eq_ignore_ascii_case("tool")
                     || kept[index].role.eq_ignore_ascii_case("assistant")
@@ -1609,6 +1612,20 @@ mod fit_replay_tests {
         assert!(prompt.contains("client instructions") && prompt.contains("the task"));
         assert!(prompt.contains("HEAD") && prompt.contains("TAIL"));
         assert!(prompt.contains("characters omitted to fit this provider"));
+    }
+
+    #[test]
+    fn the_original_task_survives_a_continue_turn() {
+        let mut messages = agent_loop(10);
+        messages.push(message("user", "Continue the same task."));
+        messages.push(message("assistant", "call 10"));
+        messages.push(message("tool", "result 10"));
+        let limit = render_prompt(&agent_loop(4)).chars().count() + 400;
+        let (prompt, omitted) = fit_replay_messages(&messages, limit, render_prompt).unwrap();
+        assert!(omitted > 0);
+        assert!(prompt.contains("the task"), "original task dropped");
+        assert!(prompt.contains("Continue the same task."));
+        assert!(prompt.contains("result 10"));
     }
 
     #[test]
