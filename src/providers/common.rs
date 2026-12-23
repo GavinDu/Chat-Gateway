@@ -2735,6 +2735,65 @@ mod pointer_inert_composer_ancestors_tests {
     use super::{actionable_composer_count_expression, human_type, visible_composer_exists};
 
     #[tokio::test]
+    async fn quill_editor_receives_the_whole_prompt_through_one_paste() {
+        // A Quill-like editor: consumes the paste and inserts on the next
+        // event-loop turn, as Gemini's composer does.
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="q" class="ql-editor" contenteditable="true" role="textbox"><p><br></p></div>
+            <script>
+              window.pastes = 0;
+              const q = document.getElementById('q');
+              q.addEventListener('paste', e => {
+                e.preventDefault();
+                window.pastes++;
+                const text = e.clipboardData.getData('text/plain');
+                setTimeout(() => { q.innerHTML = text.split('\n').map(l => '<p>' + (l || '<br>') + '</p>').join(''); }, 1);
+              });
+            </script>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        super::human_type_with_provider(&mut page, &["#q"], "first line\nsecond line", None)
+            .await
+            .unwrap();
+        assert_eq!(page.evaluate("window.pastes").as_f64(), Some(1.0));
+        assert_eq!(
+            page.evaluate("document.querySelector('#q').querySelectorAll('p').length")
+                .as_f64(),
+            Some(2.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn quill_editor_that_ignores_the_paste_is_rejected() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="q" class="ql-editor" contenteditable="true" role="textbox"><p><br></p></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let error = super::human_type_with_provider(&mut page, &["#q"], "private fixture", None)
+            .await
+            .unwrap_err();
+        assert!(error
+            .downcast_ref::<super::ProviderComposerInputRejectedError>()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn gemini_editor_exception_is_limited_to_the_gemini_origin() {
         // The Gemini layout (a pointer-inert container whose composer
         // re-enables pointer events) stays rejected on any other origin.
@@ -3925,16 +3984,46 @@ async fn prepare_typing<'a>(
         text = text_js,
         chunk = CHATGPT_PASTE_CHUNK_CHARS,
     );
+    // Gemini's composer is a Quill editor (#2083). Obscura implements no
+    // execCommand editing, and writing DOM text directly would bypass
+    // Quill's model. Quill's own clipboard handler consumes a paste
+    // (preventDefault) and inserts on its next event-loop turn, so paste the
+    // whole prompt once and let the caller drive the page through an empty
+    // queue before exact draft verification decides.
+    let gemini_paste_js = format!(
+        r#"if (el.matches('.ql-editor')) {{
+            try {{
+                const whole = {text};
+                const clipboard = {{
+                    types: ['text/plain'], files: [], items: [],
+                    getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? whole : ''; }}
+                }};
+                const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
+                Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
+                if (!el.dispatchEvent(paste)) {{
+                    Object.defineProperty(globalThis, '__chatGatewayPasteQueue', {{ value: [], configurable: true, writable: true, enumerable: false }});
+                    return 'pasted-more';
+                }}
+            }} catch (_) {{}}
+            return 'editor-unsupported';
+        }}"#,
+        text = text_js,
+    );
     // Do not route framework-specific paste events through other adapters.
-    // Data-URL fixtures can exercise the helper without a provider origin.
-    let chatgpt_paste =
-        if expected_provider == Some("chatgpt") || (cfg!(test) && expected_provider.is_none()) {
-            chatgpt_paste_js
-        } else {
-            String::new()
-        };
+    // Data-URL fixtures can exercise the helpers without a provider origin.
+    let fixture = cfg!(test) && expected_provider.is_none();
+    let chatgpt_paste = if expected_provider == Some("chatgpt") || fixture {
+        chatgpt_paste_js
+    } else {
+        String::new()
+    };
+    let gemini_paste = if expected_provider == Some("gemini") || fixture {
+        gemini_paste_js
+    } else {
+        String::new()
+    };
     let js = format!(
-        "(function() {{ {route_guard} {composer_guard} var el = {el_js}; if (!el) return false; el.focus(); if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{ try {{ var prototype = el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype; var setter = Object.getOwnPropertyDescriptor(prototype, 'value').set; setter.call(el, {text}); }} catch (e) {{ el.value = {text}; }} el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }} var selection = window.getSelection(); if (!selection) return false; try {{ var range = document.createRange(); range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range); }} catch (e) {{ return false; }} {chatgpt_paste} var ok = false; try {{ ok = document.execCommand('insertText', false, {text}); }} catch (e) {{}} if (!ok) return 'editor-unsupported'; el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'exec'; }})()",
+        "(function() {{ {route_guard} {composer_guard} var el = {el_js}; if (!el) return false; el.focus(); if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{ try {{ var prototype = el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype; var setter = Object.getOwnPropertyDescriptor(prototype, 'value').set; setter.call(el, {text}); }} catch (e) {{ el.value = {text}; }} el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }} var selection = window.getSelection(); if (!selection) return false; try {{ var range = document.createRange(); range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range); }} catch (e) {{ return false; }} {chatgpt_paste} {gemini_paste} var ok = false; try {{ ok = document.execCommand('insertText', false, {text}); }} catch (e) {{}} if (!ok) return 'editor-unsupported'; el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {text} }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'exec'; }})()",
         text = text_js,
         el_js = el_js,
     );
