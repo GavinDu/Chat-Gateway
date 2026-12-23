@@ -1333,7 +1333,7 @@ pub(super) async fn run(
                 // candidate is only busy, the slot frees when its request
                 // ends: queue for it on the longer busy budget.
                 const ADMIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
-                let deadline = if all_busy {
+                let deadline = if busy_count > 0 {
                     pool_deadline.max(busy_deadline)
                 } else {
                     pool_deadline

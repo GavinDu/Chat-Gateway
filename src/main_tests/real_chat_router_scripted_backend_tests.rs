@@ -6712,6 +6712,79 @@ async fn real_router_keeps_a_final_answer_when_the_nudge_says_done() {
 }
 
 #[tokio::test]
+async fn real_router_waits_for_busy_provider_when_another_provider_is_unavailable() {
+    let server = config::ServerConfig {
+        availability_wait_seconds: 1,
+        busy_wait_seconds: 10,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, backend) = fixture_with_server_config(
+        &["chatgpt", "metaai"],
+        vec![response_events("recovered answer")],
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    // ChatGPT is busy while Meta AI is unavailable for a separate reason.
+    let held = state.pool.acquire("chatgpt").await.unwrap();
+    state.provider_sessions.record_probe_failure("metaai");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        drop(held);
+    });
+
+    let started = std::time::Instant::now();
+    let response = send(app, false, "fake-model", "mixed_busy_unavailable_001").await;
+    let elapsed = started.elapsed();
+    release.await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1_500),
+        "waited {elapsed:?}"
+    );
+    let requests = backend.observed_requests().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].provider.as_str(), "chatgpt");
+}
+
+#[tokio::test]
+async fn real_router_keeps_the_short_availability_deadline_when_no_provider_is_busy() {
+    let server = config::ServerConfig {
+        availability_wait_seconds: 1,
+        busy_wait_seconds: 10,
+        ..config::ServerConfig::default()
+    };
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, state, _) = fixture_with_server_config(
+        &["chatgpt", "metaai"],
+        Vec::new(),
+        None,
+        memory.clone(),
+        memory,
+        server,
+    );
+    state.provider_sessions.record_probe_failure("chatgpt");
+    state.provider_sessions.record_probe_failure("metaai");
+
+    let started = std::time::Instant::now();
+    let response = send(app, false, "fake-model", "no_busy_unavailable_001").await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "waited only {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "waited too long: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn real_router_queues_for_a_busy_slot_instead_of_failing() {
     // An agent client's compaction arrives while its long turn holds the
     // only slot. It must queue for that slot (busy_wait_seconds) rather than
