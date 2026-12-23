@@ -314,6 +314,8 @@ fn has_challenge_marker(url: &str, body: &str) -> bool {
             "complete the captcha",
             "security challenge",
             "checking your browser",
+            // Alibaba Cloud WAF captcha served by chat.qwen.ai (#2095).
+            "slide to complete the verification",
         ]
         .iter()
         .any(|needle| body.contains(needle))
@@ -354,11 +356,17 @@ const CHATGPT_MANAGED_CHALLENGE_SHELL_JS: &str = r#"(() => {
 })()"#;
 
 /// Detect challenge pages without attempting to solve or bypass them.
+/// Alibaba Cloud WAF captcha shell (#2095): it loads the AliyunCaptcha
+/// script from the captcha CDN instead of the app. Script presence is
+/// structural, so quoted wording in a chat cannot trip it.
+pub(crate) const ALIYUN_CAPTCHA_SHELL_JS: &str = r#"(() => Array.from(document.scripts || []).some(s => /\/captcha-frontend\/aliyunCaptcha\//i.test(s.src || '')))()"#;
+
 pub fn is_challenge_page(page: &Page) -> bool {
     let url = page.url();
     let evaluation = page.evaluate(NON_MESSAGE_CHALLENGE_TEXT_JS);
     let body = evaluation.as_str().unwrap_or("");
     has_challenge_marker(&url, body)
+        || page.evaluate(ALIYUN_CAPTCHA_SHELL_JS).as_bool() == Some(true)
         || (is_chatgpt_https_page(&url)
             && page.evaluate(CHATGPT_MANAGED_CHALLENGE_SHELL_JS).as_bool() == Some(true))
 }
@@ -366,6 +374,28 @@ pub fn is_challenge_page(page: &Page) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alibaba_slider_wording_is_a_challenge_marker() {
+        assert!(has_challenge_marker(
+            "https://chat.qwen.ai/",
+            "Access Verification For better experience, please slide to complete the verification process before accessing the web page."
+        ));
+    }
+
+    #[tokio::test]
+    async fn aliyun_captcha_script_marks_a_challenge_shell() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<p>app</p>").await.unwrap();
+        assert!(!is_challenge_page(&page));
+        page.evaluate("(() => { const s = document.createElement('script'); s.setAttribute('src', 'data:text/javascript,0;//captcha-frontend/aliyunCaptcha/AliyunCaptcha.js'); document.head.appendChild(s); })()");
+        assert_eq!(page.evaluate(ALIYUN_CAPTCHA_SHELL_JS).as_bool(), Some(true));
+        assert!(is_challenge_page(&page));
+    }
 
     #[tokio::test]
     async fn rejects_zero_budget_values() {
