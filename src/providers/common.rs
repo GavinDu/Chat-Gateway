@@ -622,6 +622,7 @@ pub(crate) fn decode_response_probe(value: serde_json::Value) -> ResponseProbe {
 // the whole message in a clickable element), keep the engine's innerText.
 const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     const RESPONSE_CONTROL = 'button, [role="button"]';
+    const SCREEN_READER_ONLY = '.cdk-visually-hidden, .sr-only, .visually-hidden, .screen-reader-only';
     const responseBlockDisplays = new Set([
         'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
     ]);
@@ -654,6 +655,10 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
         const style = getComputedStyle(node);
         const display = style.display;
         if (display === 'none') return;
+        // Screen-reader-only text (Gemini's "Gemini said" heading, #2107) is
+        // never rendered for sighted readers and is never model text.
+        if (node.matches(SCREEN_READER_ONLY)) return;
+        if (style.position === 'absolute' && /rect\(\s*0(px)?[ ,]+0(px)?[ ,]+0(px)?[ ,]+0(px)?\s*\)/.test(style.clip || '')) return;
         const visibility = style.visibility || inheritedVisibility;
         const whiteSpace = style.whiteSpace || inheritedWhiteSpace;
         if (visibility === 'visible' && node.tagName === 'BR') {
@@ -968,7 +973,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     const visibleText = element => {
         const engine = element.innerText || '';
         let hasControl = false;
-        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre, li, table, code, .cm-editor'); } catch (_) {}
+        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre, li, table, code, .cm-editor, ' + SCREEN_READER_ONLY); } catch (_) {}
         if (!hasControl) return engine;
         let stripped = '';
         try { stripped = textWithoutControls(element); } catch (_) { return engine; }
@@ -5847,6 +5852,33 @@ pub fn response_text(page: &Page, selectors: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod hidden_child_response_text_tests {
     use super::{last_element_text, response_probe, response_text};
+
+    #[tokio::test]
+    async fn screen_reader_only_heading_is_not_part_of_the_answer() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><head><style>
+            .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+        </style></head><body>
+            <div class="answer"><h2 class="cdk-visually-hidden">Gemini said</h2><p>PONG</p></div>
+            <div class="answer2"><span class="sr sr-only">Assistant said</span><p>PING</p></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_probe(&page, &[".answer"], false).text.as_deref(),
+            Some("PONG")
+        );
+        assert_eq!(
+            response_probe(&page, &[".answer2"], false).text.as_deref(),
+            Some("PING")
+        );
+    }
 
     #[tokio::test]
     async fn nested_hidden_child_must_not_be_used_as_assistant_answer() {

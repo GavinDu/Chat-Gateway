@@ -807,16 +807,31 @@ fn is_provider_failure_notice(provider: &str, text: Option<&str>) -> bool {
         "something went wrong. if this issue persists please contact us through our help center at help.openai.com.",
         "there was an error generating a response",
     ];
+    // Gemini's own failure bubble (#2107): seen as the whole reply to an
+    // OpenCode compaction request, which then failed as a bad summary.
+    const GEMINI: &[&str] = &[
+        "i encountered an error doing what you asked. could you try again?",
+        "something went wrong. please try again.",
+    ];
     let Some(text) = text else {
         return false;
     };
-    let normalized = text.trim().trim_end_matches(['.', '!']).to_lowercase();
-    match provider {
-        "chatgpt" => CHATGPT
-            .iter()
-            .any(|notice| notice.trim_end_matches(['.', '!']) == normalized),
-        _ => false,
+    let mut normalized = text.trim().to_lowercase();
+    if provider == "gemini" {
+        // The visually hidden response heading may still be read with it.
+        if let Some(rest) = normalized.strip_prefix("gemini said") {
+            normalized = rest.trim().to_owned();
+        }
     }
+    let normalized = normalized.trim_end_matches(['.', '!', '?']);
+    let notices = match provider {
+        "chatgpt" => CHATGPT,
+        "gemini" => GEMINI,
+        _ => return false,
+    };
+    notices
+        .iter()
+        .any(|notice| notice.trim_end_matches(['.', '!', '?']) == normalized)
 }
 
 #[cfg(test)]
@@ -918,6 +933,27 @@ mod provider_failure_notice_tests {
         assert!(!is_provider_failure_notice(
             "metaai",
             Some("This response couldn't load")
+        ));
+    }
+
+    #[test]
+    fn gemini_failure_notice_is_recognized_with_or_without_its_heading() {
+        for text in [
+            "I encountered an error doing what you asked. Could you try again?",
+            "Gemini said\n\nI encountered an error doing what you asked. Could you try again?",
+            "  Something went wrong. Please try again. ",
+        ] {
+            assert!(is_provider_failure_notice("gemini", Some(text)), "{text}");
+        }
+        for text in [
+            "Gemini said\n\nPONG",
+            "I encountered an error doing what you asked, so here is a workaround.",
+        ] {
+            assert!(!is_provider_failure_notice("gemini", Some(text)), "{text}");
+        }
+        assert!(!is_provider_failure_notice(
+            "chatgpt",
+            Some("I encountered an error doing what you asked. Could you try again?")
         ));
     }
 }
