@@ -192,3 +192,51 @@ mod hydration_tests {
         assert_eq!(state(&page, &marker_only).0, "pending");
     }
 }
+
+#[cfg(test)]
+mod xhr_page_accessor_tests {
+    /// Monitoring SDKs on provider pages (Qwen: Alibaba's API tracker)
+    /// install getter-only XHR response accessors on the prototype. Obscura's
+    /// own XHR bookkeeping threw on them, so every Qwen API call failed as
+    /// "Network Error" and the signed-in page looped between `/` and its
+    /// sign-in route. Both open() and the completion path must keep working.
+    #[tokio::test]
+    async fn xhr_survives_page_installed_getter_only_response_accessors() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<p>fixture</p>").await.unwrap();
+        let opened = page.evaluate(
+            r#"(() => {
+                for (const name of ['readyState', 'status', 'statusText', 'responseText', 'responseURL', 'response']) {
+                    Object.defineProperty(XMLHttpRequest.prototype, name, { get() { return 'page-accessor'; }, configurable: true });
+                }
+                window.__xhr = null;
+                try {
+                    const x = new XMLHttpRequest();
+                    // A refused address exercises the completion path offline.
+                    x.open('GET', 'http://127.0.0.1:9/refused');
+                    const afterOpen = x.readyState;
+                    x.onloadend = () => { window.__xhr = { done: x.readyState, status: x.status }; };
+                    x.send();
+                    return afterOpen;
+                } catch (e) {
+                    return 'throw: ' + e.message;
+                }
+            })()"#,
+        );
+        assert_eq!(opened.as_f64(), Some(1.0), "{opened}");
+        for _ in 0..40 {
+            crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(50))
+                .await;
+            if !page.evaluate("window.__xhr").is_null() {
+                break;
+            }
+        }
+        let result = page.evaluate("window.__xhr");
+        assert_eq!(result["done"].as_f64(), Some(4.0), "{result}");
+        assert_eq!(result["status"].as_f64(), Some(0.0), "{result}");
+    }
+}

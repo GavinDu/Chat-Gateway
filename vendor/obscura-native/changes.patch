@@ -12,7 +12,7 @@ index 936d1f7..a3593ab 100644
  # fetch()/XHR be routed through it so JS-level requests carry the same Chrome
  # TLS fingerprint and client hints as stealth navigation.
 diff --git a/obscura-js/js/bootstrap.js b/obscura-js/js/bootstrap.js
-index c77d520..95428ae 100644
+index c77d520..0a0e2f8 100644
 --- a/obscura-js/js/bootstrap.js
 +++ b/obscura-js/js/bootstrap.js
 @@ -3983,9 +3983,11 @@ const _innerTextBlockDisplays = new Set([
@@ -344,7 +344,139 @@ index c77d520..95428ae 100644
    } else cleanup();
    if (parsed.requestId) {
      Object.defineProperty(response, "__obscuraRequestId", {
-@@ -9024,7 +9253,8 @@ if (typeof Response === 'undefined') {
+@@ -8581,6 +8810,16 @@ if (typeof Headers === "undefined") {
+   };
+ }
+ 
++// Page monitoring SDKs (live: Alibaba's AES API tracker on chat.qwen.ai)
++// install getter-only accessors for XHR response fields on the prototype.
++// Assigning to an inherited getter-only accessor throws in strict code, so
++// every XHR on such a page failed ("Network Error" to axios). Native XHR
++// keeps this state internally; define own data properties instead so a
++// page accessor can never break Obscura's own bookkeeping.
++function _xhrSetState(xhr, name, value) {
++  Object.defineProperty(xhr, name, { value, writable: true, configurable: true, enumerable: true });
++}
++
+ // XMLHttpRequestEventTarget: spec-required ancestor for XHR EventTarget methods.
+ // zone.js prefers to walk XMLHttpRequestEventTarget.prototype for addEventListener/
+ // removeEventListener/dispatchEvent descriptors before falling back to XHR.prototype.
+@@ -8626,14 +8865,14 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
+ 
+   constructor() {
+     super();
+-    this.readyState = 0;
+-    this.status = 0;
+-    this.statusText = "";
+-    this.responseText = "";
+-    this.responseXML = null;
+-    this.responseURL = "";
++    _xhrSetState(this, 'readyState', 0);
++    _xhrSetState(this, 'status', 0);
++    _xhrSetState(this, 'statusText', "");
++    _xhrSetState(this, 'responseText', "");
++    _xhrSetState(this, 'responseXML', null);
++    _xhrSetState(this, 'responseURL', "");
+     this.responseType = "";
+-    this.response = null;
++    _xhrSetState(this, 'response', null);
+     this.timeout = 0;
+     this.withCredentials = false;
+     this.upload = { addEventListener(){}, removeEventListener(){} };
+@@ -8659,10 +8898,10 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
+     this._headers = {};
+     this._responseHeaders = {};
+     this._aborted = false;
+-    this.status = 0;
+-    this.statusText = "";
+-    this.responseText = "";
+-    this.response = null;
++    _xhrSetState(this, 'status', 0);
++    _xhrSetState(this, 'statusText', "");
++    _xhrSetState(this, 'responseText', "");
++    _xhrSetState(this, 'response', null);
+     this._setReadyState(1);
+   }
+ 
+@@ -8705,9 +8944,9 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
+     }, 'XHR').then(async (resp) => {
+       if (xhr._aborted) return;
+ 
+-      xhr.status = resp.status;
+-      xhr.statusText = resp.statusText || '';
+-      xhr.responseURL = resp.url || url;
++      _xhrSetState(xhr, 'status', resp.status);
++      _xhrSetState(xhr, 'statusText', resp.statusText || '');
++      _xhrSetState(xhr, 'responseURL', resp.url || url);
+ 
+       if (resp.headers) {
+         resp.headers.forEach((v, k) => { xhr._responseHeaders[k] = v; });
+@@ -8731,28 +8970,28 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
+       // pure waste, and responseText is not defined for the binary types.
+       const text = wantsText ? new TextDecoder().decode(buffer) : '';
+ 
+-      xhr.responseText = text;
++      _xhrSetState(xhr, 'responseText', text);
+       xhr._setReadyState(3); // LOADING
+ 
+       switch (xhr.responseType) {
+         case 'json':
+-          try { xhr.response = JSON.parse(text); } catch(e) { xhr.response = null; }
++          try { _xhrSetState(xhr, 'response', JSON.parse(text)); } catch(e) { _xhrSetState(xhr, 'response', null); }
+           break;
+         case 'text':
+         case '':
+-          xhr.response = text;
++          _xhrSetState(xhr, 'response', text);
+           break;
+         case 'arraybuffer':
+-          xhr.response = buffer;
++          _xhrSetState(xhr, 'response', buffer);
+           break;
+         case 'blob':
+-          xhr.response = new Blob([buffer]);
++          _xhrSetState(xhr, 'response', new Blob([buffer]));
+           break;
+         case 'document':
+-          xhr.response = text; // simplified
++          _xhrSetState(xhr, 'response', text); // simplified
+           break;
+         default:
+-          xhr.response = text;
++          _xhrSetState(xhr, 'response', text);
+       }
+ 
+       xhr._setReadyState(4); // DONE
+@@ -8760,8 +8999,8 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
+       xhr._fireEvent('loadend');
+     }).catch((err) => {
+       if (xhr._aborted) return;
+-      xhr.status = 0;
+-      xhr.readyState = 4;
++      _xhrSetState(xhr, 'status', 0);
++      _xhrSetState(xhr, 'readyState', 4);
+       xhr._fireEvent('readystatechange');
+       if (err && err.__aborted) {
+         xhr._aborted = true;
+@@ -8783,7 +9022,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
+       this._fireEvent('abort');
+       this._fireEvent('loadend');
+     }
+-    this.readyState = 0;
++    _xhrSetState(this, 'readyState', 0);
+   }
+ 
+   addEventListener(type, handler) {
+@@ -8815,7 +9054,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
+   }
+ 
+   _setReadyState(state) {
+-    this.readyState = state;
++    _xhrSetState(this, 'readyState', state);
+     this._fireEvent('readystatechange');
+     if (this.onreadystatechange) {
+       try { this.onreadystatechange(); } catch(e) {}
+@@ -9024,7 +9263,8 @@ if (typeof Response === 'undefined') {
        } else if (this.status === 204 || this.status === 205 || this.status === 304) {
          body = null;
        }
@@ -354,7 +486,7 @@ index c77d520..95428ae 100644
        this.ok = this.status >= 200 && this.status < 300;
        this.headers = new Headers(headers);
        this.type = internal ? (init.type || 'default') : 'default';
-@@ -9037,21 +9267,44 @@ if (typeof Response === 'undefined') {
+@@ -9037,21 +9277,44 @@ if (typeof Response === 'undefined') {
        this._bodyStream = null;
        this._bodyUsed = false;
        this._fetchBody = null;
@@ -399,7 +531,7 @@ index c77d520..95428ae 100644
              const deliver = (bytes) => {
                if (bytes.length) controller.enqueue(bytes);
                controller.close();
-@@ -9061,6 +9314,7 @@ if (typeof Response === 'undefined') {
+@@ -9061,6 +9324,7 @@ if (typeof Response === 'undefined') {
            },
            cancel: () => {
              this._bodyUsed = true;
@@ -407,7 +539,7 @@ index c77d520..95428ae 100644
              if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
                __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
              }
-@@ -9072,9 +9326,38 @@ if (typeof Response === 'undefined') {
+@@ -9072,9 +9336,38 @@ if (typeof Response === 'undefined') {
          const response = this;
          const stream = this._bodyStream;
          const getReader = stream.getReader.bind(stream);
@@ -447,7 +579,7 @@ index c77d520..95428ae 100644
          };
          stream.releaseLock = function () {
            response._bodyUsed = true;
-@@ -9084,12 +9367,28 @@ if (typeof Response === 'undefined') {
+@@ -9084,12 +9377,28 @@ if (typeof Response === 'undefined') {
        return this._bodyStream;
      }
      get bodyUsed() { return this._bodyUsed; }
@@ -480,7 +612,7 @@ index c77d520..95428ae 100644
        if (this._fetchBody) {
          const promise = this._fetchBody.promise.then(bytes => bytes.slice());
          promise.catch(() => {});
-@@ -16402,6 +16701,17 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
+@@ -16402,6 +16711,17 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
  
  globalThis.opener = null;
  
@@ -498,7 +630,7 @@ index c77d520..95428ae 100644
  globalThis.Worker = class Worker {
    constructor(url) {
      this.onmessage = null;
-@@ -16440,9 +16750,9 @@ globalThis.Worker = class Worker {
+@@ -16440,9 +16760,9 @@ globalThis.Worker = class Worker {
        onmessage: null,
        WorkerGlobalScope: function WorkerGlobalScope() {},
        DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
@@ -510,7 +642,7 @@ index c77d520..95428ae 100644
          if (worker.onmessage) worker.onmessage(evt);
          const ls = worker._listeners['message'] || [];
          for (const h of ls) h(evt);
-@@ -16487,22 +16797,23 @@ globalThis.Worker = class Worker {
+@@ -16487,22 +16807,23 @@ globalThis.Worker = class Worker {
      } finally {
        if (!this._terminated) {
          this._scope = scope;
