@@ -19,6 +19,7 @@ fn configured_provider(name: &str, priority: u32) -> config::ProviderConfig {
         session_pool_size: 1,
         min_request_interval_ms: 1,
         daily_request_cap: 100,
+        observation: Default::default(),
         models: vec!["fake-model".to_owned()],
         selectors: config::ProviderSelectorOverrides::default(),
     }

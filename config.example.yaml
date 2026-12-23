@@ -80,6 +80,15 @@ obscura:
 providers:
   - name: qwen
     enabled: false
+    # Observation mode (#2102) for an unstable provider: model "auto" offers it
+    # at most one attempt per min_interval_seconds and daily_cap attempts in
+    # 24 h, ahead of normal providers (a failure falls back in the same
+    # request) and otherwise skips it without waiting. Pinned requests
+    # (qwen/<model>) still reach it.
+    observation:
+      enabled: false
+      min_interval_seconds: 900
+      daily_cap: 12
     priority: 1
     timeout_seconds: 120
     completion_idle_ms: 15000 # stable-text fallback + mid-response stall cutoff (only after first content); valid range: 1000-60000
