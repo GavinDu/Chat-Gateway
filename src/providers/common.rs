@@ -2571,7 +2571,8 @@ fn nontransparent_ancestors_expression(element: &str) -> String {
 /// A programmatic click bypasses CSS pointer-event hit-testing. Reject a
 /// stale Send control under any CSS pointer-inert ancestor, even when the
 /// button itself overrides the inherited style to pointer-events:auto.
-/// Only the Meta AI and Gemini chat editors have reviewed exceptions.
+/// Only the Meta AI and Gemini chat editors, and Gemini's Send button inside
+/// its input-area container, have reviewed exceptions.
 /// Keep the JS loop-local distinct from callers' button/input names.
 fn pointer_enabled_ancestors_expression(element: &str) -> String {
     let metaai_editor =
@@ -2791,6 +2792,38 @@ mod pointer_inert_composer_ancestors_tests {
         assert!(error
             .downcast_ref::<super::ProviderComposerInputRejectedError>()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn gemini_send_exception_is_limited_to_the_gemini_origin() {
+        // Gemini's Send layout under an inert input-area container stays a
+        // disabled Send control on any other origin: no click, typed refusal.
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div class="input-area-container" style="pointer-events:none"><div style="pointer-events:auto">
+                <textarea id="t"></textarea>
+                <button aria-label="Send message" onclick="window.sent = true">Send</button>
+            </div></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let selectors = super::EffectiveSelectorSet {
+            picker: vec![],
+            input: vec!["#t".to_owned()],
+            send: vec!["button[aria-label=\"Send message\"]".to_owned()],
+            response: vec![],
+        };
+        let error = super::send_prompt("gemini", &mut page, &selectors, "private fixture")
+            .await
+            .unwrap_err();
+        assert!(page.evaluate("window.sent === true").as_bool() != Some(true));
+        assert!(!error.to_string().contains("private fixture"));
     }
 
     #[tokio::test]
@@ -3730,6 +3763,23 @@ fn paste_next_chunk_js(el_js: &str) -> String {
     )
 }
 
+/// Gemini's Quill editor applies a consumed paste on a later event-loop
+/// turn, sometimes after more than one chunk-settle interval (#2083: a short
+/// prompt failed verification after 100 ms but was fully present after
+/// 1.5 s). Drive the page until the draft matches, bounded; exact
+/// verification in `finish_typing` still decides.
+const PASTE_DRAFT_SETTLE_MAX: Duration = Duration::from_secs(2);
+
+async fn settle_pasted_draft(page: &mut Page, selector: &str, text: &str) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < PASTE_DRAFT_SETTLE_MAX {
+        if composer_retains_prompt(page, selector, text).unwrap_or(false) {
+            return;
+        }
+        drive_page(page, Duration::from_millis(100)).await;
+    }
+}
+
 /// Event-loop time between consecutive paste chunks.
 const CHATGPT_PASTE_CHUNK_SETTLE: Duration = Duration::from_millis(100);
 
@@ -3842,6 +3892,9 @@ pub(crate) async fn human_type_with_provider(
     let mut typed = page.evaluate(&dispatch.script);
     if typed.as_str() == Some("pasted-more") {
         typed = paste_queued_chunks(page, &dispatch.el_js).await;
+    }
+    if expected_provider == Some("gemini") && typed.as_str() == Some("pasted") {
+        settle_pasted_draft(page, dispatch.selector, text).await;
     }
     finish_typing(page, text, expected_provider, dispatch, typed).await
 }
