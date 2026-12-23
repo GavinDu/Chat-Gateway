@@ -812,6 +812,8 @@ fn is_provider_failure_notice(provider: &str, text: Option<&str>) -> bool {
     const GEMINI: &[&str] = &[
         "i encountered an error doing what you asked. could you try again?",
         "something went wrong. please try again.",
+        "i'm having a hard time fulfilling your request. can i help you with something else instead?",
+        "i seem to be encountering an error. can i try something else for you?",
     ];
     let Some(text) = text else {
         return false;
@@ -942,6 +944,8 @@ mod provider_failure_notice_tests {
             "I encountered an error doing what you asked. Could you try again?",
             "Gemini said\n\nI encountered an error doing what you asked. Could you try again?",
             "  Something went wrong. Please try again. ",
+            "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+            "I seem to be encountering an error. Can I try something else for you?",
         ] {
             assert!(is_provider_failure_notice("gemini", Some(text)), "{text}");
         }

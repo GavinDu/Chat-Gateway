@@ -696,6 +696,17 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
                 return;
             }
         }
+        // A heading is Markdown structure: clients (an agent's compaction
+        // template, #2083) match on Markdown section markers, not on bare
+        // heading text.
+        if (visibility === 'visible' && /^H[1-6]$/.test(node.tagName)) {
+            items.push(2, { text: '#'.repeat(Number(node.tagName[1])) + ' ', whiteSpace: 'pre' });
+            for (const child of node.childNodes) {
+                collectWithoutControls(child, items, visibility, whiteSpace);
+            }
+            items.push(2);
+            return;
+        }
         if (visibility === 'visible' && node.tagName === 'LI') {
             const list = node.parentElement;
             let depth = 0;
@@ -715,8 +726,13 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
             items.push(1);
             return;
         }
+        // A list item's own paragraph continues its marker line (Gemini
+        // renders <li><p>text</p></li>); later paragraphs start a new line.
+        const itemParagraph = node.tagName === 'P' && node.parentElement && node.parentElement.tagName === 'LI';
         const breaks = visibility === 'visible'
-            ? (node.tagName === 'P' ? 2 : (responseBlockDisplays.has(display) ? 1 : 0))
+            ? (itemParagraph
+                ? (node.previousElementSibling ? 1 : 0)
+                : (node.tagName === 'P' ? 2 : (responseBlockDisplays.has(display) ? 1 : 0)))
             : 0;
         if (breaks) items.push(breaks);
         for (const child of node.childNodes) {
@@ -973,7 +989,7 @@ const RESPONSE_RENDERED_TEXT_JS: &str = r#"
     const visibleText = element => {
         const engine = element.innerText || '';
         let hasControl = false;
-        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre, li, table, code, .cm-editor, ' + SCREEN_READER_ONLY); } catch (_) {}
+        try { hasControl = !!element.querySelector(RESPONSE_CONTROL + ', pre, li, table, code, h1, h2, h3, h4, h5, h6, .cm-editor, ' + SCREEN_READER_ONLY); } catch (_) {}
         if (!hasControl) return engine;
         let stripped = '';
         try { stripped = textWithoutControls(element); } catch (_) { return engine; }
@@ -5852,6 +5868,29 @@ pub fn response_text(page: &Page, selectors: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod hidden_child_response_text_tests {
     use super::{last_element_text, response_probe, response_text};
+
+    #[tokio::test]
+    async fn headings_and_paragraph_list_items_read_as_markdown() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body><div class="answer">
+            <h2>Objective</h2><ul><li><p>Ship the change</p></li><li><p>Keep tests</p><p>green</p></li></ul>
+            <h3>Work State</h3><p>Done.</p>
+        </div></body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_probe(&page, &[".answer"], false).text.as_deref(),
+            Some(
+                "## Objective\n\n- Ship the change\n- Keep tests\ngreen\n\n### Work State\n\nDone."
+            )
+        );
+    }
 
     #[tokio::test]
     async fn screen_reader_only_heading_is_not_part_of_the_answer() {
