@@ -20,6 +20,7 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoRespo
                 "name": p.name,
                 "connection_method": if p.uses_oauth() { "chatgpt_oauth" } else { "browser_relay" },
                 "enabled": p.enabled,
+                "observation": state.router.observation_status(&p.name, std::time::Instant::now()),
                 "routable": state.provider_eligible(&p.name, ProviderEligibilityMode::ReadOnly),
                 "priority": p.priority,
                 "models": p.models,
