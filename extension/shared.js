@@ -248,9 +248,66 @@ function chatgptPartitionDetails(cookies) {
   return details;
 }
 
+// Every provider reads the unpartitioned (first-party) cookie profile. The
+// relay and the Obscura jar cannot replay partitioned cookies, and an
+// all-partitions query made Google's embedded-context partitioned cookies
+// reject every Gemini snapshot before upload (#2083).
 function providerCookieQuery(provider, domain) {
- if (provider === "chatgpt") return {domain};
- return {domain, partitionKey: {}};
+ return {domain};
+}
+
+// Reviewed localStorage keys per provider; must match the gateway's
+// relay_local_storage_allowlist. Qwen's web app keeps its sign-in only in
+// localStorage, so cookies alone cannot authenticate it (#2084).
+const PROVIDER_LOCAL_STORAGE = Object.freeze({
+  qwen: Object.freeze({
+    origin: "https://chat.qwen.ai",
+    keys: Object.freeze(["qwen_access_token_state", "token", "at_expire_time"]),
+    required: Object.freeze(["qwen_access_token_state", "token"])
+  })
+});
+
+// Read only the allowlisted keys from an already open, signed-in provider tab.
+// Never opens a tab, never reads other keys, never reflects values anywhere
+// but the returned snapshot.
+async function providerLocalStorageSnapshot(provider) {
+  const spec = Object.hasOwn(PROVIDER_LOCAL_STORAGE, provider) ? PROVIDER_LOCAL_STORAGE[provider] : null;
+  if (!spec) return {};
+  if (!chrome.tabs?.query || !chrome.scripting?.executeScript) {
+    throw new Error("Provider sign-in storage cannot be read in this browser; session snapshot was not sent.");
+  }
+  const tabs = await chrome.tabs.query({url: spec.origin + "/*"});
+  for (const tab of tabs) {
+    if (typeof tab?.id !== "number") continue;
+    let runs;
+    try {
+      runs = await chrome.scripting.executeScript({
+        target: {tabId: tab.id, allFrames: false},
+        args: [spec.origin, Array.from(spec.keys)],
+        func: (origin, keys) => {
+          if (location.origin !== origin) return null;
+          const out = {};
+          for (const key of keys) {
+            const value = localStorage.getItem(key);
+            if (typeof value === "string" && value.length > 0) out[key] = value;
+          }
+          return out;
+        }
+      });
+    } catch (_) {
+      continue;
+    }
+    const result = runs?.[0]?.result;
+    if (!result || typeof result !== "object") continue;
+    const entries = {};
+    for (const key of spec.keys) {
+      if (typeof result[key] === "string" && result[key].length > 0 && result[key].length <= 65536) {
+        entries[key] = result[key];
+      }
+    }
+    if (spec.required.some(key => Object.hasOwn(entries, key))) return entries;
+  }
+  throw new Error("Open " + spec.origin + "/ in a tab while signed in, then sync again; the existing gateway session was preserved.");
 }
 
 async function providerCookieSnapshot(provider, afterPermissionCheck = null) {
@@ -346,7 +403,10 @@ async function providerCookieSnapshot(provider, afterPermissionCheck = null) {
     }
   }
   const deduped = new Map(all.map(cookie => [cookie.domain + "\n" + cookie.path + "\n" + cookie.name, cookie]));
-  return {cookies:Array.from(deduped.values()), local_storage:{}, ts:new Date().toISOString()};
+  const cookiesOut = Array.from(deduped.values());
+  // No cookies means no browser session; keep the existing "no_cookies" path.
+  const local_storage = cookiesOut.length > 0 ? await providerLocalStorageSnapshot(provider) : {};
+  return {cookies:cookiesOut, local_storage, ts:new Date().toISOString()};
 }
 
 async function cookieSnapshotVersion(snapshot, scope) {

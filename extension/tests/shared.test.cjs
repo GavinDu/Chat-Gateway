@@ -41,6 +41,8 @@ function loadShared(cookieFixtures = [], hasAllPermissions = true, storageValues
           return hooks.hasPermissions ? hooks.hasPermissions(origins, storageValues) : hasAllPermissions;
         }
       },
+      tabs: hooks.tabs,
+      scripting: hooks.scripting,
       storage: { local: {
         get: async () => storageValues,
         set: async update => {
@@ -1252,8 +1254,53 @@ test("unexpected partitioned browser return still rejects ChatGPT profile before
   await assert.rejects(()=>api.syncProvider("chatgpt",{force:true}),/Unsupported browser cookie partition scope/);assert.equal(api.fetchCalls.length,0);assert.equal(state.relaySnapshotVersions.chatgpt,"prior");
 });
 
-test("non-ChatGPT capture continues inspecting every partition scope",async()=>{
+test("every provider queries only the unpartitioned cookie profile (#2083)",async()=>{
+  const fixtures=[{name:"sid",value:"PRIVATE",domain:".google.com",path:"/",secure:true},
+    {name:"embedded",value:"PRIVATE",domain:".google.com",path:"/",secure:true,partitionKey:{topLevelSite:"https://unrelated.example",hasCrossSiteAncestor:true}}];
+  const queries=[];
+  const api=loadShared(fixtures,true,{}, {cookieQueryResponse:(query,all)=>{queries.push(query);return Object.hasOwn(query,"partitionKey")?all:all.filter(c=>c.partitionKey==null);}});
+  const snapshot=await api.providerCookieSnapshot("gemini");
+  assert.equal(snapshot.cookies.length,1);
+  assert.ok(queries.length>0);assert.ok(queries.every(q=>!Object.hasOwn(q,"partitionKey")));
+  assert.doesNotMatch(JSON.stringify(snapshot),/embedded|partitionKey|unrelated/);
+  assert.deepEqual({...snapshot.local_storage},{});
+});
+test("an unexpected partitioned return still rejects a non-ChatGPT snapshot before upload",async()=>{
   const api=loadShared([{name:"PRIVATE",value:"PRIVATE",domain:".meta.ai",path:"/",secure:true,partitionKey:{topLevelSite:"https://meta.ai",hasCrossSiteAncestor:false}}]);
   await assert.rejects(()=>api.providerCookieSnapshot("metaai"),/Unsupported browser cookie partition scope/);
-  assert.ok(api.getCookieQueries().every(q=>q.partitionKey&&Object.keys(q.partitionKey).length===0));
+  assert.ok(api.getCookieQueries().every(q=>q.partitionKey===undefined));
+});
+
+function qwenTabs(results){
+  const calls=[];
+  return {calls, tabs:{query:async query=>{calls.push({query});return results.map((_,i)=>({id:i+1}));}},
+    scripting:{executeScript:async details=>{calls.push({details});const r=results[details.target.tabId-1];if(r instanceof Error)throw r;return [{result:r}];}}};
+}
+const QWEN_COOKIE=[{name:"PRIVATE",value:"PRIVATE",domain:".qwen.ai",path:"/",secure:true}];
+test("Qwen snapshot carries only allowlisted localStorage keys from an open signed-in tab (#2084)",async()=>{
+  const t=qwenTabs([{qwen_access_token_state:"STATE",token:"TOKEN",at_expire_time:"1",other:"NOPE"}]);
+  const api=loadShared(QWEN_COOKIE,true,{}, {tabs:t.tabs,scripting:t.scripting});
+  const snapshot=await api.providerCookieSnapshot("qwen");
+  assert.deepEqual({...snapshot.local_storage},{qwen_access_token_state:"STATE",token:"TOKEN",at_expire_time:"1"});
+  assert.equal(t.calls[0].query.url,"https://chat.qwen.ai/*");
+  assert.deepEqual(Array.from(t.calls[1].details.args[1]),["qwen_access_token_state","token","at_expire_time"]);
+});
+test("Qwen snapshot skips unusable tabs and uses the first signed-in one",async()=>{
+  const t=qwenTabs([new Error("no access"),{},{token:"TOKEN"}]);
+  const api=loadShared(QWEN_COOKIE,true,{}, {tabs:t.tabs,scripting:t.scripting});
+  const snapshot=await api.providerCookieSnapshot("qwen");
+  assert.deepEqual({...snapshot.local_storage},{token:"TOKEN"});
+});
+test("Qwen sync without a signed-in tab sends nothing and keeps the saved session",async()=>{
+  const state={gateway:"http://127.0.0.1:8080",connectionMode:"local",linkedProviders:["qwen"],relaySnapshotVersions:{qwen:"prior"}};
+  const t=qwenTabs([{}]);
+  const api=loadShared(QWEN_COOKIE,true,state,{tabs:t.tabs,scripting:t.scripting});
+  await assert.rejects(()=>api.syncProvider("qwen",{force:true}),/in a tab while signed in/);
+  assert.equal(api.fetchCalls.length,0);assert.equal(state.relaySnapshotVersions.qwen,"prior");
+});
+test("providers without a storage allowlist never touch tabs",async()=>{
+  const t=qwenTabs([{token:"TOKEN"}]);
+  const api=loadShared([{name:"PRIVATE",value:"PRIVATE",domain:".meta.ai",path:"/",secure:true}],true,{}, {tabs:t.tabs,scripting:t.scripting});
+  const snapshot=await api.providerCookieSnapshot("metaai");
+  assert.deepEqual({...snapshot.local_storage},{});assert.equal(t.calls.length,0);
 });
