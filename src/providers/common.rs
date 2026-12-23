@@ -2581,6 +2581,64 @@ fn pointer_enabled_ancestors_expression(element: &str) -> String {
     )
 }
 
+/// Content-free report of which actionability checks each composer
+/// candidate fails, for provider bring-up (#2083, #2084). Per selector index:
+/// match count, then for at most three matches the tag name, a fixed role
+/// class, the contenteditable class, box size in whole pixels and one boolean
+/// per check used by [`visible_composer_exists`]. Never text, values,
+/// attribute contents, URLs or class names.
+pub fn composer_candidate_report(page: &Page, selectors: &[&str]) -> String {
+    let Ok(selectors) = serde_json::to_string(selectors) else {
+        return String::new();
+    };
+    let editable = editable_composer_condition("el");
+    let nontransparent = nontransparent_ancestors_expression("el");
+    let pointer_enabled = pointer_enabled_ancestors_expression("el");
+    let script = format!(
+        r#"(() => {{
+            const out = [];
+            const roles = ["textbox", "combobox", "searchbox"];
+            const ce = el => {{
+                const v = el.getAttribute("contenteditable");
+                if (v === null) return "absent";
+                return ["", "true", "false", "plaintext-only", "inherit"].includes(v) ? (v || "true") : "other";
+            }};
+            ({selectors}).forEach((selector, index) => {{
+                let matches = [];
+                try {{ matches = Array.from(document.querySelectorAll(selector)); }} catch (_) {{ out.push({{s: index, error: true}}); return; }}
+                out.push({{s: index, n: Math.min(matches.length, 999)}});
+                for (const el of matches.slice(0, 3)) {{
+                    try {{
+                        const rect = el.getBoundingClientRect();
+                        const role = el.getAttribute("role");
+                        out.push({{
+                            s: index,
+                            tag: String(el.tagName || "").toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 32),
+                            role: role === null ? "none" : (roles.includes(role) ? role : "other"),
+                            ce: ce(el),
+                            w: Math.round(rect.width), h: Math.round(rect.height),
+                            editable: Boolean({editable}),
+                            rects: el.getClientRects().length > 0,
+                            visible: window.getComputedStyle(el).visibility !== "hidden",
+                            pointer: Boolean({pointer_enabled}),
+                            opaque: Boolean({nontransparent}),
+                            hidden_ancestor: Boolean(el.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [aria-readonly="true"]')),
+                            disabled: Boolean(el.disabled || el.matches(":disabled") || el.closest("fieldset[disabled]")),
+                            readonly: Boolean(el.readOnly || el.getAttribute("aria-readonly") === "true"),
+                            shadow_children: Boolean(el.shadowRoot)
+                        }});
+                    }} catch (_) {{ out.push({{s: index, error: true}}); }}
+                }}
+            }});
+            return JSON.stringify(out.slice(0, 24));
+        }})()"#
+    );
+    page.evaluate(&script)
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
 /// A DOM match alone is not a usable chat composer. Login/status probes
 /// must ignore hidden, disabled and read-only inputs left in SPA shells.
 /// This reports UI readiness only, never proof of account authentication.
@@ -2856,6 +2914,48 @@ pub(crate) fn composer_mismatch_summary(
 #[cfg(test)]
 mod visible_composer_tests {
     use super::{click_send_or_enter, visible_composer_exists};
+
+    #[tokio::test]
+    async fn composer_candidate_report_names_failing_checks_without_content() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="ok" contenteditable="true" role="textbox" aria-label="private-label">private-draft</div>
+            <div id="ro" contenteditable="false" class="private-class">x</div>
+            <textarea id="dis" disabled placeholder="private-placeholder"></textarea>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let report =
+            super::composer_candidate_report(&page, &["#ok", "#ro", "#dis", "#none", "[bad"]);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&report).unwrap();
+        let element = |s: u64| {
+            rows.iter()
+                .find(|row| row["s"] == s && row.get("tag").is_some())
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(element(0)["role"], "textbox");
+        assert_eq!(element(0)["ce"], "true");
+        assert_eq!(element(0)["editable"], true);
+        assert_eq!(element(1)["ce"], "false");
+        assert_eq!(element(1)["editable"], false);
+        assert_eq!(element(2)["tag"], "textarea");
+        assert_eq!(element(2)["disabled"], true);
+        assert!(rows.iter().any(|row| row["s"] == 3 && row["n"] == 0));
+        // An invalid selector is reported as an error or as no matches.
+        assert!(rows
+            .iter()
+            .any(|row| row["s"] == 4 && (row["error"] == true || row["n"] == 0)));
+        for private in ["private", "label", "placeholder", "draft", "class"] {
+            assert!(!report.contains(private), "{private}");
+        }
+    }
 
     #[tokio::test]
     async fn perplexity_ambiguous_visible_editors_fail_closed_and_overrides_deduplicate() {
@@ -6671,6 +6771,7 @@ pub async fn send_prompt(
             .flatten()
             .unwrap_or_default();
         let composer = composer_disappearance_forensics(page, input_sel).unwrap_or_default();
+        let candidates = composer_candidate_report(page, &inputs);
         tracing::warn!(
             provider = provider,
             stage = "framework_render",
@@ -6678,6 +6779,7 @@ pub async fn send_prompt(
             prompt_chars = prompt.chars().count(),
             mismatch = mismatch.as_str(),
             composer = composer.as_str(),
+            candidates = candidates.as_str(),
             "provider composer diagnostic"
         );
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
