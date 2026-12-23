@@ -679,6 +679,9 @@ fn report_composer_preflight_failure(
             script_element_count = ?evidence.script_element_count,
             external_script_count = ?evidence.external_script_count,
             iframe_element_count = ?evidence.iframe_element_count,
+            // Per-candidate check booleans only (#2083); no text or values.
+            candidates = providers::common::composer_candidate_report(page, configured_inputs)
+                .as_str(),
             "provider composer readiness evidence"
         );
         if chatgpt_challenge_after_composer_wait(provider, &evidence) {
