@@ -6842,6 +6842,27 @@ fn composer_structure_forensics(page: &Page, selector: &str) -> Option<String> {
     Some(encoded)
 }
 
+/// Content-free page state for a composer timeout (#2084, #2102): where the
+/// page ended up and what kind of page it is, never its text. Only the first
+/// path segment is kept (thread ids are dropped); everything else is counts
+/// or flags.
+pub(crate) const COMPOSER_WAIT_PAGE_STATE_JS: &str = r#"(() => { try {
+    const first = '/' + (location.pathname.split('/')[1] || '');
+    const visible = el => el.getClientRects().length > 0;
+    const count = selector => Array.from(document.querySelectorAll(selector)).filter(visible).length;
+    return {
+        path: first.replace(/[^A-Za-z0-9/_-]/g, '').slice(0, 24),
+        ready: document.readyState,
+        elements: document.querySelectorAll('*').length,
+        textareas: count('textarea'),
+        editables: count('[contenteditable="true"]'),
+        password_inputs: count('input[type="password"]'),
+        email_inputs: count('input[type="email"], input[name*="email" i]'),
+        captcha_script: Array.from(document.scripts).some(s => /captcha/i.test(s.src || '')),
+        dialogs: count('[role="dialog"], dialog[open], [aria-modal="true"]'),
+    };
+} catch (_) { return null; } })()"#;
+
 /// Wait for the input, type the prompt, click send (v1 send steps 1-3;
 /// the response stream is polled by providers::run_send).
 pub async fn send_prompt(
@@ -6868,10 +6889,14 @@ pub async fn send_prompt(
     wait_for_selector(page, &inputs, 15_000)
         .await
         .inspect_err(|_| {
+            let page_state = page.evaluate(COMPOSER_WAIT_PAGE_STATE_JS).to_string();
+            let candidates = composer_candidate_report(page, &inputs);
             tracing::warn!(
                 provider = provider,
                 stage = "composer_wait",
                 outcome = "timeout_or_error",
+                page_state = page_state.as_str(),
+                candidates = candidates.as_str(),
                 "provider composer diagnostic"
             );
         })?;
@@ -9466,5 +9491,28 @@ mod unlabelled_fence_tests {
         ));
         assert!(!has_unlabelled_code_fence("```python\ndef g(): pass\n```"));
         assert!(!has_unlabelled_code_fence("no code here"));
+    }
+}
+
+#[cfg(test)]
+mod composer_wait_page_state_tests {
+    #[tokio::test]
+    async fn page_state_reports_counts_and_first_path_segment_only() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body><form><input type="email" value="private@example.com"><input type="password"></form><p>private text</p></body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let state = page.evaluate(super::COMPOSER_WAIT_PAGE_STATE_JS);
+        assert_eq!(state["password_inputs"].as_f64(), Some(1.0), "{state}");
+        assert_eq!(state["email_inputs"].as_f64(), Some(1.0), "{state}");
+        assert_eq!(state["textareas"].as_f64(), Some(0.0), "{state}");
+        let text = state.to_string();
+        assert!(!text.contains("private"), "{text}");
     }
 }
