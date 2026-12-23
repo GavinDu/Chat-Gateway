@@ -263,6 +263,7 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
         Some(GatewayErrorKind::ProviderDocumentDenied) => "document_denied",
         Some(GatewayErrorKind::ProviderInputRejected) => "input_rejected",
         Some(GatewayErrorKind::SendNotReady) => "send_disabled",
+        Some(GatewayErrorKind::ProviderBlocked) => "provider_blocked",
         Some(GatewayErrorKind::UnsupportedOutput) => "unsupported_output",
         Some(GatewayErrorKind::ProviderRefused) => "provider_refused",
         Some(GatewayErrorKind::DeliveryUnknown) => DELIVERY_UNKNOWN_REASON,
@@ -1150,8 +1151,10 @@ pub(super) async fn run(
 
             let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
             if req.stream {
-                let first_chunk_timeout =
-                    provider_timeout.saturating_sub(provider_started.elapsed());
+                let first_chunk_timeout = first_event_wait(
+                    provider_timeout.saturating_sub(provider_started.elapsed()),
+                    state.cfg.server.first_event_timeout_seconds,
+                );
                 let first_event = first_event(&mut rx, first_chunk_timeout).await;
                 let first_failure_reason = match &first_event {
                     chat_service::FirstEvent::Timeout => TIMEOUT_REASON,
@@ -1636,8 +1639,28 @@ mod conversation_header_tests {
     }
 }
 
+/// The streaming first-event wait: the provider's remaining budget, capped by
+/// `server.first_event_timeout_seconds` so a stuck provider times out (and
+/// the pool fails over) before a client with a 300 s timeout leaves (#2080).
+fn first_event_wait(remaining: std::time::Duration, cap_seconds: u64) -> std::time::Duration {
+    remaining.min(std::time::Duration::from_secs(cap_seconds))
+}
+
 #[cfg(test)]
 mod first_stream_admission_tests {
+    #[test]
+    fn first_event_wait_is_capped_by_the_server_setting() {
+        use std::time::Duration;
+        assert_eq!(
+            super::first_event_wait(Duration::from_secs(300), 240),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            super::first_event_wait(Duration::from_secs(30), 240),
+            Duration::from_secs(30)
+        );
+    }
+
     use super::*;
 
     #[test]

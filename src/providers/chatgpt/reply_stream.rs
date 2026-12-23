@@ -26,6 +26,11 @@ struct Message {
 /// Accumulates every conversation response body seen during one attempt.
 #[derive(Debug, Default)]
 pub(crate) struct ReplyStream {
+    /// The provider's own error code for this turn, as a bounded content-free label; the error text is never kept.
+    error_code: Option<String>,
+    /// The stream carried a frame with a non-empty `error` field (#2081).
+    /// Only the fact is kept; the provider's notice text never is.
+    error_seen: bool,
     messages: Vec<Message>,
     current: Option<usize>,
     /// The stream's message number (`c`) to the message it updates.
@@ -103,6 +108,18 @@ impl ReplyStream {
         self.done
     }
 
+    /// Returns the sanitized provider error code for this turn, if present.
+    pub(crate) fn error_code(&self) -> Option<&str> {
+        self.error_code.as_deref()
+    }
+
+    /// The provider ended this turn with an error frame and no answer, for
+    /// example a temporary account block ("try again later", #2081). Nothing
+    /// more will come for this turn.
+    pub(crate) fn blocked(&self) -> bool {
+        self.error_seen && self.final_reply().is_none()
+    }
+
     /// Calls ChatGPT made to its own tools (code execution, connectors,
     /// browsing) during this attempt, by tool name. The gateway never sees
     /// or controls these; they are reported, never delivered.
@@ -151,6 +168,18 @@ impl ReplyStream {
         let Some(object) = event.as_object() else {
             return;
         };
+        if self.error_code.is_none() {
+            if let Some(code) = object.get("error_code").and_then(Value::as_str) {
+                self.error_code = Some(tool_label(code));
+            }
+        }
+        if object
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            self.error_seen = true;
+        }
         if object.get("type").and_then(Value::as_str) == Some("message_stream_complete") {
             self.done = true;
             return;
@@ -415,6 +444,59 @@ mod tests {
     }
 
     const ASSISTANT_FINAL: &str = r##"{"v":{"message":{"id":"m-final","author":{"role":"assistant"},"recipient":"all","channel":"final","content":{"content_type":"text","parts":["#"]}}},"c":3}"##;
+
+    #[test]
+    fn error_code_is_recorded_without_text() {
+        let mut stream = ReplyStream::default();
+        let body = "data: {\"message\": null, \"conversation_id\": \"c1\", \"error\": \"synthetic private text\", \"error_code\": \"input_too_large\"}\n\ndata: [DONE]\n\n";
+        stream.response_finished(body.as_bytes());
+
+        assert_eq!(stream.error_code(), Some("input_too_large"));
+        assert_eq!(stream.final_reply(), None);
+    }
+
+    #[test]
+    fn error_frame_without_code_marks_the_turn_blocked() {
+        // #2081: the block frame has a notice and a null error_code.
+        let mut stream = ReplyStream::default();
+        let body = "event: delta_encoding\ndata: \"v1\"\n\ndata: {\"conversation_id\": \"c1\", \"error\": \"synthetic notice\", \"error_code\": null, \"message\": null}\n\ndata: [DONE]\n\n";
+        stream.response_finished(body.as_bytes());
+
+        assert!(stream.blocked());
+        assert_eq!(stream.error_code(), None);
+        assert!(!format!("{stream:?}").contains("synthetic notice"));
+    }
+
+    #[test]
+    fn empty_or_null_error_does_not_block() {
+        for frame in [
+            r#"{"error": null}"#,
+            r#"{"error": "  "}"#,
+            r#"{"error": {"x": 1}}"#,
+        ] {
+            let mut stream = ReplyStream::default();
+            stream.response_finished(format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes());
+            assert!(!stream.blocked(), "{frame}");
+        }
+    }
+
+    #[test]
+    fn null_error_code_is_ignored() {
+        let mut stream = ReplyStream::default();
+        let body = "data: {\"message\": null, \"conversation_id\": \"c1\", \"error_code\": null}\n\ndata: [DONE]\n\n";
+        stream.response_finished(body.as_bytes());
+
+        assert_eq!(stream.error_code(), None);
+    }
+
+    #[test]
+    fn odd_error_code_becomes_other() {
+        let mut stream = ReplyStream::default();
+        let body = "data: {\"message\": null, \"conversation_id\": \"c1\", \"error_code\": \"bad code with spaces\"}\n\ndata: [DONE]\n\n";
+        stream.response_finished(body.as_bytes());
+
+        assert_eq!(stream.error_code(), Some("other"));
+    }
 
     #[test]
     fn decodes_append_patch_and_bare_continuations_across_resumes() {

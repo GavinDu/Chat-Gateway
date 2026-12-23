@@ -821,7 +821,9 @@ fn is_provider_failure_notice(provider: &str, text: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod chatgpt_reply_source_tests {
-    use super::{adopt_chatgpt_reply_source, chatgpt_reply_source_pending};
+    use super::{
+        adopt_chatgpt_reply_source, chatgpt_reply_source_blocked, chatgpt_reply_source_pending,
+    };
     use crate::providers::chatgpt::reply_stream::ReplyStream;
     use crate::providers::common::decode_response_probe;
     use std::sync::Mutex;
@@ -876,6 +878,12 @@ data: [DONE]
         let mut probe = notice_probe();
         assert!(!adopt_chatgpt_reply_source(None, "", &mut probe));
         assert!(!chatgpt_reply_source_pending(None));
+        assert!(!chatgpt_reply_source_blocked(None));
+        let blocked = Mutex::new(ReplyStream::default());
+        blocked.lock().unwrap().response_finished(
+            b"data: {\"error\": \"synthetic\", \"error_code\": null}\n\ndata: [DONE]\n\n",
+        );
+        assert!(chatgpt_reply_source_blocked(Some(&blocked)));
         // A stream that ended without an answer stays a failure.
         let empty = Mutex::new(ReplyStream::default());
         empty.lock().unwrap().request_started();
@@ -2506,6 +2514,25 @@ fn chatgpt_reply_source_pending(
         .unwrap_or(false)
 }
 
+/// The attempt's conversation stream ended with a provider error frame and
+/// no answer (#2081).
+fn chatgpt_reply_source_blocked(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> bool {
+    source
+        .and_then(|source| source.lock().ok().map(|source| source.blocked()))
+        .unwrap_or(false)
+}
+
+/// The provider's own error code for this attempt, as a sanitized label.
+fn chatgpt_reply_source_error_code(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> Option<String> {
+    source
+        .and_then(|source| source.lock().ok())
+        .and_then(|source| source.error_code().map(str::to_owned))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_send_loop(
     adapter: Arc<dyn SiteAdapter>,
@@ -2977,6 +3004,27 @@ async fn run_send_loop(
             );
             let _ = chunks
                 .send(Err(anyhow::Error::new(common::ProviderRefusedError::new(
+                    adapter.name(),
+                ))))
+                .await;
+            return;
+        }
+        // The provider's own conversation stream ended the turn with an error
+        // frame and no answer (a temporary block, #2081). Polling the page
+        // until the timeout only re-sends into the block; end now so the pool
+        // records the block, backs off and fails over.
+        if chatgpt_reply_source_blocked(reply_source) {
+            tracing::warn!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                // A bounded label (or "other"); never the notice text.
+                error_code = chatgpt_reply_source_error_code(reply_source).as_deref(),
+                polls = poll_count,
+                elapsed_ms = start.elapsed().as_millis(),
+                "provider reported a temporary block; ending without waiting for a reply"
+            );
+            let _ = chunks
+                .send(Err(anyhow::Error::new(common::ProviderBlockedError::new(
                     adapter.name(),
                 ))))
                 .await;
