@@ -8810,6 +8810,16 @@ if (typeof Headers === "undefined") {
   };
 }
 
+// Page monitoring SDKs (live: Alibaba's AES API tracker on chat.qwen.ai)
+// install getter-only accessors for XHR response fields on the prototype.
+// Assigning to an inherited getter-only accessor throws in strict code, so
+// every XHR on such a page failed ("Network Error" to axios). Native XHR
+// keeps this state internally; define own data properties instead so a
+// page accessor can never break Obscura's own bookkeeping.
+function _xhrSetState(xhr, name, value) {
+  Object.defineProperty(xhr, name, { value, writable: true, configurable: true, enumerable: true });
+}
+
 // XMLHttpRequestEventTarget: spec-required ancestor for XHR EventTarget methods.
 // zone.js prefers to walk XMLHttpRequestEventTarget.prototype for addEventListener/
 // removeEventListener/dispatchEvent descriptors before falling back to XHR.prototype.
@@ -8855,14 +8865,14 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
   constructor() {
     super();
-    this.readyState = 0;
-    this.status = 0;
-    this.statusText = "";
-    this.responseText = "";
-    this.responseXML = null;
-    this.responseURL = "";
+    _xhrSetState(this, 'readyState', 0);
+    _xhrSetState(this, 'status', 0);
+    _xhrSetState(this, 'statusText', "");
+    _xhrSetState(this, 'responseText', "");
+    _xhrSetState(this, 'responseXML', null);
+    _xhrSetState(this, 'responseURL', "");
     this.responseType = "";
-    this.response = null;
+    _xhrSetState(this, 'response', null);
     this.timeout = 0;
     this.withCredentials = false;
     this.upload = { addEventListener(){}, removeEventListener(){} };
@@ -8888,10 +8898,10 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     this._headers = {};
     this._responseHeaders = {};
     this._aborted = false;
-    this.status = 0;
-    this.statusText = "";
-    this.responseText = "";
-    this.response = null;
+    _xhrSetState(this, 'status', 0);
+    _xhrSetState(this, 'statusText', "");
+    _xhrSetState(this, 'responseText', "");
+    _xhrSetState(this, 'response', null);
     this._setReadyState(1);
   }
 
@@ -8934,9 +8944,9 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     }, 'XHR').then(async (resp) => {
       if (xhr._aborted) return;
 
-      xhr.status = resp.status;
-      xhr.statusText = resp.statusText || '';
-      xhr.responseURL = resp.url || url;
+      _xhrSetState(xhr, 'status', resp.status);
+      _xhrSetState(xhr, 'statusText', resp.statusText || '');
+      _xhrSetState(xhr, 'responseURL', resp.url || url);
 
       if (resp.headers) {
         resp.headers.forEach((v, k) => { xhr._responseHeaders[k] = v; });
@@ -8960,28 +8970,28 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       // pure waste, and responseText is not defined for the binary types.
       const text = wantsText ? new TextDecoder().decode(buffer) : '';
 
-      xhr.responseText = text;
+      _xhrSetState(xhr, 'responseText', text);
       xhr._setReadyState(3); // LOADING
 
       switch (xhr.responseType) {
         case 'json':
-          try { xhr.response = JSON.parse(text); } catch(e) { xhr.response = null; }
+          try { _xhrSetState(xhr, 'response', JSON.parse(text)); } catch(e) { _xhrSetState(xhr, 'response', null); }
           break;
         case 'text':
         case '':
-          xhr.response = text;
+          _xhrSetState(xhr, 'response', text);
           break;
         case 'arraybuffer':
-          xhr.response = buffer;
+          _xhrSetState(xhr, 'response', buffer);
           break;
         case 'blob':
-          xhr.response = new Blob([buffer]);
+          _xhrSetState(xhr, 'response', new Blob([buffer]));
           break;
         case 'document':
-          xhr.response = text; // simplified
+          _xhrSetState(xhr, 'response', text); // simplified
           break;
         default:
-          xhr.response = text;
+          _xhrSetState(xhr, 'response', text);
       }
 
       xhr._setReadyState(4); // DONE
@@ -8989,8 +8999,8 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       xhr._fireEvent('loadend');
     }).catch((err) => {
       if (xhr._aborted) return;
-      xhr.status = 0;
-      xhr.readyState = 4;
+      _xhrSetState(xhr, 'status', 0);
+      _xhrSetState(xhr, 'readyState', 4);
       xhr._fireEvent('readystatechange');
       if (err && err.__aborted) {
         xhr._aborted = true;
@@ -9012,7 +9022,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       this._fireEvent('abort');
       this._fireEvent('loadend');
     }
-    this.readyState = 0;
+    _xhrSetState(this, 'readyState', 0);
   }
 
   addEventListener(type, handler) {
@@ -9044,7 +9054,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   }
 
   _setReadyState(state) {
-    this.readyState = state;
+    _xhrSetState(this, 'readyState', state);
     this._fireEvent('readystatechange');
     if (this.onreadystatechange) {
       try { this.onreadystatechange(); } catch(e) {}

@@ -51,3 +51,23 @@ so a stream that keeps sending data or keepalives completes, and a silent
 server is still cut at the same bound. `stream_longer_than_idle_bound_completes`
 fails with the old total deadline; `stalled_stream_times_out_at_idle_bound`
 keeps the stall bound.
+
+## obscura-js: XHR state survives page-installed response accessors
+
+Obscura's `XMLHttpRequest` stored its state (`readyState`, `status`,
+`statusText`, `responseText`, `responseXML`, `responseURL`, `response`) by
+plain assignment. Monitoring SDKs on provider pages (chat.qwen.ai loads
+Alibaba's AES API tracker) install getter-only accessors for those fields on
+`XMLHttpRequest.prototype`. Assigning to an inherited getter-only accessor
+throws in strict code, so `open()` threw and every XHR on the page failed;
+axios reported "Network Error". Qwen's signed-in user lookup then always
+failed, its route guard sent the page to the sign-in route, the sign-in page
+found a valid token and redirected back, and the page reloaded itself until
+the 10-document client-navigation limit (gateway #2084, #2095).
+
+Native XHR keeps this state internally, so the state is now written with
+`Object.defineProperty` as own data properties, which never consult inherited
+accessors. Reads by the page see the real values.
+`xhr_survives_page_installed_getter_only_response_accessors` (gateway) fails
+with the old assignments ("Cannot set property readyState ... which has only a
+getter") and passes with this change. No provider network or account is used.
