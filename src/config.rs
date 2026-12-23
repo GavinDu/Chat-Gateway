@@ -262,6 +262,12 @@ pub struct ProviderConfig {
     /// only through a rate-limited rotation of its own.
     #[serde(default)]
     pub observation: ProviderObservation,
+    /// Largest prompt, in characters, the provider's composer accepts
+    /// (#2108). Longer replays are fitted by omitting the oldest turns; when
+    /// that cannot fit, the provider is skipped for the request. Unset uses
+    /// the known limit for the provider (Gemini: 32,000, less a margin).
+    #[serde(default)]
+    pub max_prompt_chars: Option<usize>,
     #[serde(default)]
     pub models: Vec<String>,
     /// Optional full replacement selector lists for this provider. Omitted roles use defaults.
@@ -282,6 +288,21 @@ pub struct ProviderObservation {
     pub min_interval_seconds: u64,
     #[serde(default = "default_observation_daily_cap")]
     pub daily_cap: u32,
+}
+
+/// Gemini's composer truncates input at 32,000 characters (#2108); keep a
+/// margin for the composer's own accounting.
+const GEMINI_PROMPT_CHAR_LIMIT: usize = 31_000;
+
+impl ProviderConfig {
+    /// Effective prompt size limit for this provider, if any (#2108).
+    pub fn prompt_char_limit(&self) -> Option<usize> {
+        self.max_prompt_chars.or_else(|| {
+            self.name
+                .eq_ignore_ascii_case("gemini")
+                .then_some(GEMINI_PROMPT_CHAR_LIMIT)
+        })
+    }
 }
 
 impl Default for ProviderObservation {
@@ -728,6 +749,16 @@ mod tests {
             (observed.min_interval_seconds, observed.daily_cap),
             (60, 12)
         );
+    }
+
+    #[test]
+    fn prompt_char_limit_defaults_for_gemini_and_can_be_configured() {
+        let cfg = config(
+            "providers:\n  - name: gemini\n  - name: metaai\n  - name: qwen\n    max_prompt_chars: 9000\n",
+        );
+        assert_eq!(cfg.providers[0].prompt_char_limit(), Some(31_000));
+        assert_eq!(cfg.providers[1].prompt_char_limit(), None);
+        assert_eq!(cfg.providers[2].prompt_char_limit(), Some(9000));
     }
 
     #[test]

@@ -935,7 +935,76 @@ pub(super) async fn run(
             )
             .await
             {
-                Ok(attempt) => attempt.with_tool_protocol(req.tool_set.as_ref(), agent_turn),
+                Ok(attempt) => {
+                    let mut attempt = attempt.with_tool_protocol(req.tool_set.as_ref(), agent_turn);
+                    // A provider composer truncates input over its limit
+                    // (#2108). Fit the replay by omitting the oldest turns;
+                    // when even the task and latest results do not fit, skip
+                    // this provider without marking its session unhealthy.
+                    let limit = state
+                        .cfg
+                        .provider(&provider_name)
+                        .and_then(|config| config.prompt_char_limit());
+                    if let Some(limit) =
+                        limit.filter(|limit| attempt.prompt.chars().count() > *limit)
+                    {
+                        let original_chars = attempt.prompt.chars().count();
+                        let fitted = if canonical_only || attempt.thread_url.is_some() {
+                            None
+                        } else {
+                            crate::context::fit_replay_messages(&windowed, limit, |messages| {
+                                crate::tool_calls::with_protocol(
+                                    req.tool_set.as_ref(),
+                                    crate::context::render_prompt(messages),
+                                    agent_turn,
+                                )
+                            })
+                        };
+                        match fitted {
+                            Some((prompt, omitted)) => {
+                                state.audit.span(
+                                    &request_id,
+                                    "prompt_fitted",
+                                    None,
+                                    None,
+                                    serde_json::json!({
+                                        "provider": provider_name,
+                                        "limit_chars": limit,
+                                        "original_chars": original_chars,
+                                        "fitted_chars": prompt.chars().count(),
+                                        "omitted_messages": omitted,
+                                    }),
+                                );
+                                attempt.prompt = prompt;
+                            }
+                            None => {
+                                state.audit.span(
+                                    &request_id,
+                                    "prompt_too_long",
+                                    None,
+                                    None,
+                                    serde_json::json!({
+                                        "provider": provider_name,
+                                        "limit_chars": limit,
+                                        "original_chars": original_chars,
+                                    }),
+                                );
+                                note_pool_attempt(
+                                    &mut attempted,
+                                    &provider_name,
+                                    "candidate_admission",
+                                    "prompt_too_long",
+                                    false,
+                                );
+                                last_err = Some(format!(
+                                    "the prompt exceeds provider '{provider_name}' input limit of {limit} characters"
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    attempt
+                }
                 Err(chat_service::CandidateAttemptError::Skip {
                     message,
                     busy,
