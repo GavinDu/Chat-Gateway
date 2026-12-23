@@ -118,6 +118,7 @@ fn safe_failure_reason(reason: &str) -> &'static str {
         "asset_blocked" => "asset_blocked",
         "document_denied" => "document_denied",
         "input_rejected" => "input_rejected",
+        "send_disabled" => "send_disabled",
         "unsupported_output" => "unsupported_output",
         "provider_refused" => "provider_refused",
         "backend_unavailable" => "backend_unavailable",
@@ -690,7 +691,7 @@ impl ProviderSessionRegistry {
     /// [`Self::record_gateway_error`].
     pub fn record_post_admission_failure(&self, provider: &str, error: &GatewayError) {
         if let Ok(mut lifecycle) = self.lifecycle.lock() {
-            let cooldown = Self::escalated_cooldown(&mut lifecycle, provider);
+            let cooldown = Self::post_admission_cooldown(&mut lifecycle, provider, error);
             Self::apply_attempt_result_with_cooldown(
                 &mut lifecycle,
                 provider,
@@ -776,6 +777,20 @@ impl ProviderSessionRegistry {
         true
     }
 
+    /// Return the post-admission cooldown without escalating for a Send that
+    /// remained disabled before any click.
+    fn post_admission_cooldown(
+        lifecycle: &mut LifecycleStore,
+        provider: &str,
+        error: &GatewayError,
+    ) -> Duration {
+        if error.kind == GatewayErrorKind::SendNotReady {
+            DEGRADED_RETRY_COOLDOWN
+        } else {
+            Self::escalated_cooldown(lifecycle, provider)
+        }
+    }
+
     /// Epoch-gated variant of [`Self::record_post_admission_failure`]:
     /// a stale execution receipt is dropped without touching health or streak.
     pub(crate) fn record_post_admission_health_if_current(
@@ -793,7 +808,7 @@ impl ProviderSessionRegistry {
         match result {
             Ok(()) => Self::apply_attempt_result(&mut lifecycle, provider, Ok(())),
             Err(error) => {
-                let cooldown = Self::escalated_cooldown(&mut lifecycle, provider);
+                let cooldown = Self::post_admission_cooldown(&mut lifecycle, provider, error);
                 Self::apply_attempt_result_with_cooldown(
                     &mut lifecycle,
                     provider,
@@ -882,7 +897,8 @@ impl ProviderSessionRegistry {
             GatewayErrorKind::Timeout
             | GatewayErrorKind::ProviderFailure
             | GatewayErrorKind::DeliveryUnknown
-            | GatewayErrorKind::BackendUnavailable => "provider request failed; retry may succeed",
+            | GatewayErrorKind::BackendUnavailable
+            | GatewayErrorKind::SendNotReady => "provider request failed; retry may succeed",
         };
         lifecycle.states.insert(
             provider.to_owned(),
@@ -1039,6 +1055,27 @@ mod tests {
         assert!((270..=305).contains(&wait_secs(&registry, "chatgpt")));
         registry.record_post_admission_failure("chatgpt", &error);
         assert!((270..=305).contains(&wait_secs(&registry, "chatgpt")));
+    }
+
+    #[test]
+    fn send_not_ready_keeps_base_cooldown() {
+        let registry = ProviderSessionRegistry::default();
+        let error = GatewayError::typed(GatewayErrorKind::SendNotReady, "synthetic", false);
+        for _ in 0..3 {
+            registry.record_post_admission_failure("chatgpt", &error);
+            assert!((10..=16).contains(&wait_secs(&registry, "chatgpt")));
+        }
+    }
+
+    #[test]
+    fn send_not_ready_does_not_advance_streak() {
+        let registry = ProviderSessionRegistry::default();
+        let failure = GatewayError::provider_failure("synthetic failure");
+        let not_ready = GatewayError::typed(GatewayErrorKind::SendNotReady, "synthetic", false);
+        registry.record_post_admission_failure("chatgpt", &failure);
+        registry.record_post_admission_failure("chatgpt", &not_ready);
+        registry.record_post_admission_failure("chatgpt", &failure);
+        assert!((100..=125).contains(&wait_secs(&registry, "chatgpt")));
     }
 
     #[test]
