@@ -37,7 +37,10 @@
       if (child.tagName === 'BR') {
         // ProseMirror's placeholder break keeps an empty line selectable;
         // it is not part of the document text.
-        if (!child.classList.contains('ProseMirror-trailingBreak')) inline = (inline ?? '') + '\n';
+        // A block's trailing break (Quill's empty line: <p><br></p>) is
+        // not rendered as an extra line by browsers either.
+        const trailing = BLOCK.test(element.tagName) && !child.nextSibling;
+        if (!trailing && !child.classList.contains('ProseMirror-trailingBreak')) inline = (inline ?? '') + '\n';
         continue;
       }
       if (BLOCK.test(child.tagName)) {
