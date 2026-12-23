@@ -27,6 +27,17 @@ pub struct ProviderRouter {
 
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Observation budget of one observed provider (#2102), for /health.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ObservationStatus {
+    pub min_interval_seconds: u64,
+    pub daily_cap: u32,
+    /// Attempts "auto" offered in the last 24 hours.
+    pub offers_last_24h: usize,
+    /// Seconds until "auto" may offer the next attempt; 0 when it may now.
+    pub next_offer_in_seconds: u64,
+}
+
 /// Retain candidates only when their declared adapter contract covers the
 /// complete request. A missing/unknown adapter is intentionally rejected.
 fn filter_compatible_candidates<F>(
@@ -67,6 +78,53 @@ impl ProviderRouter {
             .find(|provider| provider.name.eq_ignore_ascii_case(name))
             .map(|provider| &provider.observation)
             .filter(|observation| observation.enabled)
+    }
+
+    /// Read-only budget view for an observed provider; `None` when the
+    /// provider is not observed. Never records an offer.
+    pub(crate) fn observation_status(&self, name: &str, now: Instant) -> Option<ObservationStatus> {
+        let observation = self.observation_for(name)?;
+        let offers = self
+            .observed_offers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = name.to_ascii_lowercase();
+        let recent: Vec<&Instant> = offers
+            .get(&key)
+            .map(|history| {
+                history
+                    .iter()
+                    .filter(|at| now.saturating_duration_since(**at) < OBSERVATION_WINDOW)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let offers_last_24h = recent.len();
+        let ceil_secs = |d: Duration| d.as_secs() + u64::from(d.subsec_nanos() > 0);
+        let next_offer_in_seconds = match (recent.first(), recent.last()) {
+            (Some(oldest), Some(last)) => {
+                let interval = Duration::from_secs(observation.min_interval_seconds);
+                let elapsed_since_last = now.saturating_duration_since(**last);
+                let interval_wait = interval
+                    .checked_sub(elapsed_since_last)
+                    .map_or(0, ceil_secs);
+                let cap_wait = if offers_last_24h >= observation.daily_cap as usize {
+                    let elapsed_since_oldest = now.saturating_duration_since(**oldest);
+                    OBSERVATION_WINDOW
+                        .checked_sub(elapsed_since_oldest)
+                        .map_or(0, ceil_secs)
+                } else {
+                    0
+                };
+                interval_wait.max(cap_wait)
+            }
+            _ => 0,
+        };
+        Some(ObservationStatus {
+            min_interval_seconds: observation.min_interval_seconds,
+            daily_cap: observation.daily_cap,
+            offers_last_24h,
+            next_offer_in_seconds,
+        })
     }
 
     /// AutoObservationRoutingStrategy (#2102). Normal providers keep the
@@ -687,6 +745,41 @@ mod tests {
         assert!(offered(t0 + Duration::from_secs(2)));
         assert!(!offered(t0 + Duration::from_secs(4)));
         assert!(offered(t0 + OBSERVATION_WINDOW + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn observation_status_is_none_for_a_normal_provider() {
+        let r = observed_router(&[(0, 900, 12)]);
+        assert_eq!(r.observation_status("chatgpt", Instant::now()), None);
+    }
+
+    #[test]
+    fn observation_status_reports_offers_and_next_offer() {
+        let r = observed_router(&[(0, 900, 2)]);
+        let t0 = Instant::now();
+        assert_eq!(
+            r.observation_status("claude", t0),
+            Some(ObservationStatus {
+                min_interval_seconds: 900,
+                daily_cap: 2,
+                offers_last_24h: 0,
+                next_offer_in_seconds: 0,
+            })
+        );
+
+        r.apply_observation(both(), t0);
+        let s1 = r
+            .observation_status("claude", t0 + Duration::from_secs(100))
+            .unwrap();
+        assert_eq!(s1.offers_last_24h, 1);
+        assert_eq!(s1.next_offer_in_seconds, 800);
+
+        r.apply_observation(both(), t0 + Duration::from_secs(900));
+        let s2 = r
+            .observation_status("claude", t0 + Duration::from_secs(1000))
+            .unwrap();
+        assert_eq!(s2.offers_last_24h, 2);
+        assert_eq!(s2.next_offer_in_seconds, 24 * 3600 - 1000);
     }
 
     #[test]
