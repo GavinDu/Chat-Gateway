@@ -208,6 +208,8 @@ pub enum GatewayErrorKind {
     ProviderAssetBlocked,
     ProviderDocumentDenied,
     ProviderInputRejected,
+    /// Send stayed disabled before any click; the prompt was not sent, so another attempt is safe.
+    SendNotReady,
     UnsupportedOutput,
     /// The provider declined this request (e.g. a safety filter). Not a
     /// health signal; another provider may still answer it.
@@ -362,6 +364,12 @@ impl axum::response::IntoResponse for GatewayError {
                 "the provider did not confirm the prompt, which may still have been delivered; \
                  check the provider before re-sending",
             ),
+            GatewayErrorKind::SendNotReady => (
+                StatusCode::BAD_GATEWAY,
+                "provider_error",
+                "provider_send_not_ready",
+                "provider Send control stayed disabled; the prompt was not sent",
+            ),
             GatewayErrorKind::ProviderInputRejected => (
                 StatusCode::BAD_GATEWAY,
                 "provider_error",
@@ -495,6 +503,16 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
         return GatewayError::typed(
             GatewayErrorKind::DeliveryUnknown,
             "provider did not confirm the submitted prompt; it may have been delivered",
+            false,
+        );
+    }
+    if error
+        .downcast_ref::<crate::providers::common::ProviderSendControlDisabledError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::SendNotReady,
+            "provider Send control stayed disabled before any click; the prompt was not sent",
             false,
         );
     }
@@ -1063,6 +1081,12 @@ mod tests {
             metaai_denied.message,
             "provider first-party document was denied by HTTP 403"
         );
+
+        let send_not_ready = super::map_backend_error(anyhow::Error::new(
+            crate::providers::common::ProviderSendControlDisabledError,
+        ));
+        assert_eq!(send_not_ready.kind, GatewayErrorKind::SendNotReady);
+        assert!(!send_not_ready.is_retryable());
 
         let input_rejected = super::map_backend_error(anyhow::Error::new(
             super::ProviderComposerInputRejectedError,

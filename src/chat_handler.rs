@@ -262,6 +262,7 @@ fn safe_backend_reason(kind: Option<chat_backend::GatewayErrorKind>) -> &'static
         Some(GatewayErrorKind::ProviderAssetBlocked) => "asset_blocked",
         Some(GatewayErrorKind::ProviderDocumentDenied) => "document_denied",
         Some(GatewayErrorKind::ProviderInputRejected) => "input_rejected",
+        Some(GatewayErrorKind::SendNotReady) => "send_disabled",
         Some(GatewayErrorKind::UnsupportedOutput) => "unsupported_output",
         Some(GatewayErrorKind::ProviderRefused) => "provider_refused",
         Some(GatewayErrorKind::DeliveryUnknown) => DELIVERY_UNKNOWN_REASON,

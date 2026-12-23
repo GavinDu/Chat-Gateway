@@ -94,6 +94,18 @@ impl std::error::Error for ProviderTimeoutError {}
 #[derive(Debug)]
 pub struct ProviderComposerInputRejectedError;
 
+/// Raised only before any Send click, so the prompt was not sent.
+#[derive(Debug)]
+pub struct ProviderSendControlDisabledError;
+
+impl std::fmt::Display for ProviderSendControlDisabledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider send control is disabled or composer is missing")
+    }
+}
+
+impl std::error::Error for ProviderSendControlDisabledError {}
+
 impl std::fmt::Display for ProviderComposerInputRejectedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("provider input did not retain the prompt after framework render")
@@ -4149,7 +4161,7 @@ async fn click_send_or_enter_checked_with_unique_composer(
         "(() => {{ const input = {input_expr}; if (!input) return true; const selectors = {send_js}; const inputForm = input.form || input.closest('form'); let root = input; for (let depth = 0; root && depth < 12; depth++, root = root.parentElement) {{ if (root.tagName === 'BODY' || root.tagName === 'HTML') break; for (const selector of selectors) {{ for (const button of root.querySelectorAll(selector)) {{ const buttonForm = button.form || button.closest('form'); if (buttonForm && buttonForm !== inputForm) continue; if (button.getClientRects().length && window.getComputedStyle(button).visibility !== 'hidden' && !button.closest('[aria-hidden=true]') && (button.disabled || !!button.closest('[inert]') || button.matches(':disabled') || !!button.closest('fieldset[disabled]') || button.getAttribute('aria-disabled') === 'true' || !!button.closest('[aria-disabled=true]') || !{pointer_enabled_button})) return true; }} }} if (root.tagName === 'FORM') break; }} const form = input.form || input.closest('form'); if (form && form.id) {{ for (const selector of selectors) {{ for (const button of document.querySelectorAll(selector)) {{ if (button.tagName !== 'BUTTON' || (button.form !== form && button.getAttribute('form') !== form.id) || form.contains(button)) continue; if (button.getClientRects().length && window.getComputedStyle(button).visibility !== 'hidden' && !button.closest('[aria-hidden=true]') && (button.disabled || !!button.closest('[inert]') || button.matches(':disabled') || !!button.closest('fieldset[disabled]') || button.getAttribute('aria-disabled') === 'true' || !!button.closest('[aria-disabled=true]') || !{pointer_enabled_button})) return true; }} }} }} return false; }})()"
     ));
     if disabled.as_bool() == Some(true) {
-        anyhow::bail!("provider send control is disabled or composer is missing");
+        return Err(anyhow::Error::new(ProviderSendControlDisabledError));
     }
     // The composer can also change while we wait for a send control that is
     // absent. Never dispatch synthetic Enter against a different draft.

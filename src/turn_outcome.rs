@@ -89,7 +89,8 @@ impl TurnOutcome {
             | Kind::SessionExpired
             | Kind::Challenge
             | Kind::ProviderAssetBlocked
-            | Kind::ProviderDocumentDenied => Self::ProviderUnavailable,
+            | Kind::ProviderDocumentDenied
+            | Kind::SendNotReady => Self::ProviderUnavailable,
             Kind::Timeout | Kind::ProviderFailure | Kind::BackendUnavailable => {
                 Self::TransportFailure
             }
@@ -230,6 +231,7 @@ mod tests {
             (Kind::ProviderInputRejected, "unsupported_capability"),
             (Kind::ProviderBusy, "provider_unavailable"),
             (Kind::Challenge, "provider_unavailable"),
+            (Kind::SendNotReady, "provider_unavailable"),
             (Kind::Timeout, "transport_failure"),
             (Kind::BackendUnavailable, "transport_failure"),
             (Kind::Memory, "gateway_failure"),
