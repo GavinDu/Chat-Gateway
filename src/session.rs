@@ -1037,6 +1037,55 @@ mod partial_cookie_policy_preservation_tests {
 mod relay_import_noop_tests {
     use super::*;
 
+    fn storage_file(entries: &[(&str, &str)]) -> SessionFile {
+        SessionFile {
+            cookies: Vec::new(),
+            local_storage: entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ts: "fixture".into(),
+        }
+    }
+
+    #[test]
+    fn relay_local_storage_is_limited_to_the_reviewed_qwen_keys() {
+        // #2084: Qwen's web sign-in lives in localStorage.
+        let qwen = storage_file(&[
+            ("qwen_access_token_state", "synthetic"),
+            ("token", "synthetic"),
+            ("at_expire_time", "1"),
+        ]);
+        assert!(ensure_relay_local_storage_allowed("qwen", &qwen).is_ok());
+        assert!(ensure_relay_local_storage_allowed("qwen", &storage_file(&[])).is_ok());
+
+        let extra = storage_file(&[("token", "synthetic"), ("settings", "synthetic")]);
+        let error = ensure_relay_local_storage_allowed("qwen", &extra).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "localStorage key outside the provider allowlist"
+        );
+        assert!(!error.to_string().contains("settings"));
+
+        let huge = "x".repeat(RELAY_LOCAL_STORAGE_VALUE_MAX_BYTES + 1);
+        let oversized = storage_file(&[("token", huge.as_str())]);
+        assert!(ensure_relay_local_storage_allowed("qwen", &oversized).is_err());
+    }
+
+    #[test]
+    fn providers_without_an_allowlist_still_refuse_relay_local_storage() {
+        for provider in ["chatgpt", "metaai", "gemini", "claude"] {
+            assert!(relay_local_storage_allowlist(provider).is_empty());
+            let error =
+                ensure_relay_local_storage_allowed(provider, &storage_file(&[("token", "x")]))
+                    .unwrap_err();
+            assert!(error
+                .to_string()
+                .starts_with("localStorage import is disabled"));
+            assert!(ensure_relay_local_storage_allowed(provider, &storage_file(&[])).is_ok());
+        }
+    }
+
     #[test]
     fn unchanged_refresh_skips_reencryption_but_new_or_changed_snapshots_do_not() {
         let dir =
@@ -1458,15 +1507,53 @@ impl std::fmt::Display for RelayMissingCookiesError {
 
 impl std::error::Error for RelayMissingCookiesError {}
 
-/// Import a browser-linked session directly into the encrypted vault. Arbitrary
-/// localStorage export is deliberately disabled until each provider has a
-/// reviewed key allowlist.
-pub fn import_relay_session(provider: &str, file: &SessionFile) -> Result<()> {
-    if !file.local_storage.is_empty() {
+/// Reviewed localStorage keys a browser relay may import per provider. Every
+/// other key, and every key for a provider not listed here, is refused.
+///
+/// Qwen's web app keeps its sign-in only in localStorage (the cookie token is
+/// read solely by its native app), so cookies alone cannot authenticate the
+/// embedded page (#2084). These are its access-token state keys and nothing
+/// else.
+pub(crate) fn relay_local_storage_allowlist(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "qwen" => &["qwen_access_token_state", "token", "at_expire_time"],
+        _ => &[],
+    }
+}
+
+/// A token state entry is a few KiB; anything far larger is not one.
+const RELAY_LOCAL_STORAGE_VALUE_MAX_BYTES: usize = 64 * 1024;
+
+fn ensure_relay_local_storage_allowed(provider: &str, file: &SessionFile) -> Result<()> {
+    let allowed = relay_local_storage_allowlist(provider);
+    if allowed.is_empty() && !file.local_storage.is_empty() {
         anyhow::bail!(
             "localStorage import is disabled until provider-specific key allowlists are configured"
         );
     }
+    // Key names are fixed provider identifiers; still never echo them.
+    if file
+        .local_storage
+        .keys()
+        .any(|key| !allowed.contains(&key.as_str()))
+    {
+        anyhow::bail!("localStorage key outside the provider allowlist");
+    }
+    if file
+        .local_storage
+        .values()
+        .any(|value| value.len() > RELAY_LOCAL_STORAGE_VALUE_MAX_BYTES)
+    {
+        anyhow::bail!("localStorage value exceeds the relay size limit");
+    }
+    Ok(())
+}
+
+/// Import a browser-linked session directly into the encrypted vault.
+/// localStorage is accepted only for keys on the provider's reviewed
+/// allowlist (`relay_local_storage_allowlist`).
+pub fn import_relay_session(provider: &str, file: &SessionFile) -> Result<()> {
+    ensure_relay_local_storage_allowed(provider, file)?;
     // The relay cannot restore localStorage credentials, so an empty cookie
     // capture cannot authenticate a browser session. Fail before touching the
     // vault: a successful empty import would otherwise look falsely linked.
@@ -1485,9 +1572,10 @@ pub fn import_relay_session(provider: &str, file: &SessionFile) -> Result<()> {
             "resolved duplicate relay cookie scopes before import"
         );
     }
+    // Only allowlisted keys reach this point (checked above).
     let file = SessionFile {
         cookies,
-        local_storage: HashMap::new(),
+        local_storage: file.local_storage.clone(),
         ts: file.ts.clone(),
     };
     for cookie in &file.cookies {
@@ -3278,7 +3366,7 @@ pub(crate) fn provider_replay_material_coverage(
     // scope resolution; evidence must use the same candidate ordering.
     // Count expired rows separately as invalid, never as eligible account
     // proof, and do not reveal any cookie identity or contents.
-    let expiry_aware = matches!(provider, "chatgpt" | "metaai");
+    let expiry_aware = expiry_aware_replay(provider);
     let mut expired_provider_rows = 0usize;
     let mut excluded = 0usize;
     // The browser may have unrelated providers' cookies in a legacy import.
@@ -3357,6 +3445,14 @@ impl std::fmt::Display for ProviderSnapshotNoApplicableMaterialError {
 
 impl std::error::Error for ProviderSnapshotNoApplicableMaterialError {}
 
+/// Providers whose replay drops genuinely expired cookies instead of failing
+/// the whole restore. Gemini and Qwen joined the recovery providers for their
+/// bring-up (#2083): a stale saved session must read as "no live material",
+/// not as an opaque cookie-restore failure.
+fn expiry_aware_replay(provider: &str) -> bool {
+    matches!(provider, "chatgpt" | "metaai" | "gemini" | "qwen")
+}
+
 /// Plan replay without mutating saved credentials or the shared cookie jar.
 /// Expired cookies are not credentials to restore. Only the two recovery
 /// providers opt into expiry-aware replay; malformed metadata still fails closed.
@@ -3365,7 +3461,7 @@ fn planned_cookie_replay(
     provider: &str,
     now_epoch: f64,
 ) -> Result<(Vec<Cookie>, usize)> {
-    let expiry_aware = matches!(provider, "chatgpt" | "metaai");
+    let expiry_aware = expiry_aware_replay(provider);
     // A genuinely expired ancillary cookie is never reintroduced to the
     // active provider jar. Discard it before validating the fields that
     // would only matter when constructing a Set-Cookie header. Otherwise
@@ -4421,7 +4517,13 @@ mod cookie_scope_tests {
             local_storage: HashMap::new(),
             ts: "synthetic".into(),
         };
-        assert!(preflight_cookie_restore(&file, "gemini").is_ok());
+        assert!(preflight_cookie_restore(&file, "mistral").is_ok());
+        // Expiry-aware providers (Gemini since #2083) ignore the foreign
+        // conflict and report the typed "no applicable material" instead.
+        let error = preflight_cookie_restore(&file, "gemini").unwrap_err();
+        assert!(error
+            .downcast_ref::<ProviderSnapshotNoApplicableMaterialError>()
+            .is_some());
     }
 
     #[tokio::test]
@@ -4745,6 +4847,41 @@ mod cookie_scope_tests {
                 .to_string(),
             "failed to restore 1 provider session cookie(s)"
         );
+    }
+
+    #[test]
+    fn gemini_and_qwen_drop_expired_cookies_instead_of_failing_the_restore() {
+        // #2083: a stale saved Gemini session used to fail as an opaque
+        // "failed to restore N provider session cookie(s)".
+        for (provider, domain) in [("gemini", ".google.com"), ("qwen", ".qwen.ai")] {
+            let mut stale = cookie("stale", "private-expired", "/");
+            stale.domain = domain.into();
+            stale.expires = Some(10.0);
+            let mut live = cookie("live", "private-live", "/");
+            live.domain = domain.into();
+            live.expires = Some(5000.0);
+            let file = SessionFile {
+                cookies: vec![stale.clone(), live],
+                local_storage: HashMap::new(),
+                ts: "fixture".into(),
+            };
+            let (planned, _) = planned_cookie_replay(&file, provider, 1000.0).unwrap();
+            assert_eq!(planned.len(), 1, "{provider}");
+            assert_eq!(planned[0].name, "live");
+
+            let only_stale = SessionFile {
+                cookies: vec![stale],
+                local_storage: HashMap::new(),
+                ts: "fixture".into(),
+            };
+            let error = planned_cookie_replay(&only_stale, provider, 1000.0)
+                .err()
+                .expect("an all-expired session has no live material");
+            assert!(
+                !error.to_string().contains("failed to restore"),
+                "{provider}"
+            );
+        }
     }
 
     #[test]

@@ -63,6 +63,8 @@ Private remote HTTPS deployments still use the legacy paired connection flow.
 1. Once the gateway is connected, the extension displays a card for each provider with its gateway and authentication status.
 2. For an unlinked provider choose **Log in / Connect** and grant its browser host permissions. If browser cookies exist, the gateway imports them immediately. Otherwise the extension opens the official provider website (or provides an **Open provider website** link), where you can sign in and complete MFA.
 3. Future cookie changes sync automatically for that consented provider. Use **Sync session** for a manual refresh, **Open website** to sign in again, or **Re-login / Sync** when runtime status indicates that login is needed.
+   - Every provider reads only Chrome's unpartitioned (first-party) cookies; partitioned cookies cannot be replayed by the gateway and are not requested.
+   - **Qwen** keeps its web sign-in in localStorage, not cookies. Keep a signed-in `https://chat.qwen.ai/` tab open when you link or sync Qwen: the extension reads only the reviewed keys `qwen_access_token_state`, `token` and `at_expire_time` from that tab (the gateway refuses any other key). Without such a tab the sync stops and the saved gateway session is kept.
 4. After linking, a small **Log out** button revokes that provider's saved gateway session and disables automatic cookie resync. The next **Log in / Connect** explicitly re-enables it. Logging out from Chat Gateway does **not** sign out your Chrome profile on the provider's website.
 
 Use **Disconnect gateway** to stop this extension's local sync without deleting provider vault records. In legacy paired mode it also revokes the install token. Disconnecting and provider logout remain separate actions.
