@@ -205,6 +205,22 @@ fn test_adapter_browser(
 }
 
 #[cfg(test)]
+mod failed_attempt_session_save_tests {
+    use super::*;
+
+    #[test]
+    fn only_qwen_persists_its_rotated_session_after_a_failed_attempt() {
+        assert!(saves_session_after_failed_attempt(Provider::Qwen));
+        for provider in [Provider::ChatGPT, Provider::MetaAI, Provider::Gemini] {
+            assert!(
+                !saves_session_after_failed_attempt(provider),
+                "{provider:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod test_adapter_isolated_browser_tests {
     use super::*;
 
@@ -1073,6 +1089,14 @@ async fn forward_send_chunks(
             return None;
         }
     }
+}
+
+/// Qwen rotates its sign-in on every page load and revokes the previous
+/// token (#2144): after a failed, non-cancelled attempt the page's newer
+/// session must still be persisted, or the stored one is already revoked.
+/// Other providers keep the success-only snapshot policy.
+fn saves_session_after_failed_attempt(provider: Provider) -> bool {
+    provider == Provider::Qwen
 }
 
 /// Keep the send and forwarder in the same task. Dropping the parent drops
@@ -2727,6 +2751,31 @@ pub(super) fn browser_thread(
                                             provider,
                                             "no_terminal_observed",
                                         );
+                                    }
+                                    if saves_session_after_failed_attempt(provider) {
+                                        let session_browser =
+                                            page.browser_for_session_save(&browser_for_save);
+                                        match session::save_session_if_changed(
+                                            &session_browser,
+                                            &page,
+                                            &provider_name,
+                                            &send_session_write_tracker,
+                                        ).await {
+                                            Ok(session::SessionSaveOutcome::Persisted) => {
+                                                trace.record("failed_attempt_snapshot_persisted", page_id);
+                                            }
+                                            Ok(_) => {
+                                                trace.record("failed_attempt_snapshot_not_persisted", page_id);
+                                            }
+                                            Err(error) => {
+                                                trace.record("failed_attempt_snapshot_failed", page_id);
+                                                tracing::warn!(
+                                                    provider = %provider_name,
+                                                    category = session_worker_failure_category(&error),
+                                                    "rotated session snapshot after a failed attempt failed"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 };
