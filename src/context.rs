@@ -511,7 +511,7 @@ where
     // Still too long: one kept message is itself oversized (an agent read a
     // large file, #2108). Shorten the largest kept tool result, then
     // assistant turn, in the middle with a marker; the client instructions
-    // and the task are never shortened.
+    // are never shortened; a task message only as the last resort (#2145).
     let mut kept: Vec<ChatMessage> = messages[..lead].to_vec();
     if omitted > 0 {
         kept.push(ChatMessage {
@@ -534,29 +534,43 @@ where
     // read several large files), shorten the largest messages in turn, each
     // down to SHORTENED_FLOOR characters, until the prompt fits.
     const SHORTENED_FLOOR: usize = 1024;
+    /// A task message is shortened only when nothing else is left to cut,
+    /// and never below this many characters (#2145).
+    const TASK_FLOOR: usize = 4096;
     for _ in 0..kept.len() + 8 {
         let prompt = render(&kept);
         let excess = prompt.chars().count().saturating_sub(max_chars);
         if excess == 0 {
             return Some((prompt, omitted));
         }
-        let largest = (first_kept..kept.len())
+        // Escaping can grow the rendered text; cut a margin beyond the excess.
+        let wanted = excess + excess / 4 + 256;
+        let room =
+            |index: usize, floor: usize| kept[index].content.chars().count().saturating_sub(floor);
+        // Tool results and assistant turns first; a task message only as the
+        // last resort, and never below TASK_FLOOR (#2145).
+        let largest_other = (first_kept..kept.len())
             .filter(|index| !tasks.contains(index))
             .filter(|&index| {
                 kept[index].role.eq_ignore_ascii_case("tool")
                     || kept[index].role.eq_ignore_ascii_case("assistant")
             })
-            .max_by_key(|&index| kept[index].content.chars().count())?;
+            .filter(|&index| room(index, SHORTENED_FLOOR) >= 256)
+            .max_by_key(|&index| kept[index].content.chars().count());
+        let (largest, floor) = match largest_other {
+            Some(index) => (index, SHORTENED_FLOOR),
+            None => {
+                let index = tasks
+                    .iter()
+                    .copied()
+                    .filter(|&index| room(index, TASK_FLOOR) >= 256)
+                    .max_by_key(|&index| kept[index].content.chars().count())?;
+                (index, TASK_FLOOR)
+            }
+        };
         let content = &kept[largest].content;
         let length = content.chars().count();
-        // Escaping can grow the rendered text; cut a margin beyond the excess.
-        let wanted = excess + excess / 4 + 256;
-        let available = length.saturating_sub(SHORTENED_FLOOR);
-        // The marker itself costs about 80 characters; a cut smaller than
-        // that cannot shrink the message.
-        if available < 256 {
-            return None;
-        }
+        let available = length.saturating_sub(floor);
         let cut = wanted.min(available);
         let keep = length - cut;
         let head: String = content.chars().take(keep * 3 / 5).collect();
@@ -1669,5 +1683,49 @@ mod fit_replay_tests {
             message("user", "the task"),
         ];
         assert!(fit_replay_messages(&messages, 5_000, render_prompt).is_none());
+    }
+
+    #[test]
+    fn an_oversized_task_is_shortened_as_the_last_resort() {
+        let task = format!("TASKHEAD{}TASKTAIL", "t".repeat(40_000));
+        let messages = vec![
+            message("system", "client instructions"),
+            message("user", &task),
+        ];
+        let limit = 31_000;
+        let (prompt, _) = fit_replay_messages(&messages, limit, render_prompt).unwrap();
+        assert!(
+            prompt.chars().count() <= limit,
+            "{}",
+            prompt.chars().count()
+        );
+        assert!(prompt.contains("client instructions"));
+        assert!(prompt.contains("TASKHEAD") && prompt.contains("TASKTAIL"));
+        assert!(prompt.contains("characters omitted to fit this provider"));
+    }
+
+    #[test]
+    fn tool_results_are_cut_before_the_task() {
+        let task = format!("TASKHEAD{}TASKTAIL", "t".repeat(6_000));
+        let messages = vec![
+            message("system", "client instructions"),
+            message("user", &task),
+            message("assistant", "reading"),
+            message("tool", &"x".repeat(20_000)),
+        ];
+        let (prompt, _) = fit_replay_messages(&messages, 12_000, render_prompt).unwrap();
+        assert!(
+            prompt.contains(&task),
+            "the task was cut although the tool result could be"
+        );
+    }
+
+    #[test]
+    fn a_task_is_never_cut_below_its_floor() {
+        let messages = vec![
+            message("system", "client instructions"),
+            message("user", &"t".repeat(10_000)),
+        ];
+        assert!(fit_replay_messages(&messages, 3_000, render_prompt).is_none());
     }
 }
