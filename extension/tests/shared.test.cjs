@@ -54,7 +54,7 @@ function loadShared(cookieFixtures = [], hasAllPermissions = true, storageValues
   };
   vm.createContext(context);
   const source = fs.readFileSync(require.resolve("../shared.js"), "utf8");
-  vm.runInContext(source + "\nglobalThis.__testApi = { normalizeGateway, providerCookieSnapshot, relayFetch, syncProvider, PROVIDERS, classifyChatgptPartitionKey };", context);
+  vm.runInContext(source + "\nglobalThis.__testApi = { normalizeGateway, providerCookieSnapshot, relayFetch, syncProvider, PROVIDERS, classifyChatgptPartitionKey, cookieSnapshotVersion };", context);
   return { ...context.__testApi, getCookieReads: () => cookieReads,
     getCookieQueries: () => cookieQueries, fetchCalls };
 }
@@ -1297,6 +1297,30 @@ test("Qwen sync without a signed-in tab sends nothing and keeps the saved sessio
   const api=loadShared(QWEN_COOKIE,true,state,{tabs:t.tabs,scripting:t.scripting});
   await assert.rejects(()=>api.syncProvider("qwen",{force:true}),/in a tab while signed in/);
   assert.equal(api.fetchCalls.length,0);assert.equal(state.relaySnapshotVersions.qwen,"prior");
+});
+test("a Qwen token rotated in localStorage with the same cookies is uploaded, not unchanged (#2156)",async()=>{
+  const state={gateway:"http://127.0.0.1:8080",connectionMode:"local",linkedProviders:["qwen"]};
+  const tab={qwen_access_token_state:"STATE",token:"TOKEN-A",at_expire_time:"1"};
+  const t=qwenTabs([tab]);
+  const api=loadShared(QWEN_COOKIE,true,state,{tabs:t.tabs,scripting:t.scripting});
+  assert.equal(await api.syncProvider("qwen"),"uploaded");
+  assert.equal(await api.syncProvider("qwen"),"unchanged");
+  const first=state.relaySnapshotVersions.qwen;
+  tab.token="TOKEN-B";
+  assert.equal(await api.syncProvider("qwen"),"uploaded");
+  assert.notEqual(state.relaySnapshotVersions.qwen,first);
+  assert.equal(api.fetchCalls.length,2);
+  assert.ok(!state.relaySnapshotVersions.qwen.includes("TOKEN"),"the digest never carries the token");
+});
+test("a snapshot without localStorage keeps the cookie-only digest",async()=>{
+  const api=loadShared();
+  const cookies=[{name:"b",value:"2",domain:".meta.ai",path:"/"},{name:"a",value:"1",domain:".meta.ai",path:"/"}];
+  const ordered=[cookies[1],cookies[0]];
+  const bytes=new Uint8Array(await webcrypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(["scope",ordered]))));
+  const legacy=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+  assert.equal(await api.cookieSnapshotVersion({cookies,local_storage:{}},"scope"),legacy);
+  assert.equal(await api.cookieSnapshotVersion({cookies},"scope"),legacy);
+  assert.notEqual(await api.cookieSnapshotVersion({cookies,local_storage:{token:"T"}},"scope"),legacy);
 });
 test("providers without a storage allowlist never touch tabs",async()=>{
   const t=qwenTabs([{token:"TOKEN"}]);
