@@ -50,13 +50,16 @@ impl SiteAdapter for QwenAdapter {
 
     async fn send_prompt(&self, page: &mut Page, prompt: &str) -> Result<()> {
         wait_for_hydrated_composer(page).await;
-        common::send_prompt(
+        let sent = common::send_prompt(
             self.name(),
             page,
             &SELECTORS.effective(&self.cfg.selectors),
             prompt,
         )
-        .await
+        .await;
+        // Navigations and page errors around the send (content-free, #2144).
+        crate::browser::pool::log_qwen_navigation_probe(page, "after_send", sent.is_ok());
+        sent
     }
 
     fn response_text(&self, page: &Page) -> Option<String> {
