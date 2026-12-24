@@ -25,11 +25,13 @@ struct ObservationOffer {
     router: crate::router::ProviderRouter,
     provider: String,
     admitted: bool,
+    /// Added after every normal provider (#2140); counted only when admitted.
+    last_resort: bool,
 }
 
 impl Drop for ObservationOffer {
     fn drop(&mut self) {
-        if !self.admitted {
+        if !self.admitted && !self.last_resort {
             self.router.refund_observation(&self.provider);
         }
     }
@@ -883,6 +885,7 @@ pub(super) async fn run(
                 router: state.router.clone(),
                 provider: name.clone(),
                 admitted: false,
+                last_resort: false,
             })
     } else {
         None
@@ -902,7 +905,7 @@ pub(super) async fn run(
             );
         }
     }
-    let demoted = state.refusal_memory.demote(&refusal_keys, &mut candidates);
+    let mut demoted = state.refusal_memory.demote(&refusal_keys, &mut candidates);
     if !demoted.is_empty() {
         state.audit.span(
             &request_id,
@@ -917,6 +920,32 @@ pub(super) async fn run(
             demoted = ?demoted,
             "providers that recently refused this conversation are tried last"
         );
+    }
+    // Last resort (#2140): when "auto" offered no observed provider, put
+    // one after every normal provider. It is deferred like a demoted
+    // provider while a normal one is only busy, so it runs only when the
+    // normal providers skip or decline this request.
+    if observation_offer.is_none() && req.model.trim().eq_ignore_ascii_case("auto") {
+        if let Some(name) = state
+            .router
+            .last_resort_observed(&candidates, Instant::now())
+        {
+            state.audit.span(
+                &request_id,
+                "observation_last_resort",
+                None,
+                None,
+                serde_json::json!({ "provider": name }),
+            );
+            candidates.push(name.clone());
+            demoted.push(name.clone());
+            observation_offer = Some(ObservationOffer {
+                router: state.router.clone(),
+                provider: name,
+                admitted: false,
+                last_resort: true,
+            });
+        }
     }
     let remember_refusal = |provider: &str, reason: &str| {
         if reason == REFUSED_REASON {
@@ -1027,8 +1056,13 @@ pub(super) async fn run(
             {
                 Ok(attempt) => {
                     if let Some(offer) = observation_offer.as_mut() {
-                        if offer.provider == provider_name {
+                        if offer.provider == provider_name && !offer.admitted {
                             offer.admitted = true;
+                            if offer.last_resort {
+                                state
+                                    .router
+                                    .record_observation_offer(&provider_name, Instant::now());
+                            }
                         }
                     }
                     let mut attempt = attempt.with_tool_protocol(req.tool_set.as_ref(), agent_turn);
