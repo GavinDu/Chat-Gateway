@@ -119,6 +119,64 @@ impl ProviderRouter {
         }
     }
 
+    /// An observed provider "auto" may try LAST when no normal provider
+    /// takes the request (#2140): enabled, not in `candidates`, not paused
+    /// and under its adapted rolling daily cap. Its interval is not checked;
+    /// the provider's own request pacing still applies at admission.
+    pub(crate) fn last_resort_observed(
+        &self,
+        candidates: &[String],
+        now: Instant,
+    ) -> Option<String> {
+        let offers = self
+            .observed_offers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for provider in self
+            .cfg
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled)
+        {
+            let Some(observation) = self.observation_for(&provider.name) else {
+                continue;
+            };
+            if candidates
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&provider.name))
+            {
+                continue;
+            }
+            let (_, cap, paused_until) = self.adapted_budget(&provider.name, observation);
+            if paused_until.is_some_and(|until| now < until) {
+                continue;
+            }
+            let recent = offers
+                .get(&provider.name.to_ascii_lowercase())
+                .map_or(0, |history| {
+                    history
+                        .iter()
+                        .filter(|at| now.saturating_duration_since(**at) < OBSERVATION_WINDOW)
+                        .count()
+                });
+            if recent < cap as usize {
+                return Some(provider.name.clone());
+            }
+        }
+        None
+    }
+
+    /// Count a last-resort attempt against the observed provider's rolling
+    /// daily cap (#2140).
+    pub(crate) fn record_observation_offer(&self, name: &str, now: Instant) {
+        self.observed_offers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push_back(now);
+    }
+
     /// Effective (interval, daily cap, paused_until) of an observed provider.
     fn adapted_budget(
         &self,
@@ -989,6 +1047,33 @@ mod tests {
             r.record_observation_outcome("chatgpt", true, t0);
         }
         assert_eq!(r.observation_status("chatgpt", t0), None);
+    }
+
+    #[test]
+    fn last_resort_offers_an_observed_provider_outside_its_interval() {
+        let r = observed_router(&[(0, 900, 2)]);
+        let t0 = Instant::now();
+        r.apply_observation(vec!["claude".into(), "chatgpt".into()], t0);
+        assert_eq!(
+            r.last_resort_observed(&["chatgpt".to_owned()], t0 + Duration::from_secs(1)),
+            Some("claude".to_owned())
+        );
+        r.record_observation_offer("claude", t0 + Duration::from_secs(1));
+        assert_eq!(
+            r.last_resort_observed(&["chatgpt".to_owned()], t0 + Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn last_resort_skips_listed_and_paused_providers() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        assert_eq!(r.last_resort_observed(&["claude".to_owned()], t0), None);
+        for _ in 0..3 {
+            r.record_observation_outcome("claude", false, t0);
+        }
+        assert_eq!(r.last_resort_observed(&[], t0), None);
     }
 
     #[test]
