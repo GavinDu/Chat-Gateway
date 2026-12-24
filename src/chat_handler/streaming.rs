@@ -218,6 +218,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 provider_sessions: &state_c.provider_sessions,
                 audit: &state_c.audit,
                 provider_guard: &state_c.provider_guard,
+                router: &state_c.router,
                 diagnostic_epoch,
                 request_id: &request_id_c,
                 idempotency_key: idempotency_key_c.as_deref(),
