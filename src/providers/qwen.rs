@@ -88,14 +88,65 @@ impl SiteAdapter for QwenAdapter {
 /// must also survive a settle window on the same document; a reload is
 /// detected by `performance.timeOrigin` changing, without writing anything
 /// into the page. On timeout carry on: the draft check still fails closed.
+///
+/// The first hydrated composer can belong to the layout rendered before the
+/// sign-in refresh and account lookups finish; the app then re-renders and
+/// drops a draft typed into it (live: typed at 2.7 s, account data loaded at
+/// ~6 s, no completion request was sent, #2144). So Qwen's own API traffic
+/// must also have been quiet for API_QUIET, observed through the engine's
+/// passive request/response hooks.
 const HYDRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const HYDRATION_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 const HYDRATION_SETTLE: std::time::Duration = std::time::Duration::from_millis(2500);
+const API_QUIET: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// Qwen's own API endpoints (chat and auth hosts), whose traffic shows the
+/// app is still loading the signed-in state.
+fn is_qwen_api(url: &str) -> bool {
+    ["https://chat.qwen.ai/api/", "https://auth.qwen.ai/api/"]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+}
+
+/// Quiet when no API activity was seen yet, or the last was `window` ago.
+fn api_quiet(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    window: std::time::Duration,
+) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= window)
+}
 /// `off` (not Qwen's origin: fixtures, other providers), `hydrated` or
 /// `pending`, plus the current document's time origin.
 pub(crate) const HYDRATED_COMPOSER_JS: &str = "(() => { const doc = performance.timeOrigin; if (location.origin !== 'https://chat.qwen.ai') return { state: 'off', doc }; const t = document.querySelector('textarea'); return { state: (t && Object.keys(t).some(k => k.startsWith('__reactProps$'))) ? 'hydrated' : 'pending', doc }; })()";
 
 async fn wait_for_hydrated_composer(page: &mut Page) {
+    let last_api = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let on_request = std::sync::Arc::clone(&last_api);
+    let request_hook = page.on_request(std::sync::Arc::new(move |info| {
+        if is_qwen_api(info.url.as_str()) {
+            if let Ok(mut last) = on_request.lock() {
+                *last = Some(std::time::Instant::now());
+            }
+        }
+    }));
+    let on_response = std::sync::Arc::clone(&last_api);
+    let response_hook = page.on_response(std::sync::Arc::new(move |info, _response| {
+        if is_qwen_api(info.url.as_str()) {
+            if let Ok(mut last) = on_response.lock() {
+                *last = Some(std::time::Instant::now());
+            }
+        }
+    }));
+    wait_for_settled_composer(page, &last_api).await;
+    page.off_request(request_hook);
+    page.off_response(response_hook);
+}
+
+async fn wait_for_settled_composer(
+    page: &mut Page,
+    last_api: &std::sync::Mutex<Option<std::time::Instant>>,
+) {
     let started = std::time::Instant::now();
     let mut document: Option<f64> = None;
     let mut reloads = 0u32;
@@ -119,7 +170,12 @@ async fn wait_for_hydrated_composer(page: &mut Page) {
         }
         if state == "hydrated" {
             let since = *hydrated_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= HYDRATION_SETTLE {
+            let quiet = api_quiet(
+                last_api.lock().map(|last| *last).unwrap_or(None),
+                std::time::Instant::now(),
+                API_QUIET,
+            );
+            if since.elapsed() >= HYDRATION_SETTLE && quiet {
                 tracing::info!(
                     provider = "qwen",
                     stage = "composer_hydration",
@@ -190,6 +246,36 @@ mod hydration_tests {
             "navigation must change the document identity"
         );
         assert_eq!(state(&page, &marker_only).0, "pending");
+    }
+}
+
+#[cfg(test)]
+mod api_quiet_tests {
+    use super::{api_quiet, is_qwen_api};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_qwen_chat_and_auth_api_urls_count() {
+        assert!(is_qwen_api("https://chat.qwen.ai/api/v2/users/status"));
+        assert!(is_qwen_api("https://auth.qwen.ai/api/v2/auths/refresh"));
+        assert!(!is_qwen_api("https://chat.qwen.ai/"));
+        assert!(!is_qwen_api("https://assets.alicdn.com/g/qwenweb/x.js"));
+        assert!(!is_qwen_api("https://app.adjust.world/session"));
+        assert!(!is_qwen_api("https://chat.qwen.ai.example.org/api/"));
+    }
+
+    #[test]
+    fn quiet_needs_the_whole_window_since_the_last_api_activity() {
+        let now = Instant::now();
+        let window = Duration::from_millis(2000);
+        assert!(api_quiet(None, now, window));
+        assert!(!api_quiet(Some(now), now, window));
+        assert!(!api_quiet(
+            Some(now),
+            now + Duration::from_millis(1999),
+            window
+        ));
+        assert!(api_quiet(Some(now), now + window, window));
     }
 }
 
