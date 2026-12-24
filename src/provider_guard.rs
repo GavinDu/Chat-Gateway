@@ -6,6 +6,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// A limit signal after fewer requests than this today says nothing about
+/// a daily total (rolling windows, temporary limits), so no cap is learned
+/// from it (#2133). Probing still stops for the rest of the day.
+const MIN_REQUESTS_TO_LEARN_CAP: u32 = 10;
+
 /// The configured daily_request_cap was reached; the provider was not contacted.
 #[derive(Debug)]
 pub struct DailyCapReachedError {
@@ -115,16 +120,9 @@ impl ProviderGuard {
                 entry.daily_requests = 0;
                 entry.effective_cap = entry.learned_cap;
             }
-            let mut cap = entry.effective_cap.unwrap_or(daily_cap);
-            if let Some(learned) = entry.learned_cap {
-                cap = cap.min(learned.max(1));
-            }
+            let cap = entry.effective_cap.unwrap_or(daily_cap);
             if entry.daily_requests >= cap {
                 let signalled_today = entry.limit_signal_day == Some(utc_day);
-                let ceiling = match entry.learned_cap {
-                    Some(learned) => ceiling.min(learned),
-                    None => ceiling,
-                };
                 if !signalled_today && cap < ceiling {
                     let raised = cap.saturating_add((cap / 2).max(1)).min(ceiling);
                     entry.effective_cap = Some(raised);
@@ -197,17 +195,26 @@ impl ProviderGuard {
         Ok(())
     }
 
-    /// A usage-limit or block signal from the provider (#2060): learn 90% of
-    /// today's request count as its cap and stop probing above it.
+    /// A usage-limit signal from the provider (#2060): learn 90% of today's
+    /// request count as its cap and stop probing for the rest of the day. A
+    /// later day starts at the learned cap and may probe above it again (#2133).
     pub fn record_limit_signal(&self, provider: &str) {
         if let Ok(mut map) = self.budgets.lock() {
             let Some(entry) = map.get_mut(provider) else {
                 return;
             };
+            entry.limit_signal_day = Some(current_utc_day());
+            if entry.daily_requests < MIN_REQUESTS_TO_LEARN_CAP {
+                tracing::warn!(
+                    provider,
+                    requests_today = entry.daily_requests,
+                    "provider limit signal: too few requests today to learn a cap (#2133)"
+                );
+                return;
+            }
             let learned = (entry.daily_requests.saturating_mul(9) / 10).max(1);
             entry.learned_cap = Some(learned);
             entry.effective_cap = Some(learned);
-            entry.limit_signal_day = Some(current_utc_day());
             tracing::warn!(
                 provider,
                 learned,
@@ -950,6 +957,49 @@ mod tests {
             .unwrap_err();
         assert!(err.downcast_ref::<DailyCapReachedError>().is_some());
         assert_eq!(guard.cap_status("learn", 10), Some((10, 9, Some(9))));
+    }
+
+    #[tokio::test]
+    async fn a_limit_signal_after_few_requests_learns_no_cap() {
+        let guard = ProviderGuard::default();
+        for _ in 0..3 {
+            guard
+                .wait_for_request_slot_probing("few", 1, 3, 100)
+                .await
+                .unwrap();
+        }
+        guard.record_limit_signal("few");
+        let err = guard
+            .wait_for_request_slot_probing("few", 1, 3, 100)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<DailyCapReachedError>().is_some());
+        assert_eq!(guard.cap_status("few", 3), Some((3, 3, None)));
+    }
+
+    #[tokio::test]
+    async fn a_learned_cap_probes_upward_again_on_a_later_day() {
+        let guard = ProviderGuard::default();
+        let yesterday = current_utc_day() - 1;
+        guard.budgets.lock().unwrap().insert(
+            "later".to_owned(),
+            ProviderBudget {
+                next_start: Instant::now(),
+                utc_day: yesterday,
+                daily_requests: 9,
+                effective_cap: Some(9),
+                learned_cap: Some(9),
+                limit_signal_day: Some(yesterday),
+                disabled_reason: None,
+            },
+        );
+        for _ in 0..10 {
+            guard
+                .wait_for_request_slot_probing("later", 1, 100, 1000)
+                .await
+                .unwrap();
+        }
+        assert_eq!(guard.cap_status("later", 100), Some((10, 13, Some(9))));
     }
 }
 
