@@ -30,6 +30,9 @@ struct ProviderBudget {
     utc_day: u64,
     daily_requests: u32,
     disabled_reason: Option<&'static str>,
+    effective_cap: Option<u32>,
+    limit_signal_day: Option<u64>,
+    learned_cap: Option<u32>,
 }
 
 /// A quota reservation is not an admitted request until its paced wait ends.
@@ -66,11 +69,24 @@ pub struct ProviderGuard {
 
 impl ProviderGuard {
     /// Reserve a paced request slot. Enforces a UTC-day cap before sending.
+    #[cfg(test)]
+    #[cfg(test)]
     pub async fn wait_for_request_slot(
         &self,
         provider: &str,
         min_interval_ms: u64,
         daily_cap: u32,
+    ) -> anyhow::Result<()> {
+        self.wait_for_request_slot_probing(provider, min_interval_ms, daily_cap, daily_cap)
+            .await
+    }
+
+    pub async fn wait_for_request_slot_probing(
+        &self,
+        provider: &str,
+        min_interval_ms: u64,
+        daily_cap: u32,
+        ceiling: u32,
     ) -> anyhow::Result<()> {
         if min_interval_ms == 0 || daily_cap == 0 {
             anyhow::bail!("provider pacing interval and daily cap must be greater than zero");
@@ -87,6 +103,9 @@ impl ProviderGuard {
                 utc_day,
                 daily_requests: 0,
                 disabled_reason: None,
+                effective_cap: None,
+                limit_signal_day: None,
+                learned_cap: None,
             });
             if let Some(reason) = entry.disabled_reason {
                 anyhow::bail!("provider '{provider}' is disabled: {reason}");
@@ -94,11 +113,32 @@ impl ProviderGuard {
             if entry.utc_day != utc_day {
                 entry.utc_day = utc_day;
                 entry.daily_requests = 0;
+                entry.effective_cap = entry.learned_cap;
             }
-            if entry.daily_requests >= daily_cap {
-                return Err(anyhow::Error::new(DailyCapReachedError {
-                    provider: provider.to_owned(),
-                }));
+            let mut cap = entry.effective_cap.unwrap_or(daily_cap);
+            if let Some(learned) = entry.learned_cap {
+                cap = cap.min(learned.max(1));
+            }
+            if entry.daily_requests >= cap {
+                let signalled_today = entry.limit_signal_day == Some(utc_day);
+                let ceiling = match entry.learned_cap {
+                    Some(learned) => ceiling.min(learned),
+                    None => ceiling,
+                };
+                if !signalled_today && cap < ceiling {
+                    let raised = cap.saturating_add((cap / 2).max(1)).min(ceiling);
+                    entry.effective_cap = Some(raised);
+                    tracing::info!(
+                        provider,
+                        from = cap,
+                        to = raised,
+                        "provider daily cap probed upward (#2060)"
+                    );
+                } else {
+                    return Err(anyhow::Error::new(DailyCapReachedError {
+                        provider: provider.to_owned(),
+                    }));
+                }
             }
             entry.daily_requests += 1;
             let scheduled = entry.next_start.max(now);
@@ -142,9 +182,11 @@ impl ProviderGuard {
             if entry.utc_day != today {
                 entry.utc_day = today;
                 entry.daily_requests = 0;
+                entry.effective_cap = entry.learned_cap;
             }
             if pending.utc_day != today {
-                if entry.daily_requests >= daily_cap {
+                let effective_cap = entry.effective_cap.unwrap_or(daily_cap);
+                if entry.daily_requests >= effective_cap {
                     anyhow::bail!("provider '{provider}' reached its daily request cap");
                 }
                 entry.daily_requests += 1;
@@ -155,6 +197,46 @@ impl ProviderGuard {
         Ok(())
     }
 
+    /// A usage-limit or block signal from the provider (#2060): learn 90% of
+    /// today's request count as its cap and stop probing above it.
+    pub fn record_limit_signal(&self, provider: &str) {
+        if let Ok(mut map) = self.budgets.lock() {
+            let Some(entry) = map.get_mut(provider) else {
+                return;
+            };
+            let learned = (entry.daily_requests.saturating_mul(9) / 10).max(1);
+            entry.learned_cap = Some(learned);
+            entry.effective_cap = Some(learned);
+            entry.limit_signal_day = Some(current_utc_day());
+            tracing::warn!(
+                provider,
+                learned,
+                "provider limit signal: learned daily cap (#2060)"
+            );
+        }
+    }
+
+    /// (requests_today, effective_cap, learned_cap) for /health; None when unknown.
+    pub fn cap_status(
+        &self,
+        provider: &str,
+        configured_cap: u32,
+    ) -> Option<(u32, u32, Option<u32>)> {
+        let map = self.budgets.lock().ok()?;
+        let entry = map.get(provider)?;
+        let today = current_utc_day();
+        let requests_today = if entry.utc_day == today {
+            entry.daily_requests
+        } else {
+            0
+        };
+        Some((
+            requests_today,
+            entry.effective_cap.unwrap_or(configured_cap),
+            entry.learned_cap,
+        ))
+    }
+
     pub fn disable_provider(&self, provider: &str, reason: &'static str) {
         if let Ok(mut map) = self.budgets.lock() {
             let entry = map.entry(provider.to_owned()).or_insert(ProviderBudget {
@@ -162,6 +244,9 @@ impl ProviderGuard {
                 utc_day: current_utc_day(),
                 daily_requests: 0,
                 disabled_reason: None,
+                effective_cap: None,
+                limit_signal_day: None,
+                learned_cap: None,
             });
             entry.disabled_reason = Some(reason);
         }
@@ -531,6 +616,9 @@ mod tests {
                 next_start: Instant::now(),
                 utc_day: old_day,
                 daily_requests: 1,
+                effective_cap: None,
+                learned_cap: None,
+                limit_signal_day: None,
                 disabled_reason: None,
             },
         );
@@ -816,6 +904,52 @@ mod tests {
             Some("challenge page detected")
         );
         assert_eq!(second.provider_disabled_reason("provider-a"), None);
+    }
+
+    #[tokio::test]
+    async fn cap_probes_upward_without_a_limit_signal() {
+        let guard = ProviderGuard::default();
+        for _ in 0..4 {
+            guard
+                .wait_for_request_slot_probing("probe-up", 1, 2, 10)
+                .await
+                .unwrap();
+        }
+        assert_eq!(guard.cap_status("probe-up", 2), Some((4, 4, None)));
+    }
+
+    #[tokio::test]
+    async fn cap_does_not_probe_without_a_ceiling() {
+        let guard = ProviderGuard::default();
+        for _ in 0..2 {
+            guard
+                .wait_for_request_slot_probing("no-ceiling", 1, 2, 2)
+                .await
+                .unwrap();
+        }
+        let err = guard
+            .wait_for_request_slot_probing("no-ceiling", 1, 2, 2)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<DailyCapReachedError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn limit_signal_learns_ninety_percent_and_stops_probing() {
+        let guard = ProviderGuard::default();
+        for _ in 0..10 {
+            guard
+                .wait_for_request_slot_probing("learn", 1, 10, 100)
+                .await
+                .unwrap();
+        }
+        guard.record_limit_signal("learn");
+        let err = guard
+            .wait_for_request_slot_probing("learn", 1, 10, 100)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<DailyCapReachedError>().is_some());
+        assert_eq!(guard.cap_status("learn", 10), Some((10, 9, Some(9))));
     }
 }
 

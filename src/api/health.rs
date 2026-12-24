@@ -29,6 +29,12 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoRespo
                 "last_session_error": session.last_error,
                 "challenge_disabled": challenge_disabled_reason.is_some(),
                 "challenge_disabled_reason": challenge_disabled_reason,
+                "cap": state.provider_guard.cap_status(&p.name, p.daily_request_cap).map(|(requests_today, effective_cap, learned_cap)| serde_json::json!({
+                    "requests_today": requests_today,
+                    "effective_cap": effective_cap,
+                    "learned_cap": learned_cap,
+                    "ceiling": p.cap_probe_ceiling.unwrap_or(p.daily_request_cap).max(p.daily_request_cap),
+                })),
             })
         })
         .collect::<Vec<_>>();

@@ -138,6 +138,7 @@ pub(super) async fn json_provider_response(
         record_safe_attempt_failure(AttemptFailure {
             provider_sessions: &state.provider_sessions,
             audit: &state.audit,
+            provider_guard: &state.provider_guard,
             diagnostic_epoch,
             request_id,
             idempotency_key,

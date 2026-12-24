@@ -1388,10 +1388,14 @@ pub(crate) async fn acquire_candidate_permit(
     let pacing_started = Instant::now();
     let paced = state
         .provider_guard
-        .wait_for_request_slot(
+        .wait_for_request_slot_probing(
             provider,
             config.min_request_interval_ms,
             config.daily_request_cap,
+            config
+                .cap_probe_ceiling
+                .unwrap_or(config.daily_request_cap)
+                .max(config.daily_request_cap),
         )
         .await;
     state.metrics.record_chat_phase(

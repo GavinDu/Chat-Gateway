@@ -258,6 +258,12 @@ pub struct ProviderConfig {
     /// Maximum provider sends per UTC day; zero is invalid.
     #[serde(default = "default_provider_daily_cap")]
     pub daily_request_cap: u32,
+    /// Hard maximum for cap probing (#2060). When set above
+    /// `daily_request_cap`, a provider that reaches its effective cap with no
+    /// usage-limit signal today gets 50% more requests, up to this ceiling.
+    /// Unset: the cap stays fixed at `daily_request_cap`.
+    #[serde(default)]
+    pub cap_probe_ceiling: Option<u32>,
     /// Observation mode (#2102): an unstable provider is offered to "auto"
     /// only through a rate-limited rotation of its own.
     #[serde(default)]
@@ -768,6 +774,14 @@ mod tests {
         );
         let error = cfg.validate().unwrap_err().to_string();
         assert!(error.contains("providers[qwen].observation"), "{error}");
+    }
+
+    #[test]
+    fn cap_probe_ceiling_defaults_to_none_and_parses() {
+        let cfg = config("providers:\n  - name: gemini\n");
+        assert_eq!(cfg.providers[0].cap_probe_ceiling, None);
+        let cfg = config("providers:\n  - name: gemini\n    cap_probe_ceiling: 1000\n");
+        assert_eq!(cfg.providers[0].cap_probe_ceiling, Some(1000));
     }
 
     #[test]
