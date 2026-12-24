@@ -208,10 +208,11 @@ impl PageSession {
         session_file: Option<&session::SessionFile>,
     ) -> Result<()> {
         // Pinned Obscura ReadableStream lacks underlyingSource.pull(). Only
-        // ChatGPT may receive the shape-gated compatibility preload, and it
+        // ChatGPT and Qwen (its completion stream is re-wrapped in a pull
+        // source, #2144) receive the shape-gated compatibility preload, and it
         // must run before page scripts (including on the storage reload).
         // The JS itself also verifies the exact HTTPS first-party origin.
-        if provider == Provider::ChatGPT {
+        if provider == Provider::ChatGPT || provider == Provider::Qwen {
             page.add_preload_script(include_str!("chatgpt_streams.js"));
         }
         if provider == Provider::Qwen {
@@ -940,9 +941,9 @@ mod chatgpt_stream_preload_tests {
     #[tokio::test]
     async fn pinned_obscura_preload_runs_before_author_scripts_and_unblocks_pull() {
         // The *only* host bypass lives in this in-memory data: fixture.
-        // Production always evaluates the exact HTTPS ChatGPT origin guard.
+        // Production always evaluates the exact HTTPS ChatGPT/Qwen origin guard.
         let original = include_str!("chatgpt_streams.js");
-        let origin_guard = "  if (typeof location === 'undefined' || location.protocol !== 'https:' ||\n      !['chatgpt.com', 'www.chatgpt.com'].includes(location.hostname) ||\n      !['', '443'].includes(String(location.port || ''))) return;";
+        let origin_guard = "  if (typeof location === 'undefined' || location.protocol !== 'https:' ||\n      !(['chatgpt.com', 'www.chatgpt.com'].includes(location.hostname) ||\n        location.hostname === 'chat.qwen.ai') ||\n      !['', '443'].includes(String(location.port || ''))) return;";
         assert!(original.contains(origin_guard));
         let fixture_script = original.replacen(origin_guard, "", 1);
         let browser = obscura_core::Browser::builder()
