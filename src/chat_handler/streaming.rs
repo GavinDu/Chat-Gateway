@@ -217,6 +217,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
             record_safe_attempt_failure(AttemptFailure {
                 provider_sessions: &state_c.provider_sessions,
                 audit: &state_c.audit,
+                provider_guard: &state_c.provider_guard,
                 diagnostic_epoch,
                 request_id: &request_id_c,
                 idempotency_key: idempotency_key_c.as_deref(),
