@@ -19,6 +19,22 @@ mod streaming;
 use json::json_provider_response;
 use streaming::streamed_provider_response;
 
+/// An observation offer (#2134) that is refunded unless the observed
+/// provider was admitted for an attempt in this request.
+struct ObservationOffer {
+    router: crate::router::ProviderRouter,
+    provider: String,
+    admitted: bool,
+}
+
+impl Drop for ObservationOffer {
+    fn drop(&mut self) {
+        if !self.admitted {
+            self.router.refund_observation(&self.provider);
+        }
+    }
+}
+
 /// Owned SSE attempt state. Moving it outside the routing loop ensures the
 /// provider permit is held by the stream and released on client cancellation.
 struct StreamingAttempt {
@@ -836,6 +852,20 @@ pub(super) async fn run(
         &req.messages,
     );
     let mut candidates = candidates;
+    // "auto" put an observed provider in the list only with an offer;
+    // refund it unless that provider is actually admitted (#2134).
+    let mut observation_offer = if req.model.trim().eq_ignore_ascii_case("auto") {
+        candidates
+            .iter()
+            .find(|name| state.router.is_observed(name))
+            .map(|name| ObservationOffer {
+                router: state.router.clone(),
+                provider: name.clone(),
+                admitted: false,
+            })
+    } else {
+        None
+    };
     // A conversation with stored history may continue in a provider thread
     // that receives only the new turn, so its full prompt size says nothing.
     // This runs before the refusal order, which outranks speed.
@@ -975,6 +1005,11 @@ pub(super) async fn run(
             .await
             {
                 Ok(attempt) => {
+                    if let Some(offer) = observation_offer.as_mut() {
+                        if offer.provider == provider_name {
+                            offer.admitted = true;
+                        }
+                    }
                     let mut attempt = attempt.with_tool_protocol(req.tool_set.as_ref(), agent_turn);
                     // A provider composer truncates input over its limit
                     // (#2108). Fit the replay by omitting the oldest turns;
