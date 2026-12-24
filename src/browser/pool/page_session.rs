@@ -259,9 +259,10 @@ impl PageSession {
 const QWEN_NAVIGATION_PROBE_JS: &str = include_str!("qwen_navigation_probe.js");
 const QWEN_NAVIGATION_PROBE_READ_JS: &str = "(() => { try { const v = sessionStorage.getItem('__cg_nav_probe'); sessionStorage.removeItem('__cg_nav_probe'); if (v) return v; } catch (_) {} const m = globalThis.__cg_nav_probe; if (Array.isArray(m) && m.length) { try { delete globalThis.__cg_nav_probe; } catch (_) {} return JSON.stringify(m); } return null; })()";
 
-/// Log (and clear) the content-free Qwen navigation probe: API names, a
-/// same-address flag, document time origins and public bundle positions.
-pub(super) fn log_qwen_navigation_probe(
+/// Log (and clear) the content-free Qwen navigation probe: API names (or
+/// error type and quoted identifier), a same-address flag, document time
+/// origins and public bundle positions.
+pub(crate) fn log_qwen_navigation_probe(
     page: &obscura_core::Page,
     stage: &'static str,
     opened: bool,
@@ -279,7 +280,7 @@ pub(super) fn log_qwen_navigation_probe(
         stage,
         opened,
         navigations = navigations.as_str(),
-        "provider page initiated its own navigations (content-free probe)"
+        "provider page navigations and page errors (content-free probe)"
     );
 }
 
@@ -1022,6 +1023,37 @@ mod qwen_navigation_probe_tests {
         assert!(clean.contains("\"api\":\"reload\""), "{clean}");
         assert!(clean.contains("\"api\":\"href\""), "{clean}");
         assert!(!clean.contains("private-target"));
+    }
+
+    #[tokio::test]
+    async fn probe_records_page_errors_without_message_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<p>fixture</p>").await.unwrap();
+        let ungated = super::QWEN_NAVIGATION_PROBE_JS.replace(
+            "if (location.origin !== 'https://chat.qwen.ai') return;",
+            "",
+        );
+        page.evaluate(&ungated);
+        page.evaluate(
+            "(() => { const e = new TypeError(\"private-text reading 'queryUsageAndQuota'\"); dispatchEvent(new ErrorEvent('error', { error: e, message: e.message })); Promise.reject(new RangeError('private-reason')); })()",
+        );
+        crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(100))
+            .await;
+        let raw = page.evaluate(super::QWEN_NAVIGATION_PROBE_READ_JS);
+        let clean = super::sanitize_navigation_probe(raw.as_str().unwrap_or("[]"));
+        assert!(
+            clean.contains("\"api\":\"error:TypeError:queryUsageAndQuota\""),
+            "{clean}"
+        );
+        assert!(
+            clean.contains("\"api\":\"rejection:RangeError\""),
+            "{clean}"
+        );
+        assert!(!clean.contains("private"), "{clean}");
     }
 
     #[tokio::test]

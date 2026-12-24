@@ -30,6 +30,7 @@ mod navigation;
 mod page_cache;
 #[path = "pool/page_session.rs"]
 mod page_session;
+pub(crate) use page_session::log_qwen_navigation_probe;
 #[path = "pool/supervisor.rs"]
 mod supervisor;
 #[path = "pool/worker.rs"]
