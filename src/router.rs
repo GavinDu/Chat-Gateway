@@ -80,6 +80,23 @@ impl ProviderRouter {
             .filter(|observation| observation.enabled)
     }
 
+    /// True when `name` is under observation (#2102).
+    pub(crate) fn is_observed(&self, name: &str) -> bool {
+        self.observation_for(name).is_some()
+    }
+
+    /// Give back the newest observation offer of `name` (#2134): "auto"
+    /// offered it, but the request never dispatched to it.
+    pub(crate) fn refund_observation(&self, name: &str) {
+        let mut offers = self
+            .observed_offers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(history) = offers.get_mut(&name.to_ascii_lowercase()) {
+            history.pop_back();
+        }
+    }
+
     /// Read-only budget view for an observed provider; `None` when the
     /// provider is not observed. Never records an offer.
     pub(crate) fn observation_status(&self, name: &str, now: Instant) -> Option<ObservationStatus> {
@@ -235,7 +252,14 @@ impl ProviderRouter {
                     .position(|candidate| candidate == &previous_provider)
                 {
                     let first = candidates.remove(position);
-                    candidates.insert(0, first);
+                    // An observed provider "auto" just offered keeps first
+                    // place; affinity goes right behind it (#2134).
+                    let slot = usize::from(
+                        candidates
+                            .first()
+                            .is_some_and(|head| self.observation_for(head).is_some()),
+                    );
+                    candidates.insert(slot, first);
                 }
             }
         }
@@ -363,7 +387,14 @@ impl ProviderRouter {
                     .position(|candidate| candidate == &previous_provider)
                 {
                     let first = candidates.remove(position);
-                    candidates.insert(0, first);
+                    // An observed provider "auto" just offered keeps first
+                    // place; affinity goes right behind it (#2134).
+                    let slot = usize::from(
+                        candidates
+                            .first()
+                            .is_some_and(|head| self.observation_for(head).is_some()),
+                    );
+                    candidates.insert(slot, first);
                 }
             }
         }
@@ -782,6 +813,29 @@ mod tests {
             .unwrap();
         assert_eq!(s2.offers_last_24h, 2);
         assert_eq!(s2.next_offer_in_seconds, 24 * 3600 - 1000);
+    }
+
+    #[test]
+    fn a_refunded_offer_can_be_offered_again_at_once() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        assert_eq!(
+            r.apply_observation(both(), t0).first().map(String::as_str),
+            Some("claude")
+        );
+        assert_eq!(
+            r.apply_observation(both(), t0 + Duration::from_secs(1)),
+            vec!["chatgpt"]
+        );
+        r.refund_observation("claude");
+        assert_eq!(
+            r.apply_observation(both(), t0 + Duration::from_secs(2))
+                .first()
+                .map(String::as_str),
+            Some("claude")
+        );
+        assert!(r.is_observed("claude"));
+        assert!(!r.is_observed("chatgpt"));
     }
 
     #[test]
