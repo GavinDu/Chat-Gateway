@@ -2573,6 +2573,11 @@ fn chatgpt_reply_source_error_code(
         .and_then(|source| source.error_code().map(str::to_owned))
 }
 
+/// Sent once into the same Meta AI chat when a turn shows no reply
+/// (#2143): the owner found that a plain "continue" makes Meta AI answer.
+/// The request itself is never reworded.
+const SAME_THREAD_FOLLOW_UP: &str = "continue";
+
 #[allow(clippy::too_many_arguments)]
 async fn run_send_loop(
     adapter: Arc<dyn SiteAdapter>,
@@ -2813,6 +2818,9 @@ async fn run_send_loop(
     let mut last_code_blindness: Option<String> = None;
     // Latest reply-control snapshot from the authoritative final probe.
     let mut last_reply_controls: Option<String> = None;
+    let mut refusal_baseline = baseline_probe.provider_refusals;
+    let mut empty_baseline = baseline_probe.empty_replies;
+    let mut same_thread_follow_up_sent = false;
 
     loop {
         if chunks.is_closed() {
@@ -3034,7 +3042,26 @@ async fn run_send_loop(
         // after the pre-send baseline). No reply will follow: end now with a
         // typed error so the slot is released and the pool can fail over,
         // instead of holding the provider until the generation timeout.
-        if probe.provider_refusals > baseline_probe.provider_refusals {
+        if probe.provider_refusals > refusal_baseline {
+            if adapter.name() == "metaai" && !same_thread_follow_up_sent && !emitted_content_yet {
+                same_thread_follow_up_sent = true;
+                tracing::warn!(
+                    provider = adapter.name(),
+                    request_id = ?loop_request_id,
+                    polls = poll_count,
+                    "turn shows no reply; sending one same-thread follow-up (#2143)"
+                );
+                let sent = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    adapter.send_prompt(page, SAME_THREAD_FOLLOW_UP),
+                )
+                .await;
+                if matches!(sent, Ok(Ok(()))) {
+                    refusal_baseline = probe.provider_refusals;
+                    empty_baseline = probe.empty_replies;
+                    continue;
+                }
+            }
             tracing::warn!(
                 provider = adapter.name(),
                 request_id = ?loop_request_id,
@@ -3072,7 +3099,26 @@ async fn run_send_loop(
         }
         // The provider finished this turn without an answer (#2035). Nothing
         // more will come, so end it now and let the pool retry or fail over.
-        if probe.empty_replies > baseline_probe.empty_replies {
+        if probe.empty_replies > empty_baseline {
+            if adapter.name() == "metaai" && !same_thread_follow_up_sent && !emitted_content_yet {
+                same_thread_follow_up_sent = true;
+                tracing::warn!(
+                    provider = adapter.name(),
+                    request_id = ?loop_request_id,
+                    polls = poll_count,
+                    "turn shows no reply; sending one same-thread follow-up (#2143)"
+                );
+                let sent = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    adapter.send_prompt(page, SAME_THREAD_FOLLOW_UP),
+                )
+                .await;
+                if matches!(sent, Ok(Ok(()))) {
+                    refusal_baseline = probe.provider_refusals;
+                    empty_baseline = probe.empty_replies;
+                    continue;
+                }
+            }
             tracing::warn!(
                 provider = adapter.name(),
                 request_id = ?loop_request_id,
@@ -5485,6 +5531,8 @@ mod provider_refusal_send_terminal_tests {
         placeholder: bool,
         /// Page counter the bridge raises after Send.
         counter: &'static str,
+        answer_on_follow_up: bool,
+        sends: Arc<std::sync::atomic::AtomicU32>,
     }
 
     #[async_trait::async_trait(?Send)]
@@ -5498,7 +5546,12 @@ mod provider_refusal_send_terminal_tests {
         async fn discover_models(&self, _page: &mut Page) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
-        async fn send_prompt(&self, page: &mut Page, _prompt: &str) -> Result<()> {
+        async fn send_prompt(&self, page: &mut Page, prompt: &str) -> Result<()> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.answer_on_follow_up && prompt == "continue" {
+                page.evaluate(r#"document.body.insertAdjacentHTML('beforeend', '<article><div class="answer">synthetic continued answer</div></article>')"#);
+                return Ok(());
+            }
             if self.placeholder {
                 page.evaluate(
                     r#"document.body.insertAdjacentHTML('beforeend', '<article><div class="answer"></div></article>')"#,
@@ -5526,14 +5579,17 @@ mod provider_refusal_send_terminal_tests {
     }
 
     async fn run(placeholder: bool, prior_refusals: u32) -> (anyhow::Error, Duration) {
-        run_with(placeholder, prior_refusals, "ProviderRefusals").await
+        let (result, elapsed, _) =
+            run_with(placeholder, prior_refusals, "ProviderRefusals", false).await;
+        (result.expect_err("refused turn must not succeed"), elapsed)
     }
 
     async fn run_with(
         placeholder: bool,
         prior_refusals: u32,
         counter: &'static str,
-    ) -> (anyhow::Error, Duration) {
+        answer_on_follow_up: bool,
+    ) -> (Result<String, anyhow::Error>, Duration, u32) {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
             .build()
@@ -5547,10 +5603,13 @@ mod provider_refusal_send_terminal_tests {
         page.evaluate(&format!(
             "globalThis.__chatGateway{counter} = {prior_refusals}"
         ));
+        let sends = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let adapter: Arc<dyn SiteAdapter> = Arc::new(RefusingAdapter {
             cfg: serde_yaml::from_str("name: metaai").unwrap(),
             placeholder,
             counter,
+            answer_on_follow_up,
+            sends: sends.clone(),
         });
         let (sender, mut receiver) = mpsc::channel(8);
         let started = Instant::now();
@@ -5569,24 +5628,59 @@ mod provider_refusal_send_terminal_tests {
             sender,
         )
         .await;
-        let error = receiver
-            .recv()
-            .await
-            .expect("refused turn must produce a terminal result")
-            .expect_err("refused turn must not succeed");
-        (error, started.elapsed())
+        let mut text = String::new();
+        let mut failure = None;
+        while let Some(item) = receiver.recv().await {
+            match item {
+                Ok(chunk) => text.push_str(&format!("{chunk:?}")),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        (
+            failure.map_or(Ok(text), Err),
+            started.elapsed(),
+            sends.load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     #[tokio::test]
     async fn a_turn_that_finished_without_an_answer_ends_at_once_and_is_no_refusal() {
         for (placeholder, prior) in [(false, 0), (true, 2)] {
-            let (error, elapsed) = run_with(placeholder, prior, "EmptyReplies").await;
+            let (result, elapsed, sends) =
+                run_with(placeholder, prior, "EmptyReplies", false).await;
+            let error = result.expect_err("empty turn must not succeed");
             assert!(error.to_string().contains("without an answer"), "{error}");
             assert!(error
                 .downcast_ref::<common::ProviderRefusedError>()
                 .is_none());
+            assert_eq!(sends, 2, "one same-thread follow-up");
             assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_turn_is_answered_after_one_same_thread_follow_up() {
+        let (result, elapsed, sends) = run_with(false, 0, "ProviderRefusals", true).await;
+        let text = result.expect("the follow-up answer is returned");
+        assert!(text.contains("synthetic continued answer"), "{text}");
+        assert_eq!(sends, 2);
+        assert!(elapsed < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_turn_refused_again_after_the_follow_up_ends_with_the_typed_error() {
+        let (result, _, sends) = run_with(false, 0, "ProviderRefusals", false).await;
+        let error = result.expect_err("still refused");
+        assert!(
+            error
+                .downcast_ref::<common::ProviderRefusedError>()
+                .is_some(),
+            "{error}"
+        );
+        assert_eq!(sends, 2);
     }
 
     #[tokio::test]
