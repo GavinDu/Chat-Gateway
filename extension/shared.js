@@ -413,7 +413,15 @@ async function cookieSnapshotVersion(snapshot, scope) {
   if (!crypto.subtle?.digest || typeof TextEncoder === "undefined") return null;
   const ordered = [...snapshot.cookies].sort((a, b) =>
     (a.domain + "/" + a.path + "/" + a.name).localeCompare(b.domain + "/" + b.path + "/" + b.name));
-  const encoded = new TextEncoder().encode(JSON.stringify([scope, ordered]));
+  // Qwen rotates its sign-in in allowlisted localStorage while cookies can
+  // stay the same (#2156): the digest must change with it, or the rotation is
+  // reported "unchanged" and the gateway keeps a revoked token. Providers
+  // without allowlisted storage keep their existing cookie-only digest.
+  const storage = snapshot.local_storage && typeof snapshot.local_storage === "object"
+    ? Object.keys(snapshot.local_storage).sort().map(key => [key, String(snapshot.local_storage[key])])
+    : [];
+  const parts = storage.length > 0 ? [scope, ordered, storage] : [scope, ordered];
+  const encoded = new TextEncoder().encode(JSON.stringify(parts));
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", encoded));
   return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
