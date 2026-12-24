@@ -530,7 +530,11 @@ where
     let tasks: Vec<usize> = (first_kept..kept.len())
         .filter(|&index| kept[index].role.eq_ignore_ascii_case("user"))
         .collect();
-    for _ in 0..8 {
+    // When the excess is larger than any one message (an agent turn that
+    // read several large files), shorten the largest messages in turn, each
+    // down to SHORTENED_FLOOR characters, until the prompt fits.
+    const SHORTENED_FLOOR: usize = 1024;
+    for _ in 0..kept.len() + 8 {
         let prompt = render(&kept);
         let excess = prompt.chars().count().saturating_sub(max_chars);
         if excess == 0 {
@@ -546,10 +550,14 @@ where
         let content = &kept[largest].content;
         let length = content.chars().count();
         // Escaping can grow the rendered text; cut a margin beyond the excess.
-        let cut = excess + excess / 4 + 256;
-        if cut + 512 >= length {
+        let wanted = excess + excess / 4 + 256;
+        let available = length.saturating_sub(SHORTENED_FLOOR);
+        // The marker itself costs about 80 characters; a cut smaller than
+        // that cannot shrink the message.
+        if available < 256 {
             return None;
         }
+        let cut = wanted.min(available);
         let keep = length - cut;
         let head: String = content.chars().take(keep * 3 / 5).collect();
         let tail: String = content
@@ -1626,6 +1634,32 @@ mod fit_replay_tests {
         assert!(prompt.contains("the task"), "original task dropped");
         assert!(prompt.contains("Continue the same task."));
         assert!(prompt.contains("result 10"));
+    }
+
+    #[test]
+    fn several_large_tool_results_are_each_shortened_until_the_prompt_fits() {
+        let mut messages = vec![
+            message("system", "client instructions"),
+            message("user", "the task"),
+            message("assistant", "reading files"),
+        ];
+        for index in 0..5 {
+            messages.push(message(
+                "tool",
+                &format!("file {index} {}", "x".repeat(20_000)),
+            ));
+        }
+        let limit = 31_000;
+        let (prompt, _) = fit_replay_messages(&messages, limit, render_prompt).unwrap();
+        assert!(prompt.chars().count() <= limit);
+        assert!(prompt.contains("the task"));
+        assert!(prompt.contains("client instructions"));
+        for index in 0..5 {
+            assert!(
+                prompt.contains(&format!("file {index} ")),
+                "file {index} lost entirely"
+            );
+        }
     }
 
     #[test]
