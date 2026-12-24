@@ -71,3 +71,21 @@ accessors. Reads by the page see the real values.
 `xhr_survives_page_installed_getter_only_response_accessors` (gateway) fails
 with the old assignments ("Cannot set property readyState ... which has only a
 getter") and passes with this change. No provider network or account is used.
+
+## obscura-js: XHR state lives behind prototype accessors
+
+Native `XMLHttpRequest` keeps its state in internal slots behind getter/setter
+accessors on `XMLHttpRequest.prototype` (handlers such as `onload` on
+`XMLHttpRequestEventTarget.prototype`), and its own algorithms read the slots.
+Obscura had no such accessors. Alibaba's tracker on chat.qwen.ai wraps the
+native accessors and calls the original descriptor's `get`/`set`; with no
+original descriptor `new XMLHttpRequest()` threw, so no Qwen API call could
+run and the signed-in page never rendered its composer (gateway #2144).
+
+The state now lives in a `WeakMap` behind accessors defined on the prototypes;
+Obscura's XHR code reads the internal state, never the page-visible
+properties. A network error now reaches DONE through `_setReadyState`, so
+`onreadystatechange` is notified as in browsers.
+`xhr_works_through_page_wrappers_of_native_accessors` (gateway) throws on
+`new XMLHttpRequest()` without this change. No provider network or account is
+used.

@@ -210,7 +210,11 @@ mod xhr_page_accessor_tests {
         page.goto("data:text/html,<p>fixture</p>").await.unwrap();
         let opened = page.evaluate(
             r#"(() => {
+                // The page keeps the original descriptors, as a monitoring SDK
+                // does, and reads the real state through them.
+                const original = {};
                 for (const name of ['readyState', 'status', 'statusText', 'responseText', 'responseURL', 'response']) {
+                    original[name] = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, name);
                     Object.defineProperty(XMLHttpRequest.prototype, name, { get() { return 'page-accessor'; }, configurable: true });
                 }
                 window.__xhr = null;
@@ -218,8 +222,13 @@ mod xhr_page_accessor_tests {
                     const x = new XMLHttpRequest();
                     // A refused address exercises the completion path offline.
                     x.open('GET', 'http://127.0.0.1:9/refused');
-                    const afterOpen = x.readyState;
-                    x.onloadend = () => { window.__xhr = { done: x.readyState, status: x.status }; };
+                    const afterOpen = original.readyState.get.call(x);
+                    x.onloadend = () => {
+                        window.__xhr = {
+                            done: original.readyState.get.call(x),
+                            status: original.status.get.call(x),
+                        };
+                    };
                     x.send();
                     return afterOpen;
                 } catch (e) {
@@ -238,5 +247,56 @@ mod xhr_page_accessor_tests {
         let result = page.evaluate("window.__xhr");
         assert_eq!(result["done"].as_f64(), Some(4.0), "{result}");
         assert_eq!(result["status"].as_f64(), Some(0.0), "{result}");
+    }
+
+    /// Alibaba's tracker on chat.qwen.ai wraps native XHR prototype accessors
+    /// and calls the original descriptor's get/set. Obscura had no prototype
+    /// accessors, so `new XMLHttpRequest()` threw on the live page (#2144).
+    #[tokio::test]
+    async fn xhr_works_through_page_wrappers_of_native_accessors() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<p>fixture</p>").await.unwrap();
+        let opened = page.evaluate(
+            r#"(() => {
+                const proto = XMLHttpRequest.prototype;
+                const base = {};
+                for (const name of ['responseType', 'readyState', 'onreadystatechange']) {
+                    base[name] = Object.getOwnPropertyDescriptor(proto, name);
+                    Object.defineProperty(proto, name, {
+                        get() { return base[name].get.call(this); },
+                        set: base[name].set ? function (value) { base[name].set.call(this, value); } : undefined,
+                        configurable: true,
+                    });
+                }
+                window.__xhr = null;
+                try {
+                    const x = new XMLHttpRequest();
+                    x.responseType = 'json';
+                    x.open('GET', 'http://127.0.0.1:9/refused');
+                    x.onreadystatechange = () => {
+                        if (x.readyState === 4) window.__xhr = { done: x.readyState, type: x.responseType };
+                    };
+                    x.send();
+                    return x.readyState;
+                } catch (e) {
+                    return 'throw: ' + e.message;
+                }
+            })()"#,
+        );
+        assert_eq!(opened.as_f64(), Some(1.0), "{opened}");
+        for _ in 0..40 {
+            crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(50))
+                .await;
+            if !page.evaluate("window.__xhr").is_null() {
+                break;
+            }
+        }
+        let result = page.evaluate("window.__xhr");
+        assert_eq!(result["done"].as_f64(), Some(4.0), "{result}");
+        assert_eq!(result["type"].as_str(), Some("json"), "{result}");
     }
 }

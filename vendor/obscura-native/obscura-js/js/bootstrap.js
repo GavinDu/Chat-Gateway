@@ -8810,14 +8810,21 @@ if (typeof Headers === "undefined") {
   };
 }
 
-// Page monitoring SDKs (live: Alibaba's AES API tracker on chat.qwen.ai)
-// install getter-only accessors for XHR response fields on the prototype.
-// Assigning to an inherited getter-only accessor throws in strict code, so
-// every XHR on such a page failed ("Network Error" to axios). Native XHR
-// keeps this state internally; define own data properties instead so a
-// page accessor can never break Obscura's own bookkeeping.
+// Native XHR keeps its state in internal slots behind accessors on the
+// prototype, and its own algorithms read the slots, never the page-visible
+// properties. Page monitoring SDKs (live: Alibaba's tracker on chat.qwen.ai)
+// replace those accessors, or wrap them and call the original descriptor's
+// get/set; without real prototype accessors `new XMLHttpRequest()` threw and
+// every XHR on such a page failed (gateway #2084, #2095, #2144).
+const _xhrState = new WeakMap();
 function _xhrSetState(xhr, name, value) {
-  Object.defineProperty(xhr, name, { value, writable: true, configurable: true, enumerable: true });
+  let state = _xhrState.get(xhr);
+  if (!state) { state = {}; _xhrState.set(xhr, state); }
+  state[name] = value;
+}
+function _xhrGet(xhr, name) {
+  const state = _xhrState.get(xhr);
+  return state ? state[name] : undefined;
 }
 
 // XMLHttpRequestEventTarget: spec-required ancestor for XHR EventTarget methods.
@@ -8871,25 +8878,20 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     _xhrSetState(this, 'responseText', "");
     _xhrSetState(this, 'responseXML', null);
     _xhrSetState(this, 'responseURL', "");
-    this.responseType = "";
+    _xhrSetState(this, 'responseType', "");
     _xhrSetState(this, 'response', null);
-    this.timeout = 0;
-    this.withCredentials = false;
-    this.upload = { addEventListener(){}, removeEventListener(){} };
+    _xhrSetState(this, 'timeout', 0);
+    _xhrSetState(this, 'withCredentials', false);
+    _xhrSetState(this, 'upload', { addEventListener(){}, removeEventListener(){} });
     this._method = "GET";
     this._url = "";
     this._headers = {};
     this._responseHeaders = {};
     this._aborted = false;
     this._listeners = {};
-    this.onreadystatechange = null;
-    this.onload = null;
-    this.onerror = null;
-    this.onabort = null;
-    this.onprogress = null;
-    this.ontimeout = null;
-    this.onloadstart = null;
-    this.onloadend = null;
+    for (const handler of ['onreadystatechange', 'onload', 'onerror', 'onabort', 'onprogress', 'ontimeout', 'onloadstart', 'onloadend']) {
+      _xhrSetState(this, handler, null);
+    }
   }
 
   open(method, url, async_) {
@@ -8926,7 +8928,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   overrideMimeType(mime) { this._overrideMime = mime; }
 
   send(body) {
-    if (this.readyState !== 1) return;
+    if (_xhrGet(this, 'readyState') !== 1) return;
     if (this._aborted) return;
 
     const xhr = this;
@@ -8940,7 +8942,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       headers: this._headers,
       body: body || undefined,
       mode: 'cors',
-      credentials: this.withCredentials ? 'include' : 'same-origin',
+      credentials: _xhrGet(this, 'withCredentials') ? 'include' : 'same-origin',
     }, 'XHR').then(async (resp) => {
       if (xhr._aborted) return;
 
@@ -8964,8 +8966,8 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       const buffer = await resp.arrayBuffer();
       if (xhr._aborted) return;
 
-      const wantsText = xhr.responseType === '' || xhr.responseType === 'text'
-                     || xhr.responseType === 'json' || xhr.responseType === 'document';
+      const wantsText = _xhrGet(xhr, 'responseType') === '' || _xhrGet(xhr, 'responseType') === 'text'
+                     || _xhrGet(xhr, 'responseType') === 'json' || _xhrGet(xhr, 'responseType') === 'document';
       // Decoding a multi-megabyte binary body into a string nobody reads is
       // pure waste, and responseText is not defined for the binary types.
       const text = wantsText ? new TextDecoder().decode(buffer) : '';
@@ -8973,7 +8975,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       _xhrSetState(xhr, 'responseText', text);
       xhr._setReadyState(3); // LOADING
 
-      switch (xhr.responseType) {
+      switch (_xhrGet(xhr, 'responseType')) {
         case 'json':
           try { _xhrSetState(xhr, 'response', JSON.parse(text)); } catch(e) { _xhrSetState(xhr, 'response', null); }
           break;
@@ -9000,8 +9002,8 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     }).catch((err) => {
       if (xhr._aborted) return;
       _xhrSetState(xhr, 'status', 0);
-      _xhrSetState(xhr, 'readyState', 4);
-      xhr._fireEvent('readystatechange');
+      // DONE on a network error notifies onreadystatechange too, as in browsers.
+      xhr._setReadyState(4);
       if (err && err.__aborted) {
         xhr._aborted = true;
         xhr._fireEvent('abort');
@@ -9017,7 +9019,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
   abort() {
     this._aborted = true;
-    if (this.readyState > 0 && this.readyState < 4) {
+    if (_xhrGet(this, 'readyState') > 0 && _xhrGet(this, 'readyState') < 4) {
       this._setReadyState(4);
       this._fireEvent('abort');
       this._fireEvent('loadend');
@@ -9081,6 +9083,23 @@ _markNative(XMLHttpRequest.prototype.removeEventListener);
 _markNative(XMLHttpRequest.prototype.dispatchEvent);
 _markNative(XMLHttpRequest.prototype.getResponseHeader);
 _markNative(XMLHttpRequest.prototype.getAllResponseHeaders);
+function _xhrDefineState(proto, name, writable) {
+  const get = function () { const state = _xhrState.get(this); return state ? state[name] : undefined; };
+  const set = writable ? function (value) { _xhrSetState(this, name, value); } : undefined;
+  Object.defineProperty(get, 'name', { value: 'get ' + name });
+  _markNative(get);
+  if (set) { Object.defineProperty(set, 'name', { value: 'set ' + name }); _markNative(set); }
+  Object.defineProperty(proto, name, { get, set, configurable: true, enumerable: true });
+}
+for (const name of ['readyState', 'status', 'statusText', 'responseText', 'responseXML', 'responseURL', 'response', 'upload']) {
+  _xhrDefineState(XMLHttpRequest.prototype, name, false);
+}
+for (const name of ['responseType', 'timeout', 'withCredentials', 'onreadystatechange']) {
+  _xhrDefineState(XMLHttpRequest.prototype, name, true);
+}
+for (const name of ['onload', 'onerror', 'onabort', 'onprogress', 'ontimeout', 'onloadstart', 'onloadend']) {
+  _xhrDefineState(XMLHttpRequestEventTarget.prototype, name, true);
+}
 
 // WHATWG URL parsing/serialization is delegated to the Rust `url` crate via
 // op_url_parse / op_url_set. The op returns the full component set as JSON; the
