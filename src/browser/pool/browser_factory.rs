@@ -1036,6 +1036,128 @@ mod engine_regression_tests {
         pinned_chatgpt_split_sse_fixture(true).await;
     }
 
+    /// Qwen peeks at the first SSE event of its completion stream and then
+    /// re-wraps the rest in `new ReadableStream({ pull })` (#2144). The pinned
+    /// engine never calls `pull()`, so without the preload the reply never
+    /// reached the page and the request was cancelled.
+    #[tokio::test]
+    async fn pinned_qwen_peek_and_rewrap_stream_reads_the_whole_reply() {
+        use axum::{body::Body, response::IntoResponse, routing::get, Router};
+        use std::{convert::Infallible, time::Duration};
+
+        async fn events() -> impl IntoResponse {
+            let parts = [
+                "data: {\"created\":1}\n\n",
+                "data: {\"delta\":\"a\"}\n\n",
+                "data: {\"delta\":\"b\"}\n\n",
+                "data: [DONE]\n\n",
+            ];
+            let stream = futures_util::stream::unfold(0, move |index| async move {
+                let part = parts.get(index)?;
+                if index > 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Some((Ok::<_, Infallible>(*part), index + 1))
+            });
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(stream),
+            )
+        }
+
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { axum::response::Html("<body>fixture</body>") }),
+            )
+            .route("/events", get(events));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let context =
+            std::sync::Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+                "qwen-loopback-fixture".to_owned(),
+                None,
+                false,
+                None,
+                None,
+                true,
+            ));
+        let mut page = obscura_browser::Page::new("fixture-page".to_owned(), context);
+        // Test-only scope substitution: the Qwen clause targets the loopback
+        // origin and the ChatGPT hosts match nothing.
+        let script = include_str!("chatgpt_streams.js")
+            .replace(
+                "location.protocol !== 'https:'",
+                "location.protocol !== 'http:'",
+            )
+            .replace("['chatgpt.com', 'www.chatgpt.com']", "['']")
+            .replace(
+                "location.hostname === 'chat.qwen.ai'",
+                "location.hostname === '127.0.0.1'",
+            )
+            .replace("['', '443']", &format!("['{}']", address.port()));
+        page.add_preload_script(&script);
+        let url = format!("http://{address}/");
+        tokio::time::timeout(Duration::from_secs(5), page.navigate(&url))
+            .await
+            .expect("loopback navigation must finish")
+            .unwrap();
+        page.evaluate(
+            r#"(() => {
+                (async () => {
+                    const response = await fetch('/events');
+                    // Qwen's peek: read until the first complete event.
+                    const source = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    const seen = [];
+                    let text = '';
+                    for (;;) {
+                        const { done, value } = await source.read();
+                        if (value) { seen.push(value); text += decoder.decode(value, { stream: !done }); }
+                        if (text.includes('\n\n') || done) break;
+                    }
+                    // Qwen's re-wrap: replay the peeked bytes, then pull the rest.
+                    let replayed = false;
+                    const total = seen.reduce((sum, part) => sum + part.byteLength, 0);
+                    const head = new Uint8Array(total);
+                    let offset = 0;
+                    for (const part of seen) { head.set(part, offset); offset += part.byteLength; }
+                    const stream = new ReadableStream({
+                        async pull(controller) {
+                            if (!replayed) { replayed = true; controller.enqueue(head); return; }
+                            const { done, value } = await source.read();
+                            if (done) controller.close(); else if (value) controller.enqueue(value);
+                        },
+                        cancel: () => source.cancel(),
+                    });
+                    const reader = stream.getReader();
+                    let all = '';
+                    for (let i = 0; i < 32; i++) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        all += new TextDecoder().decode(value);
+                    }
+                    globalThis.__cgQwenResult = { events: (all.match(/data:/g) || []).length, done: all.includes('[DONE]') };
+                })().catch((error) => { globalThis.__cgQwenResult = { error: String(error) }; });
+            })()"#,
+        );
+        let mut result = serde_json::Value::Null;
+        for _ in 0..60 {
+            page.settle(50).await;
+            result = page.evaluate("globalThis.__cgQwenResult ?? null");
+            if !result.is_null() {
+                break;
+            }
+        }
+        server.abort();
+        assert_eq!(
+            result,
+            serde_json::json!({ "events": 4, "done": true }),
+            "{result}"
+        );
+    }
+
     async fn pinned_chatgpt_split_sse_fixture(stealth: bool) {
         use axum::{body::Body, response::IntoResponse, routing::get, Router};
         use std::{convert::Infallible, time::Duration};
