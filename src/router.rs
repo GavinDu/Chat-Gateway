@@ -21,17 +21,38 @@ pub struct ProviderRouter {
     /// AutoObservationRoutingStrategy state (#2102), per router instance:
     /// when "auto" offered each observed provider an attempt.
     observed_offers: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    /// Adaptive observation state per observed provider (#2135).
+    observed_adapt: Arc<Mutex<HashMap<String, ObservationAdapt>>>,
     /// Rotation offset among observed providers.
     observed_rotation: Arc<AtomicUsize>,
 }
 
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Adaptive observation (#2135): successes in a row that earn the next level.
+const ADAPT_STEP_SUCCESSES: u32 = 3;
+/// Failures in a row that pause an observed provider.
+const ADAPT_PAUSE_FAILURES: u32 = 3;
+const ADAPT_MAX_LEVEL: u32 = 6;
+const ADAPT_PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Adaptive state of one observed provider (#2135). Each level halves the
+/// offer interval and adds one more `daily_cap` of offers.
+#[derive(Debug, Default, Clone, Copy)]
+struct ObservationAdapt {
+    level: u32,
+    ok_streak: u32,
+    fail_streak: u32,
+    paused_until: Option<Instant>,
+}
+
 /// Observation budget of one observed provider (#2102), for /health.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ObservationStatus {
     pub min_interval_seconds: u64,
     pub daily_cap: u32,
+    pub level: u32,
+    pub paused_for_seconds: u64,
     /// Attempts "auto" offered in the last 24 hours.
     pub offers_last_24h: usize,
     /// Seconds until "auto" may offer the next attempt; 0 when it may now.
@@ -68,6 +89,7 @@ impl ProviderRouter {
             rotation: Arc::new(AtomicUsize::new(0)),
             observed_offers: Arc::new(Mutex::new(HashMap::new())),
             observed_rotation: Arc::new(AtomicUsize::new(0)),
+            observed_adapt: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -97,10 +119,82 @@ impl ProviderRouter {
         }
     }
 
+    /// Effective (interval, daily cap, paused_until) of an observed provider.
+    fn adapted_budget(
+        &self,
+        name: &str,
+        observation: &crate::config::ProviderObservation,
+    ) -> (Duration, u32, Option<Instant>) {
+        let adapt = self
+            .observed_adapt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or_default();
+        let provider = self
+            .cfg
+            .providers
+            .iter()
+            .find(|provider| provider.name.eq_ignore_ascii_case(name));
+        let floor_seconds = provider
+            .map(|provider| provider.min_request_interval_ms.div_ceil(1000))
+            .unwrap_or(1)
+            .max(1);
+        let interval = (observation.min_interval_seconds >> adapt.level).max(floor_seconds);
+        let ceiling = provider
+            .map(|provider| provider.daily_request_cap)
+            .unwrap_or(observation.daily_cap)
+            .max(observation.daily_cap);
+        let cap = observation
+            .daily_cap
+            .saturating_mul(adapt.level + 1)
+            .min(ceiling);
+        (Duration::from_secs(interval), cap, adapt.paused_until)
+    }
+
+    /// Outcome of one dispatched attempt (#2135). Only observed providers
+    /// adapt; `success == false` is for provider-health failures only.
+    pub(crate) fn record_observation_outcome(&self, name: &str, success: bool, now: Instant) {
+        if !self.is_observed(name) {
+            return;
+        }
+        let mut states = self
+            .observed_adapt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let adapt = states.entry(name.to_ascii_lowercase()).or_default();
+        if success {
+            adapt.fail_streak = 0;
+            adapt.paused_until = None;
+            adapt.ok_streak += 1;
+            if adapt.ok_streak >= ADAPT_STEP_SUCCESSES {
+                adapt.ok_streak = 0;
+                adapt.level = (adapt.level + 1).min(ADAPT_MAX_LEVEL);
+            }
+        } else {
+            adapt.ok_streak = 0;
+            adapt.level = adapt.level.saturating_sub(1);
+            adapt.fail_streak += 1;
+            if adapt.fail_streak >= ADAPT_PAUSE_FAILURES {
+                adapt.paused_until = Some(now + ADAPT_PAUSE);
+                // One more failure after the pause pauses it again.
+                adapt.fail_streak = ADAPT_PAUSE_FAILURES - 1;
+            }
+        }
+    }
+
     /// Read-only budget view for an observed provider; `None` when the
     /// provider is not observed. Never records an offer.
     pub(crate) fn observation_status(&self, name: &str, now: Instant) -> Option<ObservationStatus> {
         let observation = self.observation_for(name)?;
+        let (interval, cap, paused_until) = self.adapted_budget(name, observation);
+        let level = self
+            .observed_adapt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&name.to_ascii_lowercase())
+            .map_or(0, |adapt| adapt.level);
         let offers = self
             .observed_offers
             .lock()
@@ -117,14 +211,16 @@ impl ProviderRouter {
             .unwrap_or_default();
         let offers_last_24h = recent.len();
         let ceil_secs = |d: Duration| d.as_secs() + u64::from(d.subsec_nanos() > 0);
+        let paused_for_seconds = paused_until
+            .and_then(|until| until.checked_duration_since(now))
+            .map_or(0, ceil_secs);
         let next_offer_in_seconds = match (recent.first(), recent.last()) {
             (Some(oldest), Some(last)) => {
-                let interval = Duration::from_secs(observation.min_interval_seconds);
                 let elapsed_since_last = now.saturating_duration_since(**last);
                 let interval_wait = interval
                     .checked_sub(elapsed_since_last)
                     .map_or(0, ceil_secs);
-                let cap_wait = if offers_last_24h >= observation.daily_cap as usize {
+                let cap_wait = if offers_last_24h >= cap as usize {
                     let elapsed_since_oldest = now.saturating_duration_since(**oldest);
                     OBSERVATION_WINDOW
                         .checked_sub(elapsed_since_oldest)
@@ -137,8 +233,10 @@ impl ProviderRouter {
             _ => 0,
         };
         Some(ObservationStatus {
-            min_interval_seconds: observation.min_interval_seconds,
-            daily_cap: observation.daily_cap,
+            min_interval_seconds: interval.as_secs(),
+            daily_cap: cap,
+            level,
+            paused_for_seconds,
             offers_last_24h,
             next_offer_in_seconds,
         })
@@ -168,6 +266,10 @@ impl ProviderRouter {
             let Some(observation) = self.observation_for(&name) else {
                 continue;
             };
+            let (interval, cap, paused_until) = self.adapted_budget(&name, observation);
+            if paused_until.is_some_and(|until| now < until) {
+                continue;
+            }
             let history = offers.entry(name.to_ascii_lowercase()).or_default();
             while history
                 .front()
@@ -175,11 +277,10 @@ impl ProviderRouter {
             {
                 history.pop_front();
             }
-            let interval = Duration::from_secs(observation.min_interval_seconds);
             let rested = history
                 .back()
                 .is_none_or(|last| now.saturating_duration_since(*last) >= interval);
-            if rested && history.len() < observation.daily_cap as usize {
+            if rested && history.len() < cap as usize {
                 history.push_back(now);
                 let mut ordered = Vec::with_capacity(normal.len() + 1);
                 ordered.push(name);
@@ -738,6 +839,8 @@ mod tests {
     fn observed_router(observed: &[(usize, u64, u32)]) -> ProviderRouter {
         let mut cfg = (*router().cfg).clone();
         for &(index, min_interval_seconds, daily_cap) in observed {
+            // Keep the provider-level floor out of tests for observation budgets.
+            cfg.providers[index].min_request_interval_ms = 0;
             cfg.providers[index].observation = crate::config::ProviderObservation {
                 enabled: true,
                 min_interval_seconds,
@@ -795,6 +898,8 @@ mod tests {
             Some(ObservationStatus {
                 min_interval_seconds: 900,
                 daily_cap: 2,
+                level: 0,
+                paused_for_seconds: 0,
                 offers_last_24h: 0,
                 next_offer_in_seconds: 0,
             })
@@ -836,6 +941,54 @@ mod tests {
         );
         assert!(r.is_observed("claude"));
         assert!(!r.is_observed("chatgpt"));
+    }
+
+    #[test]
+    fn successes_raise_the_observation_level() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            r.record_observation_outcome("claude", true, t0);
+        }
+        let status = r.observation_status("claude", t0).unwrap();
+        assert_eq!(status.min_interval_seconds, 450);
+        assert_eq!(status.daily_cap, 24);
+        assert_eq!(status.level, 1);
+    }
+
+    #[test]
+    fn failures_lower_the_level_and_pause() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            r.record_observation_outcome("claude", true, t0);
+        }
+        r.record_observation_outcome("claude", false, t0);
+        let after_one_fail = r.observation_status("claude", t0).unwrap();
+        assert_eq!(after_one_fail.level, 0);
+        assert_eq!(after_one_fail.min_interval_seconds, 900);
+
+        for _ in 0..2 {
+            r.record_observation_outcome("claude", false, t0);
+        }
+        let paused = r.observation_status("claude", t0).unwrap();
+        assert!(paused.paused_for_seconds > 0);
+        assert!(!r
+            .apply_observation(both(), t0 + Duration::from_secs(1))
+            .contains(&"claude".to_string()));
+        assert!(r
+            .apply_observation(both(), t0 + Duration::from_secs(6 * 3600 + 1))
+            .contains(&"claude".to_string()));
+    }
+
+    #[test]
+    fn normal_providers_do_not_adapt() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            r.record_observation_outcome("chatgpt", true, t0);
+        }
+        assert_eq!(r.observation_status("chatgpt", t0), None);
     }
 
     #[test]
