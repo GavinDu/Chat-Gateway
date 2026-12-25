@@ -58,7 +58,7 @@ impl SiteAdapter for QwenAdapter {
         )
         .await;
         // Navigations and page errors around the send (content-free, #2144).
-        crate::browser::pool::log_qwen_navigation_probe(page, "after_send", sent.is_ok());
+        crate::browser::pool::log_qwen_navigation_probe(page, "qwen", "after_send", sent.is_ok());
         sent
     }
 

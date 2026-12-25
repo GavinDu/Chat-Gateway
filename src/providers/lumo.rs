@@ -42,13 +42,16 @@ impl SiteAdapter for LumoAdapter {
     }
 
     async fn send_prompt(&self, page: &mut Page, prompt: &str) -> Result<()> {
-        common::send_prompt(
+        let sent = common::send_prompt(
             self.name(),
             page,
             &SELECTORS.effective(&self.cfg.selectors),
             prompt,
         )
-        .await
+        .await;
+        // Page errors around the send (content-free probe, #2176).
+        crate::browser::pool::log_qwen_navigation_probe(page, "lumo", "after_send", sent.is_ok());
+        sent
     }
 
     fn response_text(&self, page: &Page) -> Option<String> {
