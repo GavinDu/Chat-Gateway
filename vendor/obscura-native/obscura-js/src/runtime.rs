@@ -6419,6 +6419,166 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn web_locks_exclude_queue_and_report_state() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("web-locks", r#"
+            globalThis.__locks = [];
+            const log = entry => __locks.push(entry);
+            const first = Promise.withResolvers();
+            navigator.locks.request('x', async lock => { log('a:' + lock.mode); await first.promise; log('a-done'); });
+            navigator.locks.request('x', { ifAvailable: true }, lock => log('busy:' + lock));
+            navigator.locks.request('x', lock => log('b:' + lock.mode));
+            navigator.locks.request('s', { mode: 'shared' }, () => new Promise(() => {}));
+            navigator.locks.request('s', { mode: 'shared' }, lock => log('shared2:' + lock.mode));
+            const aborter = new AbortController();
+            navigator.locks.request('x', { signal: aborter.signal }, () => log('never'))
+                .catch(error => log('aborted:' + error.name));
+            (async () => {
+                await Promise.resolve();
+                const state = await navigator.locks.query();
+                log('held:' + state.held.map(l => l.name + '/' + l.mode).sort().join(','));
+                log('pending:' + state.pending.map(l => l.name).join(','));
+                aborter.abort();
+                await new Promise(resolve => setTimeout(resolve, 0));
+                first.resolve();
+                await new Promise(resolve => setTimeout(resolve, 0));
+                const stolen = Promise.withResolvers();
+                const victim = navigator.locks.request('v', () => new Promise(() => {}));
+                victim.catch(error => log('victim:' + error.name));
+                await navigator.locks.request('v', { steal: true }, lock => log('stole:' + lock.name));
+                await navigator.locks.request('-x', () => {}).catch(error => log('reserved:' + error.name));
+                log('instance:' + (navigator.locks instanceof LockManager));
+            })();
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__locks").unwrap(),
+            serde_json::json!([
+                "a:exclusive",
+                "busy:null",
+                "shared2:shared",
+                "held:s/shared,s/shared,x/exclusive",
+                "pending:x,x",
+                "aborted:AbortError",
+                "a-done",
+                "b:exclusive",
+                "victim:AbortError",
+                "stole:v",
+                "reserved:NotSupportedError",
+                "instance:true",
+            ])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_from_url_object_runs_imported_scripts_once() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("worker-import-scripts", r#"
+            globalThis.__importReplies = [];
+            const dep = URL.createObjectURL(new Blob(['self.dep = 41;'], { type: 'application/javascript' }));
+            const source = `postMessage('early'); importScripts(${JSON.stringify(dep)}); let n = 0;
+                postMessage('ready:' + dep); self.onmessage = () => postMessage(++n + dep);`;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(new URL(url));
+            worker.onmessage = event => {
+                __importReplies.push(event.data);
+                if (event.data === 43) worker.terminate();
+            };
+            worker.postMessage(null);
+            worker.postMessage(null);
+        "#).unwrap();
+        rt.run_event_loop_bounded(200).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__importReplies").unwrap(),
+            serde_json::json!(["early", "ready:41", 42, 43])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn network_worker_reruns_startup_once_imports_are_fetched() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { break };
+                let mut request = [0u8; 2048];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]).lines().next().unwrap_or("").to_string();
+                let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                let body = match path.as_str() {
+                    "/worker.js" => "postMessage('early'); importScripts('/chunk.js'); let n = 0; \
+                                     postMessage('ready:' + dep); onmessage = () => postMessage(++n + dep);",
+                    "/chunk.js" => "self.dep = 41;",
+                    _ => "",
+                };
+                seen.lock().unwrap().push(path);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let origin = format!("http://{address}");
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("{origin}/page"));
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
+        rt.run_page_init();
+        rt.execute_script("network-worker-import", r#"
+            globalThis.__netReplies = [];
+            const worker = new Worker(new URL('/worker.js', location.href));
+            worker.onmessage = event => {
+                __netReplies.push(event.data);
+                if (event.data === 43) worker.terminate();
+            };
+            worker.postMessage(null);
+            worker.postMessage(null);
+        "#).unwrap();
+        rt.run_event_loop_until_quiescent(3_000, 150).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__netReplies").unwrap(),
+            serde_json::json!(["early", "ready:41", 42, 43])
+        );
+        assert_eq!(*requests.lock().unwrap(), vec!["/worker.js", "/chunk.js"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_global_is_its_own_and_hides_page_globals() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("worker-own-global", r#"
+            globalThis.__scopeReplies = [];
+            globalThis.webpackChunkPage = ['page'];
+            const source = `
+                const chunks = (globalThis.webpackChunkPage = globalThis.webpackChunkPage || []);
+                chunks.push('worker');
+                globalThis.fetch = 'shadowed';
+                postMessage([globalThis === self, chunks.length, typeof self.document,
+                    typeof globalThis.crypto.subtle, typeof self.WebAssembly, typeof globalThis.indexedDB,
+                    typeof setTimeout]);`;
+            const worker = new Worker(URL.createObjectURL(new Blob([source], { type: 'application/javascript' })));
+            worker.onmessage = event => {
+                __scopeReplies.push(...event.data, webpackChunkPage.length, typeof fetch);
+                worker.terminate();
+            };
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__scopeReplies").unwrap(),
+            serde_json::json!([true, 1, "undefined", "object", "object", "object", "function", 1, "function"])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn worker_initialization_error_does_not_rerun_source() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.execute_script(
