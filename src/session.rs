@@ -2526,12 +2526,17 @@ fn restored_cookie_field_problem(cookie: &Cookie) -> Option<&'static str> {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
     // The pinned browser jar preserves quotes as opaque value data. Keep
     // browser-exported values byte-for-byte; stripping or encoding quotes can
-    // invalidate a session. Attribute separators and header controls remain
-    // forbidden before constructing the Set-Cookie-style restore string.
+    // invalidate a session. Like Chrome, accept commas, inner spaces and
+    // backslashes (Proton's Lumo cookies carry them, #2176): the restore
+    // string is split only at `;`, and the Cookie request header allows them.
+    // The attribute separator, controls and non-ASCII bytes stay forbidden,
+    // and so does outer whitespace, which the jar would trim away.
+    let value_non_ascii = !cookie.value.is_ascii();
+    let value_padded = cookie.value.starts_with(' ') || cookie.value.ends_with(' ');
     let valid_value = cookie
         .value
         .bytes()
-        .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b',' | b';' | b'\\'));
+        .all(|b| (0x20..=0x7e).contains(&b) && b != b';');
     let valid_path = cookie.path.starts_with('/')
         && !cookie
             .path
@@ -2543,6 +2548,8 @@ fn restored_cookie_field_problem(cookie: &Cookie) -> Option<&'static str> {
     [
         (valid_domain, "cookie_domain_invalid"),
         (valid_name, "cookie_name_invalid"),
+        (!value_non_ascii, "cookie_value_non_ascii"),
+        (!value_padded, "cookie_value_padded"),
         (valid_value, "cookie_value_charset_invalid"),
         (valid_path, "cookie_path_invalid"),
         (valid_prefix, "cookie_prefix_rule_broken"),
@@ -4409,10 +4416,20 @@ mod cookie_scope_tests {
     #[test]
     fn each_unsafe_cookie_field_has_its_own_fixed_reason() {
         assert_eq!(restored_cookie_field_problem(&cookie("s", "v", "/")), None);
+        // Chrome keeps commas, inner spaces and backslashes in values (#2176).
+        for value in ["a,b", "two words", "back\\slash", "{\"k\":1,\"v\":2}"] {
+            assert_eq!(
+                restored_cookie_field_problem(&cookie("s", value, "/")),
+                None,
+                "{value}"
+            );
+        }
         let cases = [
             (cookie("bad name", "v", "/"), "cookie_name_invalid"),
-            (cookie("s", "a,b", "/"), "cookie_value_charset_invalid"),
-            (cookie("s", "a b", "/"), "cookie_value_charset_invalid"),
+            (cookie("s", "a;b", "/"), "cookie_value_charset_invalid"),
+            (cookie("s", "a\tb", "/"), "cookie_value_charset_invalid"),
+            (cookie("s", "caf\u{e9}", "/"), "cookie_value_non_ascii"),
+            (cookie("s", " padded", "/"), "cookie_value_padded"),
             (cookie("s", "v", "relative"), "cookie_path_invalid"),
             (cookie("__Host-s", "v", "/"), "cookie_prefix_rule_broken"),
         ];
@@ -5119,6 +5136,9 @@ mod cookie_scope_tests {
             r#""synthetic-session""#,
             r#"prefix"suffix"#,
             r#"{"id":"synthetic"}"#,
+            // Chrome-accepted characters seen in Proton cookies (#2176).
+            r#"{"a":1,"b":"two words"}"#,
+            r#"back\slash"#,
         ];
         for provider in ["grok", "mistral"] {
             let domain = format!(
@@ -5177,15 +5197,16 @@ mod cookie_scope_tests {
     fn quoted_values_still_reject_header_delimiters_and_non_ascii() {
         for value in [
             "quote\"; Secure",
-            "quote\",value",
-            "quote\"\\value",
             "quote\"\r\nInjected: yes",
-            "quote\" value",
             "quote\"\tvalue",
             "quote\"\u{7f}value",
             "quote\"é",
         ] {
             assert!(!restored_cookie_fields_safe(&cookie("fixture", value, "/")));
+        }
+        // Chrome stores these, and the restore string splits only at `;`.
+        for value in ["quote\",value", "quote\"\\value", "quote\" value"] {
+            assert!(restored_cookie_fields_safe(&cookie("fixture", value, "/")));
         }
     }
 
