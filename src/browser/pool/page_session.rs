@@ -229,7 +229,7 @@ impl PageSession {
         if provider == Provider::ChatGPT || provider == Provider::Qwen {
             page.add_preload_script(include_str!("chatgpt_streams.js"));
         }
-        if provider == Provider::Qwen {
+        if provider == Provider::Qwen || provider == Provider::Lumo {
             page.add_preload_script(QWEN_NAVIGATION_PROBE_JS);
         }
         let warmup = bounded_warmup(SESSION_WARMUP_TIMEOUT, async {
@@ -264,7 +264,7 @@ impl PageSession {
         })
         .await;
         if provider == Provider::Qwen {
-            log_qwen_navigation_probe(page, "session_open", warmup.is_ok());
+            log_qwen_navigation_probe(page, "qwen", "session_open", warmup.is_ok());
         }
         warmup
     }
@@ -278,6 +278,7 @@ const QWEN_NAVIGATION_PROBE_READ_JS: &str = "(() => { try { const v = sessionSto
 /// origins and public bundle positions.
 pub(crate) fn log_qwen_navigation_probe(
     page: &obscura_core::Page,
+    provider: &'static str,
     stage: &'static str,
     opened: bool,
 ) {
@@ -290,7 +291,7 @@ pub(crate) fn log_qwen_navigation_probe(
     };
     let navigations = sanitize_navigation_probe(&raw);
     tracing::warn!(
-        provider = "qwen",
+        provider,
         stage,
         opened,
         navigations = navigations.as_str(),
@@ -317,7 +318,7 @@ fn sanitize_navigation_probe(raw: &str) -> String {
     };
     let entries: Vec<serde_json::Value> = items
         .iter()
-        .take(12)
+        .take(24)
         .map(|item| {
             serde_json::json!({
                 "api": clean(&item["api"]),
@@ -1022,7 +1023,7 @@ mod qwen_navigation_probe_tests {
         let mut page = browser.new_page().await.unwrap();
         page.goto("data:text/html,<p>fixture</p>").await.unwrap();
         let ungated = super::QWEN_NAVIGATION_PROBE_JS.replace(
-            "if (location.origin !== 'https://chat.qwen.ai') return;",
+            "if (location.origin !== 'https://chat.qwen.ai' && location.origin !== 'https://lumo.proton.me') return;",
             "",
         );
         assert_ne!(ungated, super::QWEN_NAVIGATION_PROBE_JS);
@@ -1048,7 +1049,7 @@ mod qwen_navigation_probe_tests {
         let mut page = browser.new_page().await.unwrap();
         page.goto("data:text/html,<p>fixture</p>").await.unwrap();
         let ungated = super::QWEN_NAVIGATION_PROBE_JS.replace(
-            "if (location.origin !== 'https://chat.qwen.ai') return;",
+            "if (location.origin !== 'https://chat.qwen.ai' && location.origin !== 'https://lumo.proton.me') return;",
             "",
         );
         page.evaluate(&ungated);
@@ -1067,6 +1068,19 @@ mod qwen_navigation_probe_tests {
             clean.contains("\"api\":\"rejection:RangeError\""),
             "{clean}"
         );
+        assert!(!clean.contains("private"), "{clean}");
+        // A caught failure logged through console.error (Lumo, #2176): only
+        // an Error argument is recorded, never the logged text.
+        page.evaluate(
+            "(() => { console.error('private-log-text', new SyntaxError(\"private 'decryptMessage'\")); console.error('private-only-text'); })()",
+        );
+        let raw = page.evaluate(super::QWEN_NAVIGATION_PROBE_READ_JS);
+        let clean = super::sanitize_navigation_probe(raw.as_str().unwrap_or("[]"));
+        assert!(
+            clean.contains("\"api\":\"console:SyntaxError:decryptMessage\""),
+            "{clean}"
+        );
+        assert_eq!(clean.matches("console:").count(), 1, "{clean}");
         assert!(!clean.contains("private"), "{clean}");
     }
 

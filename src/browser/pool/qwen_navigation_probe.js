@@ -5,7 +5,8 @@
   // its call stack. Never record target URLs or page content: only the API,
   // whether the target is the current document address, and frame positions
   // (file name + line:column). sessionStorage survives the reloads.
-  if (location.origin !== 'https://chat.qwen.ai') return;
+  // Lumo (#2176): its signed-in client stalls after Send without an AI call.
+  if (location.origin !== 'https://chat.qwen.ai' && location.origin !== 'https://lumo.proton.me') return;
   const KEY = '__cg_nav_probe';
   const frames = () => String(new Error().stack || '').split('\n').slice(2, 10)
     .map(line => {
@@ -20,7 +21,7 @@
       let list;
       try {
         list = JSON.parse(sessionStorage.getItem(KEY) || '[]');
-        if (list.length < 12) list.push(entry);
+        if (list.length < 24) list.push(entry);
         sessionStorage.setItem(KEY, JSON.stringify(list));
       } catch (_) {
         // Opaque origins (test fixtures) have no sessionStorage.
@@ -66,7 +67,7 @@
       let list;
       try {
         list = JSON.parse(sessionStorage.getItem(KEY) || '[]');
-        if (list.length < 12) list.push(entry);
+        if (list.length < 24) list.push(entry);
         sessionStorage.setItem(KEY, JSON.stringify(list));
       } catch (_) {
         const memory = globalThis[KEY] || [];
@@ -78,6 +79,16 @@
   try {
     addEventListener('error', event => errorEntry('error', event && event.error), true);
     addEventListener('unhandledrejection', event => errorEntry('rejection', event && event.reason));
+  } catch (_) {}
+  // Apps often catch a failure and log it instead of leaving it unhandled.
+  // Only an Error argument is recorded, through the same content-free entry.
+  try {
+    const consoleError = console.error;
+    console.error = function (...args) {
+      const error = args.find(arg => arg instanceof Error);
+      if (error) errorEntry('console', error);
+      return consoleError.apply(this, args);
+    };
   } catch (_) {}
   try {
     const submit = HTMLFormElement.prototype.submit;

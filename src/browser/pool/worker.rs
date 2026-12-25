@@ -2447,7 +2447,7 @@ pub(super) fn browser_thread(
                                     };
                                     drop(navigation_observer);
                                     if provider == Provider::Qwen {
-                                        page_session::log_qwen_navigation_probe(&page, "request_navigation", navigation.is_ok());
+                                        page_session::log_qwen_navigation_probe(&page, "qwen", "request_navigation", navigation.is_ok());
                                     }
                                     if let Err(error) = navigation {
                                         trace.record("navigation_failed", page_id);
@@ -2670,12 +2670,15 @@ pub(super) fn browser_thread(
                                     trace.record("backend_receiver_closed", page_id);
                                     // A handler timeout closes the receiver: the
                                     // #1864 hang ends here, not at no_terminal.
-                                    if provider == Provider::ChatGPT {
+                                    if provider == Provider::ChatGPT || provider == Provider::Lumo {
                                         crate::browser::raw_capture::capture_dom_snapshot(
                                             &page,
                                             provider,
                                             "backend_receiver_closed",
                                         );
+                                    }
+                                    if provider == Provider::Lumo {
+                                        page_session::log_qwen_navigation_probe(&page, "lumo", "backend_receiver_closed", false);
                                     }
                                     cancel_adapter.cancel_generation(&page);
                                     trace.record("cancel_hook_returned", page_id);
@@ -2684,6 +2687,9 @@ pub(super) fn browser_thread(
                                     return;
                                 }
                                 trace.record("send_loop_returned", page_id);
+                                if provider == Provider::Lumo {
+                                    page_session::log_qwen_navigation_probe(&page, "lumo", "send_loop_returned", terminal.is_some());
+                                }
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.
