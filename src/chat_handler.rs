@@ -309,6 +309,10 @@ fn pool_fully_capped(
 const REFUSED_REASON: &str = "provider_refused";
 /// Safe reason label of a provider whose composer would not hold this prompt.
 const INPUT_REJECTED_REASON: &str = "input_rejected";
+/// Safe reason label of a prompt over a provider's configured input limit
+/// that could not be fitted. The prompt is fixed for the request, so waiting
+/// cannot change it.
+const PROMPT_TOO_LONG_REASON: &str = "prompt_too_long";
 /// Safe reason labels of an account sign-in (OAuth) request that the account
 /// itself does not allow. Sending it again cannot help.
 const USAGE_LIMITED_REASON: &str = "usage_limited";
@@ -339,6 +343,7 @@ impl RequestRejections {
             self.rejected.insert(provider.to_owned());
         } else if [
             INPUT_REJECTED_REASON,
+            PROMPT_TOO_LONG_REASON,
             USAGE_LIMITED_REASON,
             ACCESS_DENIED_REASON,
             MODEL_NOT_FOUND_REASON,
@@ -608,7 +613,8 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
 mod safe_attempt_phase_tests {
     use super::{
         persistence_failure_log_category, pool_fully_capped, safe_backend_reason,
-        seconds_until_next_utc_midnight, RequestRejections, INPUT_REJECTED_REASON, TIMEOUT_REASON,
+        seconds_until_next_utc_midnight, RequestRejections, INPUT_REJECTED_REASON,
+        PROMPT_TOO_LONG_REASON, TIMEOUT_REASON,
     };
     use crate::chat_backend::{GatewayError, GatewayErrorKind};
     use crate::memory::ChatMessage;
@@ -697,6 +703,19 @@ mod safe_attempt_phase_tests {
         assert!(!other.delivery_unknown);
         other.note_after_admission("chatgpt", INPUT_REJECTED_REASON);
         assert!(other.contains("chatgpt"));
+    }
+
+    #[test]
+    fn prompt_too_long_rejects_the_provider_for_this_request() {
+        let mut rejections = RequestRejections::default();
+        rejections.note("gemini", PROMPT_TOO_LONG_REASON);
+        assert!(rejections.contains("gemini"));
+        assert!(rejections.refused.is_empty(), "not a provider refusal");
+        assert!(!rejections.delivery_unknown, "nothing was sent");
+        let candidates = vec!["gemini".to_owned(), "metaai".to_owned()];
+        assert!(!rejections.covers_all(&candidates));
+        rejections.note("metaai", "provider_refused");
+        assert!(rejections.covers_all(&candidates));
     }
 
     #[test]
@@ -1179,11 +1198,17 @@ pub(super) async fn run(
                                         "original_chars": original_chars,
                                     }),
                                 );
+                                // Deterministic for this prompt: without
+                                // this the availability loop kept the
+                                // provider "admissible" and re-took its
+                                // pacing slot every pass until the refusal
+                                // budget ran out (#1983).
+                                rejections.note(&provider_name, PROMPT_TOO_LONG_REASON);
                                 note_pool_attempt(
                                     &mut attempted,
                                     &provider_name,
                                     "candidate_admission",
-                                    "prompt_too_long",
+                                    PROMPT_TOO_LONG_REASON,
                                     false,
                                 );
                                 last_err = Some(format!(
