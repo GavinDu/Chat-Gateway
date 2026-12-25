@@ -55,6 +55,14 @@ class TurnRewardTest(unittest.TestCase):
         self.assertEqual(answered["size_bucket"], "8-32k")
         self.assertEqual(answered["variant"], "cabbb450a950")
 
+    def test_named_translation_variant_and_propensity_are_used(self):
+        detail = failover_detail()
+        detail["spans"][5]["attrs"].update(translation_variant="harness-v1-rules", variant_propensity=0.25)
+        rows = tr.attempt_rewards(detail)
+        self.assertEqual(rows[0]["variant"], "cabbb450a950")
+        self.assertEqual(rows[1]["variant"], "harness-v1-rules")
+        self.assertEqual(rows[1]["propensity"], 0.25)
+
     def test_failures_the_prompt_cannot_cause_are_masked(self):
         detail = failover_detail()
         detail["spans"][3]["attrs"]["reason"] = "session_expired"

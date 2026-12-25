@@ -114,7 +114,9 @@ def attempt_rewards(detail: dict) -> list[dict]:
                 "episode_id": _token(headers.get("x-chat-gateway-episode-id")),
                 "task_id": _token(headers.get("x-chat-gateway-task-id")),
                 "provider": provider,
-                "variant": (attrs.get("harness_contract_sha256") or "none")[:12],
+                "variant": attrs.get("translation_variant")
+                or (attrs.get("harness_contract_sha256") or "none")[:12],
+                "propensity": attrs.get("variant_propensity"),
                 "prompt_bytes": attrs.get("prompt_bytes"),
                 "outcome": None,
                 "nudges": 0,
@@ -184,6 +186,7 @@ def attempt_rewards(detail: dict) -> list[dict]:
                 "request_class": request_class,
                 "size_bucket": size_bucket(attempt["prompt_bytes"]),
                 "variant": attempt["variant"],
+                "propensity": attempt["propensity"],
                 "outcome": outcome,
                 "masked": masked,
                 "parts": parts,

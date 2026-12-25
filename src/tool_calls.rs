@@ -476,10 +476,15 @@ impl ToolSet {
     }
 }
 
-/// The provider prompt with the tool protocol in front, or unchanged for a
-/// text request.
-pub(crate) fn with_protocol(tools: Option<&ToolSet>, prompt: String, agent_turn: bool) -> String {
-    crate::conversation_harness::render(tools, prompt, agent_turn)
+/// The provider prompt with the tool protocol in front, in the translation
+/// variant chosen for this attempt (#2164), or unchanged for a text request.
+pub(crate) fn with_protocol_variant(
+    variant: crate::translation_policy::HarnessVariant,
+    tools: Option<&ToolSet>,
+    prompt: String,
+    agent_turn: bool,
+) -> String {
+    crate::conversation_harness::render_with(variant, tools, prompt, agent_turn)
 }
 
 /// The transcript form of an assistant turn that called tools. Used both for
