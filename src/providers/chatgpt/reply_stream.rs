@@ -44,6 +44,9 @@ pub(crate) struct ReplyStream {
     /// already counted, and calls per sanitized recipient name.
     tool_message_ids: std::collections::HashSet<String>,
     provider_tools: std::collections::BTreeMap<String, u32>,
+    /// Qwen's answer-phase text for this attempt (#2144). Qwen streams a
+    /// thinking summary and then the answer as incremental deltas.
+    qwen_answer: Option<String>,
 }
 
 /// A provider tool name as a bounded, content-free label.
@@ -71,7 +74,47 @@ pub(crate) fn is_reply_stream_request(method: &str, url: &url::Url) -> bool {
         )
 }
 
+/// Qwen's completion stream (`POST /api/v2/chat/completions?chat_id=...`).
+pub(crate) fn is_qwen_reply_stream_request(method: &str, url: &url::Url) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && url.host_str() == Some("chat.qwen.ai")
+        && url.path() == "/api/v2/chat/completions"
+}
+
 impl ReplyStream {
+    /// Feed one finished Qwen completion body (#2144): keep only the
+    /// `answer` phase (never the thinking summary) and end on its
+    /// `finished` status. Nothing here logs content.
+    pub(crate) fn qwen_response_finished(&mut self, body: &[u8]) {
+        self.finished = self.finished.saturating_add(1);
+        self.retained_bytes = self.retained_bytes.saturating_add(body.len());
+        if self.retained_bytes > MAX_RETAINED_BODY_BYTES {
+            return;
+        }
+        let text = String::from_utf8_lossy(body);
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+                continue;
+            };
+            let Some(delta) = event.pointer("/choices/0/delta") else {
+                continue;
+            };
+            if delta.get("phase").and_then(Value::as_str) != Some("answer") {
+                continue;
+            }
+            let answer = self.qwen_answer.get_or_insert_with(String::new);
+            if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                answer.push_str(content);
+            }
+            if delta.get("status").and_then(Value::as_str) == Some("finished") {
+                self.done = true;
+            }
+        }
+    }
+
     pub(crate) fn request_started(&mut self) {
         self.started = self.started.saturating_add(1);
     }
@@ -145,6 +188,9 @@ impl ReplyStream {
     pub(crate) fn final_reply(&self) -> Option<(String, String)> {
         if !self.done {
             return None;
+        }
+        if let Some(answer) = &self.qwen_answer {
+            return (!answer.trim().is_empty()).then(|| ("qwen".to_owned(), answer.clone()));
         }
         let is_part = |id: &String| {
             self.messages.iter().any(|message| {
@@ -428,6 +474,67 @@ fn dil_tag() -> regex::Regex {
         r"</?(?:{DIL_ELEMENTS})(?:\s+[a-zA-Z_:][-a-zA-Z0-9_:.]*(?:=(?:\{{[^}}]*\}}|\x22[^\x22]*\x22|'[^']*'|[^\s>]+))?)*\s*/?>"
     ))
     .expect("static DIL tag regex")
+}
+
+#[cfg(test)]
+mod qwen_reply_stream_tests {
+    use super::*;
+
+    const STREAM: &str = concat!(
+        "data: {\"response.created\":{\"chat_id\":\"c\",\"response_id\":\"r\"}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"phase\":\"thinking_summary\",\"status\":\"typing\",\"extra\":{\"summary_thought\":{\"content\":[\"private thought\"]}}}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"phase\":\"thinking_summary\",\"status\":\"finished\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hello, \",\"phase\":\"answer\",\"status\":\"typing\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"**world**\",\"phase\":\"answer\",\"status\":\"typing\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"phase\":\"answer\",\"status\":\"finished\"}}]}\n\n",
+    );
+
+    fn url(value: &str) -> url::Url {
+        url::Url::parse(value).unwrap()
+    }
+
+    #[test]
+    fn only_the_qwen_completion_post_is_the_reply_stream() {
+        assert!(is_qwen_reply_stream_request(
+            "POST",
+            &url("https://chat.qwen.ai/api/v2/chat/completions?chat_id=abc")
+        ));
+        assert!(!is_qwen_reply_stream_request(
+            "GET",
+            &url("https://chat.qwen.ai/api/v2/chat/completions")
+        ));
+        assert!(!is_qwen_reply_stream_request(
+            "POST",
+            &url("https://chat.qwen.ai/api/v2/chats/new")
+        ));
+        assert!(!is_qwen_reply_stream_request(
+            "POST",
+            &url("https://chatgpt.com/api/v2/chat/completions")
+        ));
+    }
+
+    #[test]
+    fn the_answer_phase_is_the_reply_and_thinking_is_never_included() {
+        let mut stream = ReplyStream::default();
+        stream.request_started();
+        assert!(stream.pending());
+        stream.qwen_response_finished(STREAM.as_bytes());
+        assert!(!stream.pending());
+        assert!(stream.done());
+        let (_, text) = stream.final_reply().unwrap();
+        assert_eq!(text, "Hello, **world**");
+        assert!(!text.contains("private thought"));
+        assert!(!stream.blocked());
+    }
+
+    #[test]
+    fn an_unfinished_answer_is_not_final() {
+        let mut stream = ReplyStream::default();
+        let cut = STREAM.rsplit_once("data:").unwrap().0;
+        stream.qwen_response_finished(cut.as_bytes());
+        assert!(!stream.done());
+        assert!(stream.final_reply().is_none());
+    }
 }
 
 #[cfg(test)]
