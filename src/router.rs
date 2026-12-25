@@ -52,6 +52,46 @@ struct ObservationAdapt {
     paused_until: Option<Instant>,
 }
 
+/// Reasons of provider-health failures that slow an observed provider down
+/// (#2135); the `attempt_failed` reasons the live path counts.
+pub(crate) const OBSERVATION_HEALTH_FAILURES: &[&str] = &[
+    "session_expired",
+    "challenge",
+    "timeout",
+    "provider_failure",
+    "provider_blocked",
+    "usage_limited",
+    "access_denied",
+    "backend_unavailable",
+];
+
+/// Apply one outcome to an observed provider's adaptive state (#2135).
+/// Returns true when this failure starts a pause; the caller sets
+/// `paused_until`.
+fn adapt_step(adapt: &mut ObservationAdapt, success: bool) -> bool {
+    if success {
+        adapt.fail_streak = 0;
+        adapt.paused_until = None;
+        adapt.ok_streak += 1;
+        if adapt.ok_streak >= ADAPT_STEP_SUCCESSES {
+            adapt.ok_streak = 0;
+            adapt.level = (adapt.level + 1).min(ADAPT_MAX_LEVEL);
+        }
+        false
+    } else {
+        adapt.ok_streak = 0;
+        adapt.level = adapt.level.saturating_sub(1);
+        adapt.fail_streak += 1;
+        if adapt.fail_streak >= ADAPT_PAUSE_FAILURES {
+            // One more failure after the pause pauses it again.
+            adapt.fail_streak = ADAPT_PAUSE_FAILURES - 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Observation budget of one observed provider (#2102), for /health.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ObservationStatus {
@@ -269,24 +309,52 @@ impl ProviderRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let adapt = states.entry(name.to_ascii_lowercase()).or_default();
-        if success {
-            adapt.fail_streak = 0;
-            adapt.paused_until = None;
-            adapt.ok_streak += 1;
-            if adapt.ok_streak >= ADAPT_STEP_SUCCESSES {
-                adapt.ok_streak = 0;
-                adapt.level = (adapt.level + 1).min(ADAPT_MAX_LEVEL);
+        if adapt_step(adapt, success) {
+            adapt.paused_until = Some(now + ADAPT_PAUSE);
+        }
+    }
+
+    /// Warm start of the observed providers' adaptive state (#2202) from
+    /// past attempt outcomes `(provider, success, at_ms)` in time order, so
+    /// a restart does not forget a pause and offer a failing provider to
+    /// "auto" again (live: frequent deploys kept re-offering a provider that
+    /// had failed every attempt, and each post-admission timeout ended a
+    /// client request). Returns the number of outcomes applied.
+    pub(crate) fn seed_observation_outcomes<'a>(
+        &self,
+        past: impl IntoIterator<Item = (&'a str, bool, i64)>,
+        now_ms: i64,
+        now: Instant,
+    ) -> usize {
+        let mut states = self
+            .observed_adapt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut paused_until_ms: HashMap<String, i64> = HashMap::new();
+        let mut loaded = 0;
+        for (provider, success, at_ms) in past {
+            if !self.is_observed(provider) {
+                continue;
             }
-        } else {
-            adapt.ok_streak = 0;
-            adapt.level = adapt.level.saturating_sub(1);
-            adapt.fail_streak += 1;
-            if adapt.fail_streak >= ADAPT_PAUSE_FAILURES {
-                adapt.paused_until = Some(now + ADAPT_PAUSE);
-                // One more failure after the pause pauses it again.
-                adapt.fail_streak = ADAPT_PAUSE_FAILURES - 1;
+            let key = provider.to_ascii_lowercase();
+            let adapt = states.entry(key.clone()).or_default();
+            if adapt_step(adapt, success) {
+                let pause_ms = ADAPT_PAUSE.as_millis().min(i64::MAX as u128) as i64;
+                paused_until_ms.insert(key, at_ms.saturating_add(pause_ms));
+            } else if success {
+                paused_until_ms.remove(&key);
+            }
+            loaded += 1;
+        }
+        for (key, until_ms) in paused_until_ms {
+            if until_ms > now_ms {
+                if let Some(adapt) = states.get_mut(&key) {
+                    adapt.paused_until =
+                        Some(now + Duration::from_millis((until_ms - now_ms) as u64));
+                }
             }
         }
+        loaded
     }
 
     /// Read-only budget view for an observed provider; `None` when the
@@ -1083,6 +1151,69 @@ mod tests {
             .contains(&"claude".to_string()));
         assert!(r
             .apply_observation(both(), t0 + Duration::from_secs(6 * 3600 + 1))
+            .contains(&"claude".to_string()));
+    }
+
+    #[test]
+    fn seeded_failures_keep_a_pause_across_a_restart() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        let now_ms = 10 * 3600 * 1000;
+        let hour = 3600 * 1000;
+        // Three failures, the last one 2 h ago: paused for about 4 h more.
+        let past = [
+            ("claude", false, now_ms - 3 * hour),
+            ("chatgpt", false, now_ms - 3 * hour),
+            ("claude", false, now_ms - 3 * hour + 1),
+            ("claude", false, now_ms - 2 * hour),
+        ];
+        assert_eq!(r.seed_observation_outcomes(past, now_ms, t0), 3);
+        let status = r.observation_status("claude", t0).unwrap();
+        assert!((4 * 3600 - 1..=4 * 3600).contains(&status.paused_for_seconds));
+        assert!(!r
+            .apply_observation(both(), t0 + Duration::from_secs(1))
+            .contains(&"claude".to_string()));
+        assert!(r
+            .apply_observation(both(), t0 + Duration::from_secs(4 * 3600 + 1))
+            .contains(&"claude".to_string()));
+        assert_eq!(r.observation_status("chatgpt", t0), None);
+    }
+
+    #[test]
+    fn seeded_success_or_expired_pause_leaves_the_provider_offered() {
+        let r = observed_router(&[(0, 900, 12)]);
+        let t0 = Instant::now();
+        let now_ms = 20 * 3600 * 1000;
+        let hour = 3600 * 1000;
+        let expired = [
+            ("claude", false, now_ms - 9 * hour),
+            ("claude", false, now_ms - 8 * hour),
+            ("claude", false, now_ms - 7 * hour),
+        ];
+        r.seed_observation_outcomes(expired, now_ms, t0);
+        assert_eq!(
+            r.observation_status("claude", t0)
+                .unwrap()
+                .paused_for_seconds,
+            0
+        );
+
+        let r = observed_router(&[(0, 900, 12)]);
+        let recovered = [
+            ("claude", false, now_ms - 3 * hour),
+            ("claude", false, now_ms - 3 * hour + 1),
+            ("claude", false, now_ms - 3 * hour + 2),
+            ("claude", true, now_ms - hour),
+        ];
+        r.seed_observation_outcomes(recovered, now_ms, t0);
+        assert_eq!(
+            r.observation_status("claude", t0)
+                .unwrap()
+                .paused_for_seconds,
+            0
+        );
+        assert!(r
+            .apply_observation(both(), t0)
             .contains(&"claude".to_string()));
     }
 
