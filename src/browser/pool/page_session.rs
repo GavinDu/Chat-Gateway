@@ -271,7 +271,9 @@ impl PageSession {
 }
 
 const QWEN_NAVIGATION_PROBE_JS: &str = include_str!("qwen_navigation_probe.js");
-const QWEN_NAVIGATION_PROBE_READ_JS: &str = "(() => { try { const v = sessionStorage.getItem('__cg_nav_probe'); sessionStorage.removeItem('__cg_nav_probe'); if (v) return v; } catch (_) {} const m = globalThis.__cg_nav_probe; if (Array.isArray(m) && m.length) { try { delete globalThis.__cg_nav_probe; } catch (_) {} return JSON.stringify(m); } return null; })()";
+/// Also reports operations still pending after 3 s (#2176), as
+/// `pending:<api>` entries; those stay tracked until they settle.
+const QWEN_NAVIGATION_PROBE_READ_JS: &str = "(() => { let list = []; try { const v = sessionStorage.getItem('__cg_nav_probe'); sessionStorage.removeItem('__cg_nav_probe'); if (v) list = JSON.parse(v); } catch (_) {} const m = globalThis.__cg_nav_probe; if (!list.length && Array.isArray(m) && m.length) { try { delete globalThis.__cg_nav_probe; } catch (_) {} list = m.slice(); } const p = globalThis.__cg_nav_pending; if (p && typeof p.values === 'function') { const now = performance.now(); for (const e of p.values()) { if (now - e.at > 3000 && list.length < 24) list.push({ api: 'pending:' + e.api, same: null, doc: Math.round(performance.timeOrigin), at: e.at, frames: e.frames }); } } return list.length ? JSON.stringify(list) : null; })()";
 
 /// Log (and clear) the content-free Qwen navigation probe: API names (or
 /// error type and quoted identifier), a same-address flag, document time
@@ -1081,6 +1083,41 @@ mod qwen_navigation_probe_tests {
             "{clean}"
         );
         assert_eq!(clean.matches("console:").count(), 1, "{clean}");
+        assert!(!clean.contains("private"), "{clean}");
+    }
+
+    #[tokio::test]
+    async fn probe_reports_operations_that_never_settle() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<p>fixture</p>").await.unwrap();
+        let ungated = super::QWEN_NAVIGATION_PROBE_JS.replace(
+            "if (location.origin !== 'https://chat.qwen.ai' && location.origin !== 'https://lumo.proton.me') return;",
+            "",
+        );
+        page.evaluate(&ungated);
+        page.evaluate(
+            "(() => { navigator.locks.request('private-lock-name', () => new Promise(() => {})); crypto.subtle.digest('SHA-256', new Uint8Array([1])); })()",
+        );
+        crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(100))
+            .await;
+        // Fresh operations are not reported; age the survivors past 3 s.
+        assert!(page
+            .evaluate(super::QWEN_NAVIGATION_PROBE_READ_JS)
+            .is_null());
+        page.evaluate(
+            "(() => { for (const e of globalThis.__cg_nav_pending.values()) e.at -= 5000; })()",
+        );
+        let raw = page.evaluate(super::QWEN_NAVIGATION_PROBE_READ_JS);
+        let clean = super::sanitize_navigation_probe(raw.as_str().unwrap_or("[]"));
+        assert!(
+            clean.contains("\"api\":\"pending:locks.request\""),
+            "{clean}"
+        );
+        assert!(!clean.contains("pending:subtle.digest"), "{clean}");
         assert!(!clean.contains("private"), "{clean}");
     }
 
