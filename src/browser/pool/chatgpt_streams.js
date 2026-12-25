@@ -1,4 +1,4 @@
-// Preloaded only for the ChatGPT and Qwen adapters, before author scripts. At
+// Preloaded only for the ChatGPT, Qwen and Lumo adapters, before author scripts. At
 // runtime the exact HTTPS origin and pinned Obscura fallback shape are also
 // checked.
 // Never use this compatibility shim to bypass authentication, origin policy,
@@ -6,14 +6,16 @@
 // The pinned embedded stream shim never calls underlyingSource.pull().
 // ChatGPT's lazy response readers need it, and Qwen re-wraps its completion
 // stream in a pull-based ReadableStream after peeking at the first event
-// (#2144). Keep this compatibility hook confined to the known shim and those
-// two origins; native browser streams are untouched.
+// (#2144). Signed-in Lumo wraps its resumable completion body the same way,
+// and without pull() its answer never arrives (#2176). Keep this
+// compatibility hook confined to the known shim and those three origins;
+// native browser streams are untouched.
 (() => {
   // A non-default HTTPS port is a different origin, even on the same host.
   // Browsers normalize :443 to an empty port; tolerate explicit 443 in shims.
   if (typeof location === 'undefined' || location.protocol !== 'https:' ||
       !(['chatgpt.com', 'www.chatgpt.com'].includes(location.hostname) ||
-        location.hostname === 'chat.qwen.ai') ||
+        location.hostname === 'chat.qwen.ai' || location.hostname === 'lumo.proton.me') ||
       !['', '443'].includes(String(location.port || ''))) return;
   const NativeStream = globalThis.ReadableStream;
   if (typeof NativeStream !== 'function' || NativeStream.__chatGatewayPullCompat) return;
