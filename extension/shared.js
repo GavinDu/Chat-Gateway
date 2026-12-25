@@ -255,6 +255,11 @@ function chatgptPartitionDetails(cookies) {
 // relay and the Obscura jar cannot replay partitioned cookies, and an
 // all-partitions query made Google's embedded-context partitioned cookies
 // reject every Gemini snapshot before upload (#2083).
+const SESSION_REJECTION_REASON = /^[a-z_]{1,48}$/;
+function sessionRejectedMessage(reason) {
+  return "The gateway rejected this provider session (reason: " + reason + "). Your saved session was kept.";
+}
+
 function providerCookieQuery(provider, domain) {
  return {domain};
 }
@@ -552,6 +557,13 @@ async function syncProvider(provider, {
     }
     if (response.status === 400 && failure?.error?.code === "session_missing_credentials") {
       throw new Error("No provider cookies reached the gateway. Sign in to the provider and retry linking.");
+    }
+    // The gateway names which validation refused the snapshot as a fixed
+    // category (#2176). Show only a well-formed category, never other text.
+    if (response.status === 400 && failure?.error?.code === "session_import_rejected") {
+      const reason = typeof failure.error.reason === "string" && SESSION_REJECTION_REASON.test(failure.error.reason)
+        ? failure.error.reason : "unspecified";
+      throw new Error(sessionRejectedMessage(reason));
     }
   }
   if (!response.ok && (response.status === 504 || response.status === 500)) {

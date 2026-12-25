@@ -410,9 +410,10 @@ const SAFE_PROVIDER_ACTION_ERRORS = new Set([
   "Gateway rejected logout. Reconnect and retry.",
   "Gateway logout failed. Check the connection and retry."
 ]);
+const SAFE_SESSION_REJECTED_ERROR = /^The gateway rejected this provider session \(reason: [a-z_]{1,48}\)\. Your saved session was kept\.$/;
 function safeProviderActionError(error, fallback) {
   const text = typeof error?.message === "string" ? error.message : "";
-  return SAFE_PROVIDER_ACTION_ERRORS.has(text) ? text : fallback;
+  return SAFE_PROVIDER_ACTION_ERRORS.has(text) || SAFE_SESSION_REJECTED_ERROR.test(text) ? text : fallback;
 }
 
 // Pair/Unpair can await Chrome permissions/storage, gateway HTTP, and old

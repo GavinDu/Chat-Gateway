@@ -763,6 +763,20 @@ test("typed missing-cookie import error gives login guidance without leaking gat
   assert.equal(api.fetchCalls.length, 1);
 });
 
+test("a gateway validation rejection shows its fixed reason, not a permission hint (#2176)", async () => {
+  const reject = reason => loadShared([{name:"fixture",value:"dummy",domain:".google.com",path:"/",secure:true,httpOnly:true}], true,
+    {gateway:"http://127.0.0.1:8080",token:"fixture-token",linkedProviders:["gemini"]},
+    {fetchResponse:{ok:false,status:400,json:async()=>({error:{code:"session_import_rejected",reason,message:"secret cookie value"}})}});
+  await assert.rejects(
+    () => reject("cookie_value_charset_invalid").syncProvider("gemini"),
+    error => error.message === "The gateway rejected this provider session (reason: cookie_value_charset_invalid). Your saved session was kept."
+  );
+  await assert.rejects(
+    () => reject("Secret Value; path=/").syncProvider("gemini"),
+    error => error.message.includes("(reason: unspecified)") && !error.message.includes("Secret") && !/permission|consent/.test(error.message)
+  );
+});
+
 test("Gemini relay retains Chrome SameSite and expiry while leaving session cookies session-only", async () => {
   const api = loadShared([
     {

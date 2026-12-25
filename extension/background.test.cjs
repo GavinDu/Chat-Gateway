@@ -157,6 +157,17 @@ test("relay diagnostics classify user cancellation apart from gateway timeout", 
   );
 });
 
+test("a gateway session rejection keeps its fixed reason for the popup (#2176)", () => {
+  const f = loadBackground([]);
+  const error = new Error("The gateway rejected this provider session (reason: conflicting_cookie_values). Your saved session was kept.");
+  assert.equal(f.sandbox.classifyRelayFailure(error), "session_rejected");
+  const result = f.sandbox.redactedManualSyncFailure(error);
+  assert.equal(result.errorCode, "session_rejected");
+  assert.equal(result.error, error.message);
+  const forged = new Error("The gateway rejected this provider session (reason: secret=1). Your saved session was kept.");
+  assert.notEqual(f.sandbox.classifyRelayFailure(forged), "session_rejected");
+});
+
 test("partitioned cookie refusal has fixed sync category with no provider secrets", () => {
   const f = loadBackground([]);
   const error = new Error("Unsupported browser cookie partition scope; existing gateway session was preserved.");

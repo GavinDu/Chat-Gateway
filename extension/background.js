@@ -60,6 +60,8 @@ function gatewayManagesSignIn(provider, gateway) {
   return Array.isArray(gateway?.providers) && gateway.providers.some(item =>
     item?.provider === provider && item.connection_method === "chatgpt_oauth");
 }
+// Source-authored by shared.js syncProvider; carries only a fixed category.
+const RELAY_SESSION_REJECTED = /^The gateway rejected this provider session \(reason: [a-z_]{1,48}\)\. Your saved session was kept\.$/;
 function classifyRelayFailure(error) {
   const message = String(error?.message || "");
   // Only the relay's own redacted cancellation category can claim an
@@ -67,6 +69,7 @@ function classifyRelayFailure(error) {
   if (message === "Unsupported browser cookie partition scope; existing gateway session was preserved.") {
     return "partition_scope_unsupported";
   }
+  if (RELAY_SESSION_REJECTED.test(message)) return "session_rejected";
   if (message.startsWith("Gateway request cancelled;")) return "gateway_cancelled";
   if (message.includes("timed out")) return "gateway_timeout";
   if (message.includes("permission") || message.includes("consent")) return "permission_or_consent";
@@ -84,11 +87,14 @@ const MANUAL_SYNC_ERRORS = Object.freeze({
   permission_or_consent: "Provider permission or consent is missing. Re-link and retry.",
   activation_timeout: "Provider activation timed out. Retry from the extension.",
   gateway_unauthorized: "Gateway connection was rejected. Reconnect and retry.",
-  relay_unavailable: "Provider sync failed. Check the gateway connection and retry."
+  relay_unavailable: "Provider sync failed. Check the gateway connection and retry.",
+  session_rejected: "The gateway rejected this provider session (reason: unspecified). Your saved session was kept."
 });
 function redactedManualSyncFailure(error) {
   const errorCode = classifyRelayFailure(error);
-  return {ok:false, errorCode, error:MANUAL_SYNC_ERRORS[errorCode]};
+  // The rejection text is source-authored and carries only a fixed category.
+  const text = errorCode === "session_rejected" ? String(error.message) : MANUAL_SYNC_ERRORS[errorCode];
+  return {ok:false, errorCode, error:text};
 }
 // Provider logout is not a website sign-out and may fail after local
 // consent was already revoked. Never reflect raw worker/upstream exceptions

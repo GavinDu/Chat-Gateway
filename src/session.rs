@@ -1076,9 +1076,14 @@ mod relay_import_noop_tests {
         let error = ensure_relay_local_storage_allowed("qwen", &extra).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "localStorage key outside the provider allowlist"
+            "relay session snapshot rejected: local_storage_key_not_allowed"
         );
         assert!(!error.to_string().contains("settings"));
+
+        assert_eq!(
+            error.downcast_ref::<RelaySnapshotRejected>(),
+            Some(&RelaySnapshotRejected("local_storage_key_not_allowed"))
+        );
 
         let huge = "x".repeat(RELAY_LOCAL_STORAGE_VALUE_MAX_BYTES + 1);
         let oversized = storage_file(&[("token", huge.as_str())]);
@@ -1092,9 +1097,10 @@ mod relay_import_noop_tests {
             let error =
                 ensure_relay_local_storage_allowed(provider, &storage_file(&[("token", "x")]))
                     .unwrap_err();
-            assert!(error
-                .to_string()
-                .starts_with("localStorage import is disabled"));
+            assert_eq!(
+                error.to_string(),
+                "relay session snapshot rejected: local_storage_not_allowed_for_provider"
+            );
             assert!(ensure_relay_local_storage_allowed(provider, &storage_file(&[])).is_ok());
         }
     }
@@ -1520,6 +1526,25 @@ impl std::fmt::Display for RelayMissingCookiesError {
 
 impl std::error::Error for RelayMissingCookiesError {}
 
+/// Why a browser relay snapshot was refused, as a fixed category. The reason
+/// never contains a cookie name, value, domain or storage key, so it may be
+/// logged and returned to the extension (#2176: a Lumo link was refused with
+/// only a generic message that blamed permissions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelaySnapshotRejected(pub &'static str);
+
+impl std::fmt::Display for RelaySnapshotRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "relay session snapshot rejected: {}", self.0)
+    }
+}
+
+impl std::error::Error for RelaySnapshotRejected {}
+
+fn snapshot_rejected(reason: &'static str) -> anyhow::Error {
+    anyhow::Error::new(RelaySnapshotRejected(reason))
+}
+
 /// Reviewed localStorage keys a browser relay may import per provider. Every
 /// other key, and every key for a provider not listed here, is refused.
 ///
@@ -1549,9 +1574,7 @@ const RELAY_LOCAL_STORAGE_VALUE_MAX_BYTES: usize = 64 * 1024;
 fn ensure_relay_local_storage_allowed(provider: &str, file: &SessionFile) -> Result<()> {
     let allowed = relay_local_storage_allowlist(provider);
     if allowed.is_empty() && !file.local_storage.is_empty() {
-        anyhow::bail!(
-            "localStorage import is disabled until provider-specific key allowlists are configured"
-        );
+        return Err(snapshot_rejected("local_storage_not_allowed_for_provider"));
     }
     // Key names are fixed provider identifiers; still never echo them.
     if file
@@ -1559,14 +1582,14 @@ fn ensure_relay_local_storage_allowed(provider: &str, file: &SessionFile) -> Res
         .keys()
         .any(|key| !allowed.contains(&key.as_str()))
     {
-        anyhow::bail!("localStorage key outside the provider allowlist");
+        return Err(snapshot_rejected("local_storage_key_not_allowed"));
     }
     if file
         .local_storage
         .values()
         .any(|value| value.len() > RELAY_LOCAL_STORAGE_VALUE_MAX_BYTES)
     {
-        anyhow::bail!("localStorage value exceeds the relay size limit");
+        return Err(snapshot_rejected("local_storage_value_too_large"));
     }
     Ok(())
 }
@@ -1601,7 +1624,9 @@ pub fn import_relay_session(provider: &str, file: &SessionFile) -> Result<()> {
         ts: file.ts.clone(),
     };
     for cookie in &file.cookies {
-        cookie.validate_browser_metadata()?;
+        cookie
+            .validate_browser_metadata()
+            .map_err(|_| snapshot_rejected("cookie_metadata_invalid"))?;
     }
     if !matches!(
         std::env::var("CHAT_GATEWAY_SESSION_STORE").as_deref(),
@@ -1610,12 +1635,14 @@ pub fn import_relay_session(provider: &str, file: &SessionFile) -> Result<()> {
         anyhow::bail!("browser relay requires CHAT_GATEWAY_SESSION_STORE=vault");
     }
     if file.cookies.len() > 512 {
-        anyhow::bail!("too many cookies in relay session");
+        return Err(snapshot_rejected("too_many_cookies"));
     }
     for cookie in &file.cookies {
-        if !cookie_domain_allowed(provider, &cookie.domain) || !restored_cookie_fields_safe(cookie)
-        {
-            anyhow::bail!("relay session contains a cookie outside the provider allowlist or with invalid fields");
+        if !cookie_domain_allowed(provider, &cookie.domain) {
+            return Err(snapshot_rejected("cookie_domain_not_allowed"));
+        }
+        if let Some(reason) = restored_cookie_field_problem(cookie) {
+            return Err(snapshot_rejected(reason));
         }
     }
     let key = vault_key_from_env()?;
@@ -2486,6 +2513,11 @@ fn cookie_has_prefix(name: &str, prefix: &str) -> bool {
 }
 
 fn restored_cookie_fields_safe(cookie: &Cookie) -> bool {
+    restored_cookie_field_problem(cookie).is_none()
+}
+
+/// The first restore-safety rule a cookie breaks, as a fixed category.
+fn restored_cookie_field_problem(cookie: &Cookie) -> Option<&'static str> {
     let valid_domain = valid_cookie_domain_syntax(&cookie.domain);
     let valid_name = !cookie.name.is_empty()
         && cookie
@@ -2508,7 +2540,15 @@ fn restored_cookie_fields_safe(cookie: &Cookie) -> bool {
     let valid_prefix = (!cookie_has_prefix(&cookie.name, "__Host-")
         || (cookie.secure && cookie.path == "/" && !cookie.domain.starts_with('.')))
         && (!cookie_has_prefix(&cookie.name, "__Secure-") || cookie.secure);
-    valid_domain && valid_name && valid_value && valid_path && valid_prefix
+    [
+        (valid_domain, "cookie_domain_invalid"),
+        (valid_name, "cookie_name_invalid"),
+        (valid_value, "cookie_value_charset_invalid"),
+        (valid_path, "cookie_path_invalid"),
+        (valid_prefix, "cookie_prefix_rule_broken"),
+    ]
+    .into_iter()
+    .find_map(|(valid, reason)| (!valid).then_some(reason))
 }
 fn parse_local_storage_snapshot(
     value: serde_json::Value,
@@ -3105,7 +3145,7 @@ fn ensure_unambiguous_same_scope_cookie_values(cookies: &[Cookie], provider: &st
         );
         if let Some(existing) = seen.insert(identity, cookie) {
             if existing.value != cookie.value {
-                anyhow::bail!("conflicting credential values in one provider cookie scope");
+                return Err(snapshot_rejected("conflicting_cookie_values"));
             }
             // The legacy duplicate normalizer chooses the first copy for
             // an exact scope. With identical values but different policy or
@@ -3117,7 +3157,7 @@ fn ensure_unambiguous_same_scope_cookie_values(cookies: &[Cookie], provider: &st
                     || existing.expires.map(f64::to_bits) != cookie.expires.map(f64::to_bits)
                     || existing.same_site != cookie.same_site)
             {
-                anyhow::bail!("conflicting provider cookie metadata in one scope");
+                return Err(snapshot_rejected("conflicting_cookie_metadata"));
             }
         }
     }
@@ -3236,7 +3276,7 @@ mod cookie_restore_result_tests {
                     let preflight = preflight_cookie_restore(&file, provider).unwrap_err();
                     assert_eq!(
                         preflight.to_string(),
-                        "conflicting provider cookie metadata in one scope"
+                        "relay session snapshot rejected: conflicting_cookie_metadata"
                     );
                     let import = import_relay_session(provider, &file).unwrap_err();
                     assert_eq!(import.to_string(), preflight.to_string());
@@ -4367,6 +4407,22 @@ mod cookie_scope_tests {
     }
 
     #[test]
+    fn each_unsafe_cookie_field_has_its_own_fixed_reason() {
+        assert_eq!(restored_cookie_field_problem(&cookie("s", "v", "/")), None);
+        let cases = [
+            (cookie("bad name", "v", "/"), "cookie_name_invalid"),
+            (cookie("s", "a,b", "/"), "cookie_value_charset_invalid"),
+            (cookie("s", "a b", "/"), "cookie_value_charset_invalid"),
+            (cookie("s", "v", "relative"), "cookie_path_invalid"),
+            (cookie("__Host-s", "v", "/"), "cookie_prefix_rule_broken"),
+        ];
+        for (item, reason) in cases {
+            assert_eq!(restored_cookie_field_problem(&item), Some(reason));
+            assert!(!restored_cookie_fields_safe(&item));
+        }
+    }
+
+    #[test]
     fn cookie_expiration_preserves_secure_cookie_prefix_requirements() {
         let mut host_cookie = cookie("__Host-session", "value", "/");
         host_cookie.domain = "chatgpt.com".to_string();
@@ -4501,7 +4557,7 @@ mod cookie_scope_tests {
         let restore = preflight_cookie_restore(&file, "gemini").unwrap_err();
         assert_eq!(
             restore.to_string(),
-            "conflicting credential values in one provider cookie scope"
+            "relay session snapshot rejected: conflicting_cookie_values"
         );
         let import = import_relay_session("gemini", &file).unwrap_err();
         assert_eq!(import.to_string(), restore.to_string());
