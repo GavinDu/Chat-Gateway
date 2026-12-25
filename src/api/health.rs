@@ -9,6 +9,28 @@ use std::sync::Arc;
 use crate::{app_state::ProviderEligibilityMode, AppState};
 
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Dynamic routing weights (#2163, phase 1: reported, not yet used).
+    let now = std::time::Instant::now();
+    let availability: Vec<(String, f64)> = state
+        .cfg
+        .providers
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| {
+            let cap = state
+                .provider_guard
+                .cap_status(&p.name, p.daily_request_cap);
+            (
+                p.name.clone(),
+                crate::routing_weights::availability(
+                    state.provider_eligible(&p.name, ProviderEligibilityMode::ReadOnly),
+                    cap.map_or(0, |(today, _, _)| today),
+                    cap.map(|(_, effective, _)| effective),
+                ),
+            )
+        })
+        .collect();
+    let weights = state.router.routing_weights(&availability, now);
     let providers = state
         .cfg
         .providers
@@ -21,6 +43,7 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoRespo
                 "connection_method": if p.uses_oauth() { "chatgpt_oauth" } else { "browser_relay" },
                 "enabled": p.enabled,
                 "observation": state.router.observation_status(&p.name, std::time::Instant::now()),
+                "routing_weight": weights.iter().find(|(name, _)| name == &p.name).map(|(_, weight)| weight),
                 "routable": state.provider_eligible(&p.name, ProviderEligibilityMode::ReadOnly),
                 "priority": p.priority,
                 "models": p.models,

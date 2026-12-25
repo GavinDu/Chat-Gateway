@@ -25,6 +25,8 @@ pub struct ProviderRouter {
     observed_adapt: Arc<Mutex<HashMap<String, ObservationAdapt>>>,
     /// Rotation offset among observed providers.
     observed_rotation: Arc<AtomicUsize>,
+    /// Decayed attempt outcomes per provider for dynamic weights (#2163).
+    routing_stats: Arc<Mutex<crate::routing_weights::RoutingStats>>,
 }
 
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -90,7 +92,36 @@ impl ProviderRouter {
             observed_offers: Arc::new(Mutex::new(HashMap::new())),
             observed_rotation: Arc::new(AtomicUsize::new(0)),
             observed_adapt: Arc::new(Mutex::new(HashMap::new())),
+            routing_stats: Arc::new(Mutex::new(Default::default())),
         }
+    }
+
+    /// Record one attempt's outcome for the dynamic weights (#2163).
+    /// Unlike the observation budget, refusals and empty replies count:
+    /// they make a provider a worse first choice.
+    pub(crate) fn record_routing_outcome(
+        &self,
+        name: &str,
+        success: bool,
+        latency: Option<Duration>,
+        now: Instant,
+    ) {
+        self.routing_stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(name, success, latency, now);
+    }
+
+    /// Current weights for the given providers and their availability.
+    pub(crate) fn routing_weights(
+        &self,
+        providers: &[(String, f64)],
+        now: Instant,
+    ) -> Vec<(String, crate::routing_weights::WeightBreakdown)> {
+        self.routing_stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .weights(providers, now)
     }
 
     fn observation_for(&self, name: &str) -> Option<&crate::config::ProviderObservation> {
