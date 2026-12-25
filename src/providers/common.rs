@@ -6385,6 +6385,7 @@ pub(crate) fn provider_origin_guard_js(expected_provider: Option<&str>) -> anyho
                    case 'chat.mistral.ai': actualProvider = 'mistral'; break;
                    case 'www.perplexity.ai': case 'perplexity.ai': actualProvider = 'perplexity'; break;
                    case 'manus.im': case 'www.manus.im': actualProvider = 'manus'; break;
+                   case 'lumo.proton.me': actualProvider = 'lumo'; break;
                }}
                if (currentUrl.protocol !== 'https:' || currentUrl.username ||
                    currentUrl.password || (currentUrl.port && currentUrl.port !== '443') ||
@@ -6580,21 +6581,22 @@ mod all_provider_origin_fence_tests {
         let guard = provider_origin_guard_js(Some("qwen")).unwrap();
         assert!(guard.contains("const currentUrl = location;"));
         assert!(!guard.contains("new URL("));
-        for provider in [
-            "chatgpt",
-            "grok",
-            "claude",
-            "gemini",
-            "qwen",
-            "metaai",
-            "mistral",
-            "perplexity",
-            "manus",
-        ] {
-            let named = format!("actualProvider = '{provider}'");
+        // Every registered provider, so a new one cannot be left out (#2176:
+        // Lumo was missing, and every prompt stopped as `off-provider`).
+        for provider in crate::providers::Provider::all() {
+            let name = provider.name();
+            let named = format!("actualProvider = '{name}'");
+            assert!(guard.contains(&named), "missing inline route for {name}");
+            let host = provider
+                .login_url()
+                .parse::<axum::http::Uri>()
+                .unwrap()
+                .host()
+                .unwrap()
+                .to_owned();
             assert!(
-                guard.contains(&named),
-                "missing inline route for {provider}"
+                guard.contains(&format!("case '{host}'")),
+                "missing inline host {host} for {name}"
             );
         }
         assert!(guard.contains("currentUrl.protocol !== 'https:'"));
