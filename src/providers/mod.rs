@@ -2438,13 +2438,21 @@ pub(crate) async fn run_send_with_terminal_url(
     // ChatGPT: observe this attempt's own conversation stream, so an answer
     // whose rich-markup render fails in the page can still be delivered
     // (#1933). Observers are page-scoped and removed when the attempt ends.
-    let reply_source = (adapter.name() == "chatgpt").then(|| {
+    // Qwen: the same per-attempt observation of its completion stream is
+    // the reply itself (#2144); its page markup is not a stable source.
+    let qwen = adapter.name() == "qwen";
+    let reply_source = (adapter.name() == "chatgpt" || qwen).then(|| {
+        let is_reply = if qwen {
+            chatgpt::reply_stream::is_qwen_reply_stream_request
+        } else {
+            chatgpt::reply_stream::is_reply_stream_request
+        };
         let source = Arc::new(std::sync::Mutex::new(
             chatgpt::reply_stream::ReplyStream::default(),
         ));
         let on_request = Arc::clone(&source);
         let request_id = page.on_request(Arc::new(move |info| {
-            if chatgpt::reply_stream::is_reply_stream_request(&info.method, &info.url) {
+            if is_reply(&info.method, &info.url) {
                 if let Ok(mut source) = on_request.lock() {
                     source.request_started();
                 }
@@ -2452,9 +2460,13 @@ pub(crate) async fn run_send_with_terminal_url(
         }));
         let on_response = Arc::clone(&source);
         let response_id = page.on_response(Arc::new(move |info, response| {
-            if chatgpt::reply_stream::is_reply_stream_request(&info.method, &info.url) {
+            if is_reply(&info.method, &info.url) {
                 if let Ok(mut source) = on_response.lock() {
-                    source.response_finished(&response.body);
+                    if qwen {
+                        source.qwen_response_finished(&response.body);
+                    } else {
+                        source.response_finished(&response.body);
+                    }
                 }
             }
         }));
