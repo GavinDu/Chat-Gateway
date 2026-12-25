@@ -2518,6 +2518,14 @@ pub(super) fn browser_thread(
                                         .await;
                                     return;
                                 }
+                                // #2176: Proton opens a saved session only under its /u/<slot>/ path.
+                                if provider == Provider::Lumo {
+                                    if let Err(error) = providers::lumo::open_signed_in_slot(&mut page).await {
+                                        trace.record("lumo_slot_open_failed", page_id);
+                                        let _ = chunks.send(Err(error)).await;
+                                        return;
+                                    }
+                                }
                                 observation::stage(Stage::ComposerReady);
                                 let composer_timer = Timer::start(Step::ComposerReady);
                                 let Some(composer) = send_unless_disconnected(&chunks,
