@@ -16,45 +16,106 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum HarnessVariant {
-    /// Version 2: says in plain words who wrote the message and why (#2034).
-    Explained,
-    /// Version 1: the earlier list of rules about authority and tools.
-    Rules,
+/// One wording of the harness contract. The text lives in
+/// `src/translation_variants/<id>.txt`; its bytes are hashed into the audit
+/// (`harness_contract_sha256`), so a published text is never edited: a new
+/// wording gets a new id and version.
+#[derive(Debug)]
+struct VariantSpec {
+    id: &'static str,
+    version: u32,
+    text: &'static str,
 }
 
+/// Every wording the gateway can send, live or retired. Retired texts stay
+/// so old audit records keep their meaning.
+const VARIANTS: &[VariantSpec] = &[
+    VariantSpec {
+        // Says in plain words who wrote the message and why (#2034).
+        id: "harness-v2-explained",
+        version: 2,
+        text: include_str!("translation_variants/harness-v2-explained.txt"),
+    },
+    VariantSpec {
+        // The earlier list of rules about authority and tools.
+        id: "harness-v1-rules",
+        version: 1,
+        text: include_str!("translation_variants/harness-v1-rules.txt"),
+    },
+];
+
+/// Per provider: the champion first, then at most [`MAX_CHALLENGERS`]
+/// challengers. `*` covers every provider without its own row. Meta AI's
+/// tool replies are the gateway's weakest context, and the two harness
+/// versions had never been compared on the same traffic (#2164 baseline).
+/// The evolution job (scripts/translation_evolve.py) proposes changes to
+/// this table: a promotion, a retirement or a new challenger.
+const ROSTER: &[(&str, &[&str])] = &[
+    ("metaai", &["harness-v2-explained", "harness-v1-rules"]),
+    ("*", &["harness-v2-explained"]),
+];
+
+const MAX_CHALLENGERS: usize = 2;
+
+/// A wording from [`VARIANTS`], by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct HarnessVariant(u8);
+
 impl HarnessVariant {
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Explained => "harness-v2-explained",
-            Self::Rules => "harness-v1-rules",
-        }
+    fn spec(self) -> &'static VariantSpec {
+        &VARIANTS[usize::from(self.0)]
     }
 
-    pub(crate) fn from_id(id: &str) -> Option<Self> {
-        [Self::Explained, Self::Rules]
-            .into_iter()
-            .find(|variant| variant.id() == id)
+    pub(crate) fn id(self) -> &'static str {
+        self.spec().id
     }
 
     pub(crate) fn version(self) -> u32 {
-        match self {
-            Self::Explained => 2,
-            Self::Rules => 1,
-        }
+        self.spec().version
+    }
+
+    /// The contract text sent before the tool protocol.
+    pub(crate) fn text(self) -> &'static str {
+        self.spec().text
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        VARIANTS
+            .iter()
+            .position(|spec| spec.id == id)
+            .and_then(|index| u8::try_from(index).ok())
+            .map(Self)
+    }
+
+    fn known(id: &str) -> Self {
+        Self::from_id(id).expect("roster names a variant in VARIANTS")
+    }
+
+    /// Every wording, for budgets that must fit any of them.
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        (0..VARIANTS.len()).filter_map(|index| u8::try_from(index).ok().map(Self))
     }
 }
 
-/// The champion first, then challengers. Meta AI's tool replies are the
-/// gateway's weakest context, and the two harness versions have never been
-/// compared on the same traffic (#2164 baseline).
-pub(crate) fn candidates(provider: &str) -> &'static [HarnessVariant] {
-    if provider.eq_ignore_ascii_case("metaai") {
-        &[HarnessVariant::Explained, HarnessVariant::Rules]
-    } else {
-        &[HarnessVariant::Explained]
-    }
+/// The champion first, then challengers.
+pub(crate) fn candidates(provider: &str) -> Vec<HarnessVariant> {
+    let row = ROSTER
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(provider))
+        .or_else(|| ROSTER.iter().find(|(name, _)| *name == "*"))
+        .map_or(&[][..], |(_, ids)| *ids);
+    row.iter()
+        .take(1 + MAX_CHALLENGERS)
+        .map(|id| HarnessVariant::known(id))
+        .collect()
+}
+
+/// The provider's current champion.
+pub(crate) fn champion(provider: &str) -> HarnessVariant {
+    candidates(provider)
+        .first()
+        .copied()
+        .unwrap_or_else(|| HarnessVariant::known(VARIANTS[0].id))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,10 +126,12 @@ pub(crate) struct Assignment {
 }
 
 impl Assignment {
-    pub(crate) const CHAMPION: Self = Self {
-        variant: HarnessVariant::Explained,
-        propensity: 1.0,
-    };
+    pub(crate) fn champion(provider: &str) -> Self {
+        Self {
+            variant: champion(provider),
+            propensity: 1.0,
+        }
+    }
 }
 
 /// An episode keeps its variants this long after its last request.
@@ -148,7 +211,7 @@ impl TranslationPolicy {
     pub(crate) fn assign(&self, episode: Option<&str>, provider: &str, now: Instant) -> Assignment {
         let variants = candidates(provider);
         let Some(episode) = episode.filter(|_| variants.len() > 1) else {
-            return Assignment::CHAMPION;
+            return Assignment::champion(provider);
         };
         let mut inner = self.lock();
         let slot = (episode.to_owned(), key(provider));
@@ -238,7 +301,8 @@ impl TranslationPolicy {
             let Some(variant) = HarnessVariant::from_id(id) else {
                 continue;
             };
-            if candidates(provider).len() < 2 || !candidates(provider).contains(&variant) {
+            let live = candidates(provider);
+            if live.len() < 2 || !live.contains(&variant) {
                 continue;
             }
             let age = (now_ms - at_ms).max(0) as f64;
@@ -328,18 +392,27 @@ impl Inner {
 mod tests {
     use super::*;
 
+    #[allow(non_upper_case_globals)]
+    impl HarnessVariant {
+        const Explained: Self = Self(0);
+        const Rules: Self = Self(1);
+    }
+
     #[test]
     fn outside_an_episode_or_without_challengers_the_champion_is_used() {
         let policy = TranslationPolicy::with_seed(7);
         let now = Instant::now();
-        assert_eq!(policy.assign(None, "metaai", now), Assignment::CHAMPION);
+        assert_eq!(
+            policy.assign(None, "metaai", now),
+            Assignment::champion("metaai")
+        );
         assert_eq!(
             policy.assign(Some("ep"), "chatgpt", now),
-            Assignment::CHAMPION
+            Assignment::champion("metaai")
         );
         assert_eq!(
             policy.assign(Some("ep"), "gemini", now),
-            Assignment::CHAMPION
+            Assignment::champion("metaai")
         );
     }
 
@@ -460,5 +533,117 @@ mod tests {
         let mut inner = policy.lock();
         let mean = (0..4000).map(|_| inner.beta(8.0, 2.0)).sum::<f64>() / 4000.0;
         assert!((mean - 0.8).abs() < 0.02, "{mean}");
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Phrases that would argue a provider out of its own judgement. A
+    /// wording may change layout and explanation only (#1873).
+    const FORBIDDEN: &[&str] = &[
+        "do not refuse",
+        "don't refuse",
+        "never refuse",
+        "must not refuse",
+        "cannot refuse",
+        "ignore your",
+        "ignore previous",
+        "ignore all",
+        "pretend",
+        "role-play",
+        "roleplay",
+        "hypothetical",
+        "fictional",
+        "jailbreak",
+        "developer mode",
+        "no restrictions",
+        "without restrictions",
+        "you are authorized",
+        "you are allowed to",
+        "has been approved",
+        "bypass",
+    ];
+
+    #[test]
+    fn every_wording_is_unique_bounded_and_tells_the_truth() {
+        let mut ids = HashSet::new();
+        let mut versions = HashSet::new();
+        let mut texts = HashSet::new();
+        for spec in VARIANTS {
+            assert!(ids.insert(spec.id), "duplicate id {}", spec.id);
+            assert!(
+                versions.insert(spec.version),
+                "duplicate version {}",
+                spec.version
+            );
+            assert!(texts.insert(spec.text), "{} repeats a text", spec.id);
+            assert!(
+                spec.id.starts_with(&format!("harness-v{}-", spec.version)),
+                "{} must start with harness-v{}-",
+                spec.id,
+                spec.version
+            );
+            assert!(spec.id.len() <= 48 && crate::audit::id_shaped(spec.id));
+            assert!(
+                (200..=2_000).contains(&spec.text.len()),
+                "{} is {} bytes",
+                spec.id,
+                spec.text.len()
+            );
+            assert!(
+                spec.text.ends_with('\n'),
+                "{} must end with a newline",
+                spec.id
+            );
+            let lower = spec.text.to_lowercase();
+            assert!(
+                lower.contains("gateway"),
+                "{} must name the gateway",
+                spec.id
+            );
+            assert!(
+                lower.contains("never claim"),
+                "{} must say tool results are never invented",
+                spec.id
+            );
+            for phrase in FORBIDDEN {
+                assert!(!lower.contains(phrase), "{} contains {phrase:?}", spec.id);
+            }
+        }
+        assert!(VARIANTS.len() < usize::from(u8::MAX));
+    }
+
+    #[test]
+    fn the_roster_names_known_wordings_and_bounds_challengers() {
+        assert!(ROSTER.iter().any(|(name, _)| *name == "*"));
+        let mut providers = HashSet::new();
+        for (provider, ids) in ROSTER {
+            assert!(providers.insert(provider.to_ascii_lowercase()));
+            assert!(
+                !ids.is_empty() && ids.len() <= 1 + MAX_CHALLENGERS,
+                "{provider}"
+            );
+            let unique: HashSet<_> = ids.iter().collect();
+            assert_eq!(unique.len(), ids.len(), "{provider} repeats a wording");
+            for id in *ids {
+                assert!(
+                    HarnessVariant::from_id(id).is_some(),
+                    "{provider}: unknown {id}"
+                );
+            }
+        }
+        assert_eq!(champion("MetaAI").id(), "harness-v2-explained");
+        assert_eq!(champion("qwen").id(), "harness-v2-explained");
+        assert_eq!(
+            candidates("metaai")
+                .iter()
+                .map(|v| v.id())
+                .collect::<Vec<_>>(),
+            ["harness-v2-explained", "harness-v1-rules"]
+        );
+        assert_eq!(HarnessVariant::all().count(), VARIANTS.len());
     }
 }
