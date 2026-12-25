@@ -1219,17 +1219,38 @@ pub(super) async fn run(
                         let fitted = if canonical_only || attempt.thread_url.is_some() {
                             None
                         } else {
-                            crate::context::fit_replay_messages(&windowed, limit, |messages| {
-                                crate::tool_calls::with_protocol_variant(
-                                    translation.variant,
-                                    offered_tools,
-                                    crate::context::render_prompt(messages),
-                                    agent_turn,
-                                )
-                            })
+                            crate::tool_compaction::fit_with_compaction(
+                                &windowed,
+                                limit,
+                                |messages| {
+                                    crate::tool_calls::with_protocol_variant(
+                                        translation.variant,
+                                        offered_tools,
+                                        crate::context::render_prompt(messages),
+                                        agent_turn,
+                                    )
+                                },
+                            )
                         };
                         match fitted {
-                            Some((prompt, omitted)) => {
+                            Some((prompt, omitted, compaction)) => {
+                                if compaction.changed() {
+                                    // Content-free: counts only (#2179).
+                                    state.audit.span(
+                                        &request_id,
+                                        "tool_results_compacted",
+                                        None,
+                                        None,
+                                        serde_json::json!({
+                                            "provider": provider_name,
+                                            "reads_superseded": compaction.reads_superseded,
+                                            "read_chars_saved": compaction.read_chars_saved,
+                                            "shell_results_compacted": compaction.shell_results_compacted,
+                                            "shell_chars_saved": compaction.shell_chars_saved,
+                                            "chars_saved": compaction.chars_saved(),
+                                        }),
+                                    );
+                                }
                                 state.audit.span(
                                     &request_id,
                                     "prompt_fitted",
