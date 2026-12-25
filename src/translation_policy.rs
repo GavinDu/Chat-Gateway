@@ -32,6 +32,12 @@ impl HarnessVariant {
         }
     }
 
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        [Self::Explained, Self::Rules]
+            .into_iter()
+            .find(|variant| variant.id() == id)
+    }
+
     pub(crate) fn version(self) -> u32 {
         match self {
             Self::Explained => 2,
@@ -72,6 +78,13 @@ const PENDING_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_ENTRIES: usize = 4096;
 /// Monte Carlo draws to estimate a Thompson choice's propensity.
 const PROPENSITY_DRAWS: u32 = 256;
+/// Audit span recording each credited outcome, read back at startup.
+pub(crate) const OUTCOME_SPAN: &str = "translation_outcome";
+/// Past outcomes older than this are not loaded at startup.
+pub(crate) const WARM_START_WINDOW_MS: i64 = 30 * 86_400_000;
+/// A past outcome counts half as much for every week of age, so a variant
+/// can recover after a provider changes its behaviour.
+const HALF_LIFE_MS: f64 = 7.0 * 86_400_000.0;
 
 #[derive(Debug, Clone, Copy)]
 struct Posterior {
@@ -195,25 +208,44 @@ impl TranslationPolicy {
 
     /// Credit the attempt's variant: `Some(true)` usable answer,
     /// `Some(false)` a failure the prompt can cause, `None` neither.
-    pub(crate) fn outcome(&self, request_id: &str, provider: &str, success: Option<bool>) {
+    /// Returns what was credited, for the audit span that survives restarts.
+    pub(crate) fn outcome(
+        &self,
+        request_id: &str,
+        provider: &str,
+        success: Option<bool>,
+    ) -> Option<(HarnessVariant, bool)> {
         let mut inner = self.lock();
-        let Some((variant, _)) = inner
+        let (variant, _) = inner
             .pending
-            .remove(&(request_id.to_owned(), key(provider)))
-        else {
-            return;
-        };
-        if let Some(success) = success {
-            let posterior = inner
-                .posteriors
-                .entry((key(provider), variant))
-                .or_default();
-            if success {
-                posterior.successes += 1.0;
-            } else {
-                posterior.failures += 1.0;
+            .remove(&(request_id.to_owned(), key(provider)))?;
+        let success = success?;
+        inner.credit(provider, variant, success, 1.0);
+        Some((variant, success))
+    }
+
+    /// Warm start from past credited outcomes (provider, variant id,
+    /// success, time), each weighted down by its age. Variants that are no
+    /// longer candidates for the provider are skipped.
+    pub(crate) fn seed<'a>(
+        &self,
+        past: impl IntoIterator<Item = (&'a str, &'a str, bool, i64)>,
+        now_ms: i64,
+    ) -> usize {
+        let mut inner = self.lock();
+        let mut loaded = 0;
+        for (provider, id, success, at_ms) in past {
+            let Some(variant) = HarnessVariant::from_id(id) else {
+                continue;
+            };
+            if candidates(provider).len() < 2 || !candidates(provider).contains(&variant) {
+                continue;
             }
+            let age = (now_ms - at_ms).max(0) as f64;
+            inner.credit(provider, variant, success, 0.5f64.powf(age / HALF_LIFE_MS));
+            loaded += 1;
         }
+        loaded
     }
 
     /// Posterior per variant for /health: (variant id, successes, failures).
@@ -234,6 +266,15 @@ impl TranslationPolicy {
 }
 
 impl Inner {
+    fn credit(&mut self, provider: &str, variant: HarnessVariant, success: bool, weight: f64) {
+        let posterior = self.posteriors.entry((key(provider), variant)).or_default();
+        if success {
+            posterior.successes += weight;
+        } else {
+            posterior.failures += weight;
+        }
+    }
+
     fn uniform(&mut self) -> f64 {
         // xorshift64*: per-policy state, no process-global RNG.
         self.rng ^= self.rng >> 12;
@@ -365,17 +406,51 @@ mod tests {
         let policy = TranslationPolicy::with_seed(9);
         let now = Instant::now();
         policy.dispatched("r1", "metaai", HarnessVariant::Rules, now);
-        policy.outcome("r1", "metaai", None);
-        policy.outcome("r1", "metaai", Some(true)); // already resolved
-        policy.outcome("r2", "metaai", Some(true)); // never dispatched
+        assert_eq!(policy.outcome("r1", "metaai", None), None);
+        assert_eq!(policy.outcome("r1", "metaai", Some(true)), None); // already resolved
+        assert_eq!(policy.outcome("r2", "metaai", Some(true)), None); // never dispatched
         policy.dispatched("r3", "chatgpt", HarnessVariant::Explained, now);
-        policy.outcome("r3", "chatgpt", Some(true)); // no challenger: not tracked
+        assert_eq!(policy.outcome("r3", "chatgpt", Some(true)), None); // no challenger
+        policy.dispatched("r4", "metaai", HarnessVariant::Rules, now);
+        assert_eq!(
+            policy.outcome("r4", "MetaAI", Some(false)),
+            Some((HarnessVariant::Rules, false))
+        );
+        policy.dispatched("r1", "metaai", HarnessVariant::Rules, now);
+        policy.outcome("r1", "metaai", Some(true));
         assert_eq!(
             policy.status("metaai"),
             vec![
                 ("harness-v2-explained", 0.0, 0.0),
-                ("harness-v1-rules", 0.0, 0.0)
+                ("harness-v1-rules", 1.0, 1.0)
             ]
+        );
+    }
+
+    #[test]
+    fn a_restart_reloads_past_outcomes_weighted_by_age() {
+        let policy = TranslationPolicy::with_seed(17);
+        let week = 7 * 86_400_000;
+        let now = 100 * week;
+        let past = [
+            ("metaai", "harness-v1-rules", true, now),
+            ("MetaAI", "harness-v1-rules", false, now - week),
+            ("metaai", "harness-v2-explained", true, now - 2 * week),
+            ("metaai", "harness-v0-retired", true, now),
+            ("chatgpt", "harness-v2-explained", true, now),
+            ("gemini", "harness-v1-rules", true, now),
+        ];
+        assert_eq!(policy.seed(past, now), 3);
+        assert_eq!(
+            policy.status("metaai"),
+            vec![
+                ("harness-v2-explained", 0.25, 0.0),
+                ("harness-v1-rules", 1.0, 0.5)
+            ]
+        );
+        assert_eq!(
+            HarnessVariant::from_id("harness-v1-rules"),
+            Some(HarnessVariant::Rules)
         );
     }
 

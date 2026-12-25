@@ -552,6 +552,43 @@ impl AuditStore {
         .ok()
     }
 
+    /// Provider, attributes and time of every span with this name since
+    /// `since_ms`, oldest first: how in-memory learners warm-start from
+    /// their own past outcomes after a restart (#2164). Empty when the
+    /// store is disabled or unreadable.
+    pub(crate) fn spans_named(
+        &self,
+        name: &str,
+        since_ms: i64,
+    ) -> Vec<(Option<String>, Value, i64)> {
+        let Some(path) = self.db_path() else {
+            return Vec::new();
+        };
+        self.flush();
+        let read = || -> rusqlite::Result<Vec<(Option<String>, Value, i64)>> {
+            let connection = read_connection(&path)?;
+            let mut statement = connection.prepare(
+                "SELECT provider, attrs, at_ms FROM spans WHERE name = ?1 AND at_ms >= ?2 \
+                 ORDER BY at_ms",
+            )?;
+            let rows = statement
+                .query_map(params![name, since_ms], |row| {
+                    let attrs: String = row.get(1)?;
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        serde_json::from_str(&attrs).unwrap_or(Value::Null),
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        read().unwrap_or_else(|error| {
+            tracing::warn!(%error, span = name, "audit: span read failed");
+            Vec::new()
+        })
+    }
+
     fn db_path(&self) -> Option<PathBuf> {
         self.shared.as_ref().map(|shared| shared.path.clone())
     }
@@ -1838,6 +1875,45 @@ mod tests {
             .is_none());
         assert_eq!(detail["spans"][0]["name"], "attempt_dispatched");
         assert_eq!(detail["spans"][0]["attrs"]["prompt"], "SYNTH");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spans_are_read_back_by_name_and_time() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let trace = audit
+            .begin(
+                &request("req-s", None),
+                br#"{"model":"auto","messages":[]}"#,
+            )
+            .unwrap();
+        audit.span(
+            "req-s",
+            "translation_outcome",
+            Some("metaai"),
+            None,
+            json!({"variant": "v", "success": true}),
+        );
+        audit.span(
+            "req-s",
+            "attempt_dispatched",
+            Some("metaai"),
+            Some("a1"),
+            json!({}),
+        );
+        trace.finish("completed", b"{}", 2, false);
+        drop(trace);
+        let rows = audit.spans_named("translation_outcome", 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), Some("metaai"));
+        assert_eq!(rows[0].1["variant"], "v");
+        assert!(audit
+            .spans_named("translation_outcome", now_ms() + 60_000)
+            .is_empty());
+        assert!(AuditStore::disabled()
+            .spans_named("translation_outcome", 0)
+            .is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
