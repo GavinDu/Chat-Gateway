@@ -50,6 +50,7 @@ mod relay;
 mod request_security;
 mod response_ref;
 mod router;
+mod routing_weights;
 mod session;
 mod telemetry_detectors;
 mod tool_calls;
