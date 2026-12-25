@@ -68,3 +68,86 @@ impl SiteAdapter for LumoAdapter {
         SELECTORS.effective(&self.cfg.selectors)
     }
 }
+
+/// Proton serves each signed-in account under `/u/<slot>/` and keeps its
+/// session as localStorage `ps-<slot>`; at the bare origin the app does not
+/// open that session and shows no composer (#2176). Reads only key names.
+const SESSION_SLOT_JS: &str = r#"(() => {
+  try {
+    if (location.origin !== 'https://lumo.proton.me') return null;
+    const at = /^\/u\/([0-9])(?:\/|$)/.exec(location.pathname);
+    const path = at ? 'slot' : location.pathname === '/' ? 'root'
+      : /^\/guest(?:\/|$)/.test(location.pathname) ? 'guest' : 'other';
+    const slots = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = /^ps-([0-9])$/.exec(localStorage.key(i) || '');
+      if (key) slots.push(Number(key[1]));
+    }
+    slots.sort((a, b) => a - b);
+    return JSON.stringify({ path, slots });
+  } catch (_) { return null; }
+})()"#;
+
+/// The slot to open: the lowest saved one, unless already on a slot path.
+fn slot_to_open(raw: &str) -> (Option<&'static str>, Option<u64>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (None, None);
+    };
+    let path = match value["path"].as_str() {
+        Some("slot") => Some("slot"),
+        Some("root") => Some("root"),
+        Some("guest") => Some("guest"),
+        Some("other") => Some("other"),
+        _ => None,
+    };
+    if path == Some("slot") {
+        return (path, None);
+    }
+    let slot = value["slots"]
+        .as_array()
+        .and_then(|slots| slots.first())
+        .and_then(serde_json::Value::as_u64)
+        .filter(|slot| *slot <= 9);
+    (path, slot)
+}
+
+/// Open the signed-in Proton session slot before waiting for the composer.
+pub(crate) async fn open_signed_in_slot(page: &mut Page) -> Result<()> {
+    let raw = page.evaluate(SESSION_SLOT_JS);
+    let (path, slot) = raw.as_str().map(slot_to_open).unwrap_or((None, None));
+    // Content-free: a path category and a slot digit only.
+    tracing::info!(
+        provider = "lumo",
+        path = path.unwrap_or("unknown"),
+        slot,
+        "Lumo page before the composer wait"
+    );
+    if let Some(slot) = slot {
+        page.goto(&format!("https://lumo.proton.me/u/{slot}/"))
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::slot_to_open;
+
+    #[test]
+    fn the_lowest_saved_slot_is_opened_unless_already_on_one() {
+        assert_eq!(
+            slot_to_open(r#"{"path":"root","slots":[1,3]}"#),
+            (Some("root"), Some(1))
+        );
+        assert_eq!(
+            slot_to_open(r#"{"path":"slot","slots":[1]}"#),
+            (Some("slot"), None)
+        );
+        assert_eq!(
+            slot_to_open(r#"{"path":"root","slots":[]}"#),
+            (Some("root"), None)
+        );
+        assert_eq!(slot_to_open(r#"{"path":"x","slots":[12]}"#), (None, None));
+        assert_eq!(slot_to_open("not json"), (None, None));
+    }
+}
