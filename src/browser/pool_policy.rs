@@ -183,6 +183,8 @@ pub(super) fn landing_is_not_previous_thread(provider_name: &str, actual: &str) 
         "qwen" => !uri.path().starts_with("/c/"),
         "mistral" => !uri.path().starts_with("/chat/"),
         "perplexity" => !uri.path().starts_with("/search/") && !uri.path().starts_with("/page/"),
+        // Lumo conversations live under /u/<slot>/c/<id>.
+        "lumo" => !uri.path().contains("/c/"),
         // Manus task URLs are /app/<id>. Only /app is treated as a fresh
         // composer; other paths require live verification before replay.
         "manus" => matches!(uri.path(), "/app" | "/app/") && uri.query().is_none(),
@@ -306,6 +308,7 @@ mod provider_thread_navigation_tests {
             ("manus", "https://manus.im/app/other/route"),
             ("manus", "https://manus.im/app?task_id=existing"),
             ("metaai", "https://www.meta.ai/chat/abc123"),
+            ("lumo", "https://lumo.proton.me/u/1/c/abc123"),
         ] {
             assert!(
                 !landing_is_not_previous_thread(provider, previous_thread),
@@ -362,6 +365,7 @@ mod provider_thread_navigation_tests {
             ("qwen", "https://chat.qwen.ai/"),
             ("mistral", "https://chat.mistral.ai/"),
             ("perplexity", "https://www.perplexity.ai/"),
+            ("lumo", "https://lumo.proton.me/u/1/"),
             ("manus", "https://manus.im/app"),
             ("manus", "https://manus.im/app/"),
             ("metaai", "https://www.meta.ai/"),

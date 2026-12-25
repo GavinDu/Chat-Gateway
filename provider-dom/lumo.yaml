@@ -1,0 +1,15 @@
+# Proton Lumo (lumo.proton.me) page selectors. Compiled into the gateway by build.rs; see
+# provider-dom/README.md. Each role lists fallbacks in priority order. Source: Proton's
+# open-source web client (applications/lumo, ComposerEditorArea and AssistantMessage).
+selectors:
+  picker: []
+  input:
+    - 'textarea.composer'
+    - 'textarea[placeholder]'
+  # The same button stops a running answer; it is clicked once per prompt.
+  send:
+    - 'button.composer-submit-button__action'
+  response:
+    - 'div.assistant-msg-container'
+model_keywords: 'lumo'
+model_pairs: []

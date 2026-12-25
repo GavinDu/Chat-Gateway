@@ -453,6 +453,7 @@ impl AppConfig {
             "mistral",
             "perplexity",
             "manus",
+            "lumo",
         ];
         if !(1..=9).contains(&self.obscura.max_cached_provider_pages) {
             anyhow::bail!("obscura.max_cached_provider_pages must be between 1 and 9");

@@ -55,6 +55,8 @@
     "https://*.perplexity.ai/*",
     "https://manus.im/*",
     "https://*.manus.im/*",
+    "https://lumo.proton.me/*",
+    "https://*.lumo.proton.me/*",
     "https://fbcdn.net/*",
     "https://*.fbcdn.net/*"
   ],

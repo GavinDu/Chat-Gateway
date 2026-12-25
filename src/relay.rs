@@ -2046,7 +2046,7 @@ pub async fn status(State(app): State<Arc<crate::AppState>>, headers: HeaderMap)
     // A Docker installation may not have an embedded login worker. Keep the
     // saved-session dashboard available and treat live verification as unknown.
     let active = optional_login_observations(app.pool.login_status_all()).await;
-    const PROVIDERS: [&str; 9] = [
+    const PROVIDERS: [&str; 10] = [
         "qwen",
         "metaai",
         "claude",
@@ -2056,6 +2056,7 @@ pub async fn status(State(app): State<Arc<crate::AppState>>, headers: HeaderMap)
         "mistral",
         "perplexity",
         "manus",
+        "lumo",
     ];
     // Session loading may decrypt multiple vault records and read disk. Keep
     // it off the async HTTP reactor; return presence flags only, not secrets.

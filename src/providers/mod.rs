@@ -3,6 +3,7 @@ pub mod claude;
 pub mod common;
 pub mod gemini;
 pub mod grok;
+pub mod lumo;
 pub mod manus;
 pub mod metaai;
 pub mod mistral;
@@ -89,7 +90,7 @@ pub struct AdapterSelectors {
     pub model_picker: String,
 }
 
-/// The 9 supported providers (v2's enum, kept in providers:: where the
+/// The 10 supported providers (v2's enum, kept in providers:: where the
 /// adapters live; browser::pool re-exports it).
 #[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
 pub enum Provider {
@@ -102,6 +103,7 @@ pub enum Provider {
     Manus,
     Mistral,
     Perplexity,
+    Lumo,
 }
 
 impl Provider {
@@ -506,6 +508,20 @@ pub const ADAPTERS: &[AdapterSpec] = &[
             client_tools: ClientToolSupport::UNVERIFIED,
         },
         |cfg| Arc::new(perplexity::PerplexityAdapter { cfg }),
+    ),
+    adapter_spec(
+        Provider::Lumo,
+        "lumo",
+        &lumo::SELECTORS,
+        AdapterContract {
+            strip_citations: false,
+            done: DoneSignal::StableResponseText,
+            threads: ThreadSupport::None,
+            input_modalities: &[Modality::Text],
+            output_modalities: &[Modality::Text],
+            client_tools: ClientToolSupport::UNVERIFIED,
+        },
+        |cfg| Arc::new(lumo::LumoAdapter { cfg }),
     ),
 ];
 
@@ -1565,6 +1581,7 @@ mod response_origin_guard_tests {
             "manus",
             "mistral",
             "perplexity",
+            "lumo",
         ] {
             let error = require_expected_response_origin(provider, &page).unwrap_err();
             assert!(
@@ -1588,6 +1605,7 @@ mod response_origin_guard_tests {
             "manus",
             "mistral",
             "perplexity",
+            "lumo",
         ] {
             assert!(
                 require_expected_response_origin(provider, &page).is_ok(),
@@ -4586,6 +4604,7 @@ mod thread_support_tests {
             Provider::Mistral,
             Provider::Perplexity,
             Provider::MetaAI,
+            Provider::Lumo,
         ] {
             assert!(
                 !supports_url_addressable_threads(provider),
@@ -4603,7 +4622,7 @@ mod provider_catalog_contract_tests {
     #[test]
     fn provider_catalog_names_are_unique_and_round_trip_exactly() {
         let providers = Provider::all();
-        assert_eq!(providers.len(), 9, "the public provider catalog changed");
+        assert_eq!(providers.len(), 10, "the public provider catalog changed");
 
         let mut names = HashSet::new();
         for provider in providers {
@@ -4623,7 +4642,7 @@ mod provider_catalog_contract_tests {
 
     #[test]
     fn adapter_table_is_the_single_unique_provider_catalog() {
-        assert_eq!(ADAPTERS.len(), 9);
+        assert_eq!(ADAPTERS.len(), 10);
         let mut ids = HashSet::new();
         let mut urls = HashSet::new();
         for spec in ADAPTERS {
@@ -4769,6 +4788,7 @@ mod nine_provider_selector_fixture_tests {
             ("manus", "<textarea placeholder='Ask Manus'></textarea>", "<button aria-label='Send'>Send</button>", "<div data-message-role='assistant'>SYNTHETIC_RESPONSE</div>"),
             ("mistral", "<textarea placeholder='Ask Le Chat'></textarea>", "<button aria-label='Send'>Send</button>", "<div class='markdown'>SYNTHETIC_RESPONSE</div>"),
             ("perplexity", "<textarea placeholder='Ask question'></textarea>", "<button aria-label='Submit'>Submit</button>", "<div data-testid='answer'>SYNTHETIC_RESPONSE</div>"),
+            ("lumo", "<textarea class='composer' placeholder='Ask anything'></textarea>", "<button class='composer-submit-button__action'>Send</button>", "<div class='assistant-msg-container'>SYNTHETIC_RESPONSE</div>"),
         ];
         assert_eq!(fixtures.len(), ADAPTERS.len());
         let browser = obscura_core::Browser::builder()
@@ -5437,6 +5457,7 @@ mod modality_catalog_tests {
                 "claude",
                 "gemini",
                 "grok",
+                "lumo",
                 "manus",
                 "metaai",
                 "mistral",

@@ -507,6 +507,7 @@ pub fn session_path(provider: &str) -> Result<String> {
         "mistral",
         "perplexity",
         "manus",
+        "lumo",
     ];
     if !PROVIDERS.contains(&provider) {
         anyhow::bail!("unsupported provider identifier for session storage");
@@ -1049,6 +1050,18 @@ mod relay_import_noop_tests {
     }
 
     #[test]
+    fn lumo_imports_only_proton_session_slots_and_its_own_cookies() {
+        assert!(relay_local_storage_allowlist("lumo").contains(&"ps-1"));
+        assert!(!relay_local_storage_allowlist("lumo").contains(&"ps-10"));
+        assert!(!relay_local_storage_allowlist("lumo").contains(&"token"));
+        assert!(cookie_domain_allowed("lumo", "lumo.proton.me"));
+        assert!(cookie_domain_allowed("lumo", ".lumo.proton.me"));
+        // Proton's other apps share proton.me; their cookies stay out.
+        assert!(!cookie_domain_allowed("lumo", ".proton.me"));
+        assert!(!cookie_domain_allowed("lumo", "mail.proton.me"));
+    }
+
+    #[test]
     fn relay_local_storage_is_limited_to_the_reviewed_qwen_keys() {
         // #2084: Qwen's web sign-in lives in localStorage.
         let qwen = storage_file(&[
@@ -1517,9 +1530,18 @@ impl std::error::Error for RelayMissingCookiesError {}
 pub(crate) fn relay_local_storage_allowlist(provider: &str) -> &'static [&'static str] {
     match provider {
         "qwen" => &["qwen_access_token_state", "token", "at_expire_time"],
+        // Proton keeps a signed-in session as `ps-<localID>`: an encrypted
+        // blob whose key the server returns only to that session's cookies.
+        // The extension sends just the slot of the owner's open Lumo tab.
+        "lumo" => LUMO_PERSISTED_SESSION_KEYS,
         _ => &[],
     }
 }
+
+/// Proton persisted-session slots `ps-0`..`ps-9` (one per signed-in account).
+const LUMO_PERSISTED_SESSION_KEYS: &[&str] = &[
+    "ps-0", "ps-1", "ps-2", "ps-3", "ps-4", "ps-5", "ps-6", "ps-7", "ps-8", "ps-9",
+];
 
 /// A token state entry is a few KiB; anything far larger is not one.
 const RELAY_LOCAL_STORAGE_VALUE_MAX_BYTES: usize = 64 * 1024;
@@ -2447,6 +2469,8 @@ fn cookie_domain_allowed(provider: &str, domain: &str) -> bool {
         "mistral" => &["mistral.ai"],
         "perplexity" => &["perplexity.ai"],
         "manus" => &["manus.im"],
+        // Only Lumo's own host: Proton's other apps share proton.me.
+        "lumo" => &["lumo.proton.me"],
         _ => return false,
     };
     allowed

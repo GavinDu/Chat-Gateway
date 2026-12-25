@@ -5483,7 +5483,10 @@ pub fn is_login_url(url: &str) -> bool {
     // Source-verify any tenant-specific SSO hosts under issue #1090.
     if matches!(
         host.as_str(),
-        "accounts.google.com" | "accounts.x.com" | "login.microsoftonline.com"
+        "accounts.google.com"
+            | "accounts.x.com"
+            | "login.microsoftonline.com"
+            | "account.proton.me"
     ) {
         return true;
     }
@@ -5498,6 +5501,11 @@ pub fn is_login_url(url: &str) -> bool {
     // Nested provider-specific auth routes need observed first-party evidence.
     let root_path = uri.path().strip_prefix('/').unwrap_or_default();
     let root_segment = root_path.split('/').next().unwrap_or_default();
+    // Lumo sends a visitor without a session to its guest chat, not to a
+    // login route.
+    if host == "lumo.proton.me" && root_segment.eq_ignore_ascii_case("guest") {
+        return true;
+    }
     matches!(
         root_segment.to_ascii_lowercase().as_str(),
         "login" | "signin" | "sign-in" | "auth" | "oauth" | "oauth2" | "authorize" | "sso"
@@ -5548,6 +5556,7 @@ mod login_url_classification_tests {
             ("mistral", "https://chat.mistral.ai/login"),
             ("perplexity", "https://www.perplexity.ai/signin"),
             ("manus", "https://manus.im/auth/login"),
+            ("lumo", "https://lumo.proton.me/guest"),
         ] {
             assert_eq!(
                 super::provider_origin_for_url(url),
@@ -5559,6 +5568,25 @@ mod login_url_classification_tests {
                 "known provider login not recognized: {url}"
             );
         }
+    }
+
+    #[test]
+    fn lumo_guest_chat_and_proton_account_mean_signed_out_only_there() {
+        assert!(is_login_url("https://lumo.proton.me/guest"));
+        assert!(is_login_url("https://account.proton.me/lumo"));
+        assert!(login_url_matches_provider(
+            "lumo",
+            "https://lumo.proton.me/guest"
+        ));
+        assert!(!login_url_matches_provider(
+            "qwen",
+            "https://lumo.proton.me/guest"
+        ));
+        // A signed-in Lumo slot or conversation is not a login redirect.
+        assert!(!is_login_url("https://lumo.proton.me/u/1/"));
+        assert!(!is_login_url("https://lumo.proton.me/u/1/c/guest"));
+        // Another provider's /guest path is not a login route.
+        assert!(!is_login_url("https://chat.qwen.ai/guest"));
     }
 
     #[test]
@@ -6269,6 +6297,7 @@ fn provider_origin_for_url(url: &str) -> Option<&'static str> {
         "chat.mistral.ai" => Some("mistral"),
         "www.perplexity.ai" | "perplexity.ai" => Some("perplexity"),
         "manus.im" | "www.manus.im" => Some("manus"),
+        "lumo.proton.me" => Some("lumo"),
         _ => None,
     }
 }

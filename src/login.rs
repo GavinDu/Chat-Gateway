@@ -211,6 +211,7 @@ pub fn validate_navigation_url_for_provider(provider: &str, url: &str) -> anyhow
         "mistral" => &["mistral.ai"],
         "perplexity" => &["perplexity.ai"],
         "manus" => &["manus.im"],
+        "lumo" => &["lumo.proton.me", "account.proton.me"],
         _ => anyhow::bail!("unknown provider for login navigation"),
     };
     let allowed = provider_domains

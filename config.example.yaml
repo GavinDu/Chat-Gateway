@@ -172,6 +172,18 @@ providers:
     min_request_interval_ms: 5000
     daily_request_cap: 100
     models: [perplexity, sonar, sonar-pro, sonar-reasoning, pplx-8b, pplx-70b]
+  # Proton Lumo (#2176). Link it with the extension from a signed-in Lumo tab;
+  # the extension sends that tab's Proton session slot only. Keep it in
+  # observation mode until a live canary passes.
+  - name: lumo
+    enabled: false
+    priority: 10
+    timeout_seconds: 120
+    queue_timeout_seconds: 30
+    session_pool_size: 1
+    min_request_interval_ms: 5000
+    daily_request_cap: 100
+    models: [lumo]
   # Manus is enabled in this example per owner request; a linked, policy-permitted
   # browser session and authenticated live acceptance are still required.
   # Agent tasks may take longer than synchronous chat replies.

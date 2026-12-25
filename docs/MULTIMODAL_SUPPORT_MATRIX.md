@@ -27,6 +27,7 @@ round-robin and affinity ordering; unknown adapters fail closed.
 | manus | text | text |
 | mistral | text | text |
 | perplexity | text | text |
+| lumo | text | text |
 <!-- adapter-modalities:end -->
 
 Every adapter uses `TypingStrategy::SharedComposer`, which types text only.
