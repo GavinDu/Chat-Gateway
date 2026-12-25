@@ -732,6 +732,23 @@ impl VaultSessionStore {
         }
         let current_hash = session_state_hash(&file)?;
         let previous_hash = previous.as_ref().map(session_state_hash).transpose()?;
+        if let Some(previous) = previous
+            .as_ref()
+            .filter(|_| previous_hash.as_deref() != Some(current_hash.as_str()))
+        {
+            // Counts only, never names or values (#2196).
+            let change = cookie_change_summary(previous, &file);
+            tracing::info!(
+                provider,
+                value_changed = change.value_changed,
+                expiry_only = change.expiry_only,
+                other_metadata = change.other_metadata,
+                added = change.added,
+                removed = change.removed,
+                local_storage_changed = previous.local_storage != file.local_storage,
+                "relay session snapshot changed (counts only)"
+            );
+        }
 
         if let Some(outcome) = nonpersisted_session_save_outcome(
             previous_hash.as_deref(),
@@ -2578,6 +2595,96 @@ async fn ensure_private_session_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Cookies valid for longer than this ignore expiry changes when deciding
+/// whether a synced snapshot must rebuild the provider page (#2196).
+const ACTIVATION_EXPIRY_HORIZON_SECS: f64 = 24.0 * 60.0 * 60.0;
+
+/// Seconds since the Unix epoch, as Chrome cookie expiry values use.
+pub(crate) fn unix_now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Fingerprint that decides whether a synced snapshot must rebuild the live
+/// provider page. Unlike [`session_state_hash`] (exact; vault integrity), it
+/// ignores the expiry of cookies that stay valid beyond the horizon: a site
+/// that slides a long-lived cookie's expiry on every response (Proton, about
+/// every 30 s, #2196) would otherwise rebuild the page on every sync. Values,
+/// scope, flags and the expiry of cookies close to expiring still count, so
+/// a cookie the live page could lose is still re-applied.
+pub(crate) fn session_activation_fingerprint(file: &SessionFile, now_secs: f64) -> Result<String> {
+    let mut cookies = file.cookies.clone();
+    for cookie in &mut cookies {
+        if cookie
+            .expires
+            .is_some_and(|expires| expires - now_secs > ACTIVATION_EXPIRY_HORIZON_SECS)
+        {
+            // Never a real expiry, and distinct from a session cookie (None).
+            cookie.expires = Some(-1.0);
+        }
+    }
+    let normalized = SessionFile {
+        local_storage: file.local_storage.clone(),
+        cookies,
+        ts: String::new(),
+    };
+    session_state_hash(&normalized)
+}
+
+/// Content-free counts of how a saved snapshot differs from the previous one.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CookieChangeSummary {
+    value_changed: usize,
+    expiry_only: usize,
+    other_metadata: usize,
+    added: usize,
+    removed: usize,
+}
+
+fn cookie_change_summary(previous: &SessionFile, current: &SessionFile) -> CookieChangeSummary {
+    let key = |cookie: &Cookie| {
+        (
+            cookie.domain.clone(),
+            cookie.name.clone(),
+            cookie.path.clone(),
+        )
+    };
+    let before: std::collections::HashMap<_, &Cookie> = previous
+        .cookies
+        .iter()
+        .map(|cookie| (key(cookie), cookie))
+        .collect();
+    let after: std::collections::HashMap<_, &Cookie> = current
+        .cookies
+        .iter()
+        .map(|cookie| (key(cookie), cookie))
+        .collect();
+    let mut summary = CookieChangeSummary::default();
+    for (identity, new) in &after {
+        let Some(old) = before.get(identity) else {
+            summary.added += 1;
+            continue;
+        };
+        let flags_changed = old.secure != new.secure
+            || old.http_only != new.http_only
+            || old.same_site != new.same_site;
+        if old.value != new.value {
+            summary.value_changed += 1;
+        } else if flags_changed {
+            summary.other_metadata += 1;
+        } else if old.expires != new.expires {
+            summary.expiry_only += 1;
+        }
+    }
+    summary.removed = before
+        .keys()
+        .filter(|identity| !after.contains_key(*identity))
+        .count();
+    summary
+}
+
 pub(crate) fn session_state_hash(file: &SessionFile) -> Result<String> {
     // Ignore ts and normalize ordering so a cookie jar with unchanged values
     // produces the same fingerprint across snapshots.
@@ -2608,6 +2715,96 @@ pub(crate) fn session_state_hash(file: &SessionFile) -> Result<String> {
     let serialized = Zeroizing::new(serde_json::to_vec(&(local_storage, cookies))?);
     let digest = Sha256::digest(&*serialized);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod session_activation_fingerprint_tests {
+    use super::*;
+
+    const NOW: f64 = 1_800_000_000.0;
+    const DAY: f64 = 86_400.0;
+
+    fn snapshot(cookies: &[(&str, &str, Option<f64>)]) -> SessionFile {
+        SessionFile {
+            local_storage: std::collections::HashMap::new(),
+            cookies: cookies
+                .iter()
+                .map(|(name, value, expires)| Cookie {
+                    name: (*name).to_owned(),
+                    value: (*value).to_owned(),
+                    domain: "lumo.proton.me".to_owned(),
+                    path: "/".to_owned(),
+                    secure: true,
+                    http_only: true,
+                    expires: *expires,
+                    same_site: None,
+                })
+                .collect(),
+            ts: "synthetic".to_owned(),
+        }
+    }
+
+    fn fingerprint(file: &SessionFile) -> String {
+        session_activation_fingerprint(file, NOW).unwrap()
+    }
+
+    #[test]
+    fn sliding_a_long_lived_expiry_does_not_rebuild_the_page() {
+        let before = snapshot(&[("a", "1", Some(NOW + 30.0 * DAY)), ("s", "2", None)]);
+        let slid = snapshot(&[("a", "1", Some(NOW + 30.0 * DAY + 30.0)), ("s", "2", None)]);
+        assert_eq!(fingerprint(&before), fingerprint(&slid));
+        // The vault keeps the exact hash: the stored snapshot still updates.
+        assert_ne!(
+            session_state_hash(&before).unwrap(),
+            session_state_hash(&slid).unwrap()
+        );
+    }
+
+    #[test]
+    fn values_and_short_lived_expiry_still_rebuild_the_page() {
+        let base = snapshot(&[("a", "1", Some(NOW + 3_600.0))]);
+        for changed in [
+            snapshot(&[("a", "2", Some(NOW + 3_600.0))]),
+            snapshot(&[("a", "1", Some(NOW + 7_200.0))]),
+            snapshot(&[("a", "1", Some(NOW + 2.0 * DAY))]),
+            snapshot(&[("a", "1", None)]),
+            snapshot(&[("a", "1", Some(NOW + 3_600.0)), ("b", "1", None)]),
+            snapshot(&[]),
+        ] {
+            assert_ne!(fingerprint(&base), fingerprint(&changed));
+        }
+        // A long-lived cookie is still distinct from a session cookie.
+        assert_ne!(
+            fingerprint(&snapshot(&[("a", "1", Some(NOW + 30.0 * DAY))])),
+            fingerprint(&snapshot(&[("a", "1", None)]))
+        );
+    }
+
+    #[test]
+    fn change_summary_counts_without_names_or_values() {
+        let before = snapshot(&[
+            ("value", "1", None),
+            ("slide", "1", Some(NOW + DAY)),
+            ("gone", "1", None),
+            ("same", "1", None),
+        ]);
+        let after = snapshot(&[
+            ("value", "2", None),
+            ("slide", "1", Some(NOW + 2.0 * DAY)),
+            ("new", "1", None),
+            ("same", "1", None),
+        ]);
+        assert_eq!(
+            cookie_change_summary(&before, &after),
+            CookieChangeSummary {
+                value_changed: 1,
+                expiry_only: 1,
+                other_metadata: 0,
+                added: 1,
+                removed: 1,
+            }
+        );
+    }
 }
 
 #[cfg(test)]

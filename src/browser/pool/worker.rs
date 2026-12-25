@@ -3109,7 +3109,7 @@ pub(super) fn browser_thread(
                                         // would mutate that jar before replacement verification.
                                         // Protect its prior session/proof until isolated staging
                                         // exists. Borrowed hashes never cross an await or log.
-                                        let fingerprint = session::session_state_hash(&file)?;
+                                        let fingerprint = session::session_activation_fingerprint(&file, session::unix_now_secs())?;
                                         page_session::guard_verified_live_replay(
                                             provider,
                                             applied_imports.borrow().get(&provider).map(String::as_str),
@@ -4648,7 +4648,8 @@ mod refresh_cancellation_tests {
             "cookies": [], "local_storage": {}, "ts": "synthetic"
         }))
         .unwrap();
-        let digest = session::session_state_hash(&snapshot).unwrap();
+        let digest =
+            session::session_activation_fingerprint(&snapshot, session::unix_now_secs()).unwrap();
         let admission = owned_refresh_admission(
             &registry,
             Provider::ChatGPT,

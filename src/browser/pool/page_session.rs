@@ -348,7 +348,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let fingerprint = session::session_state_hash(snapshot)?;
+    let fingerprint = session::session_activation_fingerprint(snapshot, session::unix_now_secs())?;
     if applied.borrow().get(&provider) == Some(&fingerprint) {
         return Ok(false);
     }
