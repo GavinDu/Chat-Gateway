@@ -420,6 +420,10 @@ async fn main() -> anyhow::Result<()> {
             get(api::ops::memory_egress_policy_status),
         )
         .route(
+            "/v1/admin/provider-status",
+            get(api::health::provider_status),
+        )
+        .route(
             "/v1/admin/providers/:provider/reset",
             post(reset_provider_for_retry),
         )

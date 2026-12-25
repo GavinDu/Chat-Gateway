@@ -9,6 +9,17 @@ use std::sync::Arc;
 use crate::{app_state::ProviderEligibilityMode, AppState};
 
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "build": super::build_identity::build_identity(),
+        "engine": "obscura-native (embedded)",
+        "sessions_loaded": "sessions/<provider> (restored on demand)",
+        "providers": provider_entries(&state),
+    }))
+}
+
+/// Current state of every configured provider, as /health reports it.
+fn provider_entries(state: &AppState) -> Vec<serde_json::Value> {
     // Dynamic routing weights (#2163, phase 1: reported, not yet used).
     let now = std::time::Instant::now();
     let availability: Vec<(String, f64)> = state
@@ -62,13 +73,169 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoRespo
             })
         })
         .collect::<Vec<_>>();
+    providers
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct ProviderStatusQuery {
+    provider: Option<String>,
+}
+
+/// `GET /v1/admin/provider-status`: each provider's current state, its last
+/// issue in one line, and its performance in the last 10 minutes, hour and
+/// day and over all retained history (`average`). Content-free: counts,
+/// failure labels and timings from the audit, never prompts or replies.
+pub(crate) async fn provider_status(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<ProviderStatusQuery>,
+) -> Response {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let audit = state.audit.clone();
+    let report = tokio::task::spawn_blocking(move || audit.provider_report(now_ms))
+        .await
+        .ok()
+        .flatten();
+    let (performance, findings) = report.clone().unwrap_or_default();
+    let providers: Vec<serde_json::Value> = provider_entries(&state)
+        .into_iter()
+        .filter(|entry| {
+            query
+                .provider
+                .as_deref()
+                .is_none_or(|wanted| entry["name"].as_str() == Some(wanted))
+        })
+        .map(|entry| {
+            let name = entry["name"].as_str().unwrap_or_default().to_owned();
+            let perf = performance.get(&name);
+            let recent = findings.get(&name).cloned().unwrap_or_default();
+            serde_json::json!({
+                "name": name,
+                "status": overall_status(&entry, perf),
+                "last_issue": last_issue(&entry, perf, &recent, now_ms),
+                "performance": perf.map(|p| &p["windows"]),
+                "last_success_at_ms": perf.and_then(|p| p.get("last_success_at_ms")),
+                "recent_findings": recent,
+                "state": entry,
+            })
+        })
+        .collect();
+    if providers.is_empty() && query.provider.is_some() {
+        return crate::api::api_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "provider_not_found",
+            "no configured provider has that name",
+        );
+    }
     Json(serde_json::json!({
-        "status": "ok",
-        "build": super::build_identity::build_identity(),
-        "engine": "obscura-native (embedded)",
-        "sessions_loaded": "sessions/<provider> (restored on demand)",
+        "generated_at_ms": now_ms,
+        "audit_available": report.is_some(),
+        "windows": crate::audit::PROVIDER_WINDOWS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["average"])
+            .collect::<Vec<_>>(),
         "providers": providers,
     }))
+    .into_response()
+}
+
+/// `disabled`, `unavailable` (not routable now), `degraded` (session not
+/// ready, or under 80% success in the last hour over at least 3 decided
+/// attempts) or `ok`.
+fn overall_status(entry: &serde_json::Value, perf: Option<&serde_json::Value>) -> &'static str {
+    if entry["enabled"] != true {
+        return "disabled";
+    }
+    if entry["routable"] != true {
+        return "unavailable";
+    }
+    let hour = perf.map(|p| &p["windows"]["last_1h"]);
+    let decided = hour.map_or(0, |h| {
+        h["succeeded"].as_u64().unwrap_or(0) + h["failed"].as_u64().unwrap_or(0)
+    });
+    let rate = hour.and_then(|h| h["success_rate"].as_f64());
+    let session_ready = matches!(entry["session_state"].as_str(), Some("ready" | "unknown"));
+    if !session_ready || (decided >= 3 && rate.is_some_and(|r| r < 0.8)) {
+        return "degraded";
+    }
+    "ok"
+}
+
+/// The provider's most relevant issue in one line: a current problem
+/// (disabled after a challenge, session not ready) first, else the most
+/// recent attempt failure or telemetry finding, marked resolved when a
+/// success came after it. `null` when there is none.
+fn last_issue(
+    entry: &serde_json::Value,
+    perf: Option<&serde_json::Value>,
+    findings: &[serde_json::Value],
+    now_ms: i64,
+) -> serde_json::Value {
+    use serde_json::json;
+    if let Some(reason) = entry["challenge_disabled_reason"].as_str() {
+        return json!({"source": "provider_disabled", "current": true, "summary": reason});
+    }
+    let session = entry["session_state"].as_str().unwrap_or("unknown");
+    if !matches!(session, "ready" | "unknown") {
+        let detail = entry["last_session_error"].as_str().unwrap_or("no detail");
+        return json!({
+            "source": "session",
+            "current": true,
+            "summary": format!("session {session}: {detail}"),
+        });
+    }
+    let last_success = perf.and_then(|p| p["last_success_at_ms"].as_i64());
+    let failure = perf.and_then(|p| p["last_failure"].as_object()).map(|f| {
+        let at = f.get("at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let text = |key: &str| f.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        (
+            at,
+            "attempt_failure",
+            format!(
+                "{} at {} ({})",
+                text("reason"),
+                text("stage"),
+                text("outcome")
+            ),
+        )
+    });
+    let finding = findings.first().map(|f| {
+        let at = f["last_seen_ms"].as_i64().unwrap_or(0);
+        let summary = f["signature"]
+            .as_object()
+            .map(|sig| {
+                sig.iter()
+                    .filter(|(key, _)| key.as_str() != "provider")
+                    .map(|(key, value)| {
+                        format!(
+                            "{key}={}",
+                            value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_owned)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        (at, "finding", summary)
+    });
+    let Some((at, source, summary)) = [failure, finding]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(at, _, _)| *at)
+    else {
+        return serde_json::Value::Null;
+    };
+    json!({
+        "source": source,
+        "current": false,
+        "at_ms": at,
+        "ago_seconds": (now_ms - at).max(0) / 1000,
+        "summary": summary,
+        "resolved": last_success.is_some_and(|s| s > at),
+    })
 }
 
 pub(crate) fn readiness_response(
@@ -164,5 +331,93 @@ mod readiness_contract_tests {
             serde_json::from_slice(&bytes).expect("readiness body should be JSON");
         assert_eq!(body["reason"], "browser_worker_unavailable");
         assert_eq!(body["worker_generation"], 4);
+    }
+}
+
+#[cfg(test)]
+mod provider_status_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(session: &str) -> serde_json::Value {
+        json!({"name": "gemini", "enabled": true, "routable": true, "session_state": session,
+               "last_session_error": "provider request failed; retry may succeed",
+               "challenge_disabled_reason": null})
+    }
+
+    fn perf(succeeded: u64, failed: u64, failure_at: i64, success_at: i64) -> serde_json::Value {
+        let rate = succeeded as f64 / (succeeded + failed).max(1) as f64;
+        json!({
+            "windows": {"last_1h": {"succeeded": succeeded, "failed": failed, "success_rate": rate}},
+            "last_success_at_ms": success_at,
+            "last_failure": {"at_ms": failure_at, "stage": "json_completion", "reason": "timeout", "outcome": "ambiguous_delivery"},
+        })
+    }
+
+    #[test]
+    fn status_reflects_state_and_the_last_hour() {
+        assert_eq!(
+            overall_status(&entry("ready"), Some(&perf(9, 1, 0, 0))),
+            "ok"
+        );
+        assert_eq!(
+            overall_status(&entry("ready"), Some(&perf(2, 2, 0, 0))),
+            "degraded"
+        );
+        // Too few decided attempts to judge.
+        assert_eq!(
+            overall_status(&entry("ready"), Some(&perf(0, 2, 0, 0))),
+            "ok"
+        );
+        assert_eq!(overall_status(&entry("degraded"), None), "degraded");
+        let mut off = entry("ready");
+        off["routable"] = json!(false);
+        assert_eq!(overall_status(&off, None), "unavailable");
+        off["enabled"] = json!(false);
+        assert_eq!(overall_status(&off, None), "disabled");
+    }
+
+    #[test]
+    fn last_issue_prefers_current_problems_then_the_newest_event() {
+        let now = 10_000_000;
+        let issue = last_issue(&entry("degraded"), None, &[], now);
+        assert_eq!(issue["source"], "session");
+        assert_eq!(issue["current"], true);
+        assert_eq!(
+            issue["summary"],
+            "session degraded: provider request failed; retry may succeed"
+        );
+
+        let mut blocked = entry("ready");
+        blocked["challenge_disabled_reason"] = json!("manual verification required");
+        assert_eq!(
+            last_issue(&blocked, None, &[], now)["source"],
+            "provider_disabled"
+        );
+
+        let p = perf(5, 1, now - 60_000, now - 1_000);
+        let issue = last_issue(&entry("ready"), Some(&p), &[], now);
+        assert_eq!(issue["source"], "attempt_failure");
+        assert_eq!(
+            issue["summary"],
+            "timeout at json_completion (ambiguous_delivery)"
+        );
+        assert_eq!(issue["ago_seconds"], 60);
+        assert_eq!(issue["resolved"], true);
+
+        let finding = json!({"signature": {"detector": "provider_session_unusable", "provider": "gemini", "state": "degraded"},
+                             "occurrences": 2, "last_seen_ms": now - 5_000});
+        let issue = last_issue(&entry("ready"), Some(&p), &[finding], now);
+        assert_eq!(issue["source"], "finding");
+        assert_eq!(
+            issue["summary"],
+            "detector=provider_session_unusable, state=degraded"
+        );
+        assert_eq!(issue["resolved"], true);
+
+        assert_eq!(
+            last_issue(&entry("ready"), None, &[], now),
+            serde_json::Value::Null
+        );
     }
 }

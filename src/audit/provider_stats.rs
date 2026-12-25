@@ -1,0 +1,216 @@
+//! Per-provider performance from the audit spans, for the provider status
+//! API. Content-free: counts, failure labels and timings only.
+use rusqlite::{params, Connection};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+/// Reported windows; `average` covers everything the audit still retains.
+pub(crate) const WINDOWS: [(&str, i64); 3] = [
+    ("last_10m", 10 * 60_000),
+    ("last_1h", 60 * 60_000),
+    ("last_1d", 24 * 60 * 60_000),
+];
+
+/// Failures at this stage mean the provider was skipped (busy, capped,
+/// not eligible), not tried.
+const SKIP_STAGE: &str = "candidate_admission";
+/// Telemetry findings this recent are reported with the provider.
+const FINDING_WINDOW_MS: i64 = 24 * 60 * 60_000;
+
+#[derive(Default)]
+struct Window {
+    attempts: u64,
+    succeeded: u64,
+    failed: u64,
+    skipped: u64,
+    failures: BTreeMap<String, u64>,
+    total_ms: Vec<i64>,
+    first_output_ms: Vec<i64>,
+    first_at_ms: Option<i64>,
+}
+
+#[derive(Default)]
+struct Provider {
+    windows: Vec<Window>,
+    last_success_ms: Option<i64>,
+    last_failure: Option<(i64, String, String, String)>,
+}
+
+fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted.get(rank).copied()
+}
+
+fn timing(mut values: Vec<i64>) -> Value {
+    values.sort_unstable();
+    let mean = (!values.is_empty())
+        .then(|| values.iter().map(|v| *v as f64).sum::<f64>() / values.len() as f64);
+    json!({
+        "samples": values.len(),
+        "mean": mean.map(|m| m.round() as i64),
+        "p50": percentile(&values, 0.5),
+        "p95": percentile(&values, 0.95),
+    })
+}
+
+impl Window {
+    fn report(self, now_ms: i64, span_ms: Option<i64>) -> Value {
+        let decided = self.succeeded + self.failed;
+        let mut body = json!({
+            "attempts": self.attempts,
+            "succeeded": self.succeeded,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "success_rate": (decided > 0).then(|| (self.succeeded as f64 / decided as f64 * 1000.0).round() / 1000.0),
+            "failures_by_reason": self.failures,
+            "total_ms": timing(self.total_ms),
+            "first_output_ms": timing(self.first_output_ms),
+        });
+        if span_ms.is_none() {
+            // The all-retained window: say how much history it covers.
+            let days = self
+                .first_at_ms
+                .map(|first| ((now_ms - first).max(60_000)) as f64 / 86_400_000.0);
+            body["since_ms"] = json!(self.first_at_ms);
+            body["days"] = json!(days.map(|d| (d * 100.0).round() / 100.0));
+            body["attempts_per_day"] =
+                json!(days.map(|d| (self.attempts as f64 / d * 10.0).round() / 10.0));
+        }
+        body
+    }
+}
+
+/// Performance per provider: each of [`WINDOWS`] plus `average`, the last
+/// failure and the last success.
+pub(crate) fn provider_stats(
+    connection: &Connection,
+    now_ms: i64,
+) -> rusqlite::Result<BTreeMap<String, Value>> {
+    let mut statement = connection.prepare(
+        "SELECT provider, name, at_ms, json_extract(attrs, '$.stage'), \
+         json_extract(attrs, '$.reason'), json_extract(attrs, '$.outcome'), \
+         json_extract(attrs, '$.observed_terminal'), json_extract(attrs, '$.elapsed_ms'), \
+         json_extract(attrs, '$.first_observed_ms') \
+         FROM spans WHERE provider IS NOT NULL AND name IN \
+         ('attempt_dispatched', 'attempt_response', 'attempt_failed', 'reducer_finished')",
+    )?;
+    let mut rows = statement.query(params![])?;
+    let mut providers: BTreeMap<String, Provider> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let provider: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let at_ms: i64 = row.get(2)?;
+        let stage: Option<String> = row.get(3)?;
+        let reason: Option<String> = row.get(4)?;
+        let outcome: Option<String> = row.get(5)?;
+        let terminal: Option<String> = row.get(6)?;
+        let elapsed: Option<i64> = row.get(7)?;
+        let first: Option<i64> = row.get(8)?;
+        let entry = providers.entry(provider).or_insert_with(|| Provider {
+            windows: (0..=WINDOWS.len()).map(|_| Window::default()).collect(),
+            ..Provider::default()
+        });
+        match name.as_str() {
+            "attempt_response" => {
+                entry.last_success_ms = entry.last_success_ms.max(Some(at_ms));
+            }
+            "attempt_failed"
+                if stage.as_deref() != Some(SKIP_STAGE)
+                    && entry.last_failure.as_ref().is_none_or(|f| f.0 < at_ms) =>
+            {
+                entry.last_failure = Some((
+                    at_ms,
+                    stage.clone().unwrap_or_default(),
+                    reason.clone().unwrap_or_default(),
+                    outcome.clone().unwrap_or_default(),
+                ));
+            }
+            _ => {}
+        }
+        let age = now_ms - at_ms;
+        for (index, window) in entry.windows.iter_mut().enumerate() {
+            if WINDOWS.get(index).is_some_and(|(_, span)| age > *span) {
+                continue;
+            }
+            match name.as_str() {
+                "attempt_dispatched" => {
+                    window.attempts += 1;
+                    window.first_at_ms = Some(window.first_at_ms.map_or(at_ms, |f| f.min(at_ms)));
+                }
+                "attempt_response" => window.succeeded += 1,
+                "attempt_failed" if stage.as_deref() == Some(SKIP_STAGE) => window.skipped += 1,
+                "attempt_failed" => {
+                    window.failed += 1;
+                    *window
+                        .failures
+                        .entry(reason.clone().unwrap_or_else(|| "unclassified".into()))
+                        .or_default() += 1;
+                }
+                "reducer_finished" if terminal.as_deref() == Some("Done") => {
+                    window.total_ms.extend(elapsed);
+                    window.first_output_ms.extend(first);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(providers
+        .into_iter()
+        .map(|(name, provider)| {
+            let mut windows = Map::new();
+            for (index, window) in provider.windows.into_iter().enumerate() {
+                let key = WINDOWS.get(index).map_or("average", |(key, _)| key);
+                let span = WINDOWS.get(index).map(|(_, span)| *span);
+                windows.insert(key.to_owned(), window.report(now_ms, span));
+            }
+            let body = json!({
+                "windows": windows,
+                "last_success_at_ms": provider.last_success_ms,
+                "last_failure": provider.last_failure.map(|(at, stage, reason, outcome)| json!({
+                    "at_ms": at,
+                    "stage": stage,
+                    "reason": reason,
+                    "outcome": outcome,
+                })),
+            });
+            (name, body)
+        })
+        .collect())
+}
+
+/// Telemetry findings about each provider seen in the last day, newest
+/// first: their sanitized signature, count and last time.
+pub(crate) fn recent_findings(
+    connection: &Connection,
+    now_ms: i64,
+) -> rusqlite::Result<BTreeMap<String, Vec<Value>>> {
+    let mut statement = connection.prepare(
+        "SELECT json_extract(signature, '$.provider'), signature, occurrences, last_seen_ms \
+         FROM findings WHERE last_seen_ms >= ?1 \
+         AND json_extract(signature, '$.provider') IS NOT NULL ORDER BY last_seen_ms DESC",
+    )?;
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let rows = statement.query_map(params![now_ms - FINDING_WINDOW_MS], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (provider, signature, occurrences, last_seen) = row?;
+        let list = out.entry(provider).or_default();
+        if list.len() < 3 {
+            list.push(json!({
+                "signature": serde_json::from_str::<Value>(&signature).unwrap_or(Value::Null),
+                "occurrences": occurrences,
+                "last_seen_ms": last_seen,
+            }));
+        }
+    }
+    Ok(out)
+}
