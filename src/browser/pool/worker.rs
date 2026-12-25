@@ -2687,9 +2687,6 @@ pub(super) fn browser_thread(
                                     return;
                                 }
                                 trace.record("send_loop_returned", page_id);
-                                if provider == Provider::Lumo {
-                                    page_session::log_qwen_navigation_probe(&page, "lumo", "send_loop_returned", terminal.is_some());
-                                }
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.
