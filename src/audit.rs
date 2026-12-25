@@ -73,6 +73,21 @@ const KEPT_HEADERS: &[&str] = &[
     "x-chat-gateway-conversation-id",
     "x-chat-gateway-conversation-mode",
 ];
+/// Ids that join a request to the OpenCode step (episode) and orchestrated
+/// change (task) it served, for translation rewards (#2164). Kept only when
+/// id-shaped so no content can arrive through them.
+const KEPT_ID_HEADERS: &[&str] = &[
+    "x-chat-gateway-episode-id",
+    "x-chat-gateway-task-id",
+    "x-opencode-session",
+];
+
+fn id_shaped(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -480,6 +495,13 @@ impl AuditStore {
                     .and_then(|value| value.to_str().ok())
                     .map(|value| ((*name).to_owned(), Value::String(value.to_owned())))
             })
+            .chain(KEPT_ID_HEADERS.iter().filter_map(|name| {
+                headers
+                    .get(*name)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| id_shaped(value))
+                    .map(|value| ((*name).to_owned(), Value::String(value.to_owned())))
+            }))
             .collect();
         let trace = Arc::new(TraceInner {
             shared: shared.clone(),
@@ -1714,6 +1736,16 @@ mod tests {
         AuditStore::open(&AuditConfig::default(), &dir.join("audit.sqlite3")).unwrap()
     }
 
+    #[test]
+    fn id_headers_must_be_id_shaped() {
+        assert!(id_shaped("oc-routing-weights:rw2.3f9a"));
+        assert!(id_shaped("ses_d547204aeffe7uuiK3lPIqjjtW"));
+        assert!(!id_shaped(""));
+        assert!(!id_shaped("two words"));
+        assert!(!id_shaped("a/b"));
+        assert!(!id_shaped(&"x".repeat(129)));
+    }
+
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cg-audit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1724,7 +1756,9 @@ mod tests {
         let mut builder = Request::post("/v1/chat/completions")
             .header("x-request-id", request_id)
             .header("authorization", "Bearer secret-token")
-            .header("x-idempotency-key", "idem-1");
+            .header("x-idempotency-key", "idem-1")
+            .header("x-chat-gateway-episode-id", "ep-1:a.b_c")
+            .header("x-chat-gateway-task-id", "not an id");
         if let Some(value) = traceparent {
             builder = builder.header("traceparent", value);
         }
@@ -1795,6 +1829,13 @@ mod tests {
         assert_eq!(request["request_body"]["model"], "auto");
         assert_eq!(request["idempotency_key"], "idem-1");
         assert!(request["request_headers"].get("authorization").is_none());
+        assert_eq!(
+            request["request_headers"]["x-chat-gateway-episode-id"],
+            "ep-1:a.b_c"
+        );
+        assert!(request["request_headers"]
+            .get("x-chat-gateway-task-id")
+            .is_none());
         assert_eq!(detail["spans"][0]["name"], "attempt_dispatched");
         assert_eq!(detail["spans"][0]["attrs"]["prompt"], "SYNTH");
         std::fs::remove_dir_all(dir).unwrap();
