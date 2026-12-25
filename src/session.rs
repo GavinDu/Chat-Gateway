@@ -3932,6 +3932,24 @@ mod restored_cookie_readback_scope_tests {
     }
 }
 
+/// Providers whose Cloudflare bot-management cookies are not replayed into
+/// Obscura (#810, #2182). Those cookies attest that the owner's Chrome passed
+/// a bot check; replayed from a different client they no longer match it, and
+/// on Le Chat every app script was then challenged. Obscura presents itself
+/// as itself and receives its own, or a visible challenge the gateway reports.
+const PROVIDERS_WITHOUT_REPLAYED_BOT_CLEARANCE: &[&str] = &["mistral"];
+
+/// Cloudflare bot-management cookie names (clearance, bot score, challenge
+/// state). Sign-in cookies are never matched.
+fn is_bot_management_cookie(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "cf_clearance" || name == "__cf_bm" || name.starts_with("cf_chl_")
+}
+
+fn skips_replayed_bot_clearance(provider: &str, name: &str) -> bool {
+    PROVIDERS_WITHOUT_REPLAYED_BOT_CLEARANCE.contains(&provider) && is_bot_management_cookie(name)
+}
+
 /// Restore step 1 (BEFORE goto): put the saved cookies into the browser's
 /// cookie store so the first navigation is already authenticated.
 pub fn restore_cookies(browser: &Browser, file: &SessionFile, provider: &str) -> Result<()> {
@@ -3955,6 +3973,7 @@ pub fn restore_cookies(browser: &Browser, file: &SessionFile, provider: &str) ->
         "provider snapshot material coverage before cookie replay"
     );
     let mut failed_writes = 0usize;
+    let mut skipped_bot_clearance = 0usize;
     let mut expected_restores = Vec::new();
     // Active-provider fidelity describes only the cookies selected for that
     // provider. Preserve the historical full-source diagnostic for deferred
@@ -3995,6 +4014,10 @@ pub fn restore_cookies(browser: &Browser, file: &SessionFile, provider: &str) ->
             );
             continue;
         }
+        if skips_replayed_bot_clearance(provider, &c.name) {
+            skipped_bot_clearance += 1;
+            continue;
+        }
         if !restored_cookie_fields_safe(c) {
             failed_writes += 1;
             tracing::warn!(
@@ -4032,6 +4055,14 @@ pub fn restore_cookies(browser: &Browser, file: &SessionFile, provider: &str) ->
         } else {
             expected_restores.push(c);
         }
+    }
+    if skipped_bot_clearance > 0 {
+        // Count only: cookie names and values stay private.
+        tracing::info!(
+            provider,
+            skipped_bot_clearance,
+            "browser bot-management cookies not replayed into Obscura"
+        );
     }
     // set() only validates the URL; jar policy can silently discard a cookie.
     // Verify material presence before reporting jar application. The pinned
@@ -5119,6 +5150,54 @@ mod cookie_scope_tests {
         );
         assert_eq!(clear_provider_cookies(&browser, "gemini").unwrap(), 1);
         assert!(browser.cookies().get_all().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mistral_restores_sign_in_cookies_but_not_chrome_bot_clearance() {
+        let browser = Browser::builder().stealth(false).build().unwrap();
+        let named = |name: &str| {
+            let mut item = cookie(name, "synthetic", "/");
+            item.domain = ".mistral.ai".into();
+            item
+        };
+        let file = SessionFile {
+            cookies: vec![
+                named("synthetic_session"),
+                named("cf_clearance"),
+                named("__cf_bm"),
+                named("cf_chl_rc_m"),
+            ],
+            local_storage: HashMap::new(),
+            ts: "synthetic".into(),
+        };
+        restore_cookies(&browser, &file, "mistral").unwrap();
+        let names: Vec<String> = browser
+            .cookies()
+            .get_all()
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, vec!["synthetic_session".to_owned()]);
+
+        // Other providers keep replaying every synced cookie (#2182 is open).
+        let other = Browser::builder().stealth(false).build().unwrap();
+        let chatgpt = SessionFile {
+            cookies: file
+                .cookies
+                .iter()
+                .map(|item| {
+                    let mut item = item.clone();
+                    item.domain = ".chatgpt.com".into();
+                    item
+                })
+                .collect(),
+            local_storage: HashMap::new(),
+            ts: "synthetic".into(),
+        };
+        restore_cookies(&other, &chatgpt, "chatgpt").unwrap();
+        assert_eq!(other.cookies().get_all().len(), 4);
+        assert!(is_bot_management_cookie("CF_Clearance"));
+        assert!(!is_bot_management_cookie("cf_session"));
     }
 
     #[test]
