@@ -76,9 +76,19 @@ impl CompactionReport {
 /// What a tool result is the answer to.
 #[derive(Debug, Clone, PartialEq)]
 enum CallKind {
-    Read { path: String, range: String },
-    Edit { path: String },
-    Shell { command: String },
+    /// `lines` is the half-open line window read; `None` is the whole file.
+    /// `other` holds any further arguments, which must match to compare.
+    Read {
+        path: String,
+        lines: Option<(u64, u64)>,
+        other: String,
+    },
+    Edit {
+        path: String,
+    },
+    Shell {
+        command: String,
+    },
     Other,
 }
 
@@ -126,19 +136,25 @@ fn classify(name: &str, arguments: &Value) -> CallKind {
     let name = name.to_ascii_lowercase();
     if READ_TOOLS.contains(&name.as_str()) {
         if let Some(path) = string_arg(arguments, PATH_KEYS) {
-            // Everything but the path names the part of the file read.
-            let mut range = arguments.clone();
-            if let Some(object) = range.as_object_mut() {
-                for key in PATH_KEYS {
+            let lines = line_window(arguments);
+            // Arguments other than the path and the line window must match.
+            let mut rest = arguments.clone();
+            if let Some(object) = rest.as_object_mut() {
+                for key in PATH_KEYS
+                    .iter()
+                    .chain(START_KEYS)
+                    .chain(COUNT_KEYS)
+                    .chain(END_KEYS)
+                {
                     object.remove(*key);
                 }
             }
-            let range = match range {
+            let other = match rest {
                 Value::Object(object) if object.is_empty() => String::new(),
                 Value::Null => String::new(),
                 other => other.to_string(),
             };
-            return CallKind::Read { path, range };
+            return CallKind::Read { path, lines, other };
         }
     }
     if EDIT_TOOLS.contains(&name.as_str()) {
@@ -196,8 +212,55 @@ fn newest_results_start(messages: &[ChatMessage]) -> usize {
     start
 }
 
-fn reads_cover(later_range: &str, earlier_range: &str) -> bool {
-    later_range.is_empty() || later_range == earlier_range
+/// Line-window argument names: a start, a count, or an inclusive end.
+const START_KEYS: &[&str] = &["offset", "start_line", "startLine", "line"];
+const COUNT_KEYS: &[&str] = &["limit", "lines", "max_lines"];
+const END_KEYS: &[&str] = &["end_line", "endLine"];
+
+fn number_arg(arguments: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| arguments.get(*key)?.as_u64())
+}
+
+/// The half-open line window a read covers, or `None` for the whole file.
+/// A start without a count or end reads to the end of the file.
+fn line_window(arguments: &Value) -> Option<(u64, u64)> {
+    let start = number_arg(arguments, START_KEYS);
+    let count = number_arg(arguments, COUNT_KEYS);
+    let end = number_arg(arguments, END_KEYS);
+    if start.is_none() && count.is_none() && end.is_none() {
+        return None;
+    }
+    let start = start.unwrap_or(0);
+    let end = match (count, end) {
+        (Some(count), _) => start.saturating_add(count),
+        (None, Some(end)) => end.saturating_add(1),
+        (None, None) => u64::MAX,
+    };
+    Some((start, end.max(start)))
+}
+
+/// Whether the later windows together cover the earlier one. The whole
+/// file is covered only by a later read of the whole file.
+fn windows_cover(earlier: Option<(u64, u64)>, later: &[Option<(u64, u64)>]) -> bool {
+    let Some((start, end)) = earlier else {
+        return later.iter().any(Option::is_none);
+    };
+    if later.iter().any(Option::is_none) {
+        return true;
+    }
+    let mut windows: Vec<(u64, u64)> = later.iter().flatten().copied().collect();
+    windows.sort_unstable();
+    let mut reached = start;
+    for (window_start, window_end) in windows {
+        if window_start > reached {
+            break;
+        }
+        reached = reached.max(window_end);
+        if reached >= end {
+            return true;
+        }
+    }
+    reached >= end
 }
 
 fn superseded_note(name: Option<&str>, path: &str, chars: usize, edited: bool) -> String {
@@ -362,18 +425,25 @@ pub(crate) fn compact_tool_results(
         let (name, body) = split_result(&messages[index].content);
         let chars = body.chars().count();
         match kind {
-            CallKind::Read { path, range } => {
-                let later = kinds[index + 1..]
-                    .iter()
-                    .flatten()
-                    .find_map(|later| match later {
+            CallKind::Read { path, lines, other } => {
+                let later_kinds = || kinds[index + 1..].iter().flatten();
+                let edited = later_kinds()
+                    .any(|later| matches!(later, CallKind::Edit { path: p } if p == path));
+                let later_windows: Vec<Option<(u64, u64)>> = later_kinds()
+                    .filter_map(|later| match later {
                         CallKind::Read {
                             path: later_path,
-                            range: later_range,
-                        } if later_path == path && reads_cover(later_range, range) => Some(false),
-                        CallKind::Edit { path: later_path } if later_path == path => Some(true),
+                            lines: later_lines,
+                            other: later_other,
+                        } if later_path == path && later_other == other => Some(*later_lines),
                         _ => None,
-                    });
+                    })
+                    .collect();
+                let later = if edited {
+                    Some(true)
+                } else {
+                    windows_cover(*lines, &later_windows).then_some(false)
+                };
                 if let Some(edited) = later {
                     let note = superseded_note(name, path, chars, edited);
                     let saved = messages[index]
@@ -492,6 +562,32 @@ mod tests {
         ];
         let (_, report) = compact_tool_results(&messages);
         assert_eq!(report.reads_superseded, 0, "different ranges both stay");
+
+        // A window covered by later overlapping windows is superseded (#2183).
+        let mut overlapped = messages.clone();
+        overlapped.insert(
+            5,
+            call(
+                "read",
+                serde_json::json!({"filePath": "a.rs", "offset": 0, "limit": 30}),
+            ),
+        );
+        overlapped.insert(6, result("read", &file(30)));
+        overlapped.insert(
+            7,
+            call(
+                "read",
+                serde_json::json!({"filePath": "a.rs", "offset": 25, "limit": 40}),
+            ),
+        );
+        overlapped.insert(8, result("read", &file(40)));
+        let (out, report) = compact_tool_results(&overlapped);
+        assert_eq!(
+            report.reads_superseded, 1,
+            "only 1..51 is covered by 0..30 + 25..65"
+        );
+        assert!(out[2].content.contains("earlier read of `a.rs`"));
+        assert_eq!(out[4], overlapped[4], "51..101 is not covered");
 
         let mut later_full = messages.clone();
         later_full.insert(5, call("read", serde_json::json!({"filePath": "a.rs"})));
@@ -613,7 +709,8 @@ mod tests {
             kinds[2],
             Some(CallKind::Read {
                 path: "x.rs".to_owned(),
-                range: String::new()
+                lines: None,
+                other: String::new()
             })
         );
     }
@@ -668,5 +765,37 @@ mod tests {
             fit_with_compaction(&messages, usize::MAX, crate::context::render_prompt).unwrap();
         assert_eq!(whole, crate::context::render_prompt(&messages));
         assert_eq!((omitted, report.changed()), (0, false));
+    }
+
+    #[test]
+    fn line_windows_and_coverage() {
+        let window = |v: Value| line_window(&v);
+        assert_eq!(window(serde_json::json!({"filePath": "a"})), None);
+        assert_eq!(
+            window(serde_json::json!({"offset": 10, "limit": 5})),
+            Some((10, 15))
+        );
+        assert_eq!(
+            window(serde_json::json!({"start_line": 3, "end_line": 7})),
+            Some((3, 8))
+        );
+        assert_eq!(
+            window(serde_json::json!({"offset": 9})),
+            Some((9, u64::MAX))
+        );
+        assert_eq!(window(serde_json::json!({"limit": 20})), Some((0, 20)));
+
+        assert!(windows_cover(
+            Some((10, 20)),
+            &[Some((0, 12)), Some((12, 30))]
+        ));
+        assert!(!windows_cover(
+            Some((10, 20)),
+            &[Some((0, 12)), Some((13, 30))]
+        ));
+        assert!(windows_cover(Some((10, 20)), &[None]));
+        assert!(!windows_cover(None, &[Some((0, 1_000_000))]));
+        assert!(windows_cover(None, &[None]));
+        assert!(!windows_cover(Some((0, 5)), &[]));
     }
 }
