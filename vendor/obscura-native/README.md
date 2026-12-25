@@ -89,3 +89,34 @@ properties. A network error now reaches DONE through `_setReadyState`, so
 `xhr_works_through_page_wrappers_of_native_accessors` (gateway) throws on
 `new XMLHttpRequest()` without this change. No provider network or account is
 used.
+
+## obscura-js: workers start from URL objects, import scripts, own their global; Web Locks exclude
+
+Lumo's search-index worker never answered in Obscura (gateway #2205), for
+three reasons, all browser-semantics gaps:
+
+- `new Worker(new URL(...))`, webpack 5's worker pattern, did nothing: only a
+  string started a worker. Browsers stringify the URL argument.
+- Worker scopes had no `importScripts`. Obscura has no synchronous fetch, so a
+  source not fetched yet is recorded and the call throws a `NetworkError`.
+  During startup the worker fetches it and reruns startup in a fresh scope,
+  holding that pass's outgoing messages so nothing is delivered twice; later
+  callers (webpack's chunk loader retries) find it cached. `blob:` sources are
+  read from the blob store.
+- `globalThis` inside a worker was the page's global, so the worker's webpack
+  runtime took over the page's chunk array. The scope is now its own
+  `globalThis`; the browser APIs (names present at the realm's first
+  `__obscura_init`, before any page script) stay reachable through its
+  prototype, the page's own globals do not, and assigning a global shadows it
+  in that worker only.
+
+`navigator.locks` granted every request at once (gateway #2198). It is now a
+per-realm lock manager: FIFO per name, exclusive vs shared, `ifAvailable`
+calling back with `null` when held, `steal`, `signal`, callbacks run
+asynchronously, and `query()` reporting held and pending locks.
+
+Tests: `web_locks_exclude_queue_and_report_state`,
+`worker_from_url_object_runs_imported_scripts_once`,
+`network_worker_reruns_startup_once_imports_are_fetched` (local server only),
+`worker_global_is_its_own_and_hides_page_globals`. No provider network or
+account is used.

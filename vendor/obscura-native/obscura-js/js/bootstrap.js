@@ -16712,14 +16712,136 @@ navigator.mediaCapabilities = {
     return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, configuration: cfg });
   },
 };
-navigator.locks = {
-  request(name, opts, cb) {
-    if (typeof opts === 'function') { cb = opts; opts = {}; }
-    if (typeof cb === 'function') return Promise.resolve(cb({ name, mode: (opts && opts.mode) || 'exclusive' }));
-    return Promise.resolve(null);
-  },
-  query() { return Promise.resolve({ held: [], pending: [] }); },
-};
+// Web Locks (#2198). Requests on one name are granted in FIFO order:
+// exclusive excludes everything, shared excludes only exclusive. The previous
+// stub granted every request at once, so `ifAvailable` never saw contention
+// and query() never reported a held lock. One manager per realm; Obscura gives
+// each page its own realm.
+{
+  const held = new Map();
+  const queues = new Map();
+  let clientId = null;
+  const abortError = () => new DOMException('The request was aborted.', 'AbortError');
+  class Lock {
+    #name; #mode;
+    constructor(name, mode) { this.#name = name; this.#mode = mode; }
+    get name() { return this.#name; }
+    get mode() { return this.#mode; }
+    get [Symbol.toStringTag]() { return 'Lock'; }
+  }
+  const grantable = (request) => {
+    const owners = held.get(request.name) || [];
+    const queue = queues.get(request.name) || [];
+    if (queue.length && queue[0] !== request) return false;
+    return request.mode === 'exclusive'
+      ? owners.length === 0
+      : owners.every(entry => entry.mode === 'shared');
+  };
+  const release = (request) => {
+    const owners = held.get(request.name);
+    if (!owners) return;
+    const index = owners.indexOf(request);
+    if (index < 0) return;
+    owners.splice(index, 1);
+    if (!owners.length) held.delete(request.name);
+    grantQueued(request.name);
+  };
+  const grant = (request) => {
+    if (!held.has(request.name)) held.set(request.name, []);
+    held.get(request.name).push(request);
+    request.granted = true;
+    // Browsers run the callback as a later task, never inside request().
+    const result = Promise.resolve().then(() => request.callback(new Lock(request.name, request.mode)));
+    result.then(
+      value => { release(request); request.resolve(value); },
+      error => { release(request); request.reject(error); },
+    );
+  };
+  function grantQueued(name) {
+    const queue = queues.get(name);
+    while (queue && queue.length && grantable(queue[0])) {
+      const next = queue.shift();
+      if (!queue.length) queues.delete(name);
+      grant(next);
+    }
+  }
+  class LockManager {
+    request(name, options, callback) {
+      if (typeof options === 'function') { callback = options; options = {}; }
+      options = options || {};
+      name = String(name);
+      if (typeof callback !== 'function') {
+        return Promise.reject(new TypeError("Failed to execute 'request' on 'LockManager': The callback provided as parameter 3 is not a function."));
+      }
+      const mode = options.mode === undefined ? 'exclusive' : String(options.mode);
+      if (mode !== 'exclusive' && mode !== 'shared') {
+        return Promise.reject(new TypeError(`The provided value '${mode}' is not a valid enum value of type LockMode.`));
+      }
+      if (name.startsWith('-')) {
+        return Promise.reject(new DOMException("Names cannot start with '-'.", 'NotSupportedError'));
+      }
+      if (options.steal && options.ifAvailable) {
+        return Promise.reject(new DOMException("The 'steal' and 'ifAvailable' options cannot be used together.", 'NotSupportedError'));
+      }
+      if (options.steal && mode !== 'exclusive') {
+        return Promise.reject(new DOMException("The 'steal' option may only be used with 'exclusive' locks.", 'NotSupportedError'));
+      }
+      const signal = options.signal;
+      if (signal && (options.steal || options.ifAvailable)) {
+        return Promise.reject(new DOMException("The 'signal' option cannot be used with 'steal' or 'ifAvailable'.", 'NotSupportedError'));
+      }
+      if (signal && signal.aborted) {
+        return Promise.reject(signal.reason !== undefined ? signal.reason : abortError());
+      }
+      const { promise, resolve, reject } = Promise.withResolvers();
+      const request = { name, mode, callback, resolve, reject, granted: false };
+      if (options.steal) {
+        const owners = held.get(name) || [];
+        held.delete(name);
+        for (const owner of owners) owner.reject(abortError());
+        if (!queues.has(name)) queues.set(name, []);
+        queues.get(name).unshift(request);
+        grantQueued(name);
+        return promise;
+      }
+      if (!queues.has(name)) queues.set(name, []);
+      queues.get(name).push(request);
+      if (options.ifAvailable && !grantable(request)) {
+        const queue = queues.get(name);
+        queue.splice(queue.indexOf(request), 1);
+        if (!queue.length) queues.delete(name);
+        Promise.resolve().then(() => callback(null)).then(resolve, reject);
+        return promise;
+      }
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          if (request.granted) return;
+          const queue = queues.get(name);
+          const index = queue ? queue.indexOf(request) : -1;
+          if (index < 0) return;
+          queue.splice(index, 1);
+          if (!queue.length) queues.delete(name);
+          reject(signal.reason !== undefined ? signal.reason : abortError());
+          grantQueued(name);
+        }, { once: true });
+      }
+      grantQueued(name);
+      return promise;
+    }
+    query() {
+      if (clientId === null) clientId = crypto.randomUUID();
+      const describe = entry => ({ name: entry.name, mode: entry.mode, clientId });
+      return Promise.resolve({
+        held: [...held.values()].flat().map(describe),
+        pending: [...queues.values()].flat().map(describe),
+      });
+    }
+    get [Symbol.toStringTag]() { return 'LockManager'; }
+  }
+  globalThis.Lock = Lock;
+  globalThis.LockManager = LockManager;
+  navigator.locks = new LockManager();
+}
 navigator.keyboard = {
   getLayoutMap() { return Promise.resolve(new Map()); },
   lock() { return Promise.resolve(); },
@@ -16741,6 +16863,28 @@ function _workerTransferPorts(transfer) {
   return Object.freeze(list.filter((item) => typeof Port === 'function' && item instanceof Port));
 }
 
+// Browser global names, captured by the realm's first __obscura_init (after V8
+// installs its post-snapshot built-ins such as WebAssembly, before any page
+// script or window named property). A worker scope reaches these browser APIs through its
+// prototype, but none of the globals the page itself adds (#2205).
+let _workerBaseGlobals = null;
+let _workerGlobalProto = null;
+function _workerScopePrototype() {
+  if (_workerGlobalProto) return _workerGlobalProto;
+  const proto = {};
+  for (const key of _workerBaseGlobals || Reflect.ownKeys(globalThis)) {
+    if (key === 'globalThis' || key === 'self' || key === 'window' || key === 'document') continue;
+    Object.defineProperty(proto, key, {
+      configurable: true,
+      get() { return globalThis[key]; },
+      // Assigning a global in a worker shadows it in that worker only.
+      set(value) { Object.defineProperty(this, key, { value, writable: true, configurable: true, enumerable: true }); },
+    });
+  }
+  _workerGlobalProto = proto;
+  return proto;
+}
+
 globalThis.Worker = class Worker {
   constructor(url) {
     this.onmessage = null;
@@ -16749,8 +16893,17 @@ globalThis.Worker = class Worker {
     this._listeners = {};
     this._scope = null;
     this._pendingMessages = [];
+    // importScripts() sources by absolute URL, and the URLs a startup pass
+    // asked for before they were fetched (#2205).
+    this._imported = new Map();
+    this._missingImports = null;
+    this._importPasses = 0;
+    this._baseUrl = globalThis.location?.href || '';
     const worker = this;
 
+    // Browsers stringify the script URL, so webpack's `new Worker(new URL(...))`
+    // is a URL object. Before #2205 a non-string never started a worker.
+    if (typeof url !== 'string' && url !== undefined && url !== null) url = String(url);
     let resolvedUrl = url;
     if (typeof url === 'string') {
       const blob = globalThis.__blobStore?.[url];
@@ -16764,6 +16917,7 @@ globalThis.Worker = class Worker {
       if (!url.startsWith('http') && !url.startsWith('blob:') && !url.startsWith('data:')) {
         try { resolvedUrl = new URL(url, globalThis.location?.href || '').href; } catch(e) {}
       }
+      if (/^https?:/.test(resolvedUrl)) this._baseUrl = resolvedUrl;
       (async () => {
         try {
           const resp = await fetch(resolvedUrl);
@@ -16781,6 +16935,9 @@ globalThis.Worker = class Worker {
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
       postMessage: (msg, transfer) => {
         if (worker._terminated) return;
+        // A startup pass may be discarded and rerun once its imports arrive;
+        // hold its messages until it completes.
+        if (scope._startupPosts) { scope._startupPosts.push([msg, transfer]); return; }
         const evt = { data: msg, ports: _workerTransferPorts(transfer) };
         if (worker.onmessage) worker.onmessage(evt);
         const ls = worker._listeners['message'] || [];
@@ -16792,6 +16949,24 @@ globalThis.Worker = class Worker {
         scope._ev[type].push(fn);
       },
       close: () => { worker.terminate(); },
+      // Browsers fetch synchronously; Obscura has no synchronous fetch. A
+      // source not fetched yet is recorded and the call throws: during startup
+      // _autoRun fetches it and reruns startup in a fresh scope, and later
+      // callers (webpack's chunk loader retries) find it cached.
+      importScripts: (...urls) => {
+        for (const raw of urls) {
+          const href = new URL(String(raw), worker._baseUrl || undefined).href;
+          const blob = globalThis.__blobStore?.[href];
+          if (blob !== undefined && !worker._imported.has(href)) worker._imported.set(href, blob);
+          if (!worker._imported.has(href)) {
+            if (!worker._missingImports) worker._missingImports = new Set();
+            worker._missingImports.add(href);
+            worker._fetchImports();
+            throw new DOMException(`Failed to execute 'importScripts': The script at '${href}' failed to load.`, 'NetworkError');
+          }
+          new Function('scope', 'source', 'with (scope) { eval(source); }').call(scope, scope, worker._imported.get(href));
+        }
+      },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
       TextEncoder: globalThis.TextEncoder,
@@ -16810,24 +16985,63 @@ globalThis.Worker = class Worker {
       location: globalThis.location,
     };
     scope.self = scope;
+    // A worker has its own global (#2205): webpack's worker runtime registers
+    // chunks on `globalThis.webpackChunk*`, and must neither see the page's
+    // chunk array nor take over its push.
+    scope.globalThis = scope;
+    Object.setPrototypeOf(scope, _workerScopePrototype());
     return scope;
+  }
+  _fetchImports() {
+    if (this._importFetch || !this._missingImports || !this._missingImports.size) return this._importFetch;
+    const urls = [...this._missingImports];
+    this._importFetch = Promise.all(urls.map(async href => {
+      const resp = await fetch(href);
+      if (!resp.ok) throw new Error(`importScripts: HTTP ${resp.status} for ${href}`);
+      this._imported.set(href, await resp.text());
+    })).finally(() => {
+      this._importFetch = null;
+      for (const href of urls) this._missingImports?.delete(href);
+    });
+    this._importFetch.catch(() => {});
+    return this._importFetch;
   }
   _autoRun() {
     if (this._terminated || this._scope || this._code === undefined) return;
     const scope = this._makeScope();
+    scope._startupPosts = [];
+    this._missingImports = null;
+    let error = null;
     try {
       // Direct eval preserves script directives and resolves bare handler names
       // against the worker scope. Run once so message closures retain their state.
       const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
       fn.call(scope, scope, this._code);
     } catch(e) {
-      console.error('Worker error:', e.message);
-      if (this.onerror) this.onerror(e);
-    } finally {
-      if (!this._terminated) {
-        this._scope = scope;
-        for (const [data, transfer] of this._pendingMessages.splice(0)) this.postMessage(data, transfer);
-      }
+      error = e;
+    }
+    // Startup asked importScripts() for sources not fetched yet: fetch them and
+    // rerun startup in a fresh scope, discarding this pass (bounded).
+    if (this._missingImports && this._missingImports.size && !this._terminated && this._importPasses < 8) {
+      this._importPasses++;
+      this._fetchImports().then(() => this._autoRun(), e => {
+        console.error('Worker error:', e.message);
+        if (this.onerror) this.onerror(e);
+      });
+      return;
+    }
+    const posts = scope._startupPosts;
+    scope._startupPosts = null;
+    if (error) {
+      console.error('Worker error:', error.message);
+      if (this.onerror) this.onerror(error);
+    }
+    if (!this._terminated) {
+      this._scope = scope;
+      // Queued page messages go first: a reply the page sends in response to a
+      // startup message must not overtake them.
+      for (const [data, transfer] of this._pendingMessages.splice(0)) this.postMessage(data, transfer);
+      for (const [msg, transfer] of posts) scope.postMessage(msg, transfer);
     }
   }
   postMessage(data, transfer) {
@@ -18663,6 +18877,7 @@ globalThis.__obscura_init = (function() {
   _sandboxOpaqueOrigin = _domParse('sandbox_opaque_origin') === true;
   globalThis.__obscura_update_media_preferences();
   const caretMembers = _installCaretGeometry();
+  if (_workerBaseGlobals === null) _workerBaseGlobals = Reflect.ownKeys(globalThis);
   __obscuraCore.ops.op_register_document_realm(
     Object.keys(caretMembers).length ? Object.freeze({ ..._documentMembers, ...caretMembers }) : _documentMembers,
     _realmFrameId);
