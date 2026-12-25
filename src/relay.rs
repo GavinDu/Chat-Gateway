@@ -2281,6 +2281,8 @@ fn relay_import_failure_category(error: &anyhow::Error) -> &'static str {
         .is_some()
     {
         "missing_session_cookies"
+    } else if let Some(rejected) = error.downcast_ref::<crate::session::RelaySnapshotRejected>() {
+        rejected.0
     } else {
         "snapshot_rejected"
     }
@@ -2318,6 +2320,22 @@ mod relay_unlink_diagnostic_redaction_tests {
 
 #[cfg(test)]
 mod relay_import_diagnostic_redaction_tests {
+    #[test]
+    fn a_rejected_snapshot_logs_its_fixed_reason() {
+        let error = anyhow::Error::new(crate::session::RelaySnapshotRejected(
+            "cookie_value_charset_invalid",
+        ));
+        assert_eq!(
+            super::relay_import_failure_category(&error),
+            "cookie_value_charset_invalid"
+        );
+        let other = anyhow::anyhow!("vault path /private/example");
+        assert_eq!(
+            super::relay_import_failure_category(&other),
+            "snapshot_rejected"
+        );
+    }
+
     #[test]
     fn worker_failure_has_distinct_redacted_category() {
         let error = anyhow::Error::new(super::RelaySnapshotWorkerUnavailable);
@@ -2561,11 +2579,18 @@ pub async fn import_session(
                         "no provider cookies were captured; sign in to the provider and retry linking",
                     )
                 } else {
-                    json_error(
+                    // The category is fixed text without credential content.
+                    (
                         StatusCode::BAD_REQUEST,
-                        "session_import_rejected",
-                        "session was rejected; check vault configuration and provider permissions",
+                        Json(serde_json::json!({"error": {
+                            "code": "session_import_rejected",
+                            "reason": category,
+                            "message": format!(
+                                "session was rejected by gateway validation (reason: {category}); the saved session was kept"
+                            ),
+                        }})),
                     )
+                        .into_response()
                 };
                 (response, None)
             }
