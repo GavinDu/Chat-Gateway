@@ -70,6 +70,40 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
 
     crate::chatgpt_oauth::start_monitor(state);
 
+    // Reload the translation variants' past outcomes (#2164, P3), so a
+    // restart does not reset what the A/B comparison has learned.
+    let state_for_translation = state.clone();
+    tokio::spawn(async move {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let audit = state_for_translation.audit.clone();
+        let past = tokio::task::spawn_blocking(move || {
+            audit.spans_named(
+                crate::translation_policy::OUTCOME_SPAN,
+                now_ms - crate::translation_policy::WARM_START_WINDOW_MS,
+            )
+        })
+        .await
+        .unwrap_or_default();
+        let rows: Vec<(&str, &str, bool, i64)> = past
+            .iter()
+            // Outcomes credited by this process are already counted.
+            .filter(|(_, _, at_ms)| *at_ms < now_ms)
+            .filter_map(|(provider, attrs, at_ms)| {
+                Some((
+                    provider.as_deref()?,
+                    attrs.get("variant")?.as_str()?,
+                    attrs.get("success")?.as_bool()?,
+                    *at_ms,
+                ))
+            })
+            .collect();
+        let loaded = state_for_translation
+            .router
+            .translation()
+            .seed(rows, now_ms);
+        tracing::info!(loaded, "translation: warm-started variant outcomes");
+    });
+
     // Verify idle provider sessions on the browser worker. Each probe is
     // read-only and serialized by the provider page lock; stagger providers
     // to avoid synchronized browser work after startup.
