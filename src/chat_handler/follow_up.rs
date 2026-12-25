@@ -142,7 +142,9 @@ impl FollowUpPlan {
         let (text, earlier_calls) = match tools?.parse_reply(answer) {
             ToolReply::Calls { .. } => return None,
             ToolReply::Invalid { .. } => (TOOL_CORRECTION, Vec::new()),
-            ToolReply::Text if provider_tool_calls > 0 => (TOOL_NUDGE, Vec::new()),
+            ToolReply::Text if provider_tool_calls > 0 || shows_provider_tool_attempt(answer) => {
+                (TOOL_NUDGE, Vec::new())
+            }
             ToolReply::Text if self.in_tool_loop => (TOOL_LOOP_NUDGE, self.earlier_calls.clone()),
             ToolReply::Text => return None,
         };
@@ -152,6 +154,21 @@ impl FollowUpPlan {
             ..self.clone()
         })
     }
+}
+
+/// Whether the answer shows only the web app's trace of the provider's own
+/// tool attempt: Lumo's "Executing tool..." placeholder, or Qwen's "Tool
+/// <name> does not exists." when its own tool router got a client tool name.
+/// The gateway sees no call in either, so the turn would end the client's
+/// work as text (rfa step B run, 2026-12-25).
+pub(crate) fn shows_provider_tool_attempt(answer: &str) -> bool {
+    answer.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line == "executing tool..."
+            || line == "executing tool\u{2026}"
+            || (line.starts_with("tool ")
+                && (line.contains(" does not exists.") || line.contains(" does not exist.")))
+    })
 }
 
 /// Whether an answer says in so many words that the model will not use the
@@ -363,6 +380,32 @@ mod tests {
         ] {
             assert!(!declines_tools(ordinary), "{ordinary}");
             assert!(plan.nudge_for(tools.as_ref(), ordinary, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn a_provider_tool_placeholder_gets_the_sandbox_nudge() {
+        let (tools, plan) = nudge_plan(&[message("user", "fix it")]);
+        for answer in [
+            "Let me read the file first.\n\nExecuting tool...\n\n`lumo-s1-r2`",
+            "Tool read does not exists.Tool read does not exists.",
+        ] {
+            assert!(shows_provider_tool_attempt(answer), "{answer}");
+            assert_eq!(
+                plan.nudge_for(tools.as_ref(), answer, 0).unwrap().text,
+                TOOL_NUDGE
+            );
+        }
+        for ordinary in [
+            "The tool does not exist yet, so I wrote it.",
+            "Executing tool... is what the page showed earlier.",
+        ] {
+            assert!(!shows_provider_tool_attempt(ordinary), "{ordinary}");
+            // Inside the tool loop, ordinary text gets the loop nudge instead.
+            assert_eq!(
+                plan.nudge_for(tools.as_ref(), ordinary, 0).unwrap().text,
+                TOOL_LOOP_NUDGE
+            );
         }
     }
 

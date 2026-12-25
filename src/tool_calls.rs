@@ -812,6 +812,16 @@ fn fenced_blocks(text: &str) -> Vec<Block> {
                     if !language.contains('`') {
                         open = Some((line_start, "`".repeat(ticks), language, offset));
                     }
+                } else if let Some(at) = mid_line_call_fence(line) {
+                    // Qwen has glued the call's fence to a sentence before it
+                    // ("...exists.```tool_call"). Only the call language opens
+                    // mid-line; the text before the fence stays text.
+                    open = Some((
+                        line_start + at,
+                        "```".to_owned(),
+                        FENCE_LANGUAGE.to_owned(),
+                        offset,
+                    ));
                 }
             }
             Some((start, fence, language, body_start)) => {
@@ -841,6 +851,19 @@ fn fenced_blocks(text: &str) -> Vec<Block> {
         }
     }
     blocks
+}
+
+/// Byte offset of a `tool_call` opening fence that ends a line after other
+/// text, e.g. "Done.```tool_call".
+fn mid_line_call_fence(line: &str) -> Option<usize> {
+    let fence = format!("```{FENCE_LANGUAGE}");
+    let lower = line.to_ascii_lowercase();
+    let at = lower.rfind(&fence)?;
+    let before = &line[..at];
+    (lower[at + fence.len()..].trim().is_empty()
+        && !before.trim().is_empty()
+        && !before.ends_with('`'))
+    .then_some(at)
 }
 
 /// `(name, arguments object)` from a block body; tolerant of HTML entities a
@@ -1209,6 +1232,27 @@ mod tests {
         assert!(required
             .protocol()
             .contains("You must call at least one tool now."));
+    }
+
+    #[test]
+    fn a_call_fence_glued_to_a_sentence_still_opens_a_call() {
+        let tools = json!([{"type": "function", "function": {"name": "read"}}]);
+        let set = ToolSet::from_request(Some(&tools), None, None)
+            .unwrap()
+            .unwrap();
+        let answer = "Tool read does not exists.```tool_call\n{\"name\": \"read\", \"arguments\": {\"path\": \"a.py\"}}\n```\n\n`qwen-s1-r2`";
+        match set.parse_reply(answer) {
+            ToolReply::Calls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "read");
+            }
+            other => panic!("expected a call, got {other:?}"),
+        }
+        // Only the call language opens mid-line.
+        assert!(matches!(
+            set.parse_reply("See this.```rust\nfn main() {}\n```"),
+            ToolReply::Text
+        ));
     }
 
     #[test]
