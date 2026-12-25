@@ -233,7 +233,13 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         }
         let outcome = provider_gateway_error
             .is_none()
-            .then(|| resolve_turn(tools.as_ref(), full.clone(), provider_tool_calls, &diagnostics));
+            .then(|| resolve_turn(
+                tools.as_ref(),
+                full.clone(),
+                provider_tool_calls,
+                &diagnostics,
+                state_c.router.tool_usage(),
+            ));
         let full = outcome.as_ref().map_or(full, |outcome| outcome.stored_turn());
         let stream_error = provider_gateway_error.as_ref().map(|error| {
             // Name the failed provider and its stable error category: the

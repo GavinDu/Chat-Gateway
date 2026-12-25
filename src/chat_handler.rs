@@ -136,6 +136,7 @@ fn resolve_turn(
     answer: String,
     provider_tool_calls: u32,
     diagnostics: &chat_service::AttemptDiagnostics,
+    usage: &crate::tool_calls::ToolUsage,
 ) -> TurnOutcome {
     let declined = tools.is_some() && follow_up::declines_tools(&answer);
     let outcome = TurnOutcome::from_answer(tools, answer, provider_tool_calls);
@@ -150,7 +151,13 @@ fn resolve_turn(
             &outcome,
             TurnOutcome::ClientToolCalls { repaired: true, .. }
         );
-        diagnostics.audit_tool_reply(tools.len(), label, outcome.calls().len(), reason, repaired);
+        let names: Vec<&str> = outcome
+            .calls()
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        usage.record(names.iter().copied());
+        diagnostics.audit_tool_reply(tools.len(), label, &names, reason, repaired);
     }
     outcome
 }
@@ -486,6 +493,9 @@ fn counts_against_routing_weight(kind: Option<chat_backend::GatewayErrorKind>) -
         )
     )
 }
+
+/// Share (1/N) of a provider's input limit its tool catalog may take (#2129).
+const LIMITED_CATALOG_SHARE: usize = 4;
 
 /// Credit the attempt's translation variant and record the credit, so the
 /// learned preference survives a restart (#2164, P3).
@@ -1098,6 +1108,20 @@ pub(super) async fn run(
             if rejections.contains(&provider_name) {
                 continue;
             }
+            // A provider composer truncates input over its limit (#2108).
+            let limit = state
+                .cfg
+                .provider(&provider_name)
+                .and_then(|config| config.prompt_char_limit());
+            // Its tool catalog gets at most a share of that limit (#2129),
+            // so the files a step just read still fit.
+            let provider_tools = limit.and_then(|limit| {
+                req.tool_set.as_ref()?.within_chars(
+                    limit / LIMITED_CATALOG_SHARE,
+                    &req.messages,
+                    state.router.tool_usage(),
+                )
+            });
             // Refusal-routing wait (#2044): a non-demoted provider skipped
             // only because it is busy will free when its request ends, so
             // do not dispatch to a demoted provider in this pass. End the
@@ -1162,19 +1186,32 @@ pub(super) async fn run(
                             }
                         }
                     }
+                    // Fit the replay by omitting the oldest turns; when even
+                    // the task and latest results do not fit, skip this
+                    // provider without marking its session unhealthy.
+                    if let Some((tools, dropped)) = &provider_tools {
+                        state.audit.span(
+                            &request_id,
+                            "tool_catalog_fitted",
+                            Some(&provider_name),
+                            None,
+                            serde_json::json!({
+                                "offered": req.tool_set.as_ref().map_or(0, |set| set.len()),
+                                "kept": tools.len(),
+                                "dropped": dropped,
+                                "catalog_chars": tools.protocol().len(),
+                            }),
+                        );
+                    }
+                    let offered_tools = provider_tools
+                        .as_ref()
+                        .map(|(tools, _)| tools)
+                        .or(req.tool_set.as_ref());
                     let mut attempt = attempt.with_tool_protocol_variant(
-                        req.tool_set.as_ref(),
+                        offered_tools,
                         agent_turn,
                         translation.variant,
                     );
-                    // A provider composer truncates input over its limit
-                    // (#2108). Fit the replay by omitting the oldest turns;
-                    // when even the task and latest results do not fit, skip
-                    // this provider without marking its session unhealthy.
-                    let limit = state
-                        .cfg
-                        .provider(&provider_name)
-                        .and_then(|config| config.prompt_char_limit());
                     if let Some(limit) =
                         limit.filter(|limit| attempt.prompt.chars().count() > *limit)
                     {
@@ -1185,7 +1222,7 @@ pub(super) async fn run(
                             crate::context::fit_replay_messages(&windowed, limit, |messages| {
                                 crate::tool_calls::with_protocol_variant(
                                     translation.variant,
-                                    req.tool_set.as_ref(),
+                                    offered_tools,
                                     crate::context::render_prompt(messages),
                                     agent_turn,
                                 )
@@ -1332,10 +1369,12 @@ pub(super) async fn run(
                     .requires_execution_receipt(&provider_name),
             )
             .with_audit(state.audit.sink(&request_id));
-            let harness = crate::conversation_harness::diagnostics_for(
-                translation.variant,
-                req.tool_set.as_ref(),
-            );
+            let offered_tools = provider_tools
+                .as_ref()
+                .map(|(tools, _)| tools)
+                .or(req.tool_set.as_ref());
+            let harness =
+                crate::conversation_harness::diagnostics_for(translation.variant, offered_tools);
             state.router.translation().dispatched(
                 &request_id,
                 &provider_name,
@@ -1364,14 +1403,14 @@ pub(super) async fn run(
             let follow_up_base = if thread_url.is_some() {
                 crate::tool_calls::with_protocol_variant(
                     translation.variant,
-                    req.tool_set.as_ref(),
+                    offered_tools,
                     prompt.clone(),
                     agent_turn,
                 )
             } else {
                 provider_prompt.clone()
             };
-            let tool_nudge_plan = req.tool_set.as_ref().filter(|_| agent_turn).map(|tools| {
+            let tool_nudge_plan = offered_tools.filter(|_| agent_turn).map(|tools| {
                 follow_up::FollowUpPlan::tool_nudge(
                     follow_up_base.clone(),
                     &provider_model,

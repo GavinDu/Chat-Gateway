@@ -29,6 +29,8 @@ pub struct ProviderRouter {
     routing_stats: Arc<Mutex<crate::routing_weights::RoutingStats>>,
     /// Translation variants chosen per OpenCode episode (#2164).
     translation: Arc<crate::translation_policy::TranslationPolicy>,
+    /// Which client tools models call (#2129).
+    tool_usage: Arc<crate::tool_calls::ToolUsage>,
 }
 
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -96,7 +98,13 @@ impl ProviderRouter {
             observed_adapt: Arc::new(Mutex::new(HashMap::new())),
             routing_stats: Arc::new(Mutex::new(Default::default())),
             translation: Arc::new(Default::default()),
+            tool_usage: Arc::new(Default::default()),
         }
+    }
+
+    /// Client tool call counts (#2129).
+    pub(crate) fn tool_usage(&self) -> &crate::tool_calls::ToolUsage {
+        &self.tool_usage
     }
 
     /// The translation policy (#2164).

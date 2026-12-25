@@ -6,6 +6,7 @@
 //! (for example OpenCode) to execute. Tool history from the client goes back
 //! to the provider as transcript text in the same fenced form.
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 /// Fence language the model is asked to use for a call.
 pub(crate) const FENCE_LANGUAGE: &str = "tool_call";
@@ -56,6 +57,50 @@ pub(crate) struct ToolSelection {
 impl ToolSelection {
     pub(crate) fn reduced(&self) -> bool {
         self.not_allowed > 0 || self.over_budget > 0 || self.notes_dropped
+    }
+}
+
+/// How often models called each client tool name, weighted down by age
+/// (#2129). It decides which tools a provider with a small input limit
+/// keeps: tools nobody calls are left out first. Reloaded at startup from
+/// the `tool_reply` audit spans, which record call names only.
+#[derive(Debug, Default)]
+pub(crate) struct ToolUsage {
+    counts: std::sync::Mutex<HashMap<String, f64>>,
+}
+
+/// Audit span that records the names of the tools a reply called.
+pub(crate) const TOOL_REPLY_SPAN: &str = "tool_reply";
+/// A recorded call counts half as much for every week of age.
+const USAGE_HALF_LIFE_MS: f64 = 7.0 * 86_400_000.0;
+
+impl ToolUsage {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, f64>> {
+        self.counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn record<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let mut counts = self.lock();
+        for name in names {
+            *counts.entry(name.to_owned()).or_default() += 1.0;
+        }
+    }
+
+    /// Warm start from past replies: (call names, time).
+    pub(crate) fn seed(&self, past: &[(Vec<String>, i64)], now_ms: i64) {
+        let mut counts = self.lock();
+        for (names, at_ms) in past {
+            let weight = 0.5f64.powf((now_ms - at_ms).max(0) as f64 / USAGE_HALF_LIFE_MS);
+            for name in names {
+                *counts.entry(name.clone()).or_default() += weight;
+            }
+        }
+    }
+
+    pub(crate) fn count(&self, name: &str) -> f64 {
+        self.lock().get(name).copied().unwrap_or(0.0)
     }
 }
 
@@ -325,6 +370,51 @@ impl ToolSet {
 
     pub(crate) fn len(&self) -> usize {
         self.tools.len()
+    }
+
+    /// The catalog for a provider whose input is capped (#2129): when the
+    /// rendered protocol is over `max_chars`, leave out the tools models
+    /// call least (by `usage`), the largest first among equals, never the
+    /// named choice or a tool this conversation already called. A provider with a 31,000-character limit otherwise spends
+    /// 12k on tools a coding step never uses, has no room left to keep the
+    /// files it just read, and the client re-reads them in a loop.
+    /// `None` when the catalog already fits; otherwise the reduced set and
+    /// how many tools it left out.
+    pub(crate) fn within_chars(
+        &self,
+        max_chars: usize,
+        messages: &[crate::memory::ChatMessage],
+        usage: &ToolUsage,
+    ) -> Option<(Self, usize)> {
+        if self.protocol().len() <= max_chars {
+            return None;
+        }
+        let mut reduced = self.clone();
+        let mut dropped = 0;
+        while reduced.tools.len() > 1 && reduced.protocol().len() > max_chars {
+            let needed = |tool: &ToolDef| {
+                matches!(&reduced.choice, ToolChoice::Named(name) if name == &tool.name)
+                    || already_called(&tool.name, messages)
+            };
+            let full = reduced.protocol().len();
+            let cost = |index: usize| {
+                let mut without = reduced.clone();
+                without.tools.remove(index);
+                full.saturating_sub(without.protocol().len())
+            };
+            // Least used first; among equally used, the largest.
+            let Some(largest) = (0..reduced.tools.len())
+                .filter(|&index| !needed(&reduced.tools[index]))
+                .map(|index| (index, usage.count(&reduced.tools[index].name), cost(index)))
+                .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
+                .map(|(index, _, _)| index)
+            else {
+                break;
+            };
+            reduced.tools.remove(largest);
+            dropped += 1;
+        }
+        (dropped > 0).then_some((reduced, dropped))
     }
 
     fn knows(&self, name: &str) -> bool {
@@ -806,6 +896,111 @@ fn unescape_entities(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn catalog_tool(name: &str, description_chars: usize, params: usize) -> Value {
+        let properties: serde_json::Map<String, Value> = (0..params)
+            .map(|i| {
+                (
+                    format!("p{i}"),
+                    json!({"type": "string", "description": "x".repeat(100)}),
+                )
+            })
+            .collect();
+        json!({"type": "function", "function": {
+            "name": name,
+            "description": "d".repeat(description_chars),
+            "parameters": {"type": "object", "properties": properties},
+        }})
+    }
+
+    #[test]
+    fn a_capped_provider_gets_the_largest_tools_left_out_first() {
+        let tools = json!([
+            catalog_tool("read", 200, 2),
+            catalog_tool("automation_create", 320, 30),
+            catalog_tool("edit", 300, 3),
+            catalog_tool("generate_video", 320, 12),
+            catalog_tool("shell", 300, 3),
+        ]);
+        let set = ToolSet::from_request(Some(&tools), None, None)
+            .unwrap()
+            .unwrap();
+        let full = set.protocol().len();
+        assert!(
+            set.within_chars(full, &[], &ToolUsage::default()).is_none(),
+            "fits: unchanged"
+        );
+
+        let (reduced, dropped) = set
+            .within_chars(full / 2, &[], &ToolUsage::default())
+            .unwrap();
+        let names: Vec<&str> = reduced.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!names.contains(&"automation_create"), "{names:?}");
+        assert!(names.contains(&"read") && names.contains(&"edit") && names.contains(&"shell"));
+        assert_eq!(dropped, 5 - names.len());
+        assert!(reduced.protocol().len() <= full / 2);
+
+        // A tool the conversation already called, and a named choice, stay.
+        let history = vec![crate::memory::ChatMessage {
+            role: "assistant".to_owned(),
+            content: "{\"name\":\"automation_create\",\"arguments\":{}}".to_owned(),
+        }];
+        let (kept, _) = set
+            .within_chars(full / 2, &history, &ToolUsage::default())
+            .unwrap();
+        assert!(kept.knows("automation_create"));
+        let named = ToolSet::from_request(
+            Some(&tools),
+            Some(&json!({"type": "function", "function": {"name": "generate_video"}})),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let (kept, _) = named
+            .within_chars(full / 3, &[], &ToolUsage::default())
+            .unwrap();
+        assert!(kept.knows("generate_video"));
+        // Never below one tool.
+        let (one, _) = set.within_chars(10, &[], &ToolUsage::default()).unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn tools_models_call_are_kept_before_larger_unused_ones() {
+        let tools = json!([
+            catalog_tool("grep", 300, 8),
+            catalog_tool("automation_pause", 40, 1),
+            catalog_tool("automation_list", 40, 1),
+            catalog_tool("read", 200, 2),
+        ]);
+        let set = ToolSet::from_request(Some(&tools), None, None)
+            .unwrap()
+            .unwrap();
+        // Exactly the room left once the two small unused tools are out.
+        let core = json!([catalog_tool("grep", 300, 8), catalog_tool("read", 200, 2)]);
+        let budget = ToolSet::from_request(Some(&core), None, None)
+            .unwrap()
+            .unwrap()
+            .protocol()
+            .len();
+        // Without usage the largest (grep) goes first.
+        let (cold, _) = set
+            .within_chars(budget, &[], &ToolUsage::default())
+            .unwrap();
+        assert!(!cold.knows("grep"));
+        // Once models are seen calling grep, the unused tools go instead.
+        let usage = ToolUsage::default();
+        usage.seed(
+            &[(vec!["grep".to_owned(), "read".to_owned()], 0)],
+            7 * 86_400_000,
+        );
+        assert_eq!(usage.count("grep"), 0.5);
+        let (warm, dropped) = set.within_chars(budget, &[], &usage).unwrap();
+        assert!(warm.knows("grep") && warm.knows("read"), "{dropped}");
+        assert_eq!(dropped, 2);
+        usage.record(["automation_list"]);
+        assert_eq!(usage.count("automation_list"), 1.0);
+    }
 
     fn opencode_like() -> ToolSet {
         ToolSet::from_request(

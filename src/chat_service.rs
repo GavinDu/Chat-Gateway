@@ -229,18 +229,24 @@ impl AttemptDiagnostics {
         &self,
         offered: usize,
         outcome: &'static str,
-        calls: usize,
+        calls: &[&str],
         reason: Option<&'static str>,
         repaired: bool,
     ) {
+        let mut names: Vec<&str> = calls.to_vec();
+        names.sort_unstable();
+        names.dedup();
         self.audit.span(
-            "tool_reply",
+            crate::tool_calls::TOOL_REPLY_SPAN,
             Some(&self.provider),
             Some(&self.attempt_id.to_string()),
             serde_json::json!({
                 "tools_offered": offered,
                 "outcome": outcome,
-                "calls": calls,
+                "calls": calls.len(),
+                // Names of the client's own tools that were called (#2129),
+                // never arguments.
+                "names": names,
                 "reason": reason,
                 "repaired": repaired.then_some("trailing_brackets"),
             }),

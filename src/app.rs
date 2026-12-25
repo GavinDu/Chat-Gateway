@@ -102,6 +102,35 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
             .translation()
             .seed(rows, now_ms);
         tracing::info!(loaded, "translation: warm-started variant outcomes");
+        // Which client tools models call (#2129), from the same window.
+        let audit = state_for_translation.audit.clone();
+        let replies = tokio::task::spawn_blocking(move || {
+            audit.spans_named(
+                crate::tool_calls::TOOL_REPLY_SPAN,
+                now_ms - crate::translation_policy::WARM_START_WINDOW_MS,
+            )
+        })
+        .await
+        .unwrap_or_default();
+        let past: Vec<(Vec<String>, i64)> = replies
+            .iter()
+            .filter(|(_, _, at_ms)| *at_ms < now_ms)
+            .filter_map(|(_, attrs, at_ms)| {
+                let names = attrs.get("names")?.as_array()?;
+                Some((
+                    names
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_owned))
+                        .collect(),
+                    *at_ms,
+                ))
+            })
+            .collect();
+        state_for_translation
+            .router
+            .tool_usage()
+            .seed(&past, now_ms);
+        tracing::info!(replies = past.len(), "tools: warm-started call counts");
     });
 
     // Verify idle provider sessions on the browser worker. Each probe is
