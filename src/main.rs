@@ -55,6 +55,7 @@ mod session;
 mod telemetry_detectors;
 mod tool_calls;
 mod tool_compaction;
+mod tool_turn_memory;
 mod translation_policy;
 mod turn_outcome;
 
@@ -408,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
         metrics: pool.metrics(),
         audit: audit::AuditStore::open(&cfg.audit, &audit::default_path())?,
         refusal_memory: refusal_memory::RefusalMemory::new(cfg.server.refusal_memory_seconds),
+        tool_turn_memory: tool_turn_memory::ToolTurnMemory::new(cfg.server.refusal_memory_seconds),
     });
 
     app::start_background_workers(&state);

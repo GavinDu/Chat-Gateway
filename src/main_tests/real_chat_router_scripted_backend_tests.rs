@@ -167,6 +167,8 @@ pub(super) fn fixture_with_audit_and_reference(
     let backend = Arc::new(ScriptedBackend::new(scripted));
     let refusal_memory =
         crate::refusal_memory::RefusalMemory::new(cfg.server.refusal_memory_seconds);
+    let tool_turn_memory =
+        crate::tool_turn_memory::ToolTurnMemory::new(cfg.server.refusal_memory_seconds);
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool: pool.clone(),
@@ -182,6 +184,7 @@ pub(super) fn fixture_with_audit_and_reference(
         metrics: pool.metrics(),
         audit,
         refusal_memory,
+        tool_turn_memory,
     });
     // Use the same handler and State extraction as production: no copied
     // validation_endpoint or fake HTTP handler implementation.
