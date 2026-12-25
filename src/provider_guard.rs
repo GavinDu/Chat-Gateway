@@ -413,9 +413,11 @@ fn has_challenge_marker(url: &str, body: &str) -> bool {
         .any(|needle| body.contains(needle))
 }
 
-/// This signal is only meaningful for the trusted ChatGPT first-party page.
-/// A foreign document with a similar title/script must not disable ChatGPT.
-fn is_chatgpt_https_page(url: &str) -> bool {
+/// This signal is only meaningful on a registered provider's own HTTPS host
+/// (its adapter URL host, with or without `www.`). A foreign document with a
+/// similar title/script must not trip a provider's challenge breaker. It was
+/// ChatGPT-only (#1421); Le Chat serves the same Cloudflare shell (#810).
+fn is_first_party_provider_https_page(url: &str) -> bool {
     let Ok(uri) = url.parse::<axum::http::Uri>() else {
         return false;
     };
@@ -425,10 +427,21 @@ fn is_chatgpt_https_page(url: &str) -> bool {
     let Some(authority) = uri.authority() else {
         return false;
     };
-    matches!(
-        authority.as_str(),
-        "chatgpt.com" | "www.chatgpt.com" | "chatgpt.com:443" | "www.chatgpt.com:443"
-    )
+    if authority.as_str().contains('@') || !matches!(authority.port_u16(), None | Some(443)) {
+        return false;
+    }
+    let host = authority.host().to_ascii_lowercase();
+    let bare = host.strip_prefix("www.").unwrap_or(&host);
+    crate::providers::Provider::all()
+        .into_iter()
+        .any(|provider| {
+            provider
+                .login_url()
+                .parse::<axum::http::Uri>()
+                .ok()
+                .and_then(|login| login.host().map(str::to_ascii_lowercase))
+                .is_some_and(|login| login.strip_prefix("www.").unwrap_or(&login) == bare)
+        })
 }
 
 /// An empty-body managed challenge is otherwise invisible to the text scan.
@@ -459,7 +472,7 @@ pub fn is_challenge_page(page: &Page) -> bool {
     let body = evaluation.as_str().unwrap_or("");
     has_challenge_marker(&url, body)
         || page.evaluate(ALIYUN_CAPTCHA_SHELL_JS).as_bool() == Some(true)
-        || (is_chatgpt_https_page(&url)
+        || (is_first_party_provider_https_page(&url)
             && page.evaluate(CHATGPT_MANAGED_CHALLENGE_SHELL_JS).as_bool() == Some(true))
 }
 
@@ -1016,7 +1029,7 @@ mod chatgpt_managed_challenge_regressions {
             "https://chatgpt.com:443/",
             "https://www.chatgpt.com:443/",
         ] {
-            assert!(is_chatgpt_https_page(url), "{url}");
+            assert!(is_first_party_provider_https_page(url), "{url}");
         }
         for url in [
             "http://chatgpt.com/",
@@ -1025,10 +1038,21 @@ mod chatgpt_managed_challenge_regressions {
             "https://chatgpt.com.attacker.test/",
             "https://www.chatgpt.com.evil.invalid/",
             "data:text/html,challenge",
-            "https://meta.ai/",
             "https://example.test/",
+            "https://chat.mistral.ai.attacker.test/",
+            "https://mistral.ai.evil.invalid/",
+            "http://chat.mistral.ai/",
         ] {
-            assert!(!is_chatgpt_https_page(url), "{url}");
+            assert!(!is_first_party_provider_https_page(url), "{url}");
+        }
+        // Le Chat serves the same Cloudflare managed challenge shell (#810).
+        for url in [
+            "https://chat.mistral.ai/",
+            "https://chat.mistral.ai/chat",
+            "https://lumo.proton.me/u/1/",
+            "https://www.meta.ai/",
+        ] {
+            assert!(is_first_party_provider_https_page(url), "{url}");
         }
     }
 
@@ -1043,7 +1067,7 @@ mod chatgpt_managed_challenge_regressions {
             .await
             .unwrap();
         // This data:-origin fixture tests the detection predicate in isolation;
-        // production still requires is_chatgpt_https_page on the real Page URL.
+        // production still requires is_first_party_provider_https_page on the real Page URL.
         let js =
             CHATGPT_MANAGED_CHALLENGE_SHELL_JS.replace("location.origin", "'https://chatgpt.com'");
         assert_eq!(page.evaluate(&js).as_bool(), Some(false), "title alone");
