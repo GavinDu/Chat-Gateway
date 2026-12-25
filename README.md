@@ -189,6 +189,12 @@ clear a recorded failed-chat cooldown.
   the request audit ([REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md))
 - `/v1/conversations…`, `/v1/memory/…` - conversation export and personal memory (below)
 - `GET /metrics` - Prometheus metrics ([METRICS.md](docs/METRICS.md))
+- `GET /v1/admin/provider-status[?provider=NAME]` - per provider: overall `status`
+  (ok/degraded/unavailable/disabled), `last_issue` in one line (current session or
+  challenge problem first, else the newest failure or telemetry finding, with `resolved`),
+  `performance` for `last_10m`, `last_1h`, `last_1d` and `average` (all retained audit
+  history): attempts, succeeded, failed, skipped, success rate, failures by reason, total
+  and first-output time (mean/p50/p95), plus the full `/health` state. Content-free; admin key
 - `POST /v1/admin/providers/:provider/reset` - operator retry: releases a provider's
   challenge/session circuit breakers (admin key required); it does not assert a healthy login
 

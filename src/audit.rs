@@ -25,6 +25,10 @@
 //! responses) is stored ONLY here, owner-private like conversation memory.
 //! Logs stay content-free. `audit.capture_content: false` keeps metadata.
 mod findings;
+mod provider_stats;
+pub(crate) use provider_stats::WINDOWS as PROVIDER_WINDOWS;
+/// Performance per provider and its recent findings (`provider_report`).
+pub(crate) type ProviderReport = (BTreeMap<String, Value>, BTreeMap<String, Vec<Value>>);
 
 pub(crate) use findings::FindingsQuery;
 
@@ -41,7 +45,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path as FsPath, PathBuf},
     pin::Pin,
     sync::{
@@ -587,6 +591,24 @@ impl AuditStore {
             tracing::warn!(%error, span = name, "audit: span read failed");
             Vec::new()
         })
+    }
+
+    /// Per-provider performance windows and recent telemetry findings
+    /// (content-free), for the provider status API. `None` when the store
+    /// is disabled or unreadable.
+    pub(crate) fn provider_report(&self, now_ms: i64) -> Option<ProviderReport> {
+        let path = self.db_path()?;
+        self.flush();
+        let read = || -> rusqlite::Result<_> {
+            let connection = read_connection(&path)?;
+            Ok((
+                provider_stats::provider_stats(&connection, now_ms)?,
+                provider_stats::recent_findings(&connection, now_ms)?,
+            ))
+        };
+        read()
+            .map_err(|error| tracing::warn!(%error, "audit: provider report failed"))
+            .ok()
     }
 
     fn db_path(&self) -> Option<PathBuf> {
@@ -1875,6 +1897,87 @@ mod tests {
             .is_none());
         assert_eq!(detail["spans"][0]["name"], "attempt_dispatched");
         assert_eq!(detail["spans"][0]["attrs"]["prompt"], "SYNTH");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provider_report_counts_attempts_failures_and_timings() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let trace = audit
+            .begin(
+                &request("req-p", None),
+                br#"{"model":"auto","messages":[]}"#,
+            )
+            .unwrap();
+        let span = |name: &str, attrs: Value| {
+            audit.span("req-p", name, Some("gemini"), Some("a"), attrs);
+        };
+        span("attempt_dispatched", json!({"prompt_bytes": 10}));
+        span(
+            "reducer_finished",
+            json!({"observed_terminal": "Done", "elapsed_ms": 900, "first_observed_ms": 300}),
+        );
+        span("attempt_response", json!({"content_bytes": 5}));
+        span("attempt_dispatched", json!({"prompt_bytes": 10}));
+        span(
+            "reducer_finished",
+            json!({"observed_terminal": "Done", "elapsed_ms": 100, "first_observed_ms": 50}),
+        );
+        span("attempt_response", json!({"content_bytes": 5}));
+        span("attempt_dispatched", json!({}));
+        span(
+            "reducer_finished",
+            json!({"observed_terminal": "CompletionDeadline", "elapsed_ms": 120000}),
+        );
+        span(
+            "attempt_failed",
+            json!({"stage": "json_completion", "reason": "timeout", "outcome": "ambiguous_delivery"}),
+        );
+        span(
+            "attempt_failed",
+            json!({"stage": "candidate_admission", "reason": "provider_busy"}),
+        );
+        trace.finish("completed", b"{}", 2, false);
+        drop(trace);
+
+        let (stats, findings) = audit.provider_report(now_ms()).unwrap();
+        // The failed attempt is itself a finding; at most 3 per provider.
+        assert!(findings
+            .values()
+            .all(|list| !list.is_empty() && list.len() <= 3));
+        let gemini = &stats["gemini"];
+        for window in ["last_10m", "last_1h", "last_1d", "average"] {
+            let w = &gemini["windows"][window];
+            assert_eq!(w["attempts"], 3, "{window}");
+            assert_eq!(w["succeeded"], 2);
+            assert_eq!(w["failed"], 1);
+            assert_eq!(w["skipped"], 1);
+            assert_eq!(w["success_rate"], 0.667);
+            assert_eq!(w["failures_by_reason"]["timeout"], 1);
+            assert_eq!(w["total_ms"]["samples"], 2);
+            assert_eq!(w["total_ms"]["mean"], 500);
+            assert_eq!(w["first_output_ms"]["p95"], 300);
+        }
+        assert!(
+            gemini["windows"]["average"]["attempts_per_day"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(gemini["windows"]["last_1h"].get("days").is_none());
+        assert_eq!(gemini["last_failure"]["reason"], "timeout");
+        assert_eq!(gemini["last_failure"]["stage"], "json_completion");
+        assert!(gemini["last_success_at_ms"].as_i64().is_some());
+        // Nothing older than a window is counted in it.
+        let (later, _) = audit.provider_report(now_ms() + 2 * 3_600_000).unwrap();
+        assert_eq!(later["gemini"]["windows"]["last_1h"]["attempts"], 0);
+        assert_eq!(
+            later["gemini"]["windows"]["last_1h"]["success_rate"],
+            Value::Null
+        );
+        assert_eq!(later["gemini"]["windows"]["last_1d"]["attempts"], 3);
+        assert!(AuditStore::disabled().provider_report(now_ms()).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
