@@ -82,7 +82,7 @@ const KEPT_ID_HEADERS: &[&str] = &[
     "x-opencode-session",
 ];
 
-fn id_shaped(value: &str) -> bool {
+pub(crate) fn id_shaped(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()

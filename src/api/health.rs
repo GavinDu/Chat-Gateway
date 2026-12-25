@@ -44,6 +44,7 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoRespo
                 "enabled": p.enabled,
                 "observation": state.router.observation_status(&p.name, std::time::Instant::now()),
                 "routing_weight": weights.iter().find(|(name, _)| name == &p.name).map(|(_, weight)| weight),
+                "translation_variants": state.router.translation().status(&p.name).into_iter().map(|(id, successes, failures)| serde_json::json!({"variant": id, "successes": successes, "failures": failures})).collect::<Vec<_>>(),
                 "routable": state.provider_eligible(&p.name, ProviderEligibilityMode::ReadOnly),
                 "priority": p.priority,
                 "models": p.models,

@@ -54,6 +54,7 @@ mod routing_weights;
 mod session;
 mod telemetry_detectors;
 mod tool_calls;
+mod translation_policy;
 mod turn_outcome;
 
 #[cfg(test)]

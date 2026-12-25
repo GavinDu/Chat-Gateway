@@ -1229,14 +1229,17 @@ pub(crate) struct CandidateAttempt {
 }
 
 impl CandidateAttempt {
-    /// Put the client's tool protocol (#1980) in front of whichever prompt
-    /// this provider is sent: the full replay or a thread delta.
-    pub(crate) fn with_tool_protocol(
+    /// Put the client's tool protocol (#1980), in this attempt's translation
+    /// variant (#2164), in front of whichever prompt this provider is sent:
+    /// the full replay or a thread delta.
+    pub(crate) fn with_tool_protocol_variant(
         mut self,
         tools: Option<&crate::tool_calls::ToolSet>,
         agent_turn: bool,
+        variant: crate::translation_policy::HarnessVariant,
     ) -> Self {
-        self.prompt = crate::tool_calls::with_protocol(tools, self.prompt, agent_turn);
+        self.prompt =
+            crate::tool_calls::with_protocol_variant(variant, tools, self.prompt, agent_turn);
         self
     }
 }

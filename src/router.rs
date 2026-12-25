@@ -27,6 +27,8 @@ pub struct ProviderRouter {
     observed_rotation: Arc<AtomicUsize>,
     /// Decayed attempt outcomes per provider for dynamic weights (#2163).
     routing_stats: Arc<Mutex<crate::routing_weights::RoutingStats>>,
+    /// Translation variants chosen per OpenCode episode (#2164).
+    translation: Arc<crate::translation_policy::TranslationPolicy>,
 }
 
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -93,7 +95,13 @@ impl ProviderRouter {
             observed_rotation: Arc::new(AtomicUsize::new(0)),
             observed_adapt: Arc::new(Mutex::new(HashMap::new())),
             routing_stats: Arc::new(Mutex::new(Default::default())),
+            translation: Arc::new(Default::default()),
         }
+    }
+
+    /// The translation policy (#2164).
+    pub(crate) fn translation(&self) -> &crate::translation_policy::TranslationPolicy {
+        &self.translation
     }
 
     /// Record one attempt's outcome for the dynamic weights (#2163).
