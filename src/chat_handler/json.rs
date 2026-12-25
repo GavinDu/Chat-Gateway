@@ -182,7 +182,13 @@ pub(super) async fn json_provider_response(
     diagnostics.audit_response(&full, followed_up);
     // A tool request's answer is stored in its canonical transcript form so
     // the client's replayed history matches the stored conversation.
-    let outcome = resolve_turn(tools.as_ref(), full, provider_tool_calls, &diagnostics);
+    let outcome = resolve_turn(
+        tools.as_ref(),
+        full,
+        provider_tool_calls,
+        &diagnostics,
+        state.router.tool_usage(),
+    );
     let full = outcome.stored_turn();
 
     // A follow-up answered in a new provider chat: neither thread holds
