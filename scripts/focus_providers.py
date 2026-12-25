@@ -18,7 +18,7 @@ import tempfile
 FOCUS = frozenset(("chatgpt", "metaai"))
 SUPPORTED = frozenset((
     "qwen", "metaai", "claude", "chatgpt", "gemini", "grok",
-    "mistral", "perplexity", "manus",
+    "mistral", "perplexity", "manus", "lumo",
 ))
 PROVIDER_HEADER = re.compile(r"^providers:\s*(?:#.*)?$")
 ITEM = re.compile(r"^  - name: ([a-z][a-z0-9_-]*)(?:[ \t]+#.*)?$")

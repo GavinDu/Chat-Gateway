@@ -15,7 +15,7 @@ from pathlib import Path
 
 PROVIDERS = (
     "chatgpt", "claude", "gemini", "grok", "metaai", "mistral",
-    "perplexity", "qwen", "manus",
+    "perplexity", "qwen", "manus", "lumo",
 )
 STAGES = (
     "1.capture", "1.persist_activate", "2.1.fetch", "2.2.fill",

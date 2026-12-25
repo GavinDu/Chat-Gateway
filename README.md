@@ -130,7 +130,7 @@ explicit provider cookie permissions still require separate user action.
 For example, `bash scripts/docker-run.sh login chatgpt` opens the provider's
 normal sign-in page in the host browser. Supported provider arguments are
 `chatgpt`, `claude`, `gemini`, `grok`, `qwen`, `metaai`, `mistral`,
-`perplexity`, and `manus`. A Manus browser session still has to be
+`perplexity`, `manus`, and `lumo`. A Manus browser session still has to be
 linked through the extension; this command only opens the official sign-in
 website. Agent task execution and authenticated chat must be verified before
 considering the provider operational.

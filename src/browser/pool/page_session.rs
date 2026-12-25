@@ -131,7 +131,10 @@ where
 /// The actual URL is intentionally never incorporated into an error, because
 /// a redirect query can contain private access tokens or account metadata.
 fn checked_storage_replay_origin(provider: Provider, actual_url: &str) -> Result<Option<String>> {
-    if !matches!(provider, Provider::ChatGPT | Provider::MetaAI) {
+    if !matches!(
+        provider,
+        Provider::ChatGPT | Provider::MetaAI | Provider::Lumo
+    ) {
         return Ok(None);
     }
     if !super::pool_policy::provider_thread_url_is_same_origin(actual_url, provider.login_url()) {
@@ -162,6 +165,17 @@ mod storage_replay_origin_guard_tests {
             .unwrap()
             .as_deref(),
             Some("https://www.meta.ai")
+        );
+        // Lumo's Proton session slot is written only on Lumo's own origin.
+        assert_eq!(
+            checked_storage_replay_origin(Provider::Lumo, "https://lumo.proton.me/guest")
+                .unwrap()
+                .as_deref(),
+            Some("https://lumo.proton.me")
+        );
+        assert!(
+            checked_storage_replay_origin(Provider::Lumo, "https://account.proton.me/lumo")
+                .is_err()
         );
         // Deferred providers remain on the same legacy replay path.
         assert_eq!(

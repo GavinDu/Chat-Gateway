@@ -22,7 +22,7 @@ from pathlib import Path
 
 VERSION = "1.0"
 PROVIDERS = ("chatgpt", "metaai", "claude", "gemini", "grok", "mistral",
-             "perplexity", "qwen", "manus")
+             "perplexity", "qwen", "manus", "lumo")
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 

@@ -57,7 +57,7 @@ try {
   assert.deepEqual(mode, {mode:"local", no_pairing:true});
   const plainStatus = await fetch(base + "/relay/v1/diagnostics");
   assert.equal(plainStatus.status, 200, "read-only localhost diagnostics must not need token");
-  assert.equal((await plainStatus.json()).providers.length, 9);
+  assert.equal((await plainStatus.json()).providers.length, 10);
   console.log("PASS no-Origin read-only diagnostics require no token");
 
   const malicious = await fetch(base + "/relay/v1/session/chatgpt", {
@@ -129,7 +129,7 @@ try {
     throw error;
   }
   await popup.locator("#status li").first().waitFor({timeout:10000});
-  assert.equal(await popup.locator("#status li").count(),9);
+  assert.equal(await popup.locator("#status li").count(),10);
   // The popup is a durable extension context; reading its storage avoids
   // evaluating a stale MV3 worker after it has been suspended or replaced.
   const stored = await popup.evaluate(() => chrome.storage.local.get(
@@ -148,7 +148,7 @@ try {
   }));
   assert.equal(diagnostics.ok,true);
   assert.equal(diagnostics.extension.connected,true);
-  assert.equal(diagnostics.gateway.providers.length,9);
+  assert.equal(diagnostics.gateway.providers.length,10);
   assert.ok(!JSON.stringify(diagnostics).includes("Bearer"));
   console.log("PASS actual extension auto-connected with no pairing page, install token, or credentials");
 } finally {

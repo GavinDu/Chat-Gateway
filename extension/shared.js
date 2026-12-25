@@ -7,7 +7,9 @@ const PROVIDERS = {
   grok: ["grok.com", "x.com", "twitter.com", "x.ai"],
   mistral: ["mistral.ai"],
   perplexity: ["perplexity.ai"],
-  manus: ["manus.im"]
+  manus: ["manus.im"],
+  // Only Lumo's own host: Proton's other apps share proton.me (#2176).
+  lumo: ["lumo.proton.me"]
 };
 
 // The same full host-permission contract must guard cookie capture and the
@@ -30,7 +32,8 @@ const PROVIDER_LOGIN_URLS = Object.freeze({
   grok: "https://grok.com/",
   mistral: "https://chat.mistral.ai/",
   perplexity: "https://www.perplexity.ai/",
-  manus: "https://manus.im/app"
+  manus: "https://manus.im/app",
+  lumo: "https://lumo.proton.me/"
 });
 
 function normalizeGateway(value) {
@@ -264,8 +267,24 @@ const PROVIDER_LOCAL_STORAGE = Object.freeze({
     origin: "https://chat.qwen.ai",
     keys: Object.freeze(["qwen_access_token_state", "token", "at_expire_time"]),
     required: Object.freeze(["qwen_access_token_state", "token"])
+  }),
+  // Proton keeps each signed-in account as `ps-<slot>`; the slot is the N in
+  // the tab's /u/N/ path. Send only the slot of the open Lumo tab (#2176).
+  lumo: Object.freeze({
+    origin: "https://lumo.proton.me",
+    keys: Object.freeze([]),
+    required: Object.freeze([]),
+    slotFromPath: true
   })
 });
+
+// The Proton session key for a signed-in Lumo tab URL, or none.
+function protonSessionSlotKeys(url) {
+  let path;
+  try { path = new URL(url).pathname; } catch (_) { return []; }
+  const match = /^\/u\/([0-9])(?:\/|$)/.exec(path);
+  return match ? ["ps-" + match[1]] : [];
+}
 
 // Read only the allowlisted keys from an already open, signed-in provider tab.
 // Never opens a tab, never reads other keys, never reflects values anywhere
@@ -279,11 +298,14 @@ async function providerLocalStorageSnapshot(provider) {
   const tabs = await chrome.tabs.query({url: spec.origin + "/*"});
   for (const tab of tabs) {
     if (typeof tab?.id !== "number") continue;
+    const keys = spec.slotFromPath ? protonSessionSlotKeys(tab.url) : Array.from(spec.keys);
+    const required = spec.slotFromPath ? keys : spec.required;
+    if (keys.length === 0) continue;
     let runs;
     try {
       runs = await chrome.scripting.executeScript({
         target: {tabId: tab.id, allFrames: false},
-        args: [spec.origin, Array.from(spec.keys)],
+        args: [spec.origin, keys],
         func: (origin, keys) => {
           if (location.origin !== origin) return null;
           const out = {};
@@ -300,12 +322,12 @@ async function providerLocalStorageSnapshot(provider) {
     const result = runs?.[0]?.result;
     if (!result || typeof result !== "object") continue;
     const entries = {};
-    for (const key of spec.keys) {
+    for (const key of keys) {
       if (typeof result[key] === "string" && result[key].length > 0 && result[key].length <= 65536) {
         entries[key] = result[key];
       }
     }
-    if (spec.required.some(key => Object.hasOwn(entries, key))) return entries;
+    if (required.some(key => Object.hasOwn(entries, key))) return entries;
   }
   throw new Error("Open " + spec.origin + "/ in a tab while signed in, then sync again; the existing gateway session was preserved.");
 }

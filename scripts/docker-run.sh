@@ -522,7 +522,8 @@ except (ValueError, TypeError, AttributeError, UnicodeDecodeError):
       mistral) url="https://chat.mistral.ai/" ;;
       perplexity) url="https://www.perplexity.ai/" ;;
       manus) url="https://manus.im/app" ;;
-      *) echo "Usage: $0 login <chatgpt|claude|gemini|grok|qwen|metaai|mistral|perplexity|manus>" >&2; exit 2 ;;
+      lumo) url="https://lumo.proton.me/" ;;
+      *) echo "Usage: $0 login <chatgpt|claude|gemini|grok|qwen|metaai|mistral|perplexity|manus|lumo>" >&2; exit 2 ;;
     esac
     echo "Sign in in your normal external browser, complete MFA/CAPTCHA there, then use the Chat Gateway Relay extension to link $provider."
     echo "The extension transfers provider cookies to the encrypted Docker vault; passwords are never collected by the gateway."

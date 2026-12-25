@@ -1312,6 +1312,26 @@ test("a Qwen token rotated in localStorage with the same cookies is uploaded, no
   assert.equal(api.fetchCalls.length,2);
   assert.ok(!state.relaySnapshotVersions.qwen.includes("TOKEN"),"the digest never carries the token");
 });
+function lumoTabs(tabs){
+  const calls=[];
+  return {calls, tabs:{query:async query=>{calls.push({query});return tabs.map((t,i)=>({id:i+1,url:t.url}));}},
+    scripting:{executeScript:async details=>{calls.push({details});const store=tabs[details.target.tabId-1].store;const out={};for(const k of details.args[1]){if(Object.hasOwn(store,k))out[k]=store[k];}return [{result:out}];}}};
+}
+const LUMO_COOKIE=[{name:"PRIVATE",value:"PRIVATE",domain:"lumo.proton.me",path:"/api/",secure:true}];
+test("Lumo snapshot sends only the Proton session slot of the open signed-in tab (#2176)",async()=>{
+  const t=lumoTabs([{url:"https://lumo.proton.me/u/1/c/abc",store:{"ps-0":"OTHER-ACCOUNT","ps-1":"SLOT-ONE",unrelated:"NOPE"}}]);
+  const api=loadShared(LUMO_COOKIE,true,{}, {tabs:t.tabs,scripting:t.scripting});
+  const snapshot=await api.providerCookieSnapshot("lumo");
+  assert.deepEqual({...snapshot.local_storage},{"ps-1":"SLOT-ONE"});
+  assert.equal(t.calls[0].query.url,"https://lumo.proton.me/*");
+  assert.deepEqual(Array.from(t.calls[1].details.args[1]),["ps-1"]);
+});
+test("Lumo snapshot skips guest and slotless tabs and refuses without a signed-in one",async()=>{
+  const t=lumoTabs([{url:"https://lumo.proton.me/guest",store:{"ps-0":"GUEST?"}},{url:"https://lumo.proton.me/u/12/",store:{"ps-12":"TOO-HIGH"}}]);
+  const api=loadShared(LUMO_COOKIE,true,{}, {tabs:t.tabs,scripting:t.scripting});
+  await assert.rejects(()=>api.providerCookieSnapshot("lumo"),/in a tab while signed in/);
+  assert.equal(t.calls.filter(c=>c.details).length,0);
+});
 test("a snapshot without localStorage keeps the cookie-only digest",async()=>{
   const api=loadShared();
   const cookies=[{name:"b",value:"2",domain:".meta.ai",path:"/"},{name:"a",value:"1",domain:".meta.ai",path:"/"}];
