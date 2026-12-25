@@ -86,6 +86,7 @@ pub(super) async fn json_provider_response(
         followed_up = true;
     }
     let mut provider_tool_calls = collected.provider_tool_calls;
+    let mut nudge_kept: Option<bool> = None;
     // A tool request whose answer cannot continue the client's work gets one
     // corrective follow-up (#1984).
     if let (None, Some(plan)) = (failed.as_ref(), tool_nudge.as_ref()) {
@@ -109,10 +110,15 @@ pub(super) async fn json_provider_response(
                         .await;
                     // A failed nudge keeps the original, complete answer.
                     provider_tool_calls += continued.provider_tool_calls;
-                    if let (None, Some(merged)) = (
-                        continued.error,
-                        follow_up::merge_nudge(&plan, tools.as_ref(), &full, &continued.content),
-                    ) {
+                    let merged =
+                        follow_up::merge_nudge(&plan, tools.as_ref(), &full, &continued.content);
+                    if continued.error.is_none() {
+                        nudge_kept = Some(crate::tool_turn_memory::nudge_kept_loop(
+                            merged.is_some(),
+                            &continued.content,
+                        ));
+                    }
+                    if let (None, Some(merged)) = (continued.error, merged) {
                         full = merged;
                         followed_up = true;
                     }
@@ -122,6 +128,16 @@ pub(super) async fn json_provider_response(
                 }
             }
         }
+    }
+    if failed.is_none() {
+        super::record_tool_turn(
+            state,
+            provider,
+            tools.as_ref(),
+            tool_nudge.is_some(),
+            nudge_kept,
+            &full,
+        );
     }
     let ttft_ms = collected
         .first_event_elapsed

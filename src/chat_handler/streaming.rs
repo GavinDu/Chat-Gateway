@@ -173,6 +173,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         let mut provider_tool_calls = collected.provider_tool_calls;
         let mut collected = collected;
         let mut nudged = false;
+        let mut nudge_kept: Option<bool> = None;
         if let (None, Some(plan)) = (collected.error.as_ref(), tool_nudge.as_ref()) {
             if let Some(plan) = plan.nudge_for(tools.as_ref(), &collected.content, collected.provider_tool_calls) {
                 follow_up::record_tool_nudge(&state_c, &request_id_c, &provider_c, collected.provider_tool_calls);
@@ -183,10 +184,11 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                             .collect_with_idle_timeout(events, Instant::now(), plan.timeout, idle_timeout_c)
                             .await;
                         provider_tool_calls += continued.provider_tool_calls;
-                        if let (None, Some(merged)) = (
-                            continued.error,
-                            follow_up::merge_nudge(&plan, tools.as_ref(), &collected.content, &continued.content),
-                        ) {
+                        let merged = follow_up::merge_nudge(&plan, tools.as_ref(), &collected.content, &continued.content);
+                        if continued.error.is_none() {
+                            nudge_kept = Some(crate::tool_turn_memory::nudge_kept_loop(merged.is_some(), &continued.content));
+                        }
+                        if let (None, Some(merged)) = (continued.error, merged) {
                             collected.content = merged;
                             nudged = true;
                         }
@@ -197,6 +199,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
                 }
             }
         }
+        record_tool_turn(&state_c, &provider_c, tools.as_ref(), tool_nudge.is_some(), nudge_kept, &collected.content);
         let followed_up = follow_ups_sent > 0 || nudged;
         diagnostics.reducer_finished();
         let full = collected.content;

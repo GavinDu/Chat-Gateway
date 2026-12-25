@@ -15,6 +15,34 @@ use crate::turn_outcome::TurnOutcome;
 
 mod follow_up;
 mod json;
+
+/// Feed the tool-turn memory (#2214) on an agent tool turn: a nudged turn's
+/// outcome, or an answer that already called a tool. Other turns say nothing
+/// about the provider's tool loop and are not counted.
+fn record_tool_turn(
+    state: &AppState,
+    provider: &str,
+    tools: Option<&crate::tool_calls::ToolSet>,
+    agent_tool_turn: bool,
+    nudge_kept: Option<bool>,
+    answer: &str,
+) {
+    let Some(tools) = tools.filter(|_| agent_tool_turn) else {
+        return;
+    };
+    let now = Instant::now();
+    match nudge_kept {
+        Some(kept) => state.tool_turn_memory.record(provider, kept, now),
+        None if matches!(
+            tools.parse_reply(answer),
+            crate::tool_calls::ToolReply::Calls { .. }
+        ) =>
+        {
+            state.tool_turn_memory.record(provider, true, now)
+        }
+        None => {}
+    }
+}
 mod streaming;
 use json::json_provider_response;
 use streaming::streamed_provider_response;
@@ -999,6 +1027,24 @@ pub(super) async fn run(
         }
     }
     let mut demoted = state.refusal_memory.demote(&refusal_keys, &mut candidates);
+    // A provider whose nudged tool turns keep ending as text would end the
+    // agent client's run; tool requests try it after the others (#2214).
+    if agent_turn && req.tool_set.is_some() {
+        let failing = state
+            .tool_turn_memory
+            .demote(&mut candidates, Instant::now());
+        if !failing.is_empty() {
+            state.audit.span(
+                &request_id,
+                "tool_turn_routing",
+                None,
+                None,
+                serde_json::json!({ "demoted": failing }),
+            );
+            tracing::info!(request_id = %request_id, demoted = ?failing, "providers whose tool turns keep ending as text are tried last (#2214)");
+            demoted.extend(failing);
+        }
+    }
     if !demoted.is_empty() {
         state.audit.span(
             &request_id,
