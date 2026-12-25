@@ -577,19 +577,10 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
     }
     // Provider-health failures slow an observed provider down (#2135);
     // refusals and input problems say nothing about its health.
-    if matches!(
-        failure.kind,
-        Some(
-            chat_backend::GatewayErrorKind::SessionExpired
-                | chat_backend::GatewayErrorKind::Challenge
-                | chat_backend::GatewayErrorKind::Timeout
-                | chat_backend::GatewayErrorKind::ProviderFailure
-                | chat_backend::GatewayErrorKind::ProviderBlocked
-                | chat_backend::GatewayErrorKind::ProviderUsageLimited
-                | chat_backend::GatewayErrorKind::ProviderAccessDenied
-                | chat_backend::GatewayErrorKind::BackendUnavailable
-        )
-    ) {
+    // The same reasons warm-start the state after a restart (#2202).
+    if failure.kind.is_some()
+        && crate::router::OBSERVATION_HEALTH_FAILURES.contains(&safe_backend_reason(failure.kind))
+    {
         failure
             .router
             .record_observation_outcome(failure.provider, false, Instant::now());

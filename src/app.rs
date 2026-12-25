@@ -131,6 +131,42 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
             .tool_usage()
             .seed(&past, now_ms);
         tracing::info!(replies = past.len(), "tools: warm-started call counts");
+        // Observed providers' failure streaks and pauses (#2202), so a
+        // restart does not offer a provider that keeps failing to "auto".
+        let audit = state_for_translation.audit.clone();
+        let since_ms = now_ms - 24 * 60 * 60 * 1000;
+        let mut outcomes = tokio::task::spawn_blocking(move || {
+            let mut rows: Vec<(String, bool, i64)> = audit
+                .spans_named("attempt_response", since_ms)
+                .into_iter()
+                .filter_map(|(provider, _, at_ms)| Some((provider?, true, at_ms)))
+                .collect();
+            rows.extend(
+                audit
+                    .spans_named("attempt_failed", since_ms)
+                    .into_iter()
+                    .filter_map(|(provider, attrs, at_ms)| {
+                        let reason = attrs.get("reason")?.as_str()?;
+                        crate::router::OBSERVATION_HEALTH_FAILURES
+                            .contains(&reason)
+                            .then_some((provider?, false, at_ms))
+                    }),
+            );
+            rows
+        })
+        .await
+        .unwrap_or_default();
+        // Outcomes recorded by this process are already counted.
+        outcomes.retain(|(_, _, at_ms)| *at_ms < now_ms);
+        outcomes.sort_by_key(|(_, _, at_ms)| *at_ms);
+        let loaded = state_for_translation.router.seed_observation_outcomes(
+            outcomes
+                .iter()
+                .map(|(provider, success, at_ms)| (provider.as_str(), *success, *at_ms)),
+            now_ms,
+            std::time::Instant::now(),
+        );
+        tracing::info!(loaded, "observation: warm-started provider outcomes");
     });
 
     // Verify idle provider sessions on the browser worker. Each probe is
