@@ -157,18 +157,38 @@ impl FollowUpPlan {
 }
 
 /// Whether the answer shows only the web app's trace of the provider's own
-/// tool attempt: Lumo's "Executing tool..." placeholder, or Qwen's "Tool
-/// <name> does not exists." when its own tool router got a client tool name.
-/// The gateway sees no call in either, so the turn would end the client's
-/// work as text (rfa step B run, 2026-12-25).
+/// tool attempt: a Lumo tool status line ("Executing tool...", "Reading a
+/// file...", "Searching the web..."), or Qwen's "Tool <name> does not
+/// exists." when its own tool router got a client tool name. The gateway sees
+/// no call in either, so the turn would end the client's work as text (rfa
+/// step B runs, 2026-12-25).
 pub(crate) fn shows_provider_tool_attempt(answer: &str) -> bool {
     answer.lines().any(|line| {
         let line = line.trim().to_ascii_lowercase();
-        line == "executing tool..."
-            || line == "executing tool\u{2026}"
+        provider_tool_status_line(&line)
             || (line.starts_with("tool ")
                 && (line.contains(" does not exists.") || line.contains(" does not exist.")))
     })
+}
+
+/// A web app's own tool status line on a line of its own: a short "<verb>ing
+/// <object>..." phrase ending in an ellipsis, e.g. "reading a file...". A
+/// bare "Thinking..." is not a tool.
+fn provider_tool_status_line(line: &str) -> bool {
+    let Some(phrase) = line
+        .strip_suffix("...")
+        .or_else(|| line.strip_suffix('\u{2026}'))
+    else {
+        return false;
+    };
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    line.chars().count() <= 40
+        && (2..=4).contains(&words.len())
+        && words[0].len() > 4
+        && words[0].ends_with("ing")
+        && words
+            .iter()
+            .all(|word| word.chars().all(|c| c.is_alphabetic()))
 }
 
 /// Whether an answer says in so many words that the model will not use the
@@ -389,6 +409,8 @@ mod tests {
         for answer in [
             "Let me read the file first.\n\nExecuting tool...\n\n`lumo-s1-r2`",
             "Tool read does not exists.Tool read does not exists.",
+            "Let me check the tests.\n\nRead a file\n\nReading a file...\n\n`lumo-s1-r2`",
+            "Looking it up.\n\nSearching the web\u{2026}",
         ] {
             assert!(shows_provider_tool_attempt(answer), "{answer}");
             assert_eq!(
@@ -399,6 +421,9 @@ mod tests {
         for ordinary in [
             "The tool does not exist yet, so I wrote it.",
             "Executing tool... is what the page showed earlier.",
+            "Thinking...",
+            "Something is going on with the 3 failing tests, see below...",
+            "Nothing...",
         ] {
             assert!(!shows_provider_tool_attempt(ordinary), "{ordinary}");
             // Inside the tool loop, ordinary text gets the loop nudge instead.
