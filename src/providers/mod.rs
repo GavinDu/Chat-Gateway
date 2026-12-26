@@ -1069,6 +1069,16 @@ fn reply_source_validation_blocked(
         .is_some_and(|source| source.validation_blocked())
 }
 
+/// The attempt's own completion stream was the provider's usage-limit
+/// notice (Qwen, #2217): no reply exists and the prompt was not served.
+fn reply_source_usage_limited(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> bool {
+    source
+        .and_then(|source| source.lock().ok())
+        .is_some_and(|source| source.usage_limited())
+}
+
 fn probe_has_challenge(probe: &common::ResponseProbe) -> bool {
     // The shared classifier only recognizes challenge hosts and path segments.
     // Never trip the sticky circuit breaker because a prompt, chat title or
@@ -2768,7 +2778,11 @@ async fn run_send_loop(
             // composer is being typed or the Send control is settling.
             // Preserve the typed challenge category rather than exposing
             // a misleading missing-composer or submission error.
-            if crate::provider_guard::is_challenge_page(page)
+            if reply_source_usage_limited(reply_source) {
+                let _ = chunks
+                    .send(Err(anyhow::Error::new(common::ProviderUsageLimitedError)))
+                    .await;
+            } else if crate::provider_guard::is_challenge_page(page)
                 || reply_source_validation_blocked(reply_source)
             {
                 if let Some(error) = untrusted_challenge_origin_error(adapter.name(), page) {
@@ -3051,6 +3065,12 @@ async fn run_send_loop(
         } else {
             Step::FirstContentProcessing
         });
+        if reply_source_usage_limited(reply_source) {
+            let _ = chunks
+                .send(Err(anyhow::Error::new(common::ProviderUsageLimitedError)))
+                .await;
+            return;
+        }
         if probe_has_challenge(&probe) || reply_source_validation_blocked(reply_source) {
             if let Some(error) =
                 untrusted_challenge_probe_origin_error(adapter.name(), page, &probe.url)

@@ -51,6 +51,9 @@ pub(crate) struct ReplyStream {
     /// block (`FAIL_SYS_USER_VALIDATE` / `RGV587_ERROR`, #2217): the WAF
     /// rejected the prompt and the page opens its captcha.
     qwen_validation_blocked: bool,
+    /// Qwen answered with its usage-limit notice (`update_member` with a
+    /// `recovery_time`, #2217) instead of a reply.
+    qwen_usage_limited: bool,
 }
 
 /// A provider tool name as a bounded, content-free label.
@@ -101,6 +104,16 @@ fn qwen_validation_block(body: &str) -> bool {
         })
 }
 
+/// Qwen's usage-limit notice: an answer delta whose `extra` asks the user to
+/// upgrade (`update_member: true`) and names a `recovery_time`.
+fn qwen_usage_limit_notice(delta: &Value) -> bool {
+    let Some(extra) = delta.get("extra") else {
+        return false;
+    };
+    extra.get("update_member").and_then(Value::as_bool) == Some(true)
+        && extra.get("recovery_time").is_some_and(Value::is_number)
+}
+
 impl ReplyStream {
     /// Feed one finished Qwen completion body (#2144): keep only the
     /// `answer` phase (never the thinking summary) and end on its
@@ -129,6 +142,12 @@ impl ReplyStream {
             if delta.get("phase").and_then(Value::as_str) != Some("answer") {
                 continue;
             }
+            if qwen_usage_limit_notice(delta) {
+                // The notice is not a reply: never deliver it as one.
+                self.qwen_usage_limited = true;
+                self.qwen_answer = None;
+                return;
+            }
             let answer = self.qwen_answer.get_or_insert_with(String::new);
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 answer.push_str(content);
@@ -143,6 +162,11 @@ impl ReplyStream {
     /// validation (#2217). Only a flag; no content is kept.
     pub(crate) fn validation_blocked(&self) -> bool {
         self.qwen_validation_blocked
+    }
+
+    /// Whether this attempt's completion was Qwen's usage-limit notice.
+    pub(crate) fn usage_limited(&self) -> bool {
+        self.qwen_usage_limited
     }
 
     pub(crate) fn request_started(&mut self) {
@@ -539,6 +563,22 @@ mod qwen_reply_stream_tests {
             !normal.validation_blocked(),
             "answer text mentioning the code is not a block"
         );
+        assert!(normal.final_reply().is_some());
+    }
+
+    #[test]
+    fn a_usage_limit_notice_is_flagged_and_never_an_answer() {
+        let mut stream = ReplyStream::default();
+        stream.qwen_response_finished(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"synthetic notice\",\"phase\":\"answer\",\"status\":\"finished\",\"extra\":{\"update_member\":true,\"recovery_time\":1798321952000}}}]}\n",
+        );
+        assert!(stream.usage_limited());
+        assert!(stream.final_reply().is_none());
+        let mut normal = ReplyStream::default();
+        normal.qwen_response_finished(
+            b"data: {\"choices\":[{\"delta\":{\"phase\":\"answer\",\"content\":\"ok\",\"status\":\"finished\",\"extra\":{\"update_member\":false}}}]}\n",
+        );
+        assert!(!normal.usage_limited());
         assert!(normal.final_reply().is_some());
     }
 

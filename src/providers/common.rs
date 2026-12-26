@@ -135,6 +135,21 @@ impl std::fmt::Display for ProviderSubmissionUnacknowledgedError {
 
 impl std::error::Error for ProviderSubmissionUnacknowledgedError {}
 
+/// The provider answered the prompt with its own usage-limit notice instead
+/// of a reply (Qwen: a finished answer flagged `update_member` with a
+/// `recovery_time`, #2217). Nothing was generated for the client, so other
+/// providers may serve it. The notice text is never retained or exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderUsageLimitedError;
+
+impl std::fmt::Display for ProviderUsageLimitedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider reported its usage limit instead of a reply")
+    }
+}
+
+impl std::error::Error for ProviderUsageLimitedError {}
+
 /// A provider produced a visible image-only assistant turn, which the current
 /// text-only chat response contract cannot represent. This is terminal and
 /// intentionally distinct from a generation timeout; no image URL or alt
