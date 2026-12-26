@@ -5,6 +5,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use obscura_core::Page;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Proton Lumo - lumo.proton.me. The page encrypts the chat itself; the gateway only drives the composer and reads the rendered answer.
 pub struct LumoAdapter {
@@ -52,7 +54,7 @@ impl SiteAdapter for LumoAdapter {
         .await;
         // Page errors around the send (content-free probe, #2176).
         crate::browser::pool::log_qwen_navigation_probe(page, "lumo", "after_send", sent.is_ok());
-        sent.map_err(|error| classify_send_failure(error, messages_used_up()))
+        sent
     }
 
     fn response_text(&self, page: &Page) -> Option<String> {
@@ -71,69 +73,6 @@ impl SiteAdapter for LumoAdapter {
     fn effective_selectors(&self) -> common::EffectiveSelectorSet {
         SELECTORS.effective(&self.cfg.selectors)
     }
-}
-
-/// What the Lumo page last read from its own `GET /api/ai/v1/limits`
-/// (#2226): 0 not seen yet, 1 messages left, 2 no messages left. Lumo's web
-/// app disables Send when the remaining count is 0 (its weekly limit).
-static MESSAGE_LIMIT: AtomicU8 = AtomicU8::new(LIMIT_UNKNOWN);
-const LIMIT_UNKNOWN: u8 = 0;
-const LIMIT_AVAILABLE: u8 = 1;
-const LIMIT_USED_UP: u8 = 2;
-
-/// Lumo's remaining-message endpoint, first-party host only.
-pub(crate) fn is_limits_response(host: &str, path: &str) -> bool {
-    host.eq_ignore_ascii_case("lumo.proton.me") && path == "/api/ai/v1/limits"
-}
-
-/// `{"limits":{"lite":N,...}}`: the free tier's remaining messages. Lumo
-/// itself treats a number 0 as used up and null or a positive number as
-/// available. Anything else is not evidence and changes nothing.
-fn limits_state(body: &[u8]) -> Option<u8> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    match value.get("limits")?.get("lite")? {
-        serde_json::Value::Null => Some(LIMIT_AVAILABLE),
-        lite => {
-            let remaining = lite.as_f64()?;
-            if remaining > 0.0 {
-                Some(LIMIT_AVAILABLE)
-            } else if remaining == 0.0 {
-                Some(LIMIT_USED_UP)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Called by the page network observer with the limits response body. Only
-/// the derived state is kept; the body is never stored or logged.
-pub(crate) fn record_limits_body(body: &[u8]) {
-    if let Some(state) = limits_state(body) {
-        MESSAGE_LIMIT.store(state, Ordering::Relaxed);
-    }
-}
-
-fn messages_used_up() -> bool {
-    MESSAGE_LIMIT.load(Ordering::Relaxed) == LIMIT_USED_UP
-}
-
-/// A disabled Send control while Lumo reports no messages left is its usage
-/// limit, not a page fault: the prompt was not sent, other providers may
-/// serve it, and the limit signal keeps Lumo off for the rest of the day.
-fn classify_send_failure(error: anyhow::Error, used_up: bool) -> anyhow::Error {
-    if used_up
-        && error
-            .downcast_ref::<common::ProviderSendControlDisabledError>()
-            .is_some()
-    {
-        tracing::warn!(
-            provider = "lumo",
-            "Lumo reports no messages left; Send stays disabled until its limit resets"
-        );
-        return anyhow::Error::new(common::ProviderUsageLimitedError);
-    }
-    error
 }
 
 /// Proton serves each signed-in account under `/u/<slot>/` and keeps its
@@ -178,7 +117,58 @@ fn slot_to_open(raw: &str) -> (Option<&'static str>, Option<u64>) {
     (path, slot)
 }
 
+/// What the Lumo page read from its own `GET /api/ai/v1/limits` during the
+/// slot load (#2226). Lumo's web app disables Send when the free tier's
+/// remaining count is 0 (its weekly limit).
+const LIMIT_UNKNOWN: u8 = 0;
+const LIMIT_AVAILABLE: u8 = 1;
+const LIMIT_USED_UP: u8 = 2;
+/// The page fetches its limits early in the load; past this, carry on as before.
+const LIMITS_WAIT: Duration = Duration::from_secs(5);
+const LIMITS_POLL: Duration = Duration::from_millis(100);
+
+/// Lumo's remaining-message endpoint, first-party host only.
+fn is_limits_response(host: &str, path: &str) -> bool {
+    host.eq_ignore_ascii_case("lumo.proton.me") && path == "/api/ai/v1/limits"
+}
+
+/// `{"limits":{"lite":N,...}}`: the free tier's remaining messages. Lumo
+/// itself treats a number 0 as used up and null or a positive number as
+/// available. Anything else is not evidence.
+fn limits_state(body: &[u8]) -> Option<u8> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match value.get("limits")?.get("lite")? {
+        serde_json::Value::Null => Some(LIMIT_AVAILABLE),
+        lite => {
+            let remaining = lite.as_f64()?;
+            if remaining > 0.0 {
+                Some(LIMIT_AVAILABLE)
+            } else if remaining == 0.0 {
+                Some(LIMIT_USED_UP)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// No messages left means Send stays disabled: a usage limit, not a page
+/// fault. The prompt is never typed, other providers may serve it, and the
+/// limit signal (#2217) keeps Lumo off for the rest of the day.
+fn limit_check(state: u8) -> Result<()> {
+    if state == LIMIT_USED_UP {
+        tracing::warn!(
+            provider = "lumo",
+            "Lumo reports no messages left; not sending until its limit resets"
+        );
+        return Err(anyhow::Error::new(common::ProviderUsageLimitedError));
+    }
+    Ok(())
+}
+
 /// Open the signed-in Proton session slot before waiting for the composer.
+/// The slot load is watched for Lumo's own limits response; only the derived
+/// state is kept, never the body.
 pub(crate) async fn open_signed_in_slot(page: &mut Page) -> Result<()> {
     let raw = page.evaluate(SESSION_SLOT_JS);
     let (path, slot) = raw.as_str().map(slot_to_open).unwrap_or((None, None));
@@ -190,8 +180,30 @@ pub(crate) async fn open_signed_in_slot(page: &mut Page) -> Result<()> {
         "Lumo page before the composer wait"
     );
     if let Some(slot) = slot {
-        page.goto(&format!("https://lumo.proton.me/u/{slot}/"))
-            .await?;
+        let state = Arc::new(AtomicU8::new(LIMIT_UNKNOWN));
+        let observed = Arc::clone(&state);
+        let hook = page.on_response(Arc::new(move |_info, response| {
+            if response.status == 200
+                && is_limits_response(response.url.host_str().unwrap_or(""), response.url.path())
+            {
+                if let Some(seen) = limits_state(&response.body) {
+                    observed.store(seen, Ordering::Relaxed);
+                }
+            }
+        }));
+        let opened = page
+            .goto(&format!("https://lumo.proton.me/u/{slot}/"))
+            .await;
+        let started = Instant::now();
+        while opened.is_ok()
+            && state.load(Ordering::Relaxed) == LIMIT_UNKNOWN
+            && started.elapsed() < LIMITS_WAIT
+        {
+            common::drive_page(page, LIMITS_POLL).await;
+        }
+        page.off_response(hook);
+        opened?;
+        limit_check(state.load(Ordering::Relaxed))?;
     }
     Ok(())
 }
@@ -222,9 +234,10 @@ mod slot_tests {
 #[cfg(test)]
 mod limit_tests {
     use super::{
-        classify_send_failure, is_limits_response, limits_state, LIMIT_AVAILABLE, LIMIT_USED_UP,
+        is_limits_response, limit_check, limits_state, LIMIT_AVAILABLE, LIMIT_UNKNOWN,
+        LIMIT_USED_UP,
     };
-    use crate::providers::common::{ProviderSendControlDisabledError, ProviderUsageLimitedError};
+    use crate::providers::common::ProviderUsageLimitedError;
 
     #[test]
     fn only_lumo_limits_endpoint_is_observed() {
@@ -257,18 +270,10 @@ mod limit_tests {
     }
 
     #[test]
-    fn disabled_send_becomes_a_usage_limit_only_when_messages_are_used_up() {
-        let limited =
-            classify_send_failure(anyhow::Error::new(ProviderSendControlDisabledError), true);
-        assert!(limited
-            .downcast_ref::<ProviderUsageLimitedError>()
-            .is_some());
-        let unchanged =
-            classify_send_failure(anyhow::Error::new(ProviderSendControlDisabledError), false);
-        assert!(unchanged
-            .downcast_ref::<ProviderSendControlDisabledError>()
-            .is_some());
-        let other = classify_send_failure(anyhow::anyhow!("composer missing"), true);
-        assert!(other.downcast_ref::<ProviderUsageLimitedError>().is_none());
+    fn only_used_up_messages_stop_the_attempt_as_a_usage_limit() {
+        let error = limit_check(LIMIT_USED_UP).unwrap_err();
+        assert!(error.downcast_ref::<ProviderUsageLimitedError>().is_some());
+        assert!(limit_check(LIMIT_AVAILABLE).is_ok());
+        assert!(limit_check(LIMIT_UNKNOWN).is_ok());
     }
 }

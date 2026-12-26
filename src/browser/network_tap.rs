@@ -188,12 +188,7 @@ pub(super) fn attach_provider_network_tap(
     let verbose_enabled = provider_network_tap_enabled(provider);
     // Script HTTP failures on the Mistral provider are security-safe default
     // diagnostics. The existing Fetch/XHR tap remains opt-in for other sites.
-    if !verbose_enabled
-        && !matches!(
-            provider,
-            Provider::Mistral | Provider::MetaAI | Provider::Lumo
-        )
-    {
+    if !verbose_enabled && !matches!(provider, Provider::Mistral | Provider::MetaAI) {
         return None;
     }
 
@@ -234,16 +229,6 @@ pub(super) fn attach_provider_network_tap(
     let observed_403 = Arc::clone(&bootstrap_403_seen);
     let metaai_seen = Arc::clone(&metaai_documents_seen);
     page.on_response(Arc::new(move |info, response| {
-        // Lumo's remaining-message count (#2226): only a derived state is kept.
-        if provider == Provider::Lumo
-            && response.status == 200
-            && crate::providers::lumo::is_limits_response(
-                response.url.host_str().unwrap_or(""),
-                response.url.path(),
-            )
-        {
-            crate::providers::lumo::record_limits_body(&response.body);
-        }
         if is_metaai_document_response(
             provider,
             info.resource_type,
