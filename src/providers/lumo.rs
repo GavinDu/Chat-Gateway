@@ -4,6 +4,9 @@ use crate::providers::{AdapterSelectors, SiteAdapter};
 use anyhow::Result;
 use async_trait::async_trait;
 use obscura_core::Page;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Proton Lumo - lumo.proton.me. The page encrypts the chat itself; the gateway only drives the composer and reads the rendered answer.
 pub struct LumoAdapter {
@@ -114,7 +117,58 @@ fn slot_to_open(raw: &str) -> (Option<&'static str>, Option<u64>) {
     (path, slot)
 }
 
+/// What the Lumo page read from its own `GET /api/ai/v1/limits` during the
+/// slot load (#2226). Lumo's web app disables Send when the free tier's
+/// remaining count is 0 (its weekly limit).
+const LIMIT_UNKNOWN: u8 = 0;
+const LIMIT_AVAILABLE: u8 = 1;
+const LIMIT_USED_UP: u8 = 2;
+/// The page fetches its limits early in the load; past this, carry on as before.
+const LIMITS_WAIT: Duration = Duration::from_secs(5);
+const LIMITS_POLL: Duration = Duration::from_millis(100);
+
+/// Lumo's remaining-message endpoint, first-party host only.
+fn is_limits_response(host: &str, path: &str) -> bool {
+    host.eq_ignore_ascii_case("lumo.proton.me") && path == "/api/ai/v1/limits"
+}
+
+/// `{"limits":{"lite":N,...}}`: the free tier's remaining messages. Lumo
+/// itself treats a number 0 as used up and null or a positive number as
+/// available. Anything else is not evidence.
+fn limits_state(body: &[u8]) -> Option<u8> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match value.get("limits")?.get("lite")? {
+        serde_json::Value::Null => Some(LIMIT_AVAILABLE),
+        lite => {
+            let remaining = lite.as_f64()?;
+            if remaining > 0.0 {
+                Some(LIMIT_AVAILABLE)
+            } else if remaining == 0.0 {
+                Some(LIMIT_USED_UP)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// No messages left means Send stays disabled: a usage limit, not a page
+/// fault. The prompt is never typed, other providers may serve it, and the
+/// limit signal (#2217) keeps Lumo off for the rest of the day.
+fn limit_check(state: u8) -> Result<()> {
+    if state == LIMIT_USED_UP {
+        tracing::warn!(
+            provider = "lumo",
+            "Lumo reports no messages left; not sending until its limit resets"
+        );
+        return Err(anyhow::Error::new(common::ProviderUsageLimitedError));
+    }
+    Ok(())
+}
+
 /// Open the signed-in Proton session slot before waiting for the composer.
+/// The slot load is watched for Lumo's own limits response; only the derived
+/// state is kept, never the body.
 pub(crate) async fn open_signed_in_slot(page: &mut Page) -> Result<()> {
     let raw = page.evaluate(SESSION_SLOT_JS);
     let (path, slot) = raw.as_str().map(slot_to_open).unwrap_or((None, None));
@@ -126,8 +180,30 @@ pub(crate) async fn open_signed_in_slot(page: &mut Page) -> Result<()> {
         "Lumo page before the composer wait"
     );
     if let Some(slot) = slot {
-        page.goto(&format!("https://lumo.proton.me/u/{slot}/"))
-            .await?;
+        let state = Arc::new(AtomicU8::new(LIMIT_UNKNOWN));
+        let observed = Arc::clone(&state);
+        let hook = page.on_response(Arc::new(move |_info, response| {
+            if response.status == 200
+                && is_limits_response(response.url.host_str().unwrap_or(""), response.url.path())
+            {
+                if let Some(seen) = limits_state(&response.body) {
+                    observed.store(seen, Ordering::Relaxed);
+                }
+            }
+        }));
+        let opened = page
+            .goto(&format!("https://lumo.proton.me/u/{slot}/"))
+            .await;
+        let started = Instant::now();
+        while opened.is_ok()
+            && state.load(Ordering::Relaxed) == LIMIT_UNKNOWN
+            && started.elapsed() < LIMITS_WAIT
+        {
+            common::drive_page(page, LIMITS_POLL).await;
+        }
+        page.off_response(hook);
+        opened?;
+        limit_check(state.load(Ordering::Relaxed))?;
     }
     Ok(())
 }
@@ -152,5 +228,52 @@ mod slot_tests {
         );
         assert_eq!(slot_to_open(r#"{"path":"x","slots":[12]}"#), (None, None));
         assert_eq!(slot_to_open("not json"), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{
+        is_limits_response, limit_check, limits_state, LIMIT_AVAILABLE, LIMIT_UNKNOWN,
+        LIMIT_USED_UP,
+    };
+    use crate::providers::common::ProviderUsageLimitedError;
+
+    #[test]
+    fn only_lumo_limits_endpoint_is_observed() {
+        assert!(is_limits_response("lumo.proton.me", "/api/ai/v1/limits"));
+        assert!(!is_limits_response("lumo.proton.me", "/api/ai/v1/models"));
+        assert!(!is_limits_response(
+            "lumo.proton.me.example",
+            "/api/ai/v1/limits"
+        ));
+        assert!(!is_limits_response("proton.me", "/api/ai/v1/limits"));
+    }
+
+    #[test]
+    fn zero_lite_messages_is_used_up_and_null_or_positive_is_available() {
+        assert_eq!(
+            limits_state(br#"{"limits":{"lite":0,"max":0,"images":20}}"#),
+            Some(LIMIT_USED_UP)
+        );
+        assert_eq!(
+            limits_state(br#"{"limits":{"lite":12,"max":0}}"#),
+            Some(LIMIT_AVAILABLE)
+        );
+        assert_eq!(
+            limits_state(br#"{"limits":{"lite":null}}"#),
+            Some(LIMIT_AVAILABLE)
+        );
+        assert_eq!(limits_state(br#"{"limits":{"max":0}}"#), None);
+        assert_eq!(limits_state(br#"{"limits":{"lite":"0"}}"#), None);
+        assert_eq!(limits_state(b"not json"), None);
+    }
+
+    #[test]
+    fn only_used_up_messages_stop_the_attempt_as_a_usage_limit() {
+        let error = limit_check(LIMIT_USED_UP).unwrap_err();
+        assert!(error.downcast_ref::<ProviderUsageLimitedError>().is_some());
+        assert!(limit_check(LIMIT_AVAILABLE).is_ok());
+        assert!(limit_check(LIMIT_UNKNOWN).is_ok());
     }
 }
