@@ -70,7 +70,14 @@ impl Drop for PendingRequestReservation {
 #[derive(Clone, Debug, Default)]
 pub struct ProviderGuard {
     budgets: Arc<Mutex<HashMap<String, ProviderBudget>>>,
+    /// Where challenge pauses are kept across restarts (#2223). Unset in
+    /// tests and when no data directory exists; clones share it.
+    pause_file: Arc<std::sync::OnceLock<std::path::PathBuf>>,
 }
+
+/// The reason shown for a challenge pause restored after a restart.
+const RESTORED_CHALLENGE_REASON: &str =
+    "challenge page detected before restart; manual review required";
 
 impl ProviderGuard {
     /// Reserve a paced request slot. Enforces a UTC-day cap before sending.
@@ -244,6 +251,76 @@ impl ProviderGuard {
         ))
     }
 
+    /// Keep challenge pauses in `path` and restore the ones already there, so
+    /// a restart or deploy cannot silently re-enable a provider that is
+    /// waiting for the owner to clear a bot check (#2223). Only provider
+    /// names and pause times are stored.
+    pub fn attach_pause_file(&self, path: std::path::PathBuf) {
+        let restored = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashMap<String, u64>>(&bytes).ok())
+            .unwrap_or_default();
+        if self.pause_file.set(path).is_err() {
+            return;
+        }
+        if let Ok(mut map) = self.budgets.lock() {
+            for provider in restored.keys() {
+                let entry = map.entry(provider.clone()).or_insert(ProviderBudget {
+                    next_start: Instant::now(),
+                    utc_day: current_utc_day(),
+                    daily_requests: 0,
+                    disabled_reason: None,
+                    effective_cap: None,
+                    limit_signal_day: None,
+                    learned_cap: None,
+                });
+                entry
+                    .disabled_reason
+                    .get_or_insert(RESTORED_CHALLENGE_REASON);
+            }
+        }
+        for provider in restored.keys() {
+            tracing::warn!(
+                provider = provider.as_str(),
+                "provider challenge pause restored; manual review required"
+            );
+        }
+    }
+
+    /// Write the current challenge pauses; keeps earlier pause times.
+    fn save_pauses(&self) {
+        let Some(path) = self.pause_file.get() else {
+            return;
+        };
+        let previous = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashMap<String, u64>>(&bytes).ok())
+            .unwrap_or_default();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let paused: HashMap<String, u64> = match self.budgets.lock() {
+            Ok(map) => map
+                .iter()
+                .filter(|(_, budget)| budget.disabled_reason.is_some())
+                .map(|(provider, _)| {
+                    let since = previous.get(provider).copied().unwrap_or(now_ms);
+                    (provider.clone(), since)
+                })
+                .collect(),
+            Err(_) => return,
+        };
+        let Ok(bytes) = serde_json::to_vec(&paused) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            tracing::warn!("provider challenge pauses could not be saved");
+        }
+    }
+
     pub fn disable_provider(&self, provider: &str, reason: &'static str) {
         if let Ok(mut map) = self.budgets.lock() {
             let entry = map.entry(provider.to_owned()).or_insert(ProviderBudget {
@@ -257,6 +334,7 @@ impl ProviderGuard {
             });
             entry.disabled_reason = Some(reason);
         }
+        self.save_pauses();
     }
 
     /// Explicit owner reset of the challenge circuit breaker. The pacing and
@@ -270,6 +348,8 @@ impl ProviderGuard {
         if let Some(budget) = budgets.get_mut(provider) {
             budget.disabled_reason = None;
         }
+        drop(budgets);
+        self.save_pauses();
         Ok(())
     }
 
@@ -911,6 +991,30 @@ mod tests {
         assert!(guard.wait_for_request_slot("provider", 1, 1).await.is_err());
         guard.reset_challenge("provider").unwrap();
         assert!(guard.wait_for_request_slot("provider", 1, 1).await.is_err());
+    }
+
+    #[test]
+    fn a_challenge_pause_survives_a_restart_until_the_owner_resets_it() {
+        let dir = std::env::temp_dir().join(format!("cg-pause-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("provider-challenge-pauses.json");
+        let before = ProviderGuard::default();
+        before.attach_pause_file(path.clone());
+        before.disable_provider("qwen", "challenge page detected");
+        let after = ProviderGuard::default();
+        after.attach_pause_file(path.clone());
+        assert_eq!(
+            after.provider_disabled_reason("qwen"),
+            Some(RESTORED_CHALLENGE_REASON)
+        );
+        assert_eq!(after.provider_disabled_reason("gemini"), None);
+        after.reset_challenge("qwen").unwrap();
+        let again = ProviderGuard::default();
+        again.attach_pause_file(path.clone());
+        assert_eq!(again.provider_disabled_reason("qwen"), None);
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(stored, "{}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

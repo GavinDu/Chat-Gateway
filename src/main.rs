@@ -213,6 +213,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let pool = ObscuraPool::new(cfg.clone(), metrics).await?;
+    // Challenge pauses outlive restarts (#2223); kept beside the audit store.
+    if let Some(dir) = audit::default_path().parent().filter(|dir| dir.is_dir()) {
+        pool.provider_guard()
+            .attach_pause_file(dir.join("provider-challenge-pauses.json"));
+    }
     pool.warm_all().await?;
 
     if cli.all || cli.test_adapter.is_some() {
