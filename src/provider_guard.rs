@@ -212,6 +212,10 @@ impl ProviderGuard {
             };
             entry.limit_signal_day = Some(current_utc_day());
             if entry.daily_requests < MIN_REQUESTS_TO_LEARN_CAP {
+                // Too few requests to learn a cap for later days, but the
+                // provider said it is at its limit: stop for the rest of
+                // today (a restart resets the count, #2217).
+                entry.effective_cap = Some(entry.daily_requests);
                 tracing::warn!(
                     provider,
                     requests_today = entry.daily_requests,
@@ -1092,6 +1096,34 @@ mod tests {
             .unwrap_err();
         assert!(err.downcast_ref::<DailyCapReachedError>().is_some());
         assert_eq!(guard.cap_status("few", 3), Some((3, 3, None)));
+    }
+
+    #[tokio::test]
+    async fn a_limit_signal_after_a_restart_still_stops_the_provider_today() {
+        let guard = ProviderGuard::default();
+        guard
+            .wait_for_request_slot_probing("restarted", 1, 72, 1000)
+            .await
+            .unwrap();
+        guard.record_limit_signal("restarted");
+        let err = guard
+            .wait_for_request_slot_probing("restarted", 1, 72, 1000)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<DailyCapReachedError>().is_some());
+        // Nothing is learned for later days.
+        assert_eq!(guard.cap_status("restarted", 72), Some((1, 1, None)));
+        guard
+            .budgets
+            .lock()
+            .unwrap()
+            .get_mut("restarted")
+            .unwrap()
+            .utc_day -= 1;
+        guard
+            .wait_for_request_slot_probing("restarted", 1, 72, 1000)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
