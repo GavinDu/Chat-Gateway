@@ -47,6 +47,10 @@ pub(crate) struct ReplyStream {
     /// Qwen's answer-phase text for this attempt (#2144). Qwen streams a
     /// thinking summary and then the answer as incremental deltas.
     qwen_answer: Option<String>,
+    /// Qwen's completion endpoint answered with Alibaba's bot-validation
+    /// block (`FAIL_SYS_USER_VALIDATE` / `RGV587_ERROR`, #2217): the WAF
+    /// rejected the prompt and the page opens its captcha.
+    qwen_validation_blocked: bool,
 }
 
 /// A provider tool name as a bounded, content-free label.
@@ -81,6 +85,22 @@ pub(crate) fn is_qwen_reply_stream_request(method: &str, url: &url::Url) -> bool
         && url.path() == "/api/v2/chat/completions"
 }
 
+/// Alibaba's bot-validation reply: a JSON body whose `ret` codes include
+/// `FAIL_SYS_USER_VALIDATE` or an `RGV587_ERROR` (the captcha "punish" flow).
+fn qwen_validation_block(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body.trim()) else {
+        return false;
+    };
+    value
+        .get("ret")
+        .and_then(Value::as_array)
+        .is_some_and(|codes| {
+            codes.iter().filter_map(Value::as_str).any(|code| {
+                code.starts_with("FAIL_SYS_USER_VALIDATE") || code.starts_with("RGV587_ERROR")
+            })
+        })
+}
+
 impl ReplyStream {
     /// Feed one finished Qwen completion body (#2144): keep only the
     /// `answer` phase (never the thinking summary) and end on its
@@ -92,6 +112,10 @@ impl ReplyStream {
             return;
         }
         let text = String::from_utf8_lossy(body);
+        if qwen_validation_block(&text) {
+            self.qwen_validation_blocked = true;
+            return;
+        }
         for line in text.lines() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
@@ -113,6 +137,12 @@ impl ReplyStream {
                 self.done = true;
             }
         }
+    }
+
+    /// Whether this attempt's completion was rejected by the provider's bot
+    /// validation (#2217). Only a flag; no content is kept.
+    pub(crate) fn validation_blocked(&self) -> bool {
+        self.qwen_validation_blocked
     }
 
     pub(crate) fn request_started(&mut self) {
@@ -491,6 +521,25 @@ mod qwen_reply_stream_tests {
 
     fn url(value: &str) -> url::Url {
         url::Url::parse(value).unwrap()
+    }
+
+    #[test]
+    fn a_bot_validation_reply_is_flagged_and_never_an_answer() {
+        let mut stream = ReplyStream::default();
+        stream.qwen_response_finished(
+            br#"{"ret":["FAIL_SYS_USER_VALIDATE","RGV587_ERROR::SM::busy"],"data":{"url":"https://chat.qwen.ai//api/v2/chat/completions/_____tmd_____/punish?x5secdata=x"}}"#,
+        );
+        assert!(stream.validation_blocked());
+        assert!(stream.final_reply().is_none());
+        let mut normal = ReplyStream::default();
+        normal.qwen_response_finished(
+            b"data: {\"choices\":[{\"delta\":{\"phase\":\"answer\",\"content\":\"ret FAIL_SYS_USER_VALIDATE\",\"status\":\"finished\"}}]}\n",
+        );
+        assert!(
+            !normal.validation_blocked(),
+            "answer text mentioning the code is not a block"
+        );
+        assert!(normal.final_reply().is_some());
     }
 
     #[test]

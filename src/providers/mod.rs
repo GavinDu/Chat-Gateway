@@ -1057,6 +1057,18 @@ fn should_check_body_challenge(poll_count: u32) -> bool {
     poll_count.is_multiple_of(5)
 }
 
+/// The attempt's own completion stream was answered with a bot-validation
+/// block (Qwen/Alibaba, #2217). The page's captcha modal does not always
+/// match the DOM challenge markers, and the composer looks merely
+/// unacknowledged; the WAF rejected the prompt, so this is a challenge.
+fn reply_source_validation_blocked(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> bool {
+    source
+        .and_then(|source| source.lock().ok())
+        .is_some_and(|source| source.validation_blocked())
+}
+
 fn probe_has_challenge(probe: &common::ResponseProbe) -> bool {
     // The shared classifier only recognizes challenge hosts and path segments.
     // Never trip the sticky circuit breaker because a prompt, chat title or
@@ -2756,7 +2768,9 @@ async fn run_send_loop(
             // composer is being typed or the Send control is settling.
             // Preserve the typed challenge category rather than exposing
             // a misleading missing-composer or submission error.
-            if crate::provider_guard::is_challenge_page(page) {
+            if crate::provider_guard::is_challenge_page(page)
+                || reply_source_validation_blocked(reply_source)
+            {
                 if let Some(error) = untrusted_challenge_origin_error(adapter.name(), page) {
                     let _ = chunks.send(Err(error)).await;
                     return;
@@ -3037,7 +3051,7 @@ async fn run_send_loop(
         } else {
             Step::FirstContentProcessing
         });
-        if probe_has_challenge(&probe) {
+        if probe_has_challenge(&probe) || reply_source_validation_blocked(reply_source) {
             if let Some(error) =
                 untrusted_challenge_probe_origin_error(adapter.name(), page, &probe.url)
             {
