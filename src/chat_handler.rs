@@ -1027,8 +1027,9 @@ pub(super) async fn run(
         }
     }
     let mut demoted = state.refusal_memory.demote(&refusal_keys, &mut candidates);
-    // A provider whose nudged tool turns keep ending as text would end the
-    // agent client's run; tool requests try it after the others (#2214).
+    // A provider whose nudged tool turns keep ending as text, or keep
+    // stalling unconfirmed (#2217), would end the agent client's run; tool
+    // requests try it after the others (#2214).
     if agent_turn && req.tool_set.is_some() {
         let failing = state
             .tool_turn_memory
@@ -1915,6 +1916,17 @@ pub(super) async fn run(
         }
     };
     if rejections.delivery_unknown {
+        // An agent tool turn that ends unconfirmed costs the client its whole
+        // run (OpenCode stops on the 424). Count it like a tool turn that
+        // ended as text, so a provider that keeps stalling is tried after the
+        // others for tool requests (#2217). Nothing is re-sent.
+        if agent_turn && req.tool_set.is_some() {
+            if let Some(stalled) = attempted.iter().rev().find(|outcome| outcome.admitted) {
+                state
+                    .tool_turn_memory
+                    .record(&stalled.provider, false, Instant::now());
+            }
+        }
         // The prompt may already be with the provider (live: one OpenCode
         // prompt reached ChatGPT twice via failover + client retry and its
         // GitHub connector opened two PRs). End with a non-retryable 424.
