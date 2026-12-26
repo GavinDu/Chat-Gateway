@@ -507,6 +507,16 @@ fn map_backend_error(error: anyhow::Error) -> GatewayError {
         );
     }
     if error
+        .downcast_ref::<crate::providers::common::ProviderUsageLimitedError>()
+        .is_some()
+    {
+        return GatewayError::typed(
+            GatewayErrorKind::ProviderUsageLimited,
+            "provider usage limit reached; no reply was produced",
+            false,
+        );
+    }
+    if error
         .downcast_ref::<crate::providers::common::ProviderSubmissionUnacknowledgedError>()
         .is_some()
     {
