@@ -243,6 +243,11 @@ pub struct ProviderConfig {
     pub enabled: bool,
     #[serde(default = "default_priority")]
     pub priority: u32,
+    /// Owner preference under `pool_strategy: round_robin`: how many turns
+    /// in each rotation cycle this provider leads, relative to the others
+    /// (1..=100, default 1). `priority` still orders the fallbacks.
+    #[serde(default = "default_routing_share")]
+    pub routing_share: u32,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
     /// Conservative fallback idle grace after response text stabilizes, in milliseconds.
@@ -416,6 +421,12 @@ impl AppConfig {
             anyhow::bail!("server.follow_up.max_attempts must be between 1 and 3");
         }
         for provider in &self.providers {
+            if !(1..=100).contains(&provider.routing_share) {
+                anyhow::bail!(
+                    "providers[{}].routing_share must be between 1 and 100",
+                    provider.name
+                );
+            }
             let observation = &provider.observation;
             if observation.enabled
                 && (observation.min_interval_seconds == 0 || observation.daily_cap == 0)
@@ -667,6 +678,9 @@ fn default_pool_strategy() -> String {
 }
 fn default_priority() -> u32 {
     99
+}
+fn default_routing_share() -> u32 {
+    1
 }
 fn default_timeout() -> u64 {
     120

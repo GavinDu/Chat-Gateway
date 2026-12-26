@@ -630,8 +630,12 @@ impl ProviderRouter {
         // head on every request. Affinity still moves a pinned conversation
         // to the front afterwards; admission still skips unroutable entries.
         if self.cfg.server.pool_strategy == "round_robin" && candidates.len() > 1 {
-            let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % candidates.len();
-            candidates.rotate_left(shift);
+            let shares: Vec<u32> = candidates
+                .iter()
+                .map(|name| self.routing_share(name))
+                .collect();
+            let turn = self.rotation.fetch_add(1, Ordering::Relaxed);
+            candidates.rotate_left(weighted_leader(&shares, turn));
         }
         // Observed providers reach "auto" only through their own budget;
         // pinned and model-name requests still reach them for diagnosis.
@@ -675,6 +679,15 @@ impl ProviderRouter {
         Ok(candidates)
     }
 
+    /// Configured `routing_share` of a provider; 1 when unknown.
+    fn routing_share(&self, name: &str) -> u32 {
+        self.cfg
+            .providers
+            .iter()
+            .find(|provider| provider.name.eq_ignore_ascii_case(name))
+            .map_or(1, |provider| provider.routing_share.max(1))
+    }
+
     fn enabled_in_priority_order(&self) -> Vec<String> {
         self.cfg
             .providers
@@ -683,6 +696,33 @@ impl ProviderRouter {
             .map(|p| p.name.clone())
             .collect()
     }
+}
+
+/// Index of the provider that leads on rotation `turn`, by smooth weighted
+/// round robin over `shares`: in every cycle of `sum(shares)` turns each
+/// provider leads `share` times, interleaved rather than in runs. Stateless
+/// apart from the shared turn counter, so concurrent resolutions stay
+/// consistent; equal shares reduce to plain rotation.
+fn weighted_leader(shares: &[u32], turn: usize) -> usize {
+    let total: i64 = shares.iter().map(|&share| i64::from(share.max(1))).sum();
+    if shares.len() < 2 || total <= 0 {
+        return 0;
+    }
+    let step = turn % usize::try_from(total).unwrap_or(1);
+    let mut current = vec![0_i64; shares.len()];
+    let mut leader = 0;
+    for _ in 0..=step {
+        for (slot, &share) in current.iter_mut().zip(shares) {
+            *slot += i64::from(share.max(1));
+        }
+        leader = current
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.cmp(b).then(ib.cmp(ia)))
+            .map_or(0, |(index, _)| index);
+        current[leader] -= total;
+    }
+    leader
 }
 
 #[cfg(test)]
@@ -720,6 +760,7 @@ mod tests {
                     min_request_interval_ms: 5_000,
                     daily_request_cap: 100,
                     cap_probe_ceiling: None,
+                    routing_share: 1,
                     observation: Default::default(),
                     max_prompt_chars: None,
                     models: vec!["sonnet".into()],
@@ -738,6 +779,7 @@ mod tests {
                     min_request_interval_ms: 5_000,
                     daily_request_cap: 100,
                     cap_probe_ceiling: None,
+                    routing_share: 1,
                     observation: Default::default(),
                     max_prompt_chars: None,
                     models: vec!["gpt-4o".into()],
@@ -1301,6 +1343,43 @@ mod tests {
             r.resolve("auto", None, &memory).unwrap(),
             vec!["claude", "chatgpt"]
         );
+    }
+
+    #[test]
+    fn weighted_leader_gives_each_provider_its_share_interleaved() {
+        let shares = [3, 1, 3, 1];
+        let picks: Vec<usize> = (0..8).map(|turn| weighted_leader(&shares, turn)).collect();
+        for (index, &share) in shares.iter().enumerate() {
+            let count = picks.iter().filter(|&&pick| pick == index).count();
+            assert_eq!(count, share as usize, "{picks:?}");
+        }
+        assert!(
+            picks.windows(2).all(|pair| pair[0] != pair[1]),
+            "no provider leads twice in a row here: {picks:?}"
+        );
+        // The cycle repeats.
+        assert_eq!(weighted_leader(&shares, 8), picks[0]);
+        // Equal shares are plain rotation.
+        let plain: Vec<usize> = (0..3)
+            .map(|turn| weighted_leader(&[1, 1, 1], turn))
+            .collect();
+        assert_eq!(plain, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn round_robin_follows_the_configured_routing_share() {
+        let base = router_with_strategy("round_robin");
+        let mut cfg = (*base.cfg).clone();
+        cfg.providers[1].routing_share = 3;
+        let r = ProviderRouter::new(Arc::new(cfg));
+        let memory = UnifiedMemory::new(1000);
+        let leaders: Vec<String> = (0..8)
+            .map(|_| r.resolve("auto", None, &memory).unwrap()[0].clone())
+            .collect();
+        assert_eq!(leaders.iter().filter(|name| *name == "chatgpt").count(), 6);
+        assert_eq!(leaders.iter().filter(|name| *name == "claude").count(), 2);
+        // Every resolution still lists the whole pool for failover.
+        assert_eq!(r.resolve("auto", None, &memory).unwrap().len(), 2);
     }
 
     #[test]
