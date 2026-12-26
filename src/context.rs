@@ -427,6 +427,41 @@ pub(crate) fn prompt_with_tool_loop_task(
     Some(render_prompt(&messages))
 }
 
+/// The kept messages with one note standing exactly where the omitted ones
+/// were. At the top, among the client instructions, the note read as if the
+/// task itself was missing, and agent turns stopped to ask for it (#2221).
+fn kept_with_omission_note(
+    messages: &[ChatMessage],
+    lead: usize,
+    dropped: &[bool],
+    omitted: usize,
+) -> Vec<ChatMessage> {
+    let mut kept: Vec<ChatMessage> = messages[..lead].to_vec();
+    let mut noted = omitted == 0;
+    for index in lead..messages.len() {
+        if dropped[index] {
+            if !noted {
+                let task_above = kept[lead..]
+                    .iter()
+                    .any(|message| message.role.eq_ignore_ascii_case("user"));
+                let content = if task_above {
+                    format!("{omitted} earlier conversation messages were omitted here to fit this provider's input limit. Only those intermediate steps are missing: the task in the user message above is complete and still applies.")
+                } else {
+                    format!("{omitted} earlier conversation messages were omitted here to fit this provider's input limit.")
+                };
+                kept.push(ChatMessage {
+                    role: "system".to_owned(),
+                    content,
+                });
+                noted = true;
+            }
+            continue;
+        }
+        kept.push(messages[index].clone());
+    }
+    kept
+}
+
 /// Fit a replay to a provider's input limit (#2108) by omitting the oldest
 /// conversation turns. Always kept: the leading system messages (client
 /// instructions), the newest user message (the task), and the newest
@@ -491,18 +526,7 @@ where
             dropped[index] = true;
             omitted += 1;
         }
-        let mut kept: Vec<ChatMessage> = messages[..lead].to_vec();
-        kept.push(ChatMessage {
-            role: "system".to_owned(),
-            content: format!(
-                "{omitted} earlier conversation messages were omitted to fit this provider's input limit."
-            ),
-        });
-        kept.extend(
-            (lead..messages.len())
-                .filter(|&index| !dropped[index])
-                .map(|index| messages[index].clone()),
-        );
+        let kept = kept_with_omission_note(messages, lead, &dropped, omitted);
         let prompt = render(&kept);
         if fits(&prompt) {
             return Some((prompt, omitted));
@@ -512,21 +536,8 @@ where
     // large file, #2108). Shorten the largest kept tool result, then
     // assistant turn, in the middle with a marker; the client instructions
     // are never shortened; a task message only as the last resort (#2145).
-    let mut kept: Vec<ChatMessage> = messages[..lead].to_vec();
-    if omitted > 0 {
-        kept.push(ChatMessage {
-            role: "system".to_owned(),
-            content: format!(
-                "{omitted} earlier conversation messages were omitted to fit this provider's input limit."
-            ),
-        });
-    }
-    let first_kept = kept.len();
-    kept.extend(
-        (lead..messages.len())
-            .filter(|&index| !dropped[index])
-            .map(|index| messages[index].clone()),
-    );
+    let mut kept = kept_with_omission_note(messages, lead, &dropped, omitted);
+    let first_kept = lead;
     let tasks: Vec<usize> = (first_kept..kept.len())
         .filter(|&index| kept[index].role.eq_ignore_ascii_case("user"))
         .collect();
@@ -1610,6 +1621,25 @@ mod fit_replay_tests {
         assert!(prompt.contains(&format!(
             "{omitted} earlier conversation messages were omitted"
         )));
+    }
+
+    #[test]
+    fn the_omission_note_stands_where_messages_were_dropped_and_keeps_the_task() {
+        let messages = agent_loop(10);
+        let limit = render_prompt(&agent_loop(4)).chars().count() + 400;
+        let (prompt, omitted) = fit_replay_messages(&messages, limit, render_prompt).unwrap();
+        assert!(omitted > 0);
+        let task = prompt.find("the task").unwrap();
+        let note = prompt
+            .find("earlier conversation messages were omitted here")
+            .unwrap();
+        let latest = prompt.find("call 9").unwrap();
+        assert!(task < note && note < latest, "task, then note, then latest");
+        assert!(prompt.contains("the task in the user message above is complete and still applies"));
+        assert!(
+            !prompt[..task].contains("were omitted"),
+            "never among the client instructions"
+        );
     }
 
     #[test]
