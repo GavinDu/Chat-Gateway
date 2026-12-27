@@ -49,7 +49,20 @@ impl SiteAdapter for QwenAdapter {
     }
 
     async fn send_prompt(&self, page: &mut Page, prompt: &str) -> Result<()> {
-        wait_for_hydrated_composer(page).await;
+        if wait_for_hydrated_composer(page).await == SignIn::SignedOut {
+            // Signed out, Qwen still renders a composer but drops the send, so
+            // the attempt used to end as delivery_unknown and could not fail
+            // over (#2244). Nothing has been typed yet: report the expired
+            // session so the gateway marks Qwen needs_login and fails over.
+            tracing::warn!(
+                provider = "qwen",
+                stage = "composer_hydration",
+                "Qwen reports the session is signed out; not sending"
+            );
+            return Err(anyhow::Error::new(
+                crate::browser::pool::ProviderSessionExpiredError,
+            ));
+        }
         let sent = common::send_prompt(
             self.name(),
             page,
@@ -123,7 +136,47 @@ fn api_quiet(
 /// `pending`, plus the current document's time origin.
 pub(crate) const HYDRATED_COMPOSER_JS: &str = "(() => { const doc = performance.timeOrigin; if (location.origin !== 'https://chat.qwen.ai') return { state: 'off', doc }; const t = document.querySelector('textarea'); return { state: (t && Object.keys(t).some(k => k.startsWith('__reactProps$'))) ? 'hydrated' : 'pending', doc }; })()";
 
-async fn wait_for_hydrated_composer(page: &mut Page) {
+/// What Qwen's own account lookup (`/api/v2/auths/`) said during the
+/// composer wait. Only the derived state is kept, never the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignIn {
+    Unknown,
+    SignedIn,
+    SignedOut,
+}
+
+/// The account lookup on Qwen's auth host (not the token refresh).
+fn is_account_lookup(host: &str, path: &str) -> bool {
+    host.eq_ignore_ascii_case("auth.qwen.ai")
+        && (path == "/api/v2/auths/" || path == "/api/v2/auths")
+}
+
+/// `{"success":true,...}` is signed in; `{"success":false,"data":{"code":
+/// "Unauthorized"}}` is signed out (live: every signed-out page load since
+/// the session expired, and no completion request followed, #2244).
+/// Anything else is not evidence.
+fn sign_in_state(body: &[u8]) -> SignIn {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return SignIn::Unknown;
+    };
+    match value.get("success").and_then(|v| v.as_bool()) {
+        Some(true) => SignIn::SignedIn,
+        Some(false)
+            if value
+                .get("data")
+                .and_then(|d| d.get("code"))
+                .and_then(|c| c.as_str())
+                == Some("Unauthorized") =>
+        {
+            SignIn::SignedOut
+        }
+        _ => SignIn::Unknown,
+    }
+}
+
+async fn wait_for_hydrated_composer(page: &mut Page) -> SignIn {
+    let sign_in = std::sync::Arc::new(std::sync::Mutex::new(SignIn::Unknown));
+    let on_sign_in = std::sync::Arc::clone(&sign_in);
     let last_api = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
     let on_request = std::sync::Arc::clone(&last_api);
     let request_hook = page.on_request(std::sync::Arc::new(move |info| {
@@ -134,16 +187,31 @@ async fn wait_for_hydrated_composer(page: &mut Page) {
         }
     }));
     let on_response = std::sync::Arc::clone(&last_api);
-    let response_hook = page.on_response(std::sync::Arc::new(move |info, _response| {
+    let response_hook = page.on_response(std::sync::Arc::new(move |info, response| {
         if is_qwen_api(info.url.as_str()) {
             if let Ok(mut last) = on_response.lock() {
                 *last = Some(std::time::Instant::now());
+            }
+        }
+        if response.status == 200
+            && is_account_lookup(response.url.host_str().unwrap_or(""), response.url.path())
+        {
+            let seen = sign_in_state(&response.body);
+            if seen != SignIn::Unknown {
+                if let Ok(mut state) = on_sign_in.lock() {
+                    *state = seen;
+                }
             }
         }
     }));
     wait_for_settled_composer(page, &last_api).await;
     page.off_request(request_hook);
     page.off_response(response_hook);
+    let seen = sign_in
+        .lock()
+        .map(|state| *state)
+        .unwrap_or(SignIn::Unknown);
+    seen
 }
 
 async fn wait_for_settled_composer(
@@ -249,6 +317,42 @@ mod hydration_tests {
             "navigation must change the document identity"
         );
         assert_eq!(state(&page, &marker_only).0, "pending");
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::{is_account_lookup, sign_in_state, SignIn};
+
+    #[test]
+    fn only_the_account_lookup_on_the_auth_host_counts() {
+        assert!(is_account_lookup("auth.qwen.ai", "/api/v2/auths/"));
+        assert!(is_account_lookup("auth.qwen.ai", "/api/v2/auths"));
+        assert!(!is_account_lookup("auth.qwen.ai", "/api/v2/auths/refresh"));
+        assert!(!is_account_lookup("chat.qwen.ai", "/api/v2/users/status"));
+        assert!(!is_account_lookup(
+            "auth.qwen.ai.example.org",
+            "/api/v2/auths/"
+        ));
+    }
+
+    #[test]
+    fn only_an_explicit_unauthorized_answer_means_signed_out() {
+        assert_eq!(
+            sign_in_state(br#"{"success":false,"request_id":"r","data":{"code":"Unauthorized","details":"d"}}"#),
+            SignIn::SignedOut
+        );
+        assert_eq!(
+            sign_in_state(br#"{"success":true,"request_id":"r","data":{"id":"u"}}"#),
+            SignIn::SignedIn
+        );
+        assert_eq!(
+            sign_in_state(br#"{"success":false,"data":{"code":"RateLimited"}}"#),
+            SignIn::Unknown
+        );
+        assert_eq!(sign_in_state(br#"{"success":false}"#), SignIn::Unknown);
+        assert_eq!(sign_in_state(b"<html>"), SignIn::Unknown);
+        assert_eq!(sign_in_state(b""), SignIn::Unknown);
     }
 }
 
