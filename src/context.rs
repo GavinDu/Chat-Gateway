@@ -470,6 +470,8 @@ fn kept_with_omission_note(
 /// with its tool results, and a note says how many messages were omitted.
 /// Returns the fitted prompt and the number of omitted messages, or `None`
 /// when even the kept messages do not fit.
+/// Test convenience: the fitted prompt and how many messages were omitted.
+#[cfg(test)]
 pub(crate) fn fit_replay_messages<F>(
     messages: &[ChatMessage],
     max_chars: usize,
@@ -478,10 +480,94 @@ pub(crate) fn fit_replay_messages<F>(
 where
     F: Fn(&[ChatMessage]) -> String,
 {
+    fit_replay_messages_with_manifest(messages, max_chars, render)
+        .map(|(prompt, manifest)| (prompt, manifest.omitted()))
+}
+
+/// Content-free record of what prompt fitting did to the replayed messages
+/// (product review 2026-12-27: make context quality measurable). Indices
+/// point into the messages given to the fitter; roles are fixed labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FitManifest {
+    /// Messages given to the fitter.
+    pub messages: usize,
+    /// Indices of the messages left out, ascending.
+    pub omitted_indices: Vec<usize>,
+    /// Messages kept but shortened in the middle: (index, role, characters cut).
+    pub shortened: Vec<(usize, &'static str, usize)>,
+}
+
+impl FitManifest {
+    pub(crate) fn omitted(&self) -> usize {
+        self.omitted_indices.len()
+    }
+
+    /// Omitted indices as inclusive `[start, end]` runs, for a compact audit span.
+    pub(crate) fn omitted_ranges(&self) -> Vec<[usize; 2]> {
+        let mut ranges: Vec<[usize; 2]> = Vec::new();
+        for &index in &self.omitted_indices {
+            match ranges.last_mut() {
+                Some(range) if range[1] + 1 == index => range[1] = index,
+                _ => ranges.push([index, index]),
+            }
+        }
+        ranges
+    }
+
+    /// Shortened messages that carry the user's task.
+    pub(crate) fn tasks_shortened(&self) -> usize {
+        self.shortened
+            .iter()
+            .filter(|(_, role, _)| *role == "user")
+            .count()
+    }
+}
+
+fn role_label(role: &str) -> &'static str {
+    match role.to_ascii_lowercase().as_str() {
+        "system" => "system",
+        "user" => "user",
+        "assistant" => "assistant",
+        "tool" => "tool",
+        _ => "other",
+    }
+}
+
+/// For each message `kept_with_omission_note` returns, the index of the
+/// replayed message it came from; `None` for the omission note.
+fn kept_origins(len: usize, lead: usize, dropped: &[bool], omitted: usize) -> Vec<Option<usize>> {
+    let mut origins: Vec<Option<usize>> = (0..lead).map(Some).collect();
+    let mut noted = omitted == 0;
+    for (index, &is_dropped) in dropped.iter().enumerate().take(len).skip(lead) {
+        if is_dropped {
+            if !noted {
+                origins.push(None);
+                noted = true;
+            }
+            continue;
+        }
+        origins.push(Some(index));
+    }
+    origins
+}
+
+/// [`fit_replay_messages`] plus its [`FitManifest`].
+pub(crate) fn fit_replay_messages_with_manifest<F>(
+    messages: &[ChatMessage],
+    max_chars: usize,
+    render: F,
+) -> Option<(String, FitManifest)>
+where
+    F: Fn(&[ChatMessage]) -> String,
+{
     let fits = |prompt: &String| prompt.chars().count() <= max_chars;
+    let mut manifest = FitManifest {
+        messages: messages.len(),
+        ..FitManifest::default()
+    };
     let whole = render(messages);
     if fits(&whole) {
-        return Some((whole, 0));
+        return Some((whole, manifest));
     }
     let is = |index: usize, role: &str| messages[index].role.eq_ignore_ascii_case(role);
     let lead = (0..messages.len())
@@ -529,9 +615,12 @@ where
         let kept = kept_with_omission_note(messages, lead, &dropped, omitted);
         let prompt = render(&kept);
         if fits(&prompt) {
-            return Some((prompt, omitted));
+            manifest.omitted_indices = (0..messages.len()).filter(|&i| dropped[i]).collect();
+            return Some((prompt, manifest));
         }
     }
+    manifest.omitted_indices = (0..messages.len()).filter(|&i| dropped[i]).collect();
+    let origins = kept_origins(messages.len(), lead, &dropped, omitted);
     // Still too long: one kept message is itself oversized (an agent read a
     // large file, #2108). Shorten the largest kept tool result, then
     // assistant turn, in the middle with a marker; the client instructions
@@ -552,7 +641,7 @@ where
         let prompt = render(&kept);
         let excess = prompt.chars().count().saturating_sub(max_chars);
         if excess == 0 {
-            return Some((prompt, omitted));
+            return Some((prompt, manifest));
         }
         // Escaping can grow the rendered text; cut a margin beyond the excess.
         let wanted = excess + excess / 4 + 256;
@@ -592,6 +681,17 @@ where
         kept[largest].content = format!(
             "{head}\n[... {cut} characters omitted to fit this provider's input limit ...]\n{tail}"
         );
+        if let Some(origin) = origins.get(largest).copied().flatten() {
+            let role = role_label(&messages[origin].role);
+            match manifest
+                .shortened
+                .iter_mut()
+                .find(|(index, _, _)| *index == origin)
+            {
+                Some(entry) => entry.2 += cut,
+                None => manifest.shortened.push((origin, role, cut)),
+            }
+        }
     }
     None
 }
@@ -1573,7 +1673,7 @@ mod tests {
 #[cfg(test)]
 #[allow(unused_imports, dead_code)] // The standalone benchmark includes this module with test cfg enabled.
 mod fit_replay_tests {
-    use super::{fit_replay_messages, render_prompt};
+    use super::{fit_replay_messages, fit_replay_messages_with_manifest, render_prompt};
     use crate::memory::ChatMessage;
 
     fn message(role: &str, content: &str) -> ChatMessage {
@@ -1640,6 +1740,38 @@ mod fit_replay_tests {
             !prompt[..task].contains("were omitted"),
             "never among the client instructions"
         );
+    }
+
+    #[test]
+    fn the_manifest_records_what_was_omitted_and_shortened_without_content() {
+        let messages = agent_loop(10);
+        let whole = render_prompt(&messages);
+        let (_, manifest) =
+            fit_replay_messages_with_manifest(&messages, whole.chars().count(), render_prompt)
+                .unwrap();
+        assert_eq!(manifest.messages, messages.len());
+        assert!(manifest.omitted_indices.is_empty() && manifest.shortened.is_empty());
+
+        let limit = render_prompt(&agent_loop(4)).chars().count() + 400;
+        let (prompt, manifest) =
+            fit_replay_messages_with_manifest(&messages, limit, render_prompt).unwrap();
+        let (plain, omitted) = fit_replay_messages(&messages, limit, render_prompt).unwrap();
+        assert_eq!((prompt, manifest.omitted()), (plain, omitted));
+        // The client instructions (0) and the task (1) are never omitted;
+        // the oldest turns are, as one run.
+        assert_eq!(manifest.omitted_ranges(), vec![[2, 1 + omitted]]);
+        assert_eq!(manifest.tasks_shortened(), 0);
+
+        let mut big = agent_loop(2);
+        big.push(super::ChatMessage {
+            role: "tool".into(),
+            content: format!("HEAD{}TAIL", "y".repeat(20_000)),
+        });
+        let (_, manifest) = fit_replay_messages_with_manifest(&big, 8_000, render_prompt).unwrap();
+        assert_eq!(manifest.shortened.len(), 1);
+        let (index, role, cut) = manifest.shortened[0];
+        assert_eq!((index, role), (big.len() - 1, "tool"));
+        assert!(cut > 10_000, "{cut}");
     }
 
     #[test]
