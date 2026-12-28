@@ -254,7 +254,9 @@ const SCORED_CLASSES: [&str; 4] = [
 pub(crate) fn scorecard(connection: &Connection, now_ms: i64) -> rusqlite::Result<Value> {
     let oldest = now_ms - SCORECARD_WINDOWS[SCORECARD_WINDOWS.len() - 1].1;
     let mut statement = connection.prepare(
-        "SELECT started_at_ms, status, outcome, attempts FROM requests \
+        "SELECT started_at_ms, status, outcome, \
+         (SELECT COUNT(*) FROM spans WHERE spans.request_id = requests.request_id \
+          AND spans.name = 'attempt_dispatched') FROM requests \
          WHERE path = '/v1/chat/completions' AND started_at_ms >= ?1 \
          AND status != 'in_flight' \
          AND COALESCE(request_kind, 'unspecified') IN ('primary', 'unspecified')",
@@ -266,13 +268,15 @@ pub(crate) fn scorecard(connection: &Connection, now_ms: i64) -> rusqlite::Resul
         let started: i64 = row.get(0)?;
         let status: String = row.get(1)?;
         let outcome: Option<String> = row.get(2)?;
-        let attempts: Option<i64> = row.get(3)?;
+        // Attempts actually sent to a provider; the `attempts` column also
+        // counts candidates skipped at admission (cooling down, capped).
+        let dispatched: i64 = row.get(3)?;
         let class = conversation_class(&status, outcome.as_deref());
         for ((_, span), (counts, first_attempt)) in SCORECARD_WINDOWS.iter().zip(windows.iter_mut())
         {
             if started >= now_ms - span {
                 *counts.entry(class).or_default() += 1;
-                if class == "answered" && attempts.unwrap_or(1) <= 1 {
+                if class == "answered" && dispatched <= 1 {
                     *first_attempt += 1;
                 }
             }

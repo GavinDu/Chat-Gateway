@@ -2099,8 +2099,18 @@ mod tests {
                 audit.annotate(id, |a| {
                     a.request_kind = Some(kind.into());
                     a.outcome = outcome.map(str::to_owned);
-                    a.attempts = Some(attempts);
+                    // Skipped candidates count here too; the scorecard must not.
+                    a.attempts = Some(attempts + 1);
                 });
+                for _ in 0..attempts {
+                    audit.span(
+                        id,
+                        "attempt_dispatched",
+                        Some("metaai"),
+                        Some("a"),
+                        json!({}),
+                    );
+                }
                 trace.finish(status, b"{}", 2, false);
             };
         finish("s1", "primary", Some("success"), 1, "completed");
