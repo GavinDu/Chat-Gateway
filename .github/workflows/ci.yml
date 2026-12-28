@@ -46,6 +46,7 @@ jobs:
           node --test browser-login/*.test.mjs
           python3 -B -m unittest discover -s browser-login -p 'test_*.py'
           python3 -B -m unittest discover -s scripts -p test_native_login.py
+          python3 -B -m unittest discover -s scripts -p test_audit_triage.py
       - name: Isolated authenticated HTTP acceptance
         run: node browser-login/http-smoke.mjs target/debug/chat-gateway-rs
       - name: Sandboxed browser acceptance over an actual temporary SSH connection
