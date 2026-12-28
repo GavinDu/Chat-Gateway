@@ -369,6 +369,10 @@ struct RequestRejections {
     rejected: std::collections::HashSet<String>,
     /// A send may have reached a provider: the request must end now.
     delivery_unknown: bool,
+    /// A send may have reached a provider that allows failover after an
+    /// unconfirmed send: the pool moves on, and if nothing answers the
+    /// request still ends as delivery unknown.
+    unconfirmed: bool,
 }
 
 impl RequestRejections {
@@ -398,12 +402,25 @@ impl RequestRejections {
     /// put the prompt into the provider conversation twice and repeat any
     /// connector side effects. Admission-stage timeouts never reach a
     /// provider page and keep using [`Self::note`].
-    fn note_after_admission(&mut self, provider: &str, reason: &str) {
-        if reason == TIMEOUT_REASON {
+    ///
+    /// With `may_fail_over` (model "auto" and the provider's
+    /// `failover_after_unconfirmed`), an unconfirmed send only rejects that
+    /// provider for this request, so the next one is tried.
+    fn note_after_admission(&mut self, provider: &str, reason: &str, may_fail_over: bool) {
+        let unconfirmed = reason == TIMEOUT_REASON || reason == DELIVERY_UNKNOWN_REASON;
+        if unconfirmed && may_fail_over {
+            self.rejected.insert(provider.to_owned());
+            self.unconfirmed = true;
+        } else if reason == TIMEOUT_REASON {
             self.delivery_unknown = true;
         } else {
             self.note(provider, reason);
         }
+    }
+
+    /// The request ends as delivery unknown when nothing answered it.
+    fn ends_unconfirmed(&self) -> bool {
+        self.delivery_unknown || self.unconfirmed
     }
 
     fn contains(&self, provider: &str) -> bool {
@@ -664,8 +681,8 @@ fn record_safe_attempt_failure(failure: AttemptFailure<'_>) {
 mod safe_attempt_phase_tests {
     use super::{
         persistence_failure_log_category, pool_fully_capped, safe_backend_reason,
-        seconds_until_next_utc_midnight, RequestRejections, INPUT_REJECTED_REASON,
-        PROMPT_TOO_LONG_REASON, TIMEOUT_REASON,
+        seconds_until_next_utc_midnight, RequestRejections, DELIVERY_UNKNOWN_REASON,
+        INPUT_REJECTED_REASON, PROMPT_TOO_LONG_REASON, REFUSED_REASON, TIMEOUT_REASON,
     };
     use crate::chat_backend::{GatewayError, GatewayErrorKind};
     use crate::memory::ChatMessage;
@@ -746,14 +763,35 @@ mod safe_attempt_phase_tests {
         assert!(!admission.contains("chatgpt"));
 
         let mut admitted = RequestRejections::default();
-        admitted.note_after_admission("chatgpt", TIMEOUT_REASON);
+        admitted.note_after_admission("chatgpt", TIMEOUT_REASON, false);
         assert!(admitted.delivery_unknown);
 
         let mut other = RequestRejections::default();
-        other.note_after_admission("chatgpt", "backend_unavailable");
+        other.note_after_admission("chatgpt", "backend_unavailable", false);
         assert!(!other.delivery_unknown);
-        other.note_after_admission("chatgpt", INPUT_REJECTED_REASON);
+        other.note_after_admission("chatgpt", INPUT_REJECTED_REASON, false);
         assert!(other.contains("chatgpt"));
+    }
+
+    #[test]
+    fn an_unconfirmed_send_fails_over_only_where_allowed() {
+        for reason in [TIMEOUT_REASON, DELIVERY_UNKNOWN_REASON] {
+            let mut allowed = RequestRejections::default();
+            allowed.note_after_admission("qwen", reason, true);
+            assert!(!allowed.delivery_unknown, "{reason}: the pool moves on");
+            assert!(allowed.contains("qwen"), "{reason}: never re-sent to qwen");
+            assert!(
+                allowed.ends_unconfirmed(),
+                "{reason}: still 424 if nothing answers"
+            );
+
+            let mut stopped = RequestRejections::default();
+            stopped.note_after_admission("chatgpt", reason, false);
+            assert!(stopped.delivery_unknown, "{reason}: the request ends now");
+        }
+        let mut refused = RequestRejections::default();
+        refused.note_after_admission("qwen", REFUSED_REASON, true);
+        assert!(!refused.ends_unconfirmed());
     }
 
     #[test]
@@ -998,7 +1036,8 @@ pub(super) async fn run(
     let mut candidates = candidates;
     // "auto" put an observed provider in the list only with an offer;
     // refund it unless that provider is actually admitted (#2134).
-    let mut observation_offer = if req.model.trim().eq_ignore_ascii_case("auto") {
+    let auto_model = req.model.trim().eq_ignore_ascii_case("auto");
+    let mut observation_offer = if auto_model {
         candidates
             .iter()
             .find(|name| state.router.is_observed(name))
@@ -1589,9 +1628,19 @@ pub(super) async fn run(
 
             let mut first_stream_chunk: Option<chat_backend::ChatEvent> = None;
             if req.stream {
+                // "auto" waits by the provider's own first-output times so a
+                // failover still fits inside the client's timeout.
+                let first_event_cap = if auto_model {
+                    state
+                        .router
+                        .first_output()
+                        .wait_seconds(&provider_name, state.cfg.server.first_event_timeout_seconds)
+                } else {
+                    state.cfg.server.first_event_timeout_seconds
+                };
                 let first_chunk_timeout = first_event_wait(
                     provider_timeout.saturating_sub(provider_started.elapsed()),
-                    state.cfg.server.first_event_timeout_seconds,
+                    first_event_cap,
                 );
                 let first_event = first_event(&mut rx, first_chunk_timeout).await;
                 let first_failure_reason = match &first_event {
@@ -1625,7 +1674,11 @@ pub(super) async fn run(
                             provider_started,
                             request_started,
                         );
-                        rejections.note_after_admission(&provider_name, first_failure_reason);
+                        rejections.note_after_admission(
+                            &provider_name,
+                            first_failure_reason,
+                            may_fail_over_unconfirmed(&state, auto_model, &provider_name),
+                        );
                         remember_refusal(&provider_name, first_failure_reason);
                         note_pool_attempt(
                             &mut attempted,
@@ -1661,6 +1714,10 @@ pub(super) async fn run(
                     true,
                     request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 );
+                state.router.first_output().record(
+                    &provider_name,
+                    provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                );
                 first_stream_chunk = Some(first);
             }
 
@@ -1688,6 +1745,7 @@ pub(super) async fn run(
                     Some(provider_started.elapsed()),
                     Instant::now(),
                 );
+                state.provider_guard.record_success(&provider_name);
                 credit_translation(
                     &state.router,
                     &state.audit,
@@ -1786,6 +1844,7 @@ pub(super) async fn run(
                             Some(provider_started.elapsed()),
                             Instant::now(),
                         );
+                        state.provider_guard.record_success(&provider_name);
                         credit_translation(
                             &state.router,
                             &state.audit,
@@ -1812,7 +1871,11 @@ pub(super) async fn run(
                     return response;
                 }
                 Err((message, kind)) => {
-                    rejections.note_after_admission(&provider_name, safe_backend_reason(kind));
+                    rejections.note_after_admission(
+                        &provider_name,
+                        safe_backend_reason(kind),
+                        may_fail_over_unconfirmed(&state, auto_model, &provider_name),
+                    );
                     remember_refusal(&provider_name, safe_backend_reason(kind));
                     note_pool_attempt(
                         &mut attempted,
@@ -1929,7 +1992,7 @@ pub(super) async fn run(
             chat_service::AvailabilityDecision::Exhausted => break 'pool all_busy,
         }
     };
-    if rejections.delivery_unknown {
+    if rejections.ends_unconfirmed() {
         // An agent tool turn that ends unconfirmed costs the client its whole
         // run (OpenCode stops on the 424). Count it like a tool turn that
         // ended as text, so a provider that keeps stalling is tried after the
@@ -2122,6 +2185,16 @@ mod conversation_header_tests {
             assert_eq!(error["error"]["code"], "invalid_conversation_id");
         }
     }
+}
+
+/// Whether an unconfirmed send to `provider` may fail over (model "auto"
+/// and the provider's `failover_after_unconfirmed`).
+fn may_fail_over_unconfirmed(state: &AppState, auto_model: bool, provider: &str) -> bool {
+    auto_model
+        && state
+            .cfg
+            .provider(provider)
+            .is_some_and(|config| config.failover_after_unconfirmed)
 }
 
 /// The streaming first-event wait: the provider's remaining budget, capped by

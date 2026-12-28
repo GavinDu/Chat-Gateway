@@ -21,6 +21,8 @@ fn configured_provider(name: &str, priority: u32) -> config::ProviderConfig {
         daily_request_cap: 100,
         cap_probe_ceiling: None,
         routing_share: 1,
+        // Owner, 2026-12-27: providers without account connectors fail over.
+        failover_after_unconfirmed: name == "qwen",
         observation: Default::default(),
         max_prompt_chars: None,
         models: vec!["fake-model".to_owned()],
@@ -5454,6 +5456,71 @@ async fn real_router_unknown_delivery_never_fails_over_or_invites_a_retry() {
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
+}
+
+#[tokio::test]
+async fn auto_fails_over_after_an_unconfirmed_send_only_where_allowed() {
+    // Owner, 2026-12-27: in "auto", a provider without account connectors
+    // (here qwen) that does not confirm a send is followed by the next one;
+    // a provider with connectors (chatgpt) still ends the request with 424.
+    for stream in [false, true] {
+        for (first, status, sends) in [
+            ("qwen", StatusCode::OK, 2),
+            ("chatgpt", StatusCode::FAILED_DEPENDENCY, 1),
+        ] {
+            let memory = Arc::new(UnifiedMemory::new(8_000));
+            let (app, _, backend) = fixture_with_server_config(
+                &[first, "metaai"],
+                vec![
+                    scripted_failure(
+                        crate::chat_backend::GatewayErrorKind::DeliveryUnknown,
+                        "provider did not confirm the submitted prompt",
+                    ),
+                    response_events("answered by the next provider"),
+                ],
+                None,
+                memory.clone(),
+                memory,
+                config::ServerConfig {
+                    availability_wait_seconds: 30,
+                    pool_strategy: "priority".to_owned(),
+                    ..config::ServerConfig::default()
+                },
+            );
+            let response = send(
+                app,
+                stream,
+                "auto",
+                &format!("unconfirmed_{first}_{stream}"),
+            )
+            .await;
+            assert_eq!(response.status(), status, "first={first} stream={stream}");
+            assert_eq!(
+                backend.observed_requests().await.len(),
+                sends,
+                "first={first} stream={stream}"
+            );
+        }
+    }
+    // A pinned model never fails over, whatever the provider allows.
+    let memory = Arc::new(UnifiedMemory::new(8_000));
+    let (app, _, backend) = fixture_with_server_config(
+        &["qwen", "metaai"],
+        vec![
+            scripted_failure(
+                crate::chat_backend::GatewayErrorKind::DeliveryUnknown,
+                "provider did not confirm the submitted prompt",
+            ),
+            response_events("must not be sent"),
+        ],
+        None,
+        memory.clone(),
+        memory,
+        config::ServerConfig::default(),
+    );
+    let response = send(app, false, "fake-model", "unconfirmed_pinned").await;
+    assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
+    assert_eq!(backend.observed_requests().await.len(), 1);
 }
 
 /// Request-chain audit (#1935) through the production chat handler.
