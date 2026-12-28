@@ -388,7 +388,7 @@ impl ShellFilter {
     }
 }
 
-/// [`crate::context::fit_replay_messages`] after compacting earlier tool results (#2179):
+/// [`crate::context::fit_replay_messages_with_manifest`] after compacting earlier tool results (#2179):
 /// superseded file reads become notes and long shell output keeps its
 /// failures and summary, so fewer whole messages have to be dropped. A
 /// prompt that already fits is returned unchanged with an empty report.
@@ -396,17 +396,22 @@ pub(crate) fn fit_with_compaction<F>(
     messages: &[ChatMessage],
     max_chars: usize,
     render: F,
-) -> Option<(String, usize, CompactionReport)>
+) -> Option<(String, crate::context::FitManifest, CompactionReport)>
 where
     F: Fn(&[ChatMessage]) -> String,
 {
     let whole = render(messages);
     if whole.chars().count() <= max_chars {
-        return Some((whole, 0, Default::default()));
+        let manifest = crate::context::FitManifest {
+            messages: messages.len(),
+            ..Default::default()
+        };
+        return Some((whole, manifest, Default::default()));
     }
     let (compacted, report) = compact_tool_results(messages);
-    let (prompt, omitted) = crate::context::fit_replay_messages(&compacted, max_chars, render)?;
-    Some((prompt, omitted, report))
+    let (prompt, manifest) =
+        crate::context::fit_replay_messages_with_manifest(&compacted, max_chars, render)?;
+    Some((prompt, manifest, report))
 }
 
 /// Compact earlier tool results; the newest batch is never changed.
@@ -754,17 +759,17 @@ mod tests {
         let (_, plain_omitted) =
             crate::context::fit_replay_messages(&messages, limit, crate::context::render_prompt)
                 .unwrap();
-        let (prompt, omitted, report) =
+        let (prompt, manifest, report) =
             fit_with_compaction(&messages, limit, crate::context::render_prompt).unwrap();
         assert!(plain_omitted > 0);
-        assert_eq!(omitted, 0, "only stale reads had to go");
+        assert_eq!(manifest.omitted(), 0, "only stale reads had to go");
         assert_eq!(report.reads_superseded, 2);
         assert!(prompt.chars().count() <= limit);
         // A prompt that fits is untouched.
-        let (whole, omitted, report) =
+        let (whole, manifest, report) =
             fit_with_compaction(&messages, usize::MAX, crate::context::render_prompt).unwrap();
         assert_eq!(whole, crate::context::render_prompt(&messages));
-        assert_eq!((omitted, report.changed()), (0, false));
+        assert_eq!((manifest.omitted(), report.changed()), (0, false));
     }
 
     #[test]

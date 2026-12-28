@@ -1271,7 +1271,7 @@ pub(super) async fn run(
                             )
                         };
                         match fitted {
-                            Some((prompt, omitted, compaction)) => {
+                            Some((prompt, manifest, compaction)) => {
                                 if compaction.changed() {
                                     // Content-free: counts only (#2179).
                                     state.audit.span(
@@ -1299,7 +1299,21 @@ pub(super) async fn run(
                                         "limit_chars": limit,
                                         "original_chars": original_chars,
                                         "fitted_chars": prompt.chars().count(),
-                                        "omitted_messages": omitted,
+                                        "omitted_messages": manifest.omitted(),
+                                        // Context manifest: indices and
+                                        // counts only, never content.
+                                        "replayed_messages": manifest.messages,
+                                        "omitted_ranges": manifest.omitted_ranges(),
+                                        "shortened": manifest
+                                            .shortened
+                                            .iter()
+                                            .map(|(index, role, cut)| serde_json::json!({
+                                                "index": index,
+                                                "role": role,
+                                                "chars_cut": cut,
+                                            }))
+                                            .collect::<Vec<_>>(),
+                                        "tasks_shortened": manifest.tasks_shortened(),
                                     }),
                                 );
                                 attempt.prompt = prompt;
