@@ -144,6 +144,7 @@ mod model_list_tests {
             daily_request_cap: 100,
             cap_probe_ceiling: None,
             routing_share: 1,
+            failover_after_unconfirmed: false,
             observation: Default::default(),
             max_prompt_chars: None,
             models: models.iter().map(|model| (*model).to_owned()).collect(),

@@ -31,6 +31,8 @@ pub struct ProviderRouter {
     translation: Arc<crate::translation_policy::TranslationPolicy>,
     /// Which client tools models call (#2129).
     tool_usage: Arc<crate::tool_calls::ToolUsage>,
+    /// Recent first-output times, for the "auto" first-output wait.
+    first_output: Arc<crate::first_output::FirstOutputLatency>,
 }
 
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -139,7 +141,13 @@ impl ProviderRouter {
             routing_stats: Arc::new(Mutex::new(Default::default())),
             translation: Arc::new(Default::default()),
             tool_usage: Arc::new(Default::default()),
+            first_output: Arc::new(Default::default()),
         }
+    }
+
+    /// Recent first-output times per provider.
+    pub(crate) fn first_output(&self) -> &crate::first_output::FirstOutputLatency {
+        &self.first_output
     }
 
     /// Client tool call counts (#2129).
@@ -761,6 +769,7 @@ mod tests {
                     daily_request_cap: 100,
                     cap_probe_ceiling: None,
                     routing_share: 1,
+                    failover_after_unconfirmed: false,
                     observation: Default::default(),
                     max_prompt_chars: None,
                     models: vec!["sonnet".into()],
@@ -780,6 +789,7 @@ mod tests {
                     daily_request_cap: 100,
                     cap_probe_ceiling: None,
                     routing_share: 1,
+                    failover_after_unconfirmed: false,
                     observation: Default::default(),
                     max_prompt_chars: None,
                     models: vec!["gpt-4o".into()],

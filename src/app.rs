@@ -167,6 +167,32 @@ pub(crate) fn start_background_workers(state: &Arc<AppState>) {
             std::time::Instant::now(),
         );
         tracing::info!(loaded, "observation: warm-started provider outcomes");
+        // First-output times of the last week, so "auto" keeps its learned
+        // first-output waits across a restart.
+        let audit = state_for_translation.audit.clone();
+        let since_ms = now_ms - 7 * 24 * 60 * 60 * 1000;
+        let mut firsts = tokio::task::spawn_blocking(move || {
+            audit
+                .spans_named("reducer_finished", since_ms)
+                .into_iter()
+                .filter(|(_, attrs, _)| {
+                    attrs.get("observed_terminal").and_then(|v| v.as_str()) == Some("Done")
+                })
+                .filter_map(|(provider, attrs, at_ms)| {
+                    Some((provider?, attrs.get("first_observed_ms")?.as_u64()?, at_ms))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        firsts.retain(|(_, _, at_ms)| *at_ms < now_ms);
+        firsts.sort_by_key(|(_, _, at_ms)| *at_ms);
+        let loaded = state_for_translation.router.first_output().seed(
+            firsts
+                .iter()
+                .map(|(provider, elapsed_ms, _)| (provider.as_str(), *elapsed_ms)),
+        );
+        tracing::info!(loaded, "first output: warm-started provider latencies");
     });
 
     // Verify idle provider sessions on the browser worker. Each probe is

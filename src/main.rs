@@ -36,6 +36,7 @@ pub mod conversation_ir;
 mod credential_diagnosis;
 mod diagnostics;
 mod embedded_login;
+mod first_output;
 mod login;
 mod memory;
 mod memory_api;

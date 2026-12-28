@@ -10,6 +10,15 @@ use std::{
 /// a daily total (rolling windows, temporary limits), so no cap is learned
 /// from it (#2133). Probing still stops for the rest of the day.
 const MIN_REQUESTS_TO_LEARN_CAP: u32 = 10;
+/// After a usage-limit signal, one request is let through this long after
+/// it, in turn, before the UTC day ends (owner, 2026-12-27: Lumo's limit
+/// looked weekly but reset within a day). Lumo checks its own limits before
+/// typing, so a probe that is still limited never sends the prompt.
+const LIMIT_PROBE_AFTER: [Duration; 3] = [
+    Duration::from_secs(5 * 3600),
+    Duration::from_secs(10 * 3600),
+    Duration::from_secs(24 * 3600),
+];
 
 /// The configured daily_request_cap was reached; the provider was not contacted.
 #[derive(Debug)]
@@ -38,6 +47,10 @@ struct ProviderBudget {
     effective_cap: Option<u32>,
     limit_signal_day: Option<u64>,
     learned_cap: Option<u32>,
+    /// When the current usage-limit episode began, and how many re-probes
+    /// of [`LIMIT_PROBE_AFTER`] it has used.
+    limit_signal_at: Option<Instant>,
+    limit_probes: usize,
 }
 
 /// A quota reservation is not an admitted request until its paced wait ends.
@@ -117,6 +130,8 @@ impl ProviderGuard {
                 disabled_reason: None,
                 effective_cap: None,
                 limit_signal_day: None,
+                limit_signal_at: None,
+                limit_probes: 0,
                 learned_cap: None,
             });
             if let Some(reason) = entry.disabled_reason {
@@ -130,7 +145,19 @@ impl ProviderGuard {
             let cap = entry.effective_cap.unwrap_or(daily_cap);
             if entry.daily_requests >= cap {
                 let signalled_today = entry.limit_signal_day == Some(utc_day);
-                if !signalled_today && cap < ceiling {
+                let probe_due = entry.limit_signal_at.is_some_and(|at| {
+                    LIMIT_PROBE_AFTER
+                        .get(entry.limit_probes)
+                        .is_some_and(|after| now.saturating_duration_since(at) >= *after)
+                });
+                if probe_due {
+                    entry.limit_probes += 1;
+                    tracing::info!(
+                        provider,
+                        probe = entry.limit_probes,
+                        "provider usage limit: re-probing"
+                    );
+                } else if !signalled_today && cap < ceiling {
                     let raised = cap.saturating_add((cap / 2).max(1)).min(ceiling);
                     entry.effective_cap = Some(raised);
                     tracing::info!(
@@ -211,6 +238,12 @@ impl ProviderGuard {
                 return;
             };
             entry.limit_signal_day = Some(current_utc_day());
+            // A new episode, or one whose re-probes are all used: probe
+            // again on the schedule from now.
+            if entry.limit_signal_at.is_none() || entry.limit_probes >= LIMIT_PROBE_AFTER.len() {
+                entry.limit_signal_at = Some(Instant::now());
+                entry.limit_probes = 0;
+            }
             if entry.daily_requests < MIN_REQUESTS_TO_LEARN_CAP {
                 // Too few requests to learn a cap for later days, but the
                 // provider said it is at its limit: stop for the rest of
@@ -231,6 +264,22 @@ impl ProviderGuard {
                 learned,
                 "provider limit signal: learned daily cap (#2060)"
             );
+        }
+    }
+
+    /// A provider answered: a usage-limit episode is over, so its cap is the
+    /// learned one again (or the configured one) and probing may resume.
+    pub fn record_success(&self, provider: &str) {
+        if let Ok(mut map) = self.budgets.lock() {
+            let Some(entry) = map.get_mut(provider) else {
+                return;
+            };
+            if entry.limit_signal_at.take().is_some() {
+                entry.limit_probes = 0;
+                entry.limit_signal_day = None;
+                entry.effective_cap = entry.learned_cap;
+                tracing::info!(provider, "provider usage limit lifted");
+            }
         }
     }
 
@@ -276,6 +325,8 @@ impl ProviderGuard {
                     disabled_reason: None,
                     effective_cap: None,
                     limit_signal_day: None,
+                    limit_signal_at: None,
+                    limit_probes: 0,
                     learned_cap: None,
                 });
                 entry
@@ -334,6 +385,8 @@ impl ProviderGuard {
                 disabled_reason: None,
                 effective_cap: None,
                 limit_signal_day: None,
+                limit_signal_at: None,
+                limit_probes: 0,
                 learned_cap: None,
             });
             entry.disabled_reason = Some(reason);
@@ -723,6 +776,8 @@ mod tests {
                 effective_cap: None,
                 learned_cap: None,
                 limit_signal_day: None,
+                limit_signal_at: None,
+                limit_probes: 0,
                 disabled_reason: None,
             },
         );
@@ -1063,6 +1118,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_usage_limit_is_re_probed_after_5_10_and_24_hours_until_it_lifts() {
+        let guard = ProviderGuard::default();
+        guard
+            .wait_for_request_slot_probing("lumo", 1, 100, 100)
+            .await
+            .unwrap();
+        guard.record_limit_signal("lumo");
+        let limited = |guard: &ProviderGuard| {
+            let guard = guard.clone();
+            async move {
+                guard
+                    .wait_for_request_slot_probing("lumo", 1, 100, 100)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(limited(&guard).await, "stopped right after the signal");
+        let age = |guard: &ProviderGuard, hours: u64| {
+            let mut map = guard.budgets.lock().unwrap();
+            let entry = map.get_mut("lumo").unwrap();
+            entry.limit_signal_at = Instant::now().checked_sub(Duration::from_secs(hours * 3600));
+            entry.limit_signal_at.is_some()
+        };
+        if !age(&guard, 4) {
+            return; // the monotonic clock is younger than the test needs
+        }
+        assert!(limited(&guard).await, "4 h: no probe yet");
+        age(&guard, 5);
+        assert!(!limited(&guard).await, "5 h: one probe");
+        assert!(limited(&guard).await, "only one");
+        guard.record_limit_signal("lumo");
+        age(&guard, 10);
+        assert!(!limited(&guard).await, "10 h: second probe");
+        assert!(limited(&guard).await);
+        age(&guard, 24);
+        assert!(!limited(&guard).await, "24 h: third probe");
+        guard.record_success("lumo");
+        assert!(!limited(&guard).await, "lifted: requests flow again");
+        assert!(!limited(&guard).await);
+    }
+
+    #[tokio::test]
     async fn limit_signal_learns_ninety_percent_and_stops_probing() {
         let guard = ProviderGuard::default();
         for _ in 0..10 {
@@ -1140,6 +1237,8 @@ mod tests {
                 learned_cap: Some(9),
                 limit_signal_day: Some(yesterday),
                 disabled_reason: None,
+                limit_signal_at: None,
+                limit_probes: 0,
             },
         );
         for _ in 0..10 {

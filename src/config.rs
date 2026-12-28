@@ -248,6 +248,13 @@ pub struct ProviderConfig {
     /// (1..=100, default 1). `priority` still orders the fallbacks.
     #[serde(default = "default_routing_share")]
     pub routing_share: u32,
+    /// Model "auto" only: when a send to this provider is not confirmed (no
+    /// first output in time, or an unconfirmed submit), try the next
+    /// provider instead of ending the request with 424. Enable only for a
+    /// provider whose account cannot act on a prompt (no connectors): a
+    /// re-sent prompt may then appear twice in the provider history.
+    #[serde(default)]
+    pub failover_after_unconfirmed: bool,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
     /// Conservative fallback idle grace after response text stabilizes, in milliseconds.
