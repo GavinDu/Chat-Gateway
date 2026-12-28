@@ -214,3 +214,94 @@ pub(crate) fn recent_findings(
     }
     Ok(out)
 }
+
+/// Conversation scorecard windows (product review 2026-12-27).
+pub(crate) const SCORECARD_WINDOWS: [(&str, i64); 3] = [
+    ("last_1h", 60 * 60_000),
+    ("last_1d", 24 * 60 * 60_000),
+    ("last_7d", 7 * 24 * 60 * 60_000),
+];
+
+/// How one conversation request ended, for the scorecard. Client-side
+/// endings, refusals and invalid requests are reported but left out of the
+/// denominator: they are not gateway or provider failures.
+pub(crate) fn conversation_class(status: &str, outcome: Option<&str>) -> &'static str {
+    match (status, outcome) {
+        ("client_disconnected", _) => "client_disconnected",
+        ("abandoned", _) => "gateway_abandoned",
+        ("stream_error", _) => "failed",
+        (_, Some("success")) => "answered",
+        (_, Some("refused")) => "refused",
+        (_, Some("validation_error")) => "invalid_request",
+        (_, Some("delivery_unknown")) => "delivery_unknown",
+        _ => "failed",
+    }
+}
+
+/// Classes that count against the gateway in `answered_per_100`.
+const SCORED_CLASSES: [&str; 4] = [
+    "answered",
+    "delivery_unknown",
+    "failed",
+    "gateway_abandoned",
+];
+
+/// Answered conversations per 100 scored conversation requests (agent and
+/// unlabelled chat requests; compaction, triage and summaries excluded).
+/// Content-free: classes and counts only. "Answered" is the gateway's view
+/// (a provider answer was delivered), not proof that the client's task
+/// succeeded.
+pub(crate) fn scorecard(connection: &Connection, now_ms: i64) -> rusqlite::Result<Value> {
+    let oldest = now_ms - SCORECARD_WINDOWS[SCORECARD_WINDOWS.len() - 1].1;
+    let mut statement = connection.prepare(
+        "SELECT started_at_ms, status, outcome, attempts FROM requests \
+         WHERE path = '/v1/chat/completions' AND started_at_ms >= ?1 \
+         AND status != 'in_flight' \
+         AND COALESCE(request_kind, 'unspecified') IN ('primary', 'unspecified')",
+    )?;
+    let mut windows: Vec<(BTreeMap<&'static str, u64>, u64)> =
+        vec![(BTreeMap::new(), 0); SCORECARD_WINDOWS.len()];
+    let mut rows = statement.query(params![oldest])?;
+    while let Some(row) = rows.next()? {
+        let started: i64 = row.get(0)?;
+        let status: String = row.get(1)?;
+        let outcome: Option<String> = row.get(2)?;
+        let attempts: Option<i64> = row.get(3)?;
+        let class = conversation_class(&status, outcome.as_deref());
+        for ((_, span), (counts, first_attempt)) in SCORECARD_WINDOWS.iter().zip(windows.iter_mut())
+        {
+            if started >= now_ms - span {
+                *counts.entry(class).or_default() += 1;
+                if class == "answered" && attempts.unwrap_or(1) <= 1 {
+                    *first_attempt += 1;
+                }
+            }
+        }
+    }
+    let mut out = Map::new();
+    for ((name, _), (counts, first_attempt)) in SCORECARD_WINDOWS.iter().zip(windows) {
+        let scored: u64 = SCORED_CLASSES
+            .iter()
+            .map(|class| counts.get(class).copied().unwrap_or(0))
+            .sum();
+        let answered = counts.get("answered").copied().unwrap_or(0);
+        let per_100 = |value: u64| {
+            (scored > 0).then(|| (value as f64 * 1000.0 / scored as f64).round() / 10.0)
+        };
+        out.insert(
+            (*name).to_owned(),
+            json!({
+                "scored": scored,
+                "answered_per_100": per_100(answered),
+                "answered_first_attempt_per_100": per_100(first_attempt),
+                "delivery_unknown_per_100": per_100(counts.get("delivery_unknown").copied().unwrap_or(0)),
+                "classes": counts,
+            }),
+        );
+    }
+    Ok(json!({
+        "windows": out,
+        "scored_classes": SCORED_CLASSES,
+        "definition": "answered_per_100 = answered / (answered + delivery_unknown + failed + gateway_abandoned) * 100 over primary and unlabelled chat requests; client_disconnected, refused and invalid_request are reported but not scored. Answered means a provider answer was delivered, not that the client's task succeeded.",
+    }))
+}

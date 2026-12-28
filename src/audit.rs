@@ -611,6 +611,17 @@ impl AuditStore {
             .ok()
     }
 
+    /// Conversation scorecard from the audit records (product review
+    /// 2026-12-27); `None` when the audit store is disabled or unreadable.
+    pub(crate) fn scorecard(&self, now_ms: i64) -> Option<Value> {
+        let path = self.db_path()?;
+        self.flush();
+        read_connection(&path)
+            .and_then(|connection| provider_stats::scorecard(&connection, now_ms))
+            .map_err(|error| tracing::warn!(%error, "audit: scorecard failed"))
+            .ok()
+    }
+
     fn db_path(&self) -> Option<PathBuf> {
         self.shared.as_ref().map(|shared| shared.path.clone())
     }
@@ -1898,6 +1909,43 @@ mod tests {
         assert_eq!(detail["spans"][0]["name"], "attempt_dispatched");
         assert_eq!(detail["spans"][0]["attrs"]["prompt"], "SYNTH");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scorecard_scores_answers_and_reports_client_side_endings_apart() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let finish =
+            |id: &str, kind: &str, outcome: Option<&str>, attempts: usize, status: &'static str| {
+                let trace = audit.begin(&request(id, None), b"{}").unwrap();
+                audit.annotate(id, |a| {
+                    a.request_kind = Some(kind.into());
+                    a.outcome = outcome.map(str::to_owned);
+                    a.attempts = Some(attempts);
+                });
+                trace.finish(status, b"{}", 2, false);
+            };
+        finish("s1", "primary", Some("success"), 1, "completed");
+        finish("s2", "primary", Some("success"), 2, "completed");
+        finish("s3", "unspecified", Some("success"), 1, "completed");
+        finish("d1", "primary", Some("delivery_unknown"), 1, "completed");
+        finish("r1", "primary", Some("refused"), 1, "completed");
+        finish("c1", "primary", None, 1, "client_disconnected");
+        finish("x1", "compaction", Some("error"), 1, "completed");
+
+        let card = audit.scorecard(now_ms()).unwrap();
+        for window in ["last_1h", "last_1d", "last_7d"] {
+            let w = &card["windows"][window];
+            assert_eq!(
+                w["scored"], 4,
+                "{window}: refusals, disconnects and compaction are not scored"
+            );
+            assert_eq!(w["answered_per_100"], 75.0);
+            assert_eq!(w["answered_first_attempt_per_100"], 50.0);
+            assert_eq!(w["delivery_unknown_per_100"], 25.0);
+            assert_eq!(w["classes"]["refused"], 1);
+            assert_eq!(w["classes"]["client_disconnected"], 1);
+        }
     }
 
     #[test]
