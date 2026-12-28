@@ -119,6 +119,10 @@ pub(crate) async fn provider_status(
         .ok()
         .flatten();
     let (performance, findings) = report.clone().unwrap_or_default();
+    let audit = state.audit.clone();
+    let tool_replies = tokio::task::spawn_blocking(move || audit.tool_reply_counts(now_ms))
+        .await
+        .unwrap_or_default();
     let providers: Vec<serde_json::Value> = provider_entries(&state)
         .into_iter()
         .filter(|entry| {
@@ -137,6 +141,7 @@ pub(crate) async fn provider_status(
                 "last_issue": last_issue(&entry, perf, &recent, now_ms),
                 "performance": perf.map(|p| &p["windows"]),
                 "last_success_at_ms": perf.and_then(|p| p.get("last_success_at_ms")),
+                "capabilities": capabilities(perf, tool_replies.get(&name).copied()),
                 "recent_findings": recent,
                 "state": entry,
             })
@@ -166,6 +171,35 @@ pub(crate) async fn provider_status(
 /// `disabled`, `unavailable` (not routable now), `degraded` (session not
 /// ready, or under 80% success in the last hour over at least 3 decided
 /// attempts) or `ok`.
+/// Evidence-derived capability status per provider (product review
+/// 2026-12-27): what the last day of real traffic shows, not what the
+/// adapter claims. `text`: attempts that produced an answer; `client_tools`:
+/// tool-enabled answers that called the client's tools.
+fn capabilities(
+    perf: Option<&serde_json::Value>,
+    tool_replies: Option<(u64, u64)>,
+) -> serde_json::Value {
+    use crate::audit::provider_stats::capability_status;
+    let day = perf.map(|p| &p["windows"]["last_1d"]);
+    let succeeded = day.map_or(0, |d| d["succeeded"].as_u64().unwrap_or(0));
+    let failed = day.map_or(0, |d| d["failed"].as_u64().unwrap_or(0));
+    let text_samples = succeeded + failed;
+    let (calls, tool_samples) = tool_replies.unwrap_or((0, 0));
+    serde_json::json!({
+        "window": "last_1d",
+        "text": {
+            "status": capability_status(text_samples, succeeded),
+            "samples": text_samples,
+            "good": succeeded,
+        },
+        "client_tools": {
+            "status": capability_status(tool_samples, calls),
+            "samples": tool_samples,
+            "good": calls,
+        },
+    })
+}
+
 fn overall_status(entry: &serde_json::Value, perf: Option<&serde_json::Value>) -> &'static str {
     if entry["enabled"] != true {
         return "disabled";
@@ -375,6 +409,19 @@ mod provider_status_tests {
             "last_success_at_ms": success_at,
             "last_failure": {"at_ms": failure_at, "stage": "json_completion", "reason": "timeout", "outcome": "ambiguous_delivery"},
         })
+    }
+
+    #[test]
+    fn capabilities_follow_the_last_day_of_evidence() {
+        let day = json!({"windows": {"last_1d": {"succeeded": 9, "failed": 1}}});
+        let caps = capabilities(Some(&day), Some((1, 6)));
+        assert_eq!(caps["text"]["status"], "verified");
+        assert_eq!(caps["text"]["samples"], 10);
+        assert_eq!(caps["client_tools"]["status"], "degraded");
+        assert_eq!(caps["client_tools"]["good"], 1);
+        let none = capabilities(None, None);
+        assert_eq!(none["text"]["status"], "unknown");
+        assert_eq!(none["client_tools"]["status"], "unknown");
     }
 
     #[test]
