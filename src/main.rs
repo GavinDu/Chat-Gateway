@@ -440,6 +440,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/audit/requests", get(audit::list_handler))
         .route("/v1/audit/requests/:id", get(audit::get_handler))
+        .route("/v1/audit/ledger/:key", get(audit::ledger_handler))
         .route("/v1/audit/findings", get(audit::findings_handler))
         .route(
             "/v1/audit/findings/:fingerprint",
