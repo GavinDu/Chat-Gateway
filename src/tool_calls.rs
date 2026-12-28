@@ -794,8 +794,12 @@ struct Block {
     end: usize,
 }
 
-/// Fenced code blocks with their byte span (opening fence line through the
-/// closing fence line).
+/// Tags of the `<tool_call>{...}</tool_call>` call format (Hermes/Qwen).
+const TAG_OPEN: &str = "<tool_call>";
+const TAG_CLOSE: &str = "</tool_call>";
+
+/// Fenced code blocks, and `<tool_call>` blocks that start a line, with their
+/// byte span (opening line through the closing line).
 fn fenced_blocks(text: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut open: Option<(usize, String, String, usize)> = None; // start, fence, language, body start
@@ -805,6 +809,27 @@ fn fenced_blocks(text: &str) -> Vec<Block> {
         offset += line.len();
         let trimmed = line.trim();
         match &open {
+            None if trimmed.starts_with(TAG_OPEN) => {
+                // Qwen models are trained on `<tool_call>{...}</tool_call>`
+                // and have answered with one such call before a fenced one;
+                // it is a labelled call, in order with the fenced ones.
+                let after = line_start + (line.len() - line.trim_start().len()) + TAG_OPEN.len();
+                if let Some(close) = text[after..offset].find(TAG_CLOSE) {
+                    blocks.push(Block {
+                        language: FENCE_LANGUAGE.to_owned(),
+                        body: text[after..after + close].to_owned(),
+                        start: line_start,
+                        end: offset,
+                    });
+                } else {
+                    open = Some((
+                        line_start,
+                        TAG_CLOSE.to_owned(),
+                        FENCE_LANGUAGE.to_owned(),
+                        after,
+                    ));
+                }
+            }
             None => {
                 let ticks = trimmed.bytes().take_while(|b| *b == b'`').count();
                 if ticks >= 3 {
@@ -822,6 +847,17 @@ fn fenced_blocks(text: &str) -> Vec<Block> {
                         FENCE_LANGUAGE.to_owned(),
                         offset,
                     ));
+                }
+            }
+            Some((start, fence, language, body_start)) if fence == TAG_CLOSE => {
+                if let Some(close) = line.find(TAG_CLOSE) {
+                    blocks.push(Block {
+                        language: language.clone(),
+                        body: text[*body_start..line_start + close].to_owned(),
+                        start: *start,
+                        end: offset,
+                    });
+                    open = None;
                 }
             }
             Some((start, fence, language, body_start)) => {
@@ -1252,6 +1288,40 @@ mod tests {
         assert!(matches!(
             set.parse_reply("See this.```rust\nfn main() {}\n```"),
             ToolReply::Text
+        ));
+    }
+
+    #[test]
+    fn a_tagged_call_before_a_fenced_call_is_parsed_in_order() {
+        let definitions = json!([{"type": "function", "function": {"name": "shell"}}]);
+        let tools = ToolSet::from_request(Some(&definitions), None, Some(true))
+            .unwrap()
+            .unwrap();
+        // Live shape (Qwen, 2026-12-27): a tagged call, then a fenced one.
+        let answer = "<tool_call>\n{\"name\": \"shell\", \"arguments\": {\"command\": \"rm a.diff\"}}\n</tool_call>\n\n```tool_call\n{\"name\": \"shell\", \"arguments\": {\"command\": \"cargo test\"}}\n```";
+        match tools.parse_reply(answer) {
+            ToolReply::Calls { text, calls, .. } => {
+                assert_eq!(text, "");
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0].arguments["command"], "rm a.diff");
+                assert_eq!(calls[1].arguments["command"], "cargo test");
+            }
+            other => panic!("{other:?}"),
+        }
+        // One line, and a mention inside prose that stays text.
+        let one_line = "Removing it.\n<tool_call>{\"name\": \"shell\", \"arguments\": {\"command\": \"rm a.diff\"}}</tool_call>";
+        assert!(
+            matches!(tools.parse_reply(one_line), ToolReply::Calls { ref calls, .. } if calls.len() == 1)
+        );
+        let prose = "Models sometimes write <tool_call> tags in text.";
+        assert!(matches!(tools.parse_reply(prose), ToolReply::Text));
+        // An unknown tool in a tagged call is rejected like a fenced one.
+        let unknown = "<tool_call>\n{\"name\": \"nope\", \"arguments\": {}}\n</tool_call>";
+        assert!(matches!(
+            tools.parse_reply(unknown),
+            ToolReply::Invalid {
+                reason: "unknown_tool"
+            }
         ));
     }
 
