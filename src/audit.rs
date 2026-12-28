@@ -25,7 +25,7 @@
 //! responses) is stored ONLY here, owner-private like conversation memory.
 //! Logs stay content-free. `audit.capture_content: false` keeps metadata.
 mod findings;
-mod provider_stats;
+pub(crate) mod provider_stats;
 pub(crate) use provider_stats::WINDOWS as PROVIDER_WINDOWS;
 /// Performance per provider and its recent findings (`provider_report`).
 pub(crate) type ProviderReport = (BTreeMap<String, Value>, BTreeMap<String, Vec<Value>>);
@@ -620,6 +620,20 @@ impl AuditStore {
             .and_then(|connection| provider_stats::scorecard(&connection, now_ms))
             .map_err(|error| tracing::warn!(%error, "audit: scorecard failed"))
             .ok()
+    }
+
+    /// Client-tool answers per provider over the capability window:
+    /// (answers that called tools, all tool-enabled answers). Empty when the
+    /// audit store is disabled or unreadable.
+    pub(crate) fn tool_reply_counts(&self, now_ms: i64) -> BTreeMap<String, (u64, u64)> {
+        let Some(path) = self.db_path() else {
+            return BTreeMap::new();
+        };
+        self.flush();
+        read_connection(&path)
+            .and_then(|connection| provider_stats::tool_reply_counts(&connection, now_ms))
+            .map_err(|error| tracing::warn!(%error, "audit: tool reply counts failed"))
+            .unwrap_or_default()
     }
 
     fn db_path(&self) -> Option<PathBuf> {
@@ -1946,6 +1960,35 @@ mod tests {
             assert_eq!(w["classes"]["refused"], 1);
             assert_eq!(w["classes"]["client_disconnected"], 1);
         }
+    }
+
+    #[test]
+    fn tool_reply_counts_separate_tool_calls_from_other_tool_enabled_answers() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let trace = audit.begin(&request("req-t", None), b"{}").unwrap();
+        for (provider, outcome) in [
+            ("metaai", "calls"),
+            ("metaai", "calls"),
+            ("metaai", "text"),
+            ("gemini", "invalid"),
+        ] {
+            audit.span(
+                "req-t",
+                crate::tool_calls::TOOL_REPLY_SPAN,
+                Some(provider),
+                Some("a"),
+                json!({"outcome": outcome, "calls": 0}),
+            );
+        }
+        trace.finish("completed", b"{}", 2, false);
+        drop(trace);
+        let counts = audit.tool_reply_counts(now_ms());
+        assert_eq!(counts["metaai"], (2, 3));
+        assert_eq!(counts["gemini"], (0, 1));
+        assert_eq!(provider_stats::capability_status(3, 3), "unknown");
+        assert_eq!(provider_stats::capability_status(5, 4), "verified");
+        assert_eq!(provider_stats::capability_status(5, 3), "degraded");
     }
 
     #[test]

@@ -305,3 +305,46 @@ pub(crate) fn scorecard(connection: &Connection, now_ms: i64) -> rusqlite::Resul
         "definition": "answered_per_100 = answered / (answered + delivery_unknown + failed + gateway_abandoned) * 100 over primary and unlabelled chat requests; client_disconnected, refused and invalid_request are reported but not scored. Answered means a provider answer was delivered, not that the client's task succeeded.",
     }))
 }
+
+/// Window for capability evidence (product review 2026-12-27).
+pub(crate) const CAPABILITY_WINDOW_MS: i64 = 24 * 60 * 60_000;
+/// Fewer observations than this leave a capability `unknown`.
+pub(crate) const CAPABILITY_MIN_SAMPLES: u64 = 5;
+/// Share of good observations at or above which a capability is `verified`.
+pub(crate) const CAPABILITY_VERIFIED_RATE: f64 = 0.8;
+
+/// Evidence-derived status of one capability: `unknown` without enough
+/// observations, `verified` when most of them were good, else `degraded`.
+pub(crate) fn capability_status(samples: u64, good: u64) -> &'static str {
+    if samples < CAPABILITY_MIN_SAMPLES {
+        "unknown"
+    } else if good as f64 / samples as f64 >= CAPABILITY_VERIFIED_RATE {
+        "verified"
+    } else {
+        "degraded"
+    }
+}
+
+/// Client-tool answers per provider in the capability window: (answers that
+/// called the client's tools, all tool-enabled answers). Content-free.
+pub(crate) fn tool_reply_counts(
+    connection: &Connection,
+    now_ms: i64,
+) -> rusqlite::Result<BTreeMap<String, (u64, u64)>> {
+    let mut statement = connection.prepare(
+        "SELECT provider, json_extract(attrs, '$.outcome') FROM spans \
+         WHERE name = 'tool_reply' AND provider IS NOT NULL AND at_ms >= ?1",
+    )?;
+    let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut rows = statement.query(params![now_ms - CAPABILITY_WINDOW_MS])?;
+    while let Some(row) = rows.next()? {
+        let provider: String = row.get(0)?;
+        let outcome: Option<String> = row.get(1)?;
+        let entry = out.entry(provider).or_default();
+        entry.1 += 1;
+        if outcome.as_deref() == Some("calls") {
+            entry.0 += 1;
+        }
+    }
+    Ok(out)
+}
