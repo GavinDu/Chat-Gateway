@@ -1812,6 +1812,170 @@ pub(crate) async fn get_handler(
     }
 }
 
+/// Spans a ledger shows, and the only attribute keys it copies from them:
+/// all are counts, fixed labels, indices or client tool names.
+const LEDGER_SPANS: &[&str] = &[
+    "prompt_fitted",
+    "tool_results_compacted",
+    "attempt_dispatched",
+    "attempt_failed",
+    "attempt_response",
+    "tool_reply",
+];
+const LEDGER_ATTRS: &[&str] = &[
+    "stage",
+    "reason",
+    "outcome",
+    "prompt_bytes",
+    "content_bytes",
+    "limit_chars",
+    "original_chars",
+    "fitted_chars",
+    "omitted_messages",
+    "replayed_messages",
+    "omitted_ranges",
+    "shortened",
+    "tasks_shortened",
+    "chars_saved",
+    "tools_offered",
+    "calls",
+    "names",
+];
+const LEDGER_MAX_REQUESTS: i64 = 500;
+
+/// request_id, started_at_ms, duration_ms, status, http_status, outcome,
+/// request_kind, attempts, trail.
+type LedgerRow = (
+    String,
+    i64,
+    Option<i64>,
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+/// One session's execution ledger (product review 2026-12-27): every chat
+/// request carrying `key` as its OpenCode session, conversation or episode
+/// id, oldest first, with its outcome and the attempt, fitting and tool
+/// spans behind it. Built from the audit records; content-free.
+fn ledger(path: &FsPath, key: &str) -> rusqlite::Result<Value> {
+    let connection = read_connection(path)?;
+    let mut requests = connection.prepare(
+        "SELECT request_id, started_at_ms, duration_ms, status, http_status, outcome, \
+         request_kind, attempts, trail FROM requests \
+         WHERE path = '/v1/chat/completions' AND ( \
+         json_extract(request_headers, '$.\"x-opencode-session\"') = ?1 OR \
+         json_extract(request_headers, '$.\"x-chat-gateway-conversation-id\"') = ?1 OR \
+         json_extract(request_headers, '$.\"x-chat-gateway-episode-id\"') = ?1) \
+         ORDER BY started_at_ms, request_id LIMIT ?2",
+    )?;
+    let mut spans = connection.prepare(
+        "SELECT name, provider, at_ms, attrs FROM spans WHERE request_id = ?1 ORDER BY seq",
+    )?;
+    let rows: Vec<LedgerRow> = requests
+        .query_map(params![key, LEDGER_MAX_REQUESTS], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut classes: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut turns = Vec::with_capacity(rows.len());
+    for (id, started, duration, status, http, outcome, kind, attempts, trail) in rows {
+        let class = provider_stats::conversation_class(&status, outcome.as_deref());
+        *classes.entry(class).or_default() += 1;
+        let events: Vec<Value> = spans
+            .query_map(params![id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .filter(|(name, ..)| LEDGER_SPANS.contains(&name.as_str()))
+            .map(|(name, provider, at_ms, attrs)| {
+                let attrs: Value = attrs
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or(Value::Null);
+                let kept: serde_json::Map<String, Value> = LEDGER_ATTRS
+                    .iter()
+                    .filter_map(|key| {
+                        attrs
+                            .get(*key)
+                            .map(|value| ((*key).to_owned(), value.clone()))
+                    })
+                    .collect();
+                json!({"event": name, "provider": provider, "at_ms": at_ms, "attrs": kept})
+            })
+            .collect();
+        turns.push(json!({
+            "request_id": id,
+            "started_at_ms": started,
+            "duration_ms": duration,
+            "request_kind": kind,
+            "http_status": http,
+            "class": class,
+            "attempts": attempts,
+            "trail": trail,
+            "events": events,
+        }));
+    }
+    Ok(json!({
+        "key": key,
+        "requests": turns.len(),
+        "classes": classes,
+        "turns": turns,
+    }))
+}
+
+/// `GET /v1/audit/ledger/{key}`: one session's execution ledger by OpenCode
+/// session, conversation or episode id. Content-free.
+pub(crate) async fn ledger_handler(
+    State(state): State<Arc<crate::app_state::AppState>>,
+    Path(key): Path<String>,
+) -> Response {
+    if !id_shaped(&key) {
+        return crate::api::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_ledger_key",
+            "the ledger key must be a session, conversation or episode id",
+        );
+    }
+    let audit = state.audit.clone();
+    let Some(path) = audit.db_path() else {
+        return audit_unavailable();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        audit.flush();
+        ledger(&path, &key)
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) if body["requests"] == 0 => crate::api::api_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "ledger_not_found",
+            "no chat request carries that session, conversation or episode id",
+        ),
+        Ok(Ok(body)) => Json(body).into_response(),
+        _ => query_failed(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2690,5 +2854,64 @@ mod tests {
         assert!(!audited_path("/login/api/chatgpt/start"));
         assert!(!audited_path("/relay/v1/status"));
         assert!(!audited_path("/health"));
+    }
+
+    #[test]
+    fn a_ledger_lists_one_sessions_requests_in_order_with_content_free_events() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        for (id, outcome) in [("led-1", "success"), ("led-2", "delivery_unknown")] {
+            let trace = audit.begin(&request(id, None), b"{}").unwrap();
+            audit.annotate(id, |a| {
+                a.request_kind = Some("primary".into());
+                a.outcome = Some(outcome.into());
+                a.attempts = Some(1);
+            });
+            audit.span(
+                id,
+                "attempt_dispatched",
+                Some("metaai"),
+                Some("a"),
+                json!({"prompt_bytes": 10, "prompt": "secret text"}),
+            );
+            audit.span(
+                id,
+                "prompt_fitted",
+                Some("metaai"),
+                None,
+                json!({"omitted_messages": 2, "omitted_ranges": [[2, 3]]}),
+            );
+            audit.span(id, "unrelated_span", Some("metaai"), None, json!({"x": 1}));
+            trace.finish("completed", b"{}", 2, false);
+            drop(trace);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let other = Request::post("/v1/chat/completions")
+            .header("x-request-id", "led-other")
+            .header("x-chat-gateway-episode-id", "another-episode")
+            .body(Body::empty())
+            .unwrap();
+        audit
+            .begin(&other, b"{}")
+            .unwrap()
+            .finish("completed", b"{}", 2, false);
+        audit.flush();
+
+        let body = ledger(&dir.join("audit.sqlite3"), "ep-1:a.b_c").unwrap();
+        assert_eq!(body["requests"], 2);
+        assert_eq!(body["classes"]["answered"], 1);
+        assert_eq!(body["classes"]["delivery_unknown"], 1);
+        let turns = body["turns"].as_array().unwrap();
+        assert_eq!(turns[0]["request_id"], "led-1");
+        assert_eq!(turns[1]["class"], "delivery_unknown");
+        let events = turns[0]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "only ledger spans: {events:?}");
+        assert_eq!(events[0]["attrs"]["prompt_bytes"], 10);
+        assert!(
+            events[0]["attrs"].get("prompt").is_none(),
+            "unlisted keys never copied"
+        );
+        assert_eq!(events[1]["attrs"]["omitted_ranges"], json!([[2, 3]]));
+        assert!(!body.to_string().contains("secret text"));
     }
 }
