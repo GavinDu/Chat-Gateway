@@ -37,6 +37,43 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(len(triage.select_candidates([grown], state, 10_000, 3, 5_000)), 1)
 
 
+class IncidentTests(unittest.TestCase):
+    def finding(self, fingerprint, kind, signature, occurrences):
+        return dict(FINDING, fingerprint=fingerprint, kind=kind, signature=signature, occurrences=occurrences)
+
+    def test_findings_about_one_provider_form_one_incident(self):
+        limited = self.finding("a1", "attempt", {"provider": "lumo", "stage": "json_completion", "reason": "usage_limited"}, 5)
+        disabled = self.finding("a2", "attempt", {"provider": "lumo", "stage": "first_stream_event", "reason": "send_disabled"}, 9)
+        degraded = self.finding("t1", "telemetry", {"detector": "provider_session_unusable", "provider": "lumo", "state": "degraded"}, 2)
+        other = self.finding("q1", "attempt", {"provider": "qwen", "stage": "first_stream_event", "reason": "timeout"}, 3)
+        incidents = triage.cluster([limited, disabled, degraded, other])
+        self.assertEqual([i["key"] for i in incidents], ["provider:lumo", "provider:qwen"])
+        self.assertEqual([f["fingerprint"] for f in incidents[0]["members"]], ["a2", "a1", "t1"])
+        self.assertEqual(incidents[0]["occurrences"], 16)
+        self.assertEqual(triage.incident_marker("provider:lumo"), "incident:provider:lumo")
+        self.assertEqual(
+            triage.incident_title(incidents[0]),
+            "[auto-detected] incident: lumo (send_disabled, usage_limited, degraded)",
+        )
+
+    def test_request_findings_stay_their_own_incident_with_their_legacy_marker(self):
+        request = self.finding("r1", "request", {"status": "200", "path": "/v1/chat/completions", "reason": "client_disconnected"}, 4)
+        incidents = triage.cluster([request])
+        self.assertEqual(triage.incident_marker(incidents[0]["key"]), triage.marker("r1"))
+        self.assertEqual(triage.incident_title(incidents[0]), triage.issue_title(request))
+        self.assertEqual(triage.incident_body(incidents[0], None), triage.issue_body(request, None))
+
+    def test_incident_body_lists_every_member_safely_and_carries_the_incident_marker(self):
+        hostile = self.finding("h1", "attempt", {"provider": "lumo", "stage": "x", "reason": "<script>alert(1)</script>"}, 3)
+        plain = self.finding("h2", "attempt", {"provider": "lumo", "stage": "y", "reason": "timeout"}, 7)
+        body = triage.incident_body(triage.cluster([hostile, plain])[0], None, note="n")
+        self.assertNotIn("<script>", body)
+        self.assertIn("`GET /v1/audit/findings/h1`", body)
+        self.assertIn("`GET /v1/audit/findings/h2`", body)
+        self.assertIn("Total occurrences: **10**", body)
+        self.assertTrue(body.rstrip().endswith("<!-- incident:provider:lumo -->"))
+
+
 class LeakTests(unittest.TestCase):
     EVIDENCE = ["SYNTHETIC user asked how to rotate the staging database password tonight"]
 

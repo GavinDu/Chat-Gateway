@@ -11,9 +11,12 @@ For each finding that recurs (GET /v1/audit/findings) the script:
 3. leak-checks the diagnosis against the evidence content, because the
    repository is public: any run of LEAK_NGRAM words shared with a prompt,
    response or capture withholds the diagnosis;
-4. files a GitHub issue per fingerprint, or comments on the open one. A
-   fingerprint whose issue was closed and that recurs gets a new issue that
-   names the old one.
+4. groups the findings into incidents and files one GitHub issue per
+   incident, or comments on the open one (#2249). Attempt and telemetry
+   findings about one provider usually share one cause (a sign-out, a usage
+   limit, a challenge), so they form one incident per provider; any other
+   finding is its own incident. An incident whose issue was closed and that
+   recurs gets a new issue that names the old one.
 
 Issues are built only from content-free fields: the fingerprint, signature
 tokens, counts, times, sample request ids and numeric detail. The default is
@@ -86,6 +89,35 @@ def select_candidates(findings, state, now_ms, min_occurrences, renotify_ms, ign
             chosen.append(finding)
     chosen.sort(key=lambda f: (-f["occurrences"], f["fingerprint"]))
     return chosen
+
+
+def incident_key(finding: dict) -> str:
+    """Attempt and telemetry findings about one provider share an incident;
+    any other finding is its own incident, keyed as its legacy marker so its
+    existing issue keeps receiving the comments."""
+    provider = (finding.get("signature") or {}).get("provider")
+    if finding.get("kind") in ("attempt", "telemetry") and provider:
+        return f"provider:{safe(provider)}"
+    return marker(finding.get("fingerprint", ""))
+
+
+def incident_marker(key: str) -> str:
+    return key if key.startswith("finding:") else f"incident:{key}"
+
+
+def cluster(findings) -> list[dict]:
+    """Incidents, largest first; members largest first."""
+    groups: dict[str, list[dict]] = {}
+    for finding in findings:
+        groups.setdefault(incident_key(finding), []).append(finding)
+    incidents = []
+    for key, members in groups.items():
+        members.sort(key=lambda f: (-f.get("occurrences", 0), f["fingerprint"]))
+        incidents.append(
+            {"key": key, "members": members, "occurrences": sum(f.get("occurrences", 0) for f in members)}
+        )
+    incidents.sort(key=lambda incident: (-incident["occurrences"], incident["key"]))
+    return incidents
 
 
 def evidence_texts(value) -> list[str]:
@@ -214,6 +246,20 @@ def marker(fingerprint: str) -> str:
     return f"finding:{safe(fingerprint)}"
 
 
+def incident_title(incident: dict) -> str:
+    members = incident["members"]
+    if incident["key"].startswith("finding:"):
+        return issue_title(members[0])
+    provider = safe((members[0].get("signature") or {}).get("provider"))
+    causes = []
+    for finding in members:
+        signature = finding.get("signature") or {}
+        cause = safe(signature.get("reason") or signature.get("state") or signature.get("detector"))
+        if cause and cause not in causes:
+            causes.append(cause)
+    return f"[auto-detected] incident: {provider} ({', '.join(causes)})"[:200]
+
+
 def issue_body(finding: dict, diagnosis, note: str = "", previous=None) -> str:
     signature = finding.get("signature") or {}
     rows = "\n".join(
@@ -263,6 +309,54 @@ def issue_body(finding: dict, diagnosis, note: str = "", previous=None) -> str:
     return "\n".join(lines)
 
 
+def incident_body(incident: dict, diagnosis, note: str = "", previous=None) -> str:
+    members = incident["members"]
+    if incident["key"].startswith("finding:"):
+        return issue_body(members[0], diagnosis, note, previous)
+    provider = safe((members[0].get("signature") or {}).get("provider"))
+    lines = [
+        "Detected automatically from the gateway's own audit records and telemetry (#1971).",
+        f"One incident for provider `{provider}`: its findings below usually share one cause (#2249).",
+        "",
+        "| Kind | Signature | Occurrences | First seen | Last seen |",
+        "|---|---|---|---|---|",
+    ]
+    for finding in members:
+        signature = finding.get("signature") or {}
+        parts = " / ".join(
+            f"{safe(key)}={safe(signature[key])}" for key in sorted(signature) if signature[key] is not None
+        )
+        lines.append(
+            f"| `{safe(finding.get('kind'))}` | `{parts}` | {int(finding.get('occurrences', 0))} "
+            f"| {_utc(finding.get('first_seen_ms'))} | {_utc(finding.get('last_seen_ms'))} |"
+        )
+    lines += ["", f"- Total occurrences: **{int(incident['occurrences'])}**"]
+    samples = ", ".join(f"`{safe(sample)}`" for sample in members[0].get("sample_request_ids") or [])
+    if samples:
+        lines.append(f"- Sample request ids (owner-private evidence): {samples}")
+    if previous:
+        lines.append(f"- Recurred after #{int(previous)} was closed.")
+    lines.append("")
+    if diagnosis:
+        lines += [
+            "### Model diagnosis of the largest finding (gateway's own model, read-only, leak-checked)",
+            f"- Cause: {diagnosis['cause'] or '-'}",
+            f"- Component: {diagnosis['component'] or '-'}",
+            f"- Next check: {diagnosis['next_check'] or '-'}",
+            f"- Confidence: {diagnosis['confidence'] or '-'}",
+            "",
+        ]
+    elif note:
+        lines += [f"_{note}_", ""]
+    lines.append(
+        "Evidence: "
+        + ", ".join(f"`GET /v1/audit/findings/{safe(f.get('fingerprint'))}`" for f in members)
+        + " on the gateway (owner-private)."
+    )
+    lines += ["", f"<!-- {incident_marker(incident['key'])} -->"]
+    return "\n".join(lines)
+
+
 # ------------------------------------------------------------- side effects
 
 
@@ -309,10 +403,15 @@ def gh(*args) -> str:
 
 def find_issue(fingerprint):
     """(number, state) of the newest issue carrying this finding's marker."""
+    return find_issue_by_marker(marker(fingerprint))
+
+
+def find_issue_by_marker(text):
+    """(number, state) of the newest issue carrying this marker."""
     found = json.loads(
         gh(
             "issue", "list", "--state", "all", "--limit", "5",
-            "--search", f'"{marker(fingerprint)}" in:body',
+            "--search", f'"{text}" in:body',
             "--json", "number,state",
         )
     )
@@ -361,20 +460,24 @@ def main(argv=None) -> int:
     findings = gateway.findings(now_ms - int(args.since_hours * 3_600_000))
     candidates = select_candidates(
         findings, state, now_ms, args.min_occurrences, int(args.renotify_hours * 3_600_000)
-    )[: args.max_issues]
-    print(f"{len(findings)} findings, {len(candidates)} to report", file=sys.stderr)
+    )
+    incidents = cluster(candidates)[: args.max_issues]
+    print(
+        f"{len(findings)} findings, {len(candidates)} to report in {len(incidents)} incidents",
+        file=sys.stderr,
+    )
 
     asked = False
-    for finding in candidates:
-        fingerprint = finding["fingerprint"]
+    for incident in incidents:
+        lead = incident["members"][0]
         diagnosis, note = None, ""
         if not args.no_model:
             if asked:
                 time.sleep(MODEL_PACING_SECONDS)
             asked = True
             try:
-                bundle = gateway.bundle(fingerprint)
-                answer = gateway.ask(args.model, analyst_prompt(finding, bundle, str(uuid.uuid4())))
+                bundle = gateway.bundle(lead["fingerprint"])
+                answer = gateway.ask(args.model, analyst_prompt(lead, bundle, str(uuid.uuid4())))
                 diagnosis = parse_diagnosis(answer)
                 texts = evidence_texts(bundle.get("samples", []))
                 if diagnosis is None:
@@ -383,11 +486,11 @@ def main(argv=None) -> int:
                     diagnosis, note = None, "Model diagnosis withheld: it repeated evidence content."
             except (urllib.error.URLError, OSError, KeyError, ValueError) as error:
                 note = f"Model diagnosis unavailable ({type(error).__name__})."
-        existing = find_issue(fingerprint) if args.file else None
+        existing = find_issue_by_marker(incident_marker(incident["key"])) if args.file else None
         previous = existing[0] if existing and existing[1] != "OPEN" else None
-        body = issue_body(finding, diagnosis, note, previous)
+        body = incident_body(incident, diagnosis, note, previous)
         if not args.file:
-            print(f"--- would {'comment on #%d' % existing[0] if existing and not previous else 'file'}: {issue_title(finding)}\n{body}\n")
+            print(f"--- would {'comment on #%d' % existing[0] if existing and not previous else 'file'}: {incident_title(incident)}\n{body}\n")
             continue
         if existing and not previous:
             gh("issue", "comment", str(existing[0]), "--body", body)
@@ -398,14 +501,15 @@ def main(argv=None) -> int:
                  "--description", "Filed by scripts/audit_triage.py from gateway findings"],
                 capture_output=True,
             )
-            url = gh("issue", "create", "--title", issue_title(finding), "--body", body, "--label", LABEL).strip()
+            url = gh("issue", "create", "--title", incident_title(incident), "--body", body, "--label", LABEL).strip()
             number = int(url.rsplit("/", 1)[-1])
-        print(f"{fingerprint}: #{number}", file=sys.stderr)
-        state[fingerprint] = {
-            "issue": number,
-            "occurrences": finding["occurrences"],
-            "reported_ms": now_ms,
-        }
+        print(f"{incident['key']}: #{number}", file=sys.stderr)
+        for finding in incident["members"]:
+            state[finding["fingerprint"]] = {
+                "issue": number,
+                "occurrences": finding["occurrences"],
+                "reported_ms": now_ms,
+            }
         save_state(args.state, state)
     return 0
 
