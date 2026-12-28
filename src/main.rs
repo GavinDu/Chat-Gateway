@@ -431,6 +431,7 @@ async fn main() -> anyhow::Result<()> {
             "/v1/admin/provider-status",
             get(api::health::provider_status),
         )
+        .route("/v1/admin/scorecard", get(api::health::scorecard))
         .route(
             "/v1/admin/providers/:provider/reset",
             post(reset_provider_for_retry),

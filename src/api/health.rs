@@ -85,6 +85,29 @@ pub(crate) struct ProviderStatusQuery {
 /// issue in one line, and its performance in the last 10 minutes, hour and
 /// day and over all retained history (`average`). Content-free: counts,
 /// failure labels and timings from the audit, never prompts or replies.
+/// `GET /v1/admin/scorecard`: answered conversations per 100, by window,
+/// from the audit records (product review 2026-12-27). Content-free.
+pub(crate) async fn scorecard(State(state): State<Arc<AppState>>) -> Response {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let audit = state.audit.clone();
+    match tokio::task::spawn_blocking(move || audit.scorecard(now_ms))
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(mut card) => {
+            card["generated_at_ms"] = serde_json::json!(now_ms);
+            axum::Json(card).into_response()
+        }
+        None => crate::api::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "audit_unavailable",
+            "the audit store is disabled or unreadable",
+        ),
+    }
+}
+
 pub(crate) async fn provider_status(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<ProviderStatusQuery>,
