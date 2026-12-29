@@ -2276,6 +2276,8 @@ mod tests {
         );
         trace.finish("completed", b"{}", 2, false);
         drop(trace);
+        // The spans must be stored before their times are rewritten below.
+        audit.flush();
         // The first attempt was sent 12 minutes ago and answered just now;
         // the second was sent 11 minutes ago and failed just now.
         let now = now_ms();
