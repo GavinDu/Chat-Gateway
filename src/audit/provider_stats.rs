@@ -93,8 +93,11 @@ pub(crate) fn provider_stats(
         "SELECT provider, name, at_ms, json_extract(attrs, '$.stage'), \
          json_extract(attrs, '$.reason'), json_extract(attrs, '$.outcome'), \
          json_extract(attrs, '$.observed_terminal'), json_extract(attrs, '$.elapsed_ms'), \
-         json_extract(attrs, '$.first_observed_ms') \
-         FROM spans WHERE provider IS NOT NULL AND name IN \
+         json_extract(attrs, '$.first_observed_ms'), \
+         COALESCE((SELECT MAX(d.at_ms) FROM spans d WHERE d.request_id = s.request_id \
+          AND d.provider = s.provider AND d.name = 'attempt_dispatched' \
+          AND d.seq <= s.seq), s.at_ms) \
+         FROM spans s WHERE provider IS NOT NULL AND name IN \
          ('attempt_dispatched', 'attempt_response', 'attempt_failed', 'reducer_finished')",
     )?;
     let mut rows = statement.query(params![])?;
@@ -109,6 +112,11 @@ pub(crate) fn provider_stats(
         let terminal: Option<String> = row.get(6)?;
         let elapsed: Option<i64> = row.get(7)?;
         let first: Option<i64> = row.get(8)?;
+        // Windows count an outcome and its timings at its attempt's dispatch
+        // time, so an attempt that crosses a window edge is either wholly in
+        // the window or wholly out of it (#2174). Admission skips have no
+        // dispatch and keep their own time.
+        let dispatched_ms: i64 = row.get(9)?;
         let entry = providers.entry(provider).or_insert_with(|| Provider {
             windows: (0..=WINDOWS.len()).map(|_| Window::default()).collect(),
             ..Provider::default()
@@ -130,7 +138,8 @@ pub(crate) fn provider_stats(
             }
             _ => {}
         }
-        let age = now_ms - at_ms;
+        let skipped = name == "attempt_failed" && stage.as_deref() == Some(SKIP_STAGE);
+        let age = now_ms - if skipped { at_ms } else { dispatched_ms };
         for (index, window) in entry.windows.iter_mut().enumerate() {
             if WINDOWS.get(index).is_some_and(|(_, span)| age > *span) {
                 continue;
