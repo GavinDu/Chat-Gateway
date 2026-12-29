@@ -2247,6 +2247,70 @@ mod tests {
     }
 
     #[test]
+    fn provider_windows_count_an_outcome_at_its_attempts_dispatch_time() {
+        let dir = temp_dir();
+        let audit = store(&dir);
+        let trace = audit
+            .begin(
+                &request("req-edge", None),
+                br#"{"model":"auto","messages":[]}"#,
+            )
+            .unwrap();
+        let span = |name: &str, attrs: Value| {
+            audit.span("req-edge", name, Some("qwen"), Some("a"), attrs);
+        };
+        span("attempt_dispatched", json!({}));
+        span(
+            "reducer_finished",
+            json!({"observed_terminal": "Done", "elapsed_ms": 700_000, "first_observed_ms": 650_000}),
+        );
+        span("attempt_response", json!({"content_bytes": 5}));
+        span("attempt_dispatched", json!({}));
+        span(
+            "attempt_failed",
+            json!({"stage": "first_stream_event", "reason": "timeout"}),
+        );
+        span(
+            "attempt_failed",
+            json!({"stage": "candidate_admission", "reason": "provider_busy"}),
+        );
+        trace.finish("completed", b"{}", 2, false);
+        drop(trace);
+        // The first attempt was sent 12 minutes ago and answered just now;
+        // the second was sent 11 minutes ago and failed just now.
+        let now = now_ms();
+        let connection = Connection::open(dir.join("audit.sqlite3")).unwrap();
+        connection
+            .execute(
+                "UPDATE spans SET at_ms = ?1 - CASE seq \
+                 WHEN (SELECT MIN(seq) FROM spans WHERE name = 'attempt_dispatched') \
+                 THEN 720000 ELSE 660000 END \
+                 WHERE request_id = 'req-edge' AND name = 'attempt_dispatched'",
+                params![now],
+            )
+            .unwrap();
+        drop(connection);
+
+        let (stats, _) = audit.provider_report(now).unwrap();
+        let ten = &stats["qwen"]["windows"]["last_10m"];
+        assert_eq!(ten["attempts"], 0);
+        assert_eq!(ten["succeeded"], 0);
+        assert_eq!(ten["failed"], 0);
+        assert_eq!(ten["total_ms"]["samples"], 0);
+        assert_eq!(
+            ten["skipped"], 1,
+            "a skip has no dispatch and keeps its own time"
+        );
+        let hour = &stats["qwen"]["windows"]["last_1h"];
+        assert_eq!(hour["attempts"], 2);
+        assert_eq!(hour["succeeded"], 1);
+        assert_eq!(hour["failed"], 1);
+        assert_eq!(hour["total_ms"]["samples"], 1);
+        assert_eq!(hour["failures_by_reason"]["timeout"], 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn spans_are_read_back_by_name_and_time() {
         let dir = temp_dir();
         let audit = store(&dir);
