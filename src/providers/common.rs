@@ -2812,6 +2812,77 @@ mod pointer_inert_composer_ancestors_tests {
     }
 
     #[tokio::test]
+    async fn lexical_editor_receives_the_prompt_through_its_paste_handler() {
+        // Gemini's Lexical composer (#2275): a paste handler that inserts
+        // text/plain as one paragraph per line, as Lexical does.
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="x" data-test-id="prompt-input" data-lexical-editor="true" contenteditable="true" role="textbox" style="white-space: pre-wrap"><p><br></p></div>
+            <script>
+              window.pastes = 0;
+              window.selectionChanges = 0;
+              document.addEventListener('selectionchange', () => { window.selectionChanges++; });
+              const x = document.getElementById('x');
+              x.addEventListener('paste', e => {
+                e.preventDefault();
+                window.pastes++;
+                const text = e.clipboardData.getData('text/plain');
+                x.replaceChildren(...text.split('\n').map(line => {
+                  const p = document.createElement('p');
+                  if (line) p.textContent = line; else p.appendChild(document.createElement('br'));
+                  return p;
+                }));
+              });
+            </script>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let prompt = "first line\n\n    indented \"quoted\" line";
+        let typed = super::human_type_with_provider(&mut page, &["#x"], prompt, None).await;
+        assert!(typed.is_ok(), "{typed:?}");
+        assert_eq!(page.evaluate("window.pastes").as_f64(), Some(1.0));
+        assert!(
+            page.evaluate("window.selectionChanges")
+                .as_f64()
+                .unwrap_or(0.0)
+                >= 1.0
+        );
+        assert_eq!(
+            page.evaluate("document.querySelectorAll('#x p').length")
+                .as_f64(),
+            Some(3.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_editor_that_ignores_the_paste_is_rejected() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = r#"<html><body>
+            <div id="x" data-lexical-editor="true" contenteditable="true" role="textbox"><p><br></p></div>
+        </body></html>"#;
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let error = super::human_type_with_provider(&mut page, &["#x"], "one\ntwo", None)
+            .await
+            .unwrap_err();
+        assert!(error
+            .downcast_ref::<super::ProviderComposerInputRejectedError>()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn quill_editor_that_discards_the_blocks_is_rejected() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
@@ -4083,8 +4154,29 @@ async fn prepare_typing<'a>(
     // Quill's mutation observer adopts the blocks into its model, exactly
     // as it does for native typing. The caller drives the page before exact
     // draft verification decides.
+    //
+    // Gemini replaced Quill with a Lexical editor (#2275): Lexical reverts
+    // DOM edits it did not make, so line blocks cannot work there. Its paste
+    // handler inserts text/plain as its own paragraphs (the path Meta AI's
+    // Lexical composer already uses). Lexical syncs its selection from the
+    // DOM on selectionchange, so announce the range selected above first.
+    // Exact draft verification still decides.
     let gemini_paste_js = format!(
-        r#"if (el.matches('.ql-editor')) {{
+        r#"if (el.getAttribute('data-lexical-editor') === 'true') {{
+            try {{
+                document.dispatchEvent(new Event('selectionchange'));
+                const whole = {text};
+                const clipboard = {{
+                    types: ['text/plain'], files: [], items: [],
+                    getData(kind) {{ return kind === 'text/plain' || kind === 'Text' ? whole : ''; }}
+                }};
+                const paste = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, composed: true }});
+                Object.defineProperty(paste, 'clipboardData', {{ value: clipboard }});
+                if (!el.dispatchEvent(paste)) return 'pasted';
+            }} catch (_) {{}}
+            return 'editor-unsupported';
+        }}
+        if (el.matches('.ql-editor')) {{
             try {{
                 const whole = {text};
                 const doc = el.ownerDocument;
