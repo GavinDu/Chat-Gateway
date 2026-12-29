@@ -6958,6 +6958,67 @@ pub(crate) const COMPOSER_WAIT_PAGE_STATE_JS: &str = r#"(() => { try {
 
 /// Wait for the input, type the prompt, click send (v1 send steps 1-3;
 /// the response stream is polled by providers::run_send).
+/// ChatGPT's composer pacing notice (#2269): a visible status message inside
+/// the composer form that asks to try again later, shown while Send stays
+/// unavailable. Only a boolean leaves the page; the notice text is never
+/// retained or exposed.
+pub(crate) fn chatgpt_composer_pacing_notice(page: &Page) -> bool {
+    page.evaluate(
+        r#"(() => {
+            for (const el of document.querySelectorAll('form[data-chatgpt-composer] [role="status"]')) {
+                if (el.closest('[hidden], [aria-hidden="true"]')) continue;
+                if (el.getClientRects().length === 0) continue;
+                if (/try again/i.test(el.textContent || "")) return true;
+            }
+            return false;
+        })()"#,
+    )
+    .as_bool()
+        == Some(true)
+}
+
+#[cfg(test)]
+mod chatgpt_pacing_notice_tests {
+    use super::chatgpt_composer_pacing_notice;
+
+    async fn page_with(body: &str) -> (obscura_core::Browser, obscura_core::Page) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let html = format!("<html><body>{body}</body></html>");
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        (browser, page)
+    }
+
+    #[tokio::test]
+    async fn detects_visible_try_again_status_in_the_composer() {
+        let (_browser, page) = page_with(
+            r#"<form data-chatgpt-composer=""><aside role="status"><div>Synthetic pacing notice. Try again in 3 minutes.</div></aside><textarea></textarea><button disabled>Send</button></form>"#,
+        )
+        .await;
+        assert!(chatgpt_composer_pacing_notice(&page));
+    }
+
+    #[tokio::test]
+    async fn ignores_other_hidden_or_outside_status_messages() {
+        for body in [
+            r#"<form data-chatgpt-composer=""><aside role="status">Synthetic upgrade offer</aside></form>"#,
+            r#"<form data-chatgpt-composer=""><aside role="status" hidden>Try again in 3 minutes.</aside></form>"#,
+            r#"<form data-chatgpt-composer=""><div aria-hidden="true"><aside role="status">Try again in 3 minutes.</aside></div></form>"#,
+            r#"<aside role="status">Try again in 3 minutes.</aside><form data-chatgpt-composer=""></form>"#,
+            r#"<form><aside role="status">Try again in 3 minutes.</aside></form>"#,
+        ] {
+            let (_browser, page) = page_with(body).await;
+            assert!(!chatgpt_composer_pacing_notice(&page), "{body}");
+        }
+    }
+}
+
 pub async fn send_prompt(
     provider: &str,
     page: &mut Page,
@@ -7116,14 +7177,28 @@ pub async fn send_prompt(
             )
             .await
         };
-        result.inspect_err(|_| {
+        if let Err(error) = result {
             tracing::warn!(
                 provider = provider,
                 stage = "send_control",
                 outcome = "unavailable_or_rejected",
                 "provider composer diagnostic"
             );
-        })?;
+            // ChatGPT paces a busy account with a "try again in N minutes"
+            // notice above the composer and keeps Send unavailable (#2269).
+            // Honour it as a provider block (long backoff, failover), never
+            // retry into it every few seconds (#1873).
+            if provider == "chatgpt" && chatgpt_composer_pacing_notice(page) {
+                tracing::warn!(
+                    provider = provider,
+                    stage = "send_control",
+                    outcome = "pacing_notice",
+                    "provider composer diagnostic"
+                );
+                return Err(anyhow::Error::new(ProviderBlockedError::new(provider)));
+            }
+            return Err(error);
+        }
     } else if matches!(provider, "perplexity" | "manus") {
         click_send_or_enter_checked_with_unique_composer(
             page,
