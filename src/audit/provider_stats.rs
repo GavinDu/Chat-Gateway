@@ -90,12 +90,18 @@ pub(crate) fn provider_stats(
     now_ms: i64,
 ) -> rusqlite::Result<BTreeMap<String, Value>> {
     let mut statement = connection.prepare(
-        "SELECT provider, name, at_ms, json_extract(attrs, '$.stage'), \
-         json_extract(attrs, '$.reason'), json_extract(attrs, '$.outcome'), \
-         json_extract(attrs, '$.observed_terminal'), json_extract(attrs, '$.elapsed_ms'), \
-         json_extract(attrs, '$.first_observed_ms'), request_id \
-         FROM spans WHERE provider IS NOT NULL AND name IN \
-         ('attempt_dispatched', 'attempt_response', 'attempt_failed', 'reducer_finished') \
+        // Dispatch and response spans hold the prompt and the reply; only
+        // their time is used here, so their attributes are never parsed
+        // (parsing them made the status call take about 0.5 s).
+        "SELECT provider, name, at_ms, json_extract(a, '$.stage'), \
+         json_extract(a, '$.reason'), json_extract(a, '$.outcome'), \
+         json_extract(a, '$.observed_terminal'), json_extract(a, '$.elapsed_ms'), \
+         json_extract(a, '$.first_observed_ms'), request_id \
+         FROM (SELECT provider, name, at_ms, request_id, seq, \
+          CASE WHEN name IN ('attempt_dispatched', 'attempt_response') THEN '{}' \
+          ELSE attrs END AS a \
+          FROM spans WHERE provider IS NOT NULL AND name IN \
+          ('attempt_dispatched', 'attempt_response', 'attempt_failed', 'reducer_finished')) \
          ORDER BY request_id, seq",
     )?;
     let mut rows = statement.query(params![])?;
