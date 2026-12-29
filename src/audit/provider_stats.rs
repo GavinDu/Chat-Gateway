@@ -2,7 +2,7 @@
 //! API. Content-free: counts, failure labels and timings only.
 use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Reported windows; `average` covers everything the audit still retains.
 pub(crate) const WINDOWS: [(&str, i64); 3] = [
@@ -101,14 +101,14 @@ pub(crate) fn provider_stats(
           CASE WHEN name IN ('attempt_dispatched', 'attempt_response') THEN '{}' \
           ELSE attrs END AS a \
           FROM spans WHERE provider IS NOT NULL AND name IN \
-          ('attempt_dispatched', 'attempt_response', 'attempt_failed', 'reducer_finished')) \
-         ORDER BY request_id, seq",
+          ('attempt_dispatched', 'attempt_response', 'attempt_failed', 'reducer_finished'))",
     )?;
     let mut rows = statement.query(params![])?;
     let mut providers: BTreeMap<String, Provider> = BTreeMap::new();
-    // The latest dispatch time per provider within the current request.
-    let mut request = String::new();
-    let mut dispatches: BTreeMap<String, i64> = BTreeMap::new();
+    // The latest dispatch time per (request, provider). Spans are stored in
+    // the order they happen, so a dispatch is read before its outcomes; no
+    // ORDER BY (an index-order scan made the status call about 0.5 s).
+    let mut dispatches: HashMap<(String, String), i64> = HashMap::new();
     while let Some(row) = rows.next()? {
         let provider: String = row.get(0)?;
         let name: String = row.get(1)?;
@@ -123,15 +123,13 @@ pub(crate) fn provider_stats(
         // time, so an attempt that crosses a window edge is either wholly in
         // the window or wholly out of it (#2174). Admission skips have no
         // dispatch and keep their own time.
-        let request_id: String = row.get(9)?;
-        if request_id != request {
-            request = request_id;
-            dispatches.clear();
-        }
-        if name == "attempt_dispatched" {
-            dispatches.insert(provider.clone(), at_ms);
-        }
-        let dispatched_ms = dispatches.get(&provider).copied().unwrap_or(at_ms);
+        let key = (row.get::<_, String>(9)?, provider.clone());
+        let dispatched_ms = if name == "attempt_dispatched" {
+            dispatches.insert(key, at_ms);
+            at_ms
+        } else {
+            dispatches.get(&key).copied().unwrap_or(at_ms)
+        };
         let entry = providers.entry(provider).or_insert_with(|| Provider {
             windows: (0..=WINDOWS.len()).map(|_| Window::default()).collect(),
             ..Provider::default()
