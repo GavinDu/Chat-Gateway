@@ -6,6 +6,7 @@ selectors:
     - 'mat-select'
     - 'text:button=Gemini'
   input:
+    - 'div[data-test-id="prompt-input"][contenteditable="true"]'
     - 'rich-textarea[aria-label]'
     - 'div[contenteditable="true"][role="textbox"]'
     - 'div[contenteditable="true"]'
