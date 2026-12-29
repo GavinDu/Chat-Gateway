@@ -2529,13 +2529,20 @@ pub(super) fn browser_thread(
                                 observation::stage(Stage::ComposerReady);
                                 let composer_timer = Timer::start(Step::ComposerReady);
                                 let Some(composer) = send_unless_disconnected(&chunks,
-                                    providers::common::wait_for_selector(&mut page, &adapter.effective_selectors().input_refs(), 15_000)).await else {
+                                    providers::common::wait_for_selector(&mut page, &adapter.effective_selectors().input_refs(), providers::common::COMPOSER_READY_TIMEOUT_MS)).await else {
                                     trace.record("composer_wait_consumer_closed", page_id);
                                     return;
                                 };
                                 drop(composer_timer);
                                 if let Err(error) = composer {
                                     trace.record("composer_wait_failed", page_id);
+                                    // #2278: keep the page as it was when the wait
+                                    // gave up (only when raw capture is enabled).
+                                    crate::browser::raw_capture::capture_dom_snapshot(
+                                        &page,
+                                        provider,
+                                        "composer_wait_failed",
+                                    );
                                     let classified = report_composer_preflight_failure(
                                         provider.name(),
                                         &page,

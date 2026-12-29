@@ -3041,6 +3041,28 @@ mod visible_composer_tests {
     use super::{click_send_or_enter, visible_composer_exists};
 
     #[tokio::test]
+    async fn composer_rejection_facts_describe_the_editor_without_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html><body><div id=c class=ql-editor contenteditable=true role=textbox><p>secret-draft-text</p></div></body></html>")
+            .await
+            .unwrap();
+        let facts = super::composer_rejection_facts(&page, "#c");
+        let value: serde_json::Value = serde_json::from_str(&facts).unwrap();
+        assert_eq!(value["found"], true, "{facts}");
+        assert_eq!(value["tag"], "div");
+        assert_eq!(value["qlEditor"], true);
+        assert_eq!(value["role"], "textbox");
+        assert_eq!(value["children"], 1);
+        assert!(!facts.contains("secret"), "{facts}");
+        let missing = super::composer_rejection_facts(&page, "#absent");
+        assert!(missing.contains("\"found\":false"), "{missing}");
+    }
+
+    #[tokio::test]
     async fn composer_candidate_report_names_failing_checks_without_content() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
@@ -3508,6 +3530,12 @@ pub(crate) async fn drive_page_timed(
     let _timer = StepTimer::start(sleep);
     tokio::time::sleep_until(deadline).await;
 }
+
+/// How long a provider page may take to show an actionable composer.
+/// ChatGPT and Meta AI pages in the embedded engine began taking longer
+/// than 15 s on 2026-12-29 while the editor was usable right after the
+/// wait gave up (#2278); the first-output wait still bounds the attempt.
+pub(crate) const COMPOSER_READY_TIMEOUT_MS: u64 = 45_000;
 
 /// Wait for an actionable composer, not merely a stale hidden input node.
 pub async fn wait_for_selector(
@@ -4099,6 +4127,50 @@ async fn prepare_typing<'a>(
     })
 }
 
+/// Content-free facts about the composer a rejected insertion targeted
+/// (#2275): which branch rejected it, and the element's tag, editor class,
+/// editability, role and child count. Never text.
+fn composer_rejection_facts(page: &Page, selector: &str) -> String {
+    let Ok(selector_js) = serde_json::to_string(selector) else {
+        return "{}".to_owned();
+    };
+    let el_js = visible_input_query(&selector_js);
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            try {{
+                const el = {el_js};
+                if (!el) return {{ found: false }};
+                return {{
+                    found: true,
+                    tag: String(el.tagName || '').toLowerCase().slice(0, 32),
+                    qlEditor: !!(el.matches && el.matches('.ql-editor')),
+                    hasQlEditorChild: !!(el.querySelector && el.querySelector('.ql-editor')),
+                    contentEditable: !!el.isContentEditable,
+                    role: String(el.getAttribute && el.getAttribute('role') || '').slice(0, 16),
+                    children: el.children ? el.children.length : -1,
+                }};
+            }} catch (_) {{ return {{ error: true }}; }}
+        }})()"#
+    ));
+    let mut encoded = serde_json::to_string(&value).unwrap_or_default();
+    encoded.truncate(256);
+    encoded
+}
+
+fn log_composer_rejection(page: &Page, selector: &str, provider: Option<&str>, branch: &str) {
+    let facts = composer_rejection_facts(page, selector);
+    if let Some(known) = provider.and_then(crate::providers::Provider::from_name) {
+        crate::browser::capture_dom_snapshot(page, known, "composer_rejected");
+    }
+    tracing::warn!(
+        provider = provider.unwrap_or("unknown"),
+        stage = "draft_verification",
+        branch,
+        facts = facts.as_str(),
+        "composer rejected the prompt (content-free facts)"
+    );
+}
+
 async fn finish_typing(
     page: &Page,
     text: &str,
@@ -4118,6 +4190,7 @@ async fn finish_typing(
         anyhow::bail!("provider actionable composer ambiguous or unavailable");
     }
     if typed.as_str() == Some("editor-unsupported") {
+        log_composer_rejection(page, selector, expected_provider, "editor_unsupported");
         return Err(anyhow::Error::new(ProviderComposerInputRejectedError));
     }
     // Which insertion path ran, for content-free draft forensics only.
@@ -4132,6 +4205,7 @@ async fn finish_typing(
     // A successful event dispatch alone is not evidence that the prompt stuck.
     tokio::time::sleep(Duration::from_millis(120)).await;
     if !composer_retains_prompt(page, selector, text)? {
+        log_composer_rejection(page, selector, expected_provider, insert_path);
         if let Ok(Some(summary)) = composer_mismatch_summary(page, selector, text) {
             tracing::warn!(
                 provider = expected_provider.unwrap_or("unknown"),
@@ -7040,7 +7114,7 @@ pub async fn send_prompt(
     let expected_submission_provider = submission_provider_for_url(&initial_url);
     let inputs = set.input_refs();
     let composer_timer = StepTimer::start(TimingStep::ComposerWait);
-    wait_for_selector(page, &inputs, 15_000)
+    wait_for_selector(page, &inputs, COMPOSER_READY_TIMEOUT_MS)
         .await
         .inspect_err(|_| {
             let page_state = page.evaluate(COMPOSER_WAIT_PAGE_STATE_JS).to_string();
