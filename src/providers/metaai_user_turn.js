@@ -21,5 +21,6 @@
     canonical(visibleText(node))===canonical(expected));
   const leaves=matches.filter(node=>!matches.some(other=>other!==node && node.contains(other)));
   const editors=Array.from(document.querySelectorAll(__METAAI_LEXICAL_EDITOR__));
-  return {valid:true,count:Math.min(32,leaves.length),draft_empty:editors.length===1 && (() => {const draft=(__COMPOSER_TEXT__)(editors[0]);return draft!==null && !draft.trim();})()};
+  const draft=editors.length===1?(__COMPOSER_TEXT__)(editors[0]):null;
+  return {valid:true,count:Math.min(32,leaves.length),draft_empty:draft!==null && !draft.trim(),draft_intact:draft!==null && draft===expected};
 })()
