@@ -7,7 +7,10 @@
   // - the contenteditable textbox, or
   // - the Send message button, when every pointer-inert ancestor is the
   //   `.input-area-container` layout wrapper (live: enabled Send button,
-  //   self `auto`, single inert ancestor div.input-area-container).
+  //   self `auto`, single inert ancestor div.input-area-container), or
+  // - the Send message button, when the browser's own hit test at its centre
+  //   lands on the button: a redesign may rename the wrapper (#2276), and
+  //   the hit test is what a real click would reach.
   const geminiElement = __ELEMENT__;
   if (location.origin !== 'https://gemini.google.com') return false;
   try {
@@ -15,11 +18,16 @@
     if (geminiElement.matches('div[contenteditable="true"][role="textbox"]')) return true;
     if (!geminiElement.matches('button[aria-label="Send message"], button.send-button')) return false;
     let container = false;
+    let other = false;
     for (let node = geminiElement.parentElement; node; node = node.parentElement) {
       if (getComputedStyle(node).pointerEvents !== 'none') continue;
-      if (!node.matches('.input-area-container')) return false;
-      container = true;
+      if (node.matches('.input-area-container')) container = true;
+      else other = true;
     }
-    return container;
+    if (container && !other) return true;
+    const box = geminiElement.getBoundingClientRect();
+    if (!(box.width > 0 && box.height > 0)) return false;
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return !!hit && (hit === geminiElement || geminiElement.contains(hit));
   } catch (_) { return false; }
 })()
