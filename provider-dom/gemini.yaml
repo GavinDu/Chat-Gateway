@@ -14,6 +14,9 @@ selectors:
     - 'button[aria-label="Send message"]'
     - 'button.send-button'
   response:
+    # 2026-12 redesign (#2276): the reply body is the section's first div;
+    # its sibling toolbar holds labelled buttons and must not be read.
+    - 'section[data-test-id="model-response"] > div:not([role="toolbar"])'
     - 'model-response'
     - 'div.response-container'
     - 'div.model-response-text'

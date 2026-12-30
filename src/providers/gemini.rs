@@ -75,3 +75,38 @@ impl SiteAdapter for GeminiAdapter {
         SELECTORS.effective(&self.cfg.selectors)
     }
 }
+
+#[cfg(test)]
+mod redesigned_reply_tests {
+    /// #2276: the 2026-12 redesign puts the reply in a
+    /// `section[data-test-id=model-response]` whose first div holds the body
+    /// and whose toolbar holds labelled buttons. Only the body is read, and
+    /// the latest reply wins over an earlier one.
+    #[tokio::test]
+    async fn reads_the_latest_reply_body_without_toolbar_labels() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let turn = |body: &str| {
+            format!(
+                "<article><section data-test-id='user-query'><p>synthetic question</p></section>\
+                 <section data-test-id='model-response'><div><div><p><span>{body}</span></p></div></div>\
+                 <div role='toolbar' aria-label='actions'><button aria-label='copy'><span>Copy reply</span></button></div>\
+                 </section></article>"
+            )
+        };
+        let html = format!(
+            "<html><body>{}{}</body></html>",
+            turn("FIRST_REPLY"),
+            turn("SYNTHETIC_RESPONSE")
+        );
+        let encoded: String = html.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        let text = super::common::response_text(&page, super::SELECTORS.response);
+        assert_eq!(text.as_deref().map(str::trim), Some("SYNTHETIC_RESPONSE"));
+    }
+}
