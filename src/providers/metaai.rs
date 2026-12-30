@@ -350,6 +350,7 @@ line two</div>
         let value = page.evaluate(&read);
         assert_eq!(value["count"], 1);
         assert_eq!(value["draft_empty"], true);
+        assert_eq!(value["draft_intact"], false);
         let foreign = script(
             include_str!("metaai_user_turn.js"),
             "https://foreign.invalid",
@@ -361,6 +362,9 @@ line two</div>
         );
         assert_eq!(page.evaluate(&read)["count"], 1);
         assert_eq!(page.evaluate(&read)["draft_empty"], false);
+        assert_eq!(page.evaluate(&read)["draft_intact"], true);
+        page.evaluate("document.querySelector('[contenteditable]').textContent='line one'");
+        assert_eq!(page.evaluate(&read)["draft_intact"], false);
         page.evaluate("document.querySelector('#turn').hidden=true");
         assert_eq!(page.evaluate(&read)["count"], 0);
     }

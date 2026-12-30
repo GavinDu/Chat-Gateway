@@ -4151,7 +4151,12 @@ pub(crate) async fn submit_metaai_focused(page: &mut Page, prompt: &str) -> anyh
     }
     drop(dispatch_timer);
     let _ack_timer = StepTimer::start(TimingStep::SubmissionAck);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // #2300: one more chance each for an Enter that did not submit (the
+    // exact prompt is still the only draft) and for a submitted prompt whose
+    // user turn renders late (the draft cleared). Neither can send twice.
+    let mut resent = false;
+    let mut extended = false;
     loop {
         drive_page_timed(
             page,
@@ -4170,6 +4175,29 @@ pub(crate) async fn submit_metaai_focused(page: &mut Page, prompt: &str) -> anyh
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
+            let no_new_turn =
+                after["valid"] == true && after["count"].as_f64().unwrap_or(0.0) <= before;
+            if !resent && no_new_turn && after["draft_intact"] == true {
+                resent = true;
+                tracing::warn!(
+                    provider = "metaai",
+                    "Enter did not submit within 5 s; sending once more"
+                );
+                if page.evaluate(&send).as_str() != Some("dispatched") {
+                    return Err(anyhow::Error::new(ProviderSubmissionUnacknowledgedError));
+                }
+                deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                continue;
+            }
+            if !extended && no_new_turn && after["draft_empty"] == true {
+                extended = true;
+                tracing::warn!(
+                    provider = "metaai",
+                    "draft cleared but no user turn within the window; waiting 10 s more"
+                );
+                deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                continue;
+            }
             return Err(anyhow::Error::new(ProviderSubmissionUnacknowledgedError));
         }
     }
