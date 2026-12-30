@@ -2608,7 +2608,8 @@ fn nontransparent_ancestors_expression(element: &str) -> String {
 /// stale Send control under any CSS pointer-inert ancestor, even when the
 /// button itself overrides the inherited style to pointer-events:auto.
 /// Only the Meta AI and Gemini chat editors, and Gemini's Send button inside
-/// its input-area container, have reviewed exceptions.
+/// its input-area container or reached by the browser hit test (#2276), have
+/// reviewed exceptions.
 /// Keep the JS loop-local distinct from callers' button/input names.
 fn pointer_enabled_ancestors_expression(element: &str) -> String {
     let metaai_editor =
@@ -2665,6 +2666,72 @@ pub fn composer_candidate_report(page: &Page, selectors: &[&str]) -> String {
                             disabled: Boolean(el.disabled || el.matches(":disabled") || el.closest("fieldset[disabled]")),
                             readonly: Boolean(el.readOnly || el.getAttribute("aria-readonly") === "true"),
                             shadow_children: Boolean(el.shadowRoot)
+                        }});
+                    }} catch (_) {{ out.push({{s: index, error: true}}); }}
+                }}
+            }});
+            return JSON.stringify(out.slice(0, 24));
+        }})()"#
+    );
+    page.evaluate(&script)
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
+/// Content-free facts about each visible Send control candidate, logged when
+/// Send reads as disabled (#2276). Per selector index: match count, then for
+/// at most three matches the tag name, box size in whole pixels and one
+/// boolean per check of the disabled test, plus how many pointer-inert
+/// ancestors there are, how many are Gemini's known layout wrapper, and
+/// whether the browser hit test at the centre lands on the control. Never
+/// text, values, attribute contents, URLs or class names.
+pub fn send_control_report(page: &Page, selectors: &[&str]) -> String {
+    let Ok(selectors) = serde_json::to_string(selectors) else {
+        return String::new();
+    };
+    let pointer_enabled = pointer_enabled_ancestors_expression("el");
+    let nontransparent = nontransparent_ancestors_expression("el");
+    let script = format!(
+        r#"(() => {{
+            const out = [];
+            ({selectors}).forEach((selector, index) => {{
+                let matches = [];
+                try {{ matches = Array.from(document.querySelectorAll(selector)); }} catch (_) {{ out.push({{s: index, error: true}}); return; }}
+                out.push({{s: index, n: Math.min(matches.length, 999)}});
+                for (const el of matches.slice(0, 3)) {{
+                    try {{
+                        const rect = el.getBoundingClientRect();
+                        let inert = 0;
+                        let wrapper = 0;
+                        for (let node = el.parentElement; node; node = node.parentElement) {{
+                            if (window.getComputedStyle(node).pointerEvents !== "none") continue;
+                            inert++;
+                            if (node.matches(".input-area-container")) wrapper++;
+                        }}
+                        let hit = false;
+                        if (rect.width > 0 && rect.height > 0) {{
+                            const target = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+                            hit = !!target && (target === el || el.contains(target));
+                        }}
+                        out.push({{
+                            s: index,
+                            tag: String(el.tagName || "").toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 32),
+                            w: Math.round(rect.width), h: Math.round(rect.height),
+                            rects: el.getClientRects().length > 0,
+                            visible: window.getComputedStyle(el).visibility !== "hidden",
+                            disabled: Boolean(el.disabled || el.matches(":disabled")),
+                            fieldset_disabled: Boolean(el.closest("fieldset[disabled]")),
+                            aria_disabled: el.getAttribute("aria-disabled") === "true",
+                            aria_disabled_ancestor: Boolean(el.parentElement && el.parentElement.closest('[aria-disabled="true"]')),
+                            inert_ancestor: Boolean(el.closest("[inert]")),
+                            aria_hidden_ancestor: Boolean(el.closest('[aria-hidden="true"]')),
+                            self_pointer_auto: window.getComputedStyle(el).pointerEvents === "auto",
+                            pointer_inert_ancestors: Math.min(inert, 99),
+                            known_wrappers: Math.min(wrapper, 99),
+                            pointer: Boolean({pointer_enabled}),
+                            opaque: Boolean({nontransparent}),
+                            hit
                         }});
                     }} catch (_) {{ out.push({{s: index, error: true}}); }}
                 }}
@@ -3105,6 +3172,128 @@ pub(crate) fn composer_mismatch_summary(
     let mut encoded = serde_json::to_string(&value)?;
     encoded.truncate(512);
     Ok(Some(encoded))
+}
+
+#[cfg(test)]
+mod send_control_facts_tests {
+    async fn page_with(html: &str) -> (obscura_core::Browser, obscura_core::Page) {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        (browser, page)
+    }
+
+    #[tokio::test]
+    async fn send_control_report_names_disabled_checks_without_content() {
+        let (_browser, page) = page_with(
+            r#"<html><body>
+            <button id="dis" disabled aria-label="private-label" class="private-class">private-text</button>
+            <div style="pointer-events:none" class="input-area-container">
+                <button id="aria" aria-disabled="true" style="pointer-events:auto">private-text</button>
+            </div>
+        </body></html>"#,
+        )
+        .await;
+        let report = super::send_control_report(&page, &["#dis", "#aria", "#none", "[bad"]);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&report).unwrap();
+        let element = |s: u64| {
+            rows.iter()
+                .find(|row| row["s"] == s && row.get("tag").is_some())
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(element(0)["tag"], "button");
+        assert_eq!(element(0)["disabled"], true);
+        assert_eq!(element(0)["aria_disabled"], false);
+        assert_eq!(element(0)["pointer_inert_ancestors"], 0);
+        assert_eq!(element(1)["disabled"], false);
+        assert_eq!(element(1)["aria_disabled"], true);
+        assert_eq!(element(1)["self_pointer_auto"], true);
+        assert_eq!(element(1)["pointer_inert_ancestors"], 1);
+        assert_eq!(element(1)["known_wrappers"], 1);
+        assert!(rows.iter().any(|row| row["s"] == 2 && row["n"] == 0));
+        assert!(rows
+            .iter()
+            .any(|row| row["s"] == 3 && (row["error"] == true || row["n"] == 0)));
+        for private in ["private", "label", "class", "text"] {
+            assert!(!report.contains(private), "{private}");
+        }
+    }
+
+    fn gemini_send_exception() -> String {
+        // The data: test page has an opaque origin; the origin gate is
+        // covered by the live provider, the layout rules are tested here.
+        include_str!("gemini_composer_pointer.js")
+            .replace("__ELEMENT__", "document.querySelector('#send')")
+            .replace("'https://gemini.google.com'", "location.origin")
+    }
+
+    #[tokio::test]
+    async fn gemini_send_under_renamed_inert_wrapper_is_accepted_when_hit_test_reaches_it() {
+        let (_browser, page) = page_with(
+            r#"<html><body>
+            <div class="renamed-wrapper" style="pointer-events:none">
+                <button id="send" aria-label="Send message" style="pointer-events:auto;width:40px;height:40px">S</button>
+            </div>
+        </body></html>"#,
+        )
+        .await;
+        assert_eq!(
+            page.evaluate(&gemini_send_exception()).as_bool(),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_send_covered_by_an_overlay_is_rejected() {
+        let (_browser, page) = page_with(
+            r#"<html><body>
+            <div class="renamed-wrapper" style="pointer-events:none">
+                <button id="send" aria-label="Send message" style="pointer-events:auto;width:40px;height:40px">S</button>
+            </div>
+            <div style="position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:10;background:#fff"></div>
+        </body></html>"#,
+        )
+        .await;
+        assert_eq!(
+            page.evaluate(&gemini_send_exception()).as_bool(),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_exception_never_accepts_other_buttons_or_inert_send() {
+        let (_browser, page) = page_with(
+            r#"<html><body>
+            <div style="pointer-events:none">
+                <button id="send" aria-label="Upload" style="pointer-events:auto;width:40px;height:40px">S</button>
+            </div>
+        </body></html>"#,
+        )
+        .await;
+        assert_eq!(
+            page.evaluate(&gemini_send_exception()).as_bool(),
+            Some(false)
+        );
+        let (_browser, page) = page_with(
+            r#"<html><body>
+            <div style="pointer-events:none">
+                <button id="send" aria-label="Send message" style="width:40px;height:40px">S</button>
+            </div>
+        </body></html>"#,
+        )
+        .await;
+        assert_eq!(
+            page.evaluate(&gemini_send_exception()).as_bool(),
+            Some(false)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4634,6 +4823,12 @@ async fn click_send_or_enter_checked_with_unique_composer(
         "(() => {{ const input = {input_expr}; if (!input) return true; const selectors = {send_js}; const inputForm = input.form || input.closest('form'); let root = input; for (let depth = 0; root && depth < 12; depth++, root = root.parentElement) {{ if (root.tagName === 'BODY' || root.tagName === 'HTML') break; for (const selector of selectors) {{ for (const button of root.querySelectorAll(selector)) {{ const buttonForm = button.form || button.closest('form'); if (buttonForm && buttonForm !== inputForm) continue; if (button.getClientRects().length && window.getComputedStyle(button).visibility !== 'hidden' && !button.closest('[aria-hidden=true]') && (button.disabled || !!button.closest('[inert]') || button.matches(':disabled') || !!button.closest('fieldset[disabled]') || button.getAttribute('aria-disabled') === 'true' || !!button.closest('[aria-disabled=true]') || !{pointer_enabled_button})) return true; }} }} if (root.tagName === 'FORM') break; }} const form = input.form || input.closest('form'); if (form && form.id) {{ for (const selector of selectors) {{ for (const button of document.querySelectorAll(selector)) {{ if (button.tagName !== 'BUTTON' || (button.form !== form && button.getAttribute('form') !== form.id) || form.contains(button)) continue; if (button.getClientRects().length && window.getComputedStyle(button).visibility !== 'hidden' && !button.closest('[aria-hidden=true]') && (button.disabled || !!button.closest('[inert]') || button.matches(':disabled') || !!button.closest('fieldset[disabled]') || button.getAttribute('aria-disabled') === 'true' || !!button.closest('[aria-disabled=true]') || !{pointer_enabled_button})) return true; }} }} }} return false; }})()"
     ));
     if disabled.as_bool() == Some(true) {
+        tracing::warn!(
+            provider = expected_provider.unwrap_or("unknown"),
+            send_controls = %send_control_report(page, send_selectors),
+            composer = %composer_candidate_report(page, &[input_selector]),
+            "provider send control reads disabled; content-free facts (#2276)"
+        );
         return Err(anyhow::Error::new(ProviderSendControlDisabledError));
     }
     // The composer can also change while we wait for a send control that is
