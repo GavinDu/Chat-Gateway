@@ -2630,6 +2630,11 @@ fn chatgpt_reply_source_error_code(
 /// The request itself is never reworded.
 const SAME_THREAD_FOLLOW_UP: &str = "continue";
 
+/// How long before the send timeout the late reply-structure snapshot is
+/// logged. The request deadline starts slightly before this loop's clock, so
+/// the snapshot must come well before `timeout` to be logged at all.
+const LATE_STRUCTURE_LEAD: Duration = Duration::from_secs(25);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_send_loop(
     adapter: Arc<dyn SiteAdapter>,
@@ -2879,6 +2884,11 @@ async fn run_send_loop(
     let mut refusal_baseline = baseline_probe.provider_refusals;
     let mut empty_baseline = baseline_probe.empty_replies;
     let mut same_thread_follow_up_sent = false;
+    // One content-free reply-structure snapshot shortly before the deadline
+    // (#2276). The request deadline closes the channel and drops this future
+    // without reaching the cancellation or timeout snapshots below, so a
+    // reply the response selectors never match would leave no page facts.
+    let mut late_structure_logged = false;
 
     loop {
         if chunks.is_closed() {
@@ -2984,6 +2994,25 @@ async fn run_send_loop(
             });
             adapter.response_probe(page, check_body_challenge)
         };
+        if !late_structure_logged
+            && last_delta_at.is_none()
+            && start.elapsed() + LATE_STRUCTURE_LEAD >= timeout
+        {
+            late_structure_logged = true;
+            let selectors = adapter.effective_selectors();
+            let structure = common::response_structure_forensics(page, &selectors.response_refs())
+                .unwrap_or_default();
+            tracing::warn!(
+                provider = adapter.name(),
+                request_id = ?loop_request_id,
+                polls = poll_count,
+                secs_since_start = start.elapsed().as_secs(),
+                response_node_detected,
+                saw_generation = fresh_stop.saw_fresh_generation(),
+                structure = structure.as_str(),
+                "no reply content seen near the deadline (structure only)"
+            );
+        }
         let adopted_stream_reply = probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
         let page_text_len = probe.text.as_deref().map_or(0, str::len);
         if adopt_chatgpt_reply_source(reply_source, &tracker.emitted, &mut probe)

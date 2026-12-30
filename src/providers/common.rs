@@ -514,6 +514,56 @@ pub(crate) fn code_block_structure_forensics(page: &Page) -> Option<String> {
     Some(encoded)
 }
 
+/// Content-free reply structure (#2276): how many elements each response
+/// selector matches, and for the last few visible text-bearing elements
+/// outside editors and controls, the tag/class chain (up to eight
+/// ancestors) and the text length. Tells which container a renamed reply
+/// uses without ever logging text.
+pub(crate) fn response_structure_forensics(page: &Page, selectors: &[&str]) -> Option<String> {
+    let selectors = serde_json::to_string(selectors).ok()?;
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const selectors = {selectors};
+            const counts = selectors.map(sel => {{
+                try {{ return [sel, document.querySelectorAll(sel).length]; }}
+                catch (_) {{ return [sel, -1]; }}
+            }});
+            const name = el => {{
+                const cls = String(el.className && el.className.baseVal === undefined ? el.className : '')
+                    .split(/\s+/).filter(Boolean).slice(0, 3).join('.');
+                const tid = el.getAttribute && el.getAttribute('data-test-id');
+                return el.tagName.toLowerCase() + (cls ? '.' + cls : '') + (tid ? '[data-test-id=' + tid.slice(0, 40) + ']' : '');
+            }};
+            const skip = 'script, style, noscript, textarea, input, button, [role="button"], [contenteditable="true"], nav, header';
+            const owners = [];
+            const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+            for (let t = walker.nextNode(); t; t = walker.nextNode()) {{
+                const parent = t.parentElement;
+                if (!parent || !(t.data || '').trim() || parent.closest(skip)) continue;
+                if (owners[owners.length - 1] !== parent) owners.push(parent);
+            }}
+            const tail = owners.slice(-4).map(el => {{
+                const chain = [];
+                for (let cur = el, d = 0; cur && cur !== document.body && d < 8; cur = cur.parentElement, d++) chain.push(name(cur));
+                return 'len=' + (el.textContent || '').trim().length + ' ' + chain.join(' < ');
+            }});
+            return {{ counts, tail }};
+        }})()"#
+    ));
+    if value.is_null() {
+        return None;
+    }
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    if encoded.len() > 3000 {
+        let mut end = 3000;
+        while !encoded.is_char_boundary(end) {
+            end -= 1;
+        }
+        encoded.truncate(end);
+    }
+    Some(encoded)
+}
+
 /// Upper bound for the logged code-blindness snapshot.
 pub const CODE_BLINDNESS_MAX_BYTES: usize = 4096;
 
@@ -9951,6 +10001,36 @@ mod stream_reply_adoption_tests {
         let mut none = probe("dom text", None);
         none.adopt_stream_reply(Some("resp-1"));
         assert_eq!(none.text.as_deref(), Some("dom text"));
+    }
+}
+
+#[cfg(test)]
+mod response_structure_forensics_tests {
+    #[tokio::test]
+    async fn reply_structure_reports_counts_and_chains_without_text() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        page.goto("data:text/html,<html><body><div contenteditable=true>secret-draft</div><chat-turn class='turn done'><div class=answer data-test-id=reply-body><p>secret-reply</p></div></chat-turn><button>secret-label</button></body></html>")
+            .await
+            .unwrap();
+        let summary =
+            super::response_structure_forensics(&page, &["model-response", "chat-turn"]).unwrap();
+        assert!(!summary.contains("secret"), "{summary}");
+        let value: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(value["counts"][0][1], 0, "{summary}");
+        assert_eq!(value["counts"][1][1], 1, "{summary}");
+        let tail = value["tail"].as_array().unwrap();
+        assert_eq!(tail.len(), 1, "{summary}");
+        let chain = tail[0].as_str().unwrap();
+        assert!(
+            chain.starts_with(
+                "len=12 p < div.answer[data-test-id=reply-body] < chat-turn.turn.done"
+            ),
+            "{summary}"
+        );
     }
 }
 
