@@ -3012,6 +3012,11 @@ async fn run_send_loop(
                 structure = structure.as_str(),
                 "no reply content seen near the deadline (structure only)"
             );
+            // #2276: keep the page as it was, so the renamed reply container
+            // can be found locally (only when raw capture is enabled).
+            if let Some(known) = Provider::from_name(adapter.name()) {
+                crate::browser::capture_dom_snapshot(page, known, "no_reply_near_deadline");
+            }
         }
         let adopted_stream_reply = probe.adopt_stream_reply(baseline_stream_reply_id.as_deref());
         let page_text_len = probe.text.as_deref().map_or(0, str::len);
