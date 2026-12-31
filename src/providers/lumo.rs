@@ -4,7 +4,7 @@ use crate::providers::{AdapterSelectors, SiteAdapter};
 use anyhow::Result;
 use async_trait::async_trait;
 use obscura_core::Page;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -166,6 +166,35 @@ fn limit_check(state: u8) -> Result<()> {
     Ok(())
 }
 
+/// Proton's session refresh, first-party host only, answered with a client
+/// error other than 429: the saved refresh token was rejected (#2310).
+fn is_refresh_rejected(method: &str, host: &str, path: &str, status: u16) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && host.eq_ignore_ascii_case("lumo.proton.me")
+        && path == "/api/auth/refresh"
+        && (400..500).contains(&status)
+        && status != 429
+}
+
+/// A rejected session refresh, or the app falling back to its guest page
+/// after the saved slot was opened, means the Proton session is gone. Only
+/// the owner can sign in again, so report a typed session expiry (needs_login)
+/// before any prompt is typed instead of waiting out the composer (#2310).
+fn session_check(refresh_rejected: bool, path_after: Option<&str>) -> Result<()> {
+    if refresh_rejected || path_after == Some("guest") {
+        tracing::warn!(
+            provider = "lumo",
+            refresh_rejected,
+            path = path_after.unwrap_or("unknown"),
+            "Lumo session expired; not sending until the owner signs in again"
+        );
+        return Err(anyhow::Error::new(
+            crate::browser::pool::ProviderSessionExpiredError,
+        ));
+    }
+    Ok(())
+}
+
 /// Open the signed-in Proton session slot before waiting for the composer.
 /// The slot load is watched for Lumo's own limits response; only the derived
 /// state is kept, never the body.
@@ -182,13 +211,17 @@ pub(crate) async fn open_signed_in_slot(page: &mut Page) -> Result<()> {
     if let Some(slot) = slot {
         let state = Arc::new(AtomicU8::new(LIMIT_UNKNOWN));
         let observed = Arc::clone(&state);
-        let hook = page.on_response(Arc::new(move |_info, response| {
-            if response.status == 200
-                && is_limits_response(response.url.host_str().unwrap_or(""), response.url.path())
-            {
+        let rejected = Arc::new(AtomicBool::new(false));
+        let refresh_seen = Arc::clone(&rejected);
+        let hook = page.on_response(Arc::new(move |info, response| {
+            let host = response.url.host_str().unwrap_or("");
+            if response.status == 200 && is_limits_response(host, response.url.path()) {
                 if let Some(seen) = limits_state(&response.body) {
                     observed.store(seen, Ordering::Relaxed);
                 }
+            }
+            if is_refresh_rejected(&info.method, host, info.url.path(), response.status) {
+                refresh_seen.store(true, Ordering::Relaxed);
             }
         }));
         let opened = page
@@ -197,12 +230,16 @@ pub(crate) async fn open_signed_in_slot(page: &mut Page) -> Result<()> {
         let started = Instant::now();
         while opened.is_ok()
             && state.load(Ordering::Relaxed) == LIMIT_UNKNOWN
+            && !rejected.load(Ordering::Relaxed)
             && started.elapsed() < LIMITS_WAIT
         {
             common::drive_page(page, LIMITS_POLL).await;
         }
         page.off_response(hook);
         opened?;
+        let after = page.evaluate(SESSION_SLOT_JS);
+        let (after_path, _) = after.as_str().map(slot_to_open).unwrap_or((None, None));
+        session_check(rejected.load(Ordering::Relaxed), after_path)?;
         limit_check(state.load(Ordering::Relaxed))?;
     }
     Ok(())
@@ -275,5 +312,76 @@ mod limit_tests {
         assert!(error.downcast_ref::<ProviderUsageLimitedError>().is_some());
         assert!(limit_check(LIMIT_AVAILABLE).is_ok());
         assert!(limit_check(LIMIT_UNKNOWN).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{is_refresh_rejected, session_check};
+    use crate::browser::pool::ProviderSessionExpiredError;
+
+    #[test]
+    fn only_a_rejected_first_party_refresh_counts() {
+        assert!(is_refresh_rejected(
+            "POST",
+            "lumo.proton.me",
+            "/api/auth/refresh",
+            400
+        ));
+        assert!(is_refresh_rejected(
+            "post",
+            "lumo.proton.me",
+            "/api/auth/refresh",
+            422
+        ));
+        assert!(!is_refresh_rejected(
+            "POST",
+            "lumo.proton.me",
+            "/api/auth/refresh",
+            200
+        ));
+        assert!(!is_refresh_rejected(
+            "POST",
+            "lumo.proton.me",
+            "/api/auth/refresh",
+            429
+        ));
+        assert!(!is_refresh_rejected(
+            "POST",
+            "lumo.proton.me",
+            "/api/auth/refresh",
+            503
+        ));
+        assert!(!is_refresh_rejected(
+            "GET",
+            "lumo.proton.me",
+            "/api/auth/refresh",
+            400
+        ));
+        assert!(!is_refresh_rejected(
+            "POST",
+            "lumo.proton.me",
+            "/api/core/v4/users",
+            401
+        ));
+        assert!(!is_refresh_rejected(
+            "POST",
+            "proton.me.example",
+            "/api/auth/refresh",
+            400
+        ));
+    }
+
+    #[test]
+    fn a_rejected_refresh_or_the_guest_page_is_a_session_expiry() {
+        for (rejected, path) in [(true, Some("slot")), (false, Some("guest")), (true, None)] {
+            let error = session_check(rejected, path).unwrap_err();
+            assert!(error
+                .downcast_ref::<ProviderSessionExpiredError>()
+                .is_some());
+        }
+        assert!(session_check(false, Some("slot")).is_ok());
+        assert!(session_check(false, Some("root")).is_ok());
+        assert!(session_check(false, None).is_ok());
     }
 }
