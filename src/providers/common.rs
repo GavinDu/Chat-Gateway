@@ -10086,11 +10086,27 @@ mod composer_structure_forensics_tests {
 
 #[cfg(test)]
 mod inline_layout_cost_tests {
+    /// CPU time consumed by the calling thread so far. Layout runs on the
+    /// test's own thread, so this budget ignores time spent waiting for a
+    /// core while the rest of the suite runs in parallel (#2273).
+    fn thread_cpu_time() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec for the call's duration.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
     /// Live #1864: one ChatGPT inline formatting context held ~900 inline
     /// owners, and line breaking scanned every boundary event against every
     /// owner box per line, so a full layout took ~15 s and the watchdog
     /// killed the send. 600 owners take ~1.3 s in a debug build with the
-    /// vendored obscura-render fix and ~50 s without it.
+    /// vendored obscura-render fix and ~50 s without it. The budget is
+    /// thread CPU time, not wall-clock time, so a loaded machine running the
+    /// full suite does not fail it (#2273).
     #[tokio::test]
     async fn many_inline_owners_in_one_paragraph_lay_out_quickly() {
         let browser = obscura_core::Browser::builder()
@@ -10106,13 +10122,13 @@ mod inline_layout_cost_tests {
              for (let i = 0; i < 600; i++) { const s = document.createElement('span'); \
              s.textContent = 'word' + i + ' '; p.appendChild(s); } return 1; })()",
         );
-        let started = std::time::Instant::now();
+        let started = thread_cpu_time();
         let height = page.evaluate("document.getElementById('p').getBoundingClientRect().height");
-        let elapsed = started.elapsed();
+        let elapsed = thread_cpu_time().saturating_sub(started);
         assert!(height.as_f64().unwrap_or(0.0) > 100.0, "{height}");
         assert!(
             elapsed < std::time::Duration::from_secs(10),
-            "inline layout of 600 owners took {elapsed:?}"
+            "inline layout of 600 owners took {elapsed:?} of thread CPU time"
         );
     }
 }
