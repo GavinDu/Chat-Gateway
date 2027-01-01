@@ -180,10 +180,12 @@ clear a recorded failed-chat cooldown.
 
 - `GET /health` - status, build commit, configured providers and their session state
 - `GET /ready` - 200 when at least one enabled provider is not known to need login
-- `GET /v1/models` - configured aliases + discovered catalog (discovery
+- `GET /v1/models` - `auto` first when at least one enabled provider is
+  available, then configured aliases + discovered catalog (discovery
   is opt-in with `obscura.discover_models_on_startup: true`; configured aliases
   remain available without loading every provider app), with
-  `x_gateway_capabilities` per model
+  `x_gateway_capabilities` per model. `auto` is owned by `chat-gateway`
+  and routes across providers
 - `POST /v1/chat/completions` - streaming (SSE) or JSON, with OpenAI function tools
 - `GET /v1/audit/requests`, `GET /v1/audit/requests/:id`, `GET /v1/audit/findings` -
   the request audit ([REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md))
@@ -203,6 +205,7 @@ curl http://localhost:8080/v1/models
 curl http://localhost:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
+# auto is listed first by GET /v1/models when a provider is available.
 # auto = priority order from config; a model alias routes to its provider,
 # and on failure the next eligible provider is tried.
 ```
