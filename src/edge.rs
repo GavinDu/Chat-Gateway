@@ -164,6 +164,8 @@ impl Edge {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .tcp_nodelay(true)
+                // A stopped container's address may not answer at all.
+                .connect_timeout(Duration::from_secs(2))
                 .build()?,
             hold,
         }))

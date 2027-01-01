@@ -102,7 +102,7 @@ class SwitchTests(unittest.TestCase):
                                   side_effect=lambda name: order.append(name) or status), \
                 mock.patch.object(upgrade, "watch", side_effect=watch), \
                 mock.patch.object(upgrade, "retire",
-                                  side_effect=lambda name, _: order.append(f"retire {name}") or 0):
+                                  side_effect=lambda name, *_, **__: order.append(f"retire {name}") or 0):
             try:
                 upgrade.switch_and_watch("new", "old", self.OPTIONS)
             finally:

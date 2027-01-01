@@ -345,11 +345,11 @@ def drain(version: str, limit: float) -> int:
         time.sleep(0.5)
 
 
-def retire(version: str, limit: float) -> int:
+def retire(version: str, limit: float, grace: int = 60) -> int:
     """Stop a version after its last request. The container stays for a
     rollback."""
     left = drain(version, limit) if running(version) else 0
-    docker("stop", "--time", "60", version, check=False, timeout=90)
+    docker("stop", "--time", str(grace), version, check=False, timeout=grace + 30)
     if left == 0:
         with contextlib.suppress(Stop):
             edge({"do": "forget", "name": version})
@@ -411,7 +411,9 @@ def switch_and_watch(new: str, old: str, options) -> int:
     except Stop as stop:
         say(f"{new} is bad ({stop.reason}); new requests go back to {old}")
         switch(old)
-        left = retire(new, options.drain)
+        # One that crashes while it starts ignores the stop signal, and could
+        # keep its providers until it is killed.
+        left = retire(new, options.drain, grace=15)
         stop.detail = f"{left} request(s) cut" if left else stop.detail
         raise
     return retire(old, options.drain)
