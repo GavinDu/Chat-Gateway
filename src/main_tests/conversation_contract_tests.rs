@@ -454,6 +454,7 @@ async fn an_unlabelled_summary_request_keeps_its_history_and_its_text() {
 async fn a_key_offers_only_its_allowed_tools_to_the_provider() {
     let keyed = |app: Router, tools: &[&str]| {
         app.layer(Extension(AuthKeyContext {
+            admin: false,
             key_id: "local".to_owned(),
             provider_allowlist: None,
             tool_allowlist: Some(tools.iter().map(|tool| tool.to_string()).collect()),

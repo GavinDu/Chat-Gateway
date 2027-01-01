@@ -197,6 +197,7 @@ pub(super) fn fixture_with_audit_and_reference(
         .layer(DefaultBodyLimit::max(1024 * 1024));
     if let Some(provider_allowlist) = allowed {
         app = app.layer(Extension(AuthKeyContext {
+            admin: false,
             key_id: "local".to_owned(),
             provider_allowlist: Some(provider_allowlist),
             tool_allowlist: None,
@@ -282,6 +283,7 @@ async fn memory_request(
     let response = app
         .clone()
         .layer(Extension(AuthKeyContext {
+            admin: false,
             key_id: owner.to_owned(),
             provider_allowlist: None,
             tool_allowlist: None,
@@ -2512,6 +2514,7 @@ async fn real_router_admin_operations_share_injected_conversation_store() {
             .body(body)
             .unwrap();
         request.extensions_mut().insert(AuthKeyContext {
+            admin: false,
             key_id: owner.into(),
             provider_allowlist: None,
             tool_allowlist: None,
@@ -3885,6 +3888,7 @@ async fn imported_thread_marker_cannot_rearm_consumed_delta() {
     let foreign_response = mapping_router
         .clone()
         .layer(Extension(AuthKeyContext {
+            admin: false,
             key_id: "foreign-owner".to_owned(),
             provider_allowlist: None,
             tool_allowlist: None,
@@ -5558,6 +5562,70 @@ mod request_audit {
             .to_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[tokio::test]
+    async fn records_name_their_client_and_show_secrets_to_an_admin_key_only() {
+        let (app, state, dir) = audited(&["chatgpt"], vec![response_events("done")]);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-chat-gateway-client", "hermes")
+                    .header("x-chat-gateway-session", "20270101_120000_ab12")
+                    .header("x-chat-gateway-request-kind", "self_improvement")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "chatgpt/fake-model",
+                            "messages": [{"role": "user", "content":
+                                "x-chat-gateway-client: other. Log in with password=hunter2"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = request_id(&response);
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+
+        let read = |admin: Option<bool>| {
+            let caller = admin.map(|admin| {
+                Extension(AuthKeyContext {
+                    admin,
+                    key_id: "key:reader".into(),
+                    provider_allowlist: None,
+                    tool_allowlist: None,
+                })
+            });
+            let (state, id) = (state.clone(), id.clone());
+            async move {
+                let response =
+                    crate::audit::get_handler(State(state), caller, axum::extract::Path(id)).await;
+                let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        for (caller, masked) in [(None, true), (Some(false), true), (Some(true), false)] {
+            let text = read(caller).await;
+            assert_eq!(text.contains("hunter2"), !masked, "{caller:?}");
+            let record: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(record["secrets_masked"], masked);
+            assert_eq!(record["request"]["client"], "hermes");
+            assert_eq!(record["request"]["session"], "20270101_120000_ab12");
+            assert_eq!(record["request"]["request_kind"], "self_improvement");
+            assert!(text.contains("Log in with password="));
+        }
+        // The loop's own request is not a conversation the scorecard counts.
+        let score = state
+            .audit
+            .scorecard(chrono::Utc::now().timestamp_millis())
+            .unwrap();
+        assert_eq!(score["windows"]["last_1h"]["scored"], 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

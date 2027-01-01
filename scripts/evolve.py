@@ -18,6 +18,9 @@ whether the problems already filed are still happening.
 
 Fixes themselves go through the normal pull-request workflow. The default
 is a dry run that prints the report; --file updates GitHub.
+
+A problem of how Hermes Agent works, rather than of the gateway, is handed to
+`hermes_evolve.py`, which uses the same rows (#2331).
 """
 from __future__ import annotations
 
@@ -34,6 +37,8 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+import hermes_evolve
+
 LABEL = "auto-improvement"
 FAILURE_LABEL = "auto-detected"
 SAFE_TOKEN = re.compile(r"^[a-z0-9_.:/-]{0,80}$")
@@ -46,8 +51,12 @@ ROW_FIELDS = (
     "kind", "provider", "duration_ms", "request_bytes", "response_bytes",
     "prompt_bytes", "harness_version", "attempts", "failures", "tools_offered",
     "tool_outcome", "tool_calls", "nudged", "size_demoted", "refusal_demoted",
-    "queue_ms", "wait_ms",
+    "queue_ms", "wait_ms", "client", "session", "tools_dropped", "history_omitted",
 )
+# The loop's own requests (#2333) are never part of what it measures.
+OWN_KINDS = ("audit_triage", "self_improvement")
+# Client labels that may stand in a public issue; any other is "other".
+PUBLIC_CLIENTS = ("hermes", "opencode")
 
 
 def safe(value) -> str:
@@ -65,6 +74,10 @@ def token(value):
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return safe(value)
+
+
+def count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def size_bucket(prompt_bytes) -> str:
@@ -107,6 +120,9 @@ def row_from(summary: dict, spans: list, builds: dict) -> dict:
         "prompt_bytes": None, "harness_version": None, "tools_offered": None,
         "tool_outcome": None, "tool_calls": None, "nudged": False,
         "size_demoted": False, "refusal_demoted": False, "queue_ms": 0, "wait_ms": 0,
+        "client": safe(summary["client"]) if summary.get("client") else None,
+        "session": hermes_evolve.session_key(summary["session"]) if summary.get("session") else None,
+        "tools_dropped": 0, "history_omitted": 0,
     }
     for span in spans:
         name, attrs = span.get("name"), span.get("attrs") or {}
@@ -123,6 +139,12 @@ def row_from(summary: dict, spans: list, builds: dict) -> dict:
             row["tools_offered"] = attrs.get("tools_offered")
             row["tool_outcome"] = token(attrs.get("outcome"))
             row["tool_calls"] = attrs.get("calls")
+        elif name == "tool_catalog_fitted":
+            row["tools_dropped"] = max(row["tools_dropped"], count(attrs.get("dropped")))
+        elif name == "tool_selection":
+            row["tools_dropped"] = max(row["tools_dropped"], count(attrs.get("over_budget")))
+        elif name == "prompt_fitted":
+            row["history_omitted"] = max(row["history_omitted"], count(attrs.get("omitted_messages")))
         elif name == "tool_nudge":
             row["nudged"] = True
         elif name == "prompt_size_routing":
@@ -153,7 +175,7 @@ def _signal(detector, key, value, threshold, n, affected, cost, unit, samples):
 
 
 def chat_rows(rows):
-    return [r for r in rows if r.get("status") != "in_flight" and r.get("kind") != "audit_triage"]
+    return [r for r in rows if r.get("status") != "in_flight" and r.get("kind") not in OWN_KINDS]
 
 
 def attempt_outcomes(rows):
@@ -231,11 +253,43 @@ def detect(rows, min_n=5):
                                    len(waited), median_wait / 60, "median seconds waited",
                                    [r["request_id"] for r in waited]))
 
+    signals += client_signals(rows, min_n * 2, judged)
     signals += regressions(rows, min_n * 2, judged)
     # One event is an anecdote, not a pattern.
     signals = [s for s in signals if s["affected"] >= 2]
     signals.sort(key=lambda s: -s["impact"])
     return signals, judged
+
+
+# Problems that only some clients have and the average hides (#2336):
+# detector, the turns it affects, threshold, unit.
+CLIENT_DETECTORS = (
+    ("client_invalid_calls", lambda r: r.get("tool_outcome") == "invalid", 0.1,
+     "share of tool turns whose tool call could not be used"),
+    ("client_tools_left_out", lambda r: count(r.get("tools_dropped")) > 0, 0.2,
+     "share of tool turns in which the model did not see all of the client's tools"),
+    ("client_history_left_out", lambda r: count(r.get("history_omitted")) > 0, 0.3,
+     "share of tool turns sent without part of the conversation"),
+)
+
+
+def client_signals(rows, min_n, judged):
+    groups = {}
+    for r in rows:
+        if r.get("client") and r.get("tools_offered"):
+            client = r["client"] if r["client"] in PUBLIC_CLIENTS else "other"
+            groups.setdefault(f"{client}/{r['provider']}", []).append(r)
+    out = []
+    for key, group in groups.items():
+        if len(group) < min_n:
+            continue
+        for detector, affects, threshold, unit in CLIENT_DETECTORS:
+            judged.add((detector, key))
+            hit = [r["request_id"] for r in group if affects(r)]
+            rate = len(hit) / len(group)
+            if rate >= threshold:
+                out.append(_signal(detector, key, rate, threshold, len(group), len(hit), 1, unit, hit))
+    return out
 
 
 def seconds_per_kb(group):
@@ -424,7 +478,8 @@ def collect(gateway, store, state, now_ms):
     if sha and sha not in builds:
         stamp = health.get("build_timestamp_utc")
         deployed = now_ms
-        if stamp:
+        # A build outside Docker has no timestamp and says "unknown".
+        if stamp and stamp != "unknown":
             deployed = int(datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
                            .replace(tzinfo=timezone.utc).timestamp() * 1000)
         builds[sha] = deployed
@@ -511,6 +566,12 @@ def main(argv=None):
     if args.file and not may_file:
         print("\nNothing is filed until the running build has enough traffic: "
               f"{len(chat_rows(current))} current-build requests, need {4 * args.min_n}.")
+
+    if not args.since_ms:
+        # Hermes' half: try, keep or remove guidance. A dry run only shows it.
+        lines = hermes_evolve.tick(rows, now_ms, args.store, apply=args.file)
+        if lines is not None:
+            print("\n## Hermes' own guidance\n\n" + "\n".join(lines))
 
     if args.since_ms or not args.file:
         return 0

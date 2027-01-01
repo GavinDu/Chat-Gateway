@@ -1,7 +1,9 @@
 # Using the gateway from Hermes Agent
 
 Settings for running [Hermes Agent](https://hermes-agent.nousresearch.com/docs/)
-(Nous Research) against the local Chat Gateway. General behaviour (providers,
+(Nous Research) against the local Chat Gateway, as a coding agent or as the
+main assistant. How Hermes reads its records and improves from them is in
+[HERMES_EVOLUTION.md](HERMES_EVOLUTION.md). General behaviour (providers,
 errors, timeouts, blocks) is the same as for OpenCode and is described in
 [OPENCODE_OPERATIONS.md](OPENCODE_OPERATIONS.md).
 
@@ -30,6 +32,15 @@ auxiliary:
     model_upgrade_enabled: false
   background_review:
     enabled: false
+
+delegation:
+  max_concurrent_children: 1
+
+cron:
+  max_parallel_jobs: 1
+
+approvals:
+  mode: manual
 ```
 
 | Setting | Why |
@@ -39,6 +50,8 @@ auxiliary:
 | `threshold_tokens: 24000` | The provider sees 24,000 tokens of an agent turn. Without this, Hermes summarises at 54,400 tokens or later, after older steps are already gone. |
 | `title_generation` | Hermes' own title is kept. Otherwise it asks the model for one with a 30-second limit, which takes a provider slot and counts toward the daily cap. |
 | `background_review` | Otherwise Hermes replays the conversation after some turns to update its memory and skills. Turn it on if you want that more than the speed. |
+| `max_concurrent_children`, `max_parallel_jobs` | A provider answers one request at a time. Ten helpers, Hermes' default, only wait for each other and for you. |
+| `approvals.mode: manual` | Hermes asks you about a risky command. Its default, `smart`, first asks the model, with a 30-second limit that a provider turn often passes. |
 
 ## What the gateway does for Hermes
 
@@ -56,7 +69,11 @@ auxiliary:
   `unsupported_parameter`. Hermes retries without them.
 - One provider runs one request at a time, so Hermes subagents
   (`delegate_task`) queue behind each other.
-- Pictures are not supported; `vision_analyze` fails.
+- Pictures, files and voice are not supported; `vision_analyze` fails. Give
+  Hermes another provider under `auxiliary.vision` if you need them.
+- Each provider takes 100 requests a day by default (`daily_request_cap`), and
+  every step of a task is one. What daily use as the main assistant still
+  lacks is collected in #2337.
 
 ## Measuring
 

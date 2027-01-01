@@ -51,6 +51,8 @@ jobs:
           python3 -B scripts/check_invariants.py
       - name: Isolated authenticated HTTP acceptance
         run: node browser-login/http-smoke.mjs target/debug/chat-gateway-rs
+      - name: Hermes improvement loop against a real gateway process
+        run: bash scripts/native-rust.sh python3 -B scripts/hermes_evolution_rehearsal.py target/debug/chat-gateway-rs
       - name: Sandboxed browser acceptance over an actual temporary SSH connection
         run: node browser-login/smoke.mjs target/debug/chat-gateway-rs --through-ssh
       - name: Browser recovery without replacement screencast frames
