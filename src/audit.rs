@@ -426,9 +426,95 @@ impl AuditStore {
     }
 
     /// Content capture helper: `Some(text)` (capped) when content is kept.
-    #[cfg(test)]
     pub(crate) fn content(&self, text: &str) -> Option<String> {
         self.shared.as_ref()?.cap_text(text)
+    }
+
+    /// Open a record that is not an HTTP client request, such as a provider
+    /// diagnose follow-up. The caller must finish it with [`Self::finish_internal`].
+    pub(crate) fn begin_internal(
+        &self,
+        request_id: String,
+        path: &str,
+        request_kind: &str,
+        body: &[u8],
+        parent_request_id: Option<&str>,
+    ) -> Option<InternalTrace> {
+        let shared = self.shared.as_ref()?.clone();
+        let trace_id = uuid::Uuid::new_v4().simple().to_string();
+        let mut headers = serde_json::Map::new();
+        headers.insert(
+            "x-chat-gateway-request-kind".into(),
+            Value::String(request_kind.to_owned()),
+        );
+        if let Some(parent) = parent_request_id.filter(|value| id_shaped(value)) {
+            headers.insert(
+                "x-chat-gateway-parent-request-id".into(),
+                Value::String(parent.to_owned()),
+            );
+        }
+        let trace = Arc::new(TraceInner {
+            shared: shared.clone(),
+            request_id: request_id.clone(),
+            trace_id: trace_id.clone(),
+            started: Instant::now(),
+            seq: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            http_status: Mutex::new(None),
+            annotation: Mutex::new(Annotation {
+                request_kind: Some(request_kind.to_owned()),
+                stream: Some(false),
+                ..Annotation::default()
+            }),
+        });
+        shared.send(Event::Begin(Box::new(BeginRecord {
+            request_id: request_id.clone(),
+            trace_id,
+            parent_span_id: None,
+            started_at_ms: now_ms(),
+            method: "POST".into(),
+            path: path.to_owned(),
+            request_headers: Value::Object(headers).to_string(),
+            request_bytes: body.len() as i64,
+            request_body: shared.cap(body),
+        })));
+        if let Ok(mut open) = shared.in_flight.lock() {
+            open.retain(|_, weak| weak.strong_count() > 0);
+            open.insert(request_id, Arc::downgrade(&trace));
+        }
+        Some(InternalTrace { trace })
+    }
+
+    pub(crate) fn annotate_internal(
+        &self,
+        trace: &InternalTrace,
+        update: impl FnOnce(&mut Annotation),
+    ) {
+        if let Ok(mut annotation) = trace.trace.annotation.lock() {
+            update(&mut annotation);
+        }
+    }
+
+    pub(crate) fn span_internal(
+        &self,
+        trace: &InternalTrace,
+        name: &str,
+        provider: Option<&str>,
+        attrs: Value,
+    ) {
+        trace.trace.span(name, provider, None, attrs);
+    }
+
+    pub(crate) fn finish_internal(&self, trace: &InternalTrace, ok: bool, body: &[u8]) {
+        if let Ok(mut status) = trace.trace.http_status.lock() {
+            *status = Some(if ok { 200 } else { 502 });
+        }
+        trace.trace.finish(
+            if ok { "completed" } else { "stream_error" },
+            body,
+            body.len(),
+            false,
+        );
     }
 
     /// Weak span handle for long-lived per-attempt state.
@@ -585,6 +671,20 @@ impl AuditStore {
         get_request(&self.db_path()?, id).ok().flatten()
     }
 
+    /// Test helper: newest request summaries.
+    #[cfg(test)]
+    pub(crate) fn requests_for_test(&self) -> Option<Value> {
+        self.flush();
+        list_requests(
+            &self.db_path()?,
+            &ListQuery {
+                limit: Some(100),
+                ..ListQuery::default()
+            },
+        )
+        .ok()
+    }
+
     /// Test helper: flushed list response for `unanswered=1`.
     #[cfg(test)]
     pub(crate) fn unanswered_for_test(&self) -> Option<Value> {
@@ -691,6 +791,11 @@ impl AuditStore {
     fn db_path(&self) -> Option<PathBuf> {
         self.shared.as_ref().map(|shared| shared.path.clone())
     }
+}
+
+/// Handle that keeps an internal (non-HTTP) audit record open until finished.
+pub(crate) struct InternalTrace {
+    trace: Arc<TraceInner>,
 }
 
 /// Weak per-attempt span handle; never keeps a record open.

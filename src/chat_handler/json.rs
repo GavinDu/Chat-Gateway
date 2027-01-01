@@ -13,7 +13,7 @@ pub(super) async fn json_provider_response(
         snapshot_identity,
         provider,
         model,
-        provider_model: _provider_model,
+        provider_model,
         conversation_id,
         request_id,
         idempotency_key,
@@ -32,6 +32,7 @@ pub(super) async fn json_provider_response(
         tools,
         tool_nudge,
         ignored_parameters,
+        diagnose_queue,
     } = attempt;
     let collected = state
         .chat_service
@@ -56,6 +57,31 @@ pub(super) async fn json_provider_response(
     }
     let mut full = collected.content;
     let mut failed = collected.error;
+    // A provider failure notice is not an answer: fail over, and ask the
+    // same provider in a separate session to explain the notice.
+    if let Some(notice) = crate::provider_error_notice::notice_from_attempt(
+        provider,
+        &full,
+        failed.as_ref().map(|error| error.message.as_str()),
+    ) {
+        diagnose_queue.consider(
+            request_id,
+            provider,
+            provider_model,
+            &full,
+            failed.as_ref().map(|error| error.kind),
+            failed
+                .as_ref()
+                .map(|error| error.message.as_str())
+                .or(Some(notice.as_str())),
+        );
+        if failed.is_none() {
+            failed = Some(crate::chat_backend::GatewayError::provider_failure(
+                crate::provider_error_notice::notice_error_message(&notice),
+            ));
+        }
+        full.clear();
+    }
     // An answer that stopped partway gets the configured follow-up (#1951);
     // the continuation is appended and the whole answer committed.
     let mut follow_ups_sent = 0u32;

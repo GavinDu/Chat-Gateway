@@ -49,6 +49,16 @@ server:
     prompt: "continue"     # 1-500 characters
     max_attempts: 1        # 1-3 follow-ups per answer
     providers: []          # empty = every provider
+  # When a provider returns its own error text instead of an answer, fail
+  # over to another provider and, in a separate session, ask the original
+  # provider to explain the error. Diagnose never delays the client answer
+  # and is left out of traffic metrics. Skipped for login, challenge and
+  # missing-composer failures.
+  provider_diagnose:
+    enabled: true
+    daily_cap: 20              # 1-100 diagnose chats per provider per UTC day
+    min_interval_seconds: 30   # 0-3600
+    prompt: "explain the {error}"
 
 memory:
   max_tokens: 8000

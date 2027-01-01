@@ -155,6 +155,8 @@ struct JsonAttempt<'a> {
     tool_nudge: Option<follow_up::FollowUpPlan>,
     /// Accepted request parameters the provider cannot apply.
     ignored_parameters: Vec<&'static str>,
+    /// Isolated diagnose jobs for provider failure notices.
+    diagnose_queue: &'a crate::provider_diagnose::DiagnoseQueue,
 }
 
 /// Classify a finished answer once for both transports and audit it on tool
@@ -858,6 +860,7 @@ pub(super) async fn run(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("unknown")
         .to_owned();
+    let diagnose_queue = crate::provider_diagnose::DiagnoseQueue::new(state.clone());
     let idempotency_key = headers
         .get("x-idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -1675,6 +1678,17 @@ pub(super) async fn run(
                 let first = match chat_service::classify_initial_stream_event(first_event) {
                     Ok(chunk) => chunk,
                     Err((message, gateway_error)) => {
+                        diagnose_queue.consider(
+                            &request_id,
+                            &provider_name,
+                            &provider_model,
+                            "",
+                            gateway_error.as_ref().map(|error| error.kind),
+                            gateway_error
+                                .as_ref()
+                                .map(|error| error.message.as_str())
+                                .or(Some(message.as_str())),
+                        );
                         record_attempt_error(
                             &state.provider_sessions,
                             &state.metrics,
@@ -1718,6 +1732,60 @@ pub(super) async fn run(
                         continue;
                     }
                 };
+                if crate::provider_error_notice::is_failure_notice(
+                    &provider_name,
+                    Some(&first.content),
+                ) {
+                    let notice_error = chat_backend::GatewayError::provider_failure(
+                        crate::provider_error_notice::notice_error_message(first.content.trim()),
+                    );
+                    diagnose_queue.consider(
+                        &request_id,
+                        &provider_name,
+                        &provider_model,
+                        &first.content,
+                        Some(notice_error.kind),
+                        Some(&notice_error.message),
+                    );
+                    record_attempt_error(
+                        &state.provider_sessions,
+                        &state.metrics,
+                        &mut diagnostics,
+                        Some(&notice_error),
+                        queue_ms,
+                        provider_started,
+                        request_started,
+                    );
+                    rejections.note_after_admission(
+                        &provider_name,
+                        "provider_failure",
+                        may_fail_over_unconfirmed(&state, auto_model, &provider_name),
+                    );
+                    remember_refusal(&provider_name, "provider_failure");
+                    note_pool_attempt(
+                        &mut attempted,
+                        &provider_name,
+                        "first_stream_event",
+                        "provider_failure",
+                        true,
+                    );
+                    record_safe_attempt_failure(AttemptFailure {
+                        provider_sessions: &state.provider_sessions,
+                        audit: &state.audit,
+                        provider_guard: &state.provider_guard,
+                        router: &state.router,
+                        diagnostic_epoch,
+                        request_id: &request_id,
+                        idempotency_key: idempotency_key.as_deref(),
+                        provider: &provider_name,
+                        stage: "first_stream_event",
+                        reason: "provider_failure",
+                        kind: Some(notice_error.kind),
+                        provider_started,
+                    });
+                    last_err = Some(notice_error.to_string());
+                    continue;
+                }
                 state.metrics.record_request_first_content(
                     &provider_name,
                     request_kind,
@@ -1837,6 +1905,7 @@ pub(super) async fn run(
                 tools: req.tool_set.clone(),
                 tool_nudge: tool_nudge_plan,
                 ignored_parameters: req.ignored_parameters(),
+                diagnose_queue: &diagnose_queue,
             })
             .await;
             match response {

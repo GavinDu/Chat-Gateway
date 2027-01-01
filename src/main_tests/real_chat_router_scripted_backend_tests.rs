@@ -52,7 +52,7 @@ fn fixture_with_backend(
     )
 }
 
-pub(super) fn fixture_with_memory(
+pub(crate) fn fixture_with_memory(
     providers: &[&str],
     scripted: Vec<ScriptedSend>,
     allowed: Option<Vec<String>>,
@@ -86,7 +86,7 @@ fn fixture_with_chat_store(
 /// Fixture variant with an explicit server config (e.g., a nonzero
 /// `availability_wait_seconds` to exercise pool recovery waits). Existing
 /// fixtures keep the legacy zero-wait contract.
-pub(super) fn fixture_with_server_config(
+pub(crate) fn fixture_with_server_config(
     providers: &[&str],
     scripted: Vec<ScriptedSend>,
     allowed: Option<Vec<String>>,
@@ -107,7 +107,7 @@ pub(super) fn fixture_with_server_config(
 
 /// Fixture variant that also mounts the production request-id and audit
 /// middleware around the chat route, recording into `audit`.
-pub(super) fn fixture_with_audit(
+pub(crate) fn fixture_with_audit(
     providers: &[&str],
     scripted: Vec<ScriptedSend>,
     allowed: Option<Vec<String>>,
@@ -188,6 +188,7 @@ pub(super) fn fixture_with_audit_and_reference(
         audit,
         refusal_memory,
         tool_turn_memory,
+        diagnose_limiter: crate::provider_diagnose::DiagnoseLimiter::new(),
     });
     // Use the same handler and State extraction as production: no copied
     // validation_endpoint or fake HTTP handler implementation.

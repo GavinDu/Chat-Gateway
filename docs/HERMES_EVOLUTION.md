@@ -61,7 +61,8 @@ always waits for you.
 
 Turns that a provider refused, blocked or capped count neither way, so the loop
 cannot learn to get past a provider's decision. The loop's own model request is
-labelled `self_improvement`, limited to one a day, and never measured. Sessions
+labelled `self_improvement`, limited to one a day, and never measured.
+Provider diagnose chats (`provider_diagnose`) are also left out. Sessions
 in which Hermes studied its records are left out too.
 
 "Better" means what the gateway can measure. It does not know whether the task
