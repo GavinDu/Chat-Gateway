@@ -1175,6 +1175,7 @@ pub(super) async fn run(
     // the budget expired (live: 4 refusals in 30 s).
     let mut rejections = RequestRejections::default();
     let mut pool_all_capped = false;
+    let place = state.pool.leases().place(request_started);
     let pool_all_busy = 'pool: loop {
         busy_count = 0;
         capped = Vec::new();
@@ -1248,6 +1249,7 @@ pub(super) async fn run(
                     replay_prompt: &prompt,
                     policy: &memory_egress_policy,
                     personal_memory_items: &personal_memory_items,
+                    place: &place,
                 },
             )
             .await

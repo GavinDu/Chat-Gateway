@@ -1223,6 +1223,8 @@ pub(crate) struct CandidateAttemptRequest<'a> {
     pub(crate) replay_prompt: &'a str,
     pub(crate) policy: &'a memory_egress::MemoryEgressPolicy,
     pub(crate) personal_memory_items: &'a [CachedPersonalMemoryItem],
+    /// The request's place in line between two gateway versions (#2319).
+    pub(crate) place: &'a crate::provider_lease::Place,
 }
 
 pub(crate) struct CandidateAttempt {
@@ -1274,6 +1276,7 @@ pub(crate) async fn prepare_candidate_attempt(
         replay_prompt,
         policy,
         personal_memory_items,
+        place,
     } = request;
     if !state.provider_eligible(
         provider,
@@ -1300,7 +1303,7 @@ pub(crate) async fn prepare_candidate_attempt(
             daily_cap: false,
         });
     }
-    let permit = match acquire_candidate_permit(state, provider, config).await {
+    let permit = match acquire_candidate_permit(state, provider, config, place).await {
         Ok(permit) => permit,
         Err(error) => {
             return Err(CandidateAttemptError::Skip {
@@ -1393,7 +1396,19 @@ pub(crate) async fn acquire_candidate_permit(
     state: &AppState,
     provider: &str,
     config: &crate::config::ProviderConfig,
+    place: &crate::provider_lease::Place,
 ) -> anyhow::Result<crate::browser::pool::ObscuraPermit> {
+    // Another gateway version may still be using the provider (#2319). Its
+    // limits count for this request too, so join before pacing.
+    let provider_use = state.pool.join_for_chat(provider, place).await?;
+    if provider_use.taken_over
+        && !state.provider_eligible(
+            provider,
+            crate::app_state::ProviderEligibilityMode::ReadOnly,
+        )
+    {
+        anyhow::bail!("provider '{provider}' not currently routable");
+    }
     let pacing_started = Instant::now();
     let paced = state
         .provider_guard
@@ -1413,13 +1428,17 @@ pub(crate) async fn acquire_candidate_permit(
         pacing_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
     );
     paced?;
+    state.pool.save_limits(provider);
     let slot_started = Instant::now();
-    let permit = state.pool.acquire(provider).await;
+    let permit = state.pool.acquire_joined(provider, provider_use).await;
     state.metrics.record_chat_phase(
         provider,
         "slot",
         slot_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
     );
+    if permit.is_ok() {
+        place.served(provider);
+    }
     permit
 }
 

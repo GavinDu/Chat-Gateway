@@ -741,6 +741,24 @@ fn is_sqlite_lock_contention(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// The conversation database and the JSON file it may import once. Existing
+/// JSON path overrides keep working: `custom.json` imports into
+/// `custom.sqlite3`. Other extensions designate a database directly.
+fn database_paths() -> (PathBuf, PathBuf) {
+    let legacy = PathBuf::from("data/conversations.json");
+    match std::env::var_os("CHAT_GATEWAY_MEMORY_PATH").map(PathBuf::from) {
+        Some(path) if path.extension().is_some_and(|ext| ext == "json") => {
+            (path.with_extension("sqlite3"), path)
+        }
+        Some(path) => (path, legacy),
+        None => (PathBuf::from("data/conversations.sqlite3"), legacy),
+    }
+}
+
+pub(crate) fn default_database_path() -> PathBuf {
+    database_paths().0
+}
+
 impl UnifiedMemory {
     // Test-only helper is shared across test targets; some targets do not call it.
     #[cfg(test)]
@@ -770,20 +788,8 @@ impl UnifiedMemory {
         }
     }
 
-    /// Existing JSON path overrides keep working: `custom.json` imports into
-    /// `custom.sqlite3`. Other extensions designate a database directly.
     pub fn from_env(max_tokens: usize) -> anyhow::Result<Self> {
-        let configured = std::env::var_os("CHAT_GATEWAY_MEMORY_PATH").map(PathBuf::from);
-        let (database, legacy) = match configured {
-            Some(path) if path.extension().is_some_and(|ext| ext == "json") => {
-                (path.with_extension("sqlite3"), path)
-            }
-            Some(path) => (path, PathBuf::from("data/conversations.json")),
-            None => (
-                PathBuf::from("data/conversations.sqlite3"),
-                PathBuf::from("data/conversations.json"),
-            ),
-        };
+        let (database, legacy) = database_paths();
         Ok(Self {
             max_tokens,
             connection: Mutex::new(sqlite::open(Some(&database), Some(&legacy))?),

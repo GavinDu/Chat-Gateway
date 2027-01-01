@@ -34,7 +34,9 @@ mod context;
 mod conversation_harness;
 pub mod conversation_ir;
 mod credential_diagnosis;
+mod data_snapshot;
 mod diagnostics;
+mod edge;
 mod embedded_login;
 mod first_output;
 mod login;
@@ -44,6 +46,7 @@ mod memory_egress;
 mod metaai_timing;
 mod metrics;
 mod provider_guard;
+mod provider_lease;
 mod provider_state;
 mod providers;
 mod refusal_memory;
@@ -106,6 +109,38 @@ async fn main() -> anyhow::Result<()> {
         // Offline evidence only: no gateway, browser, vault or network startup.
         println!("{}", credential_diagnosis::diagnose_file(path)?);
         return Ok(());
+    }
+    if let Some(url) = cli.probe.as_deref() {
+        println!("{}", edge::probe(url).await?);
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let dir = std::env::var_os("CHAT_GATEWAY_EDGE_DIR")
+            .map_or_else(|| std::path::PathBuf::from("edge"), Into::into);
+        if let Some(command) = cli.edge_ctl.as_deref() {
+            let answer = edge::control(&dir, command).await?;
+            println!("{answer}");
+            anyhow::ensure!(answer["ok"] == true, "the front door refused the command");
+            return Ok(());
+        }
+        if cli.edge {
+            let port = match std::env::var("PORT") {
+                Ok(port) => port.parse()?,
+                Err(_) => 8080,
+            };
+            let docker_local_bind =
+                std::env::var("CHAT_GATEWAY_DOCKER_LOCAL_BIND").is_ok_and(|value| value == "1");
+            let addr = server_bind_addr(port, docker_local_bind);
+            return edge::run(&dir, addr, app::termination_signal(), app::drain_timeout()).await;
+        }
+    }
+    if let Some(target) = cli.snapshot_data.as_deref() {
+        return data_snapshot::write(
+            &memory::default_database_path(),
+            &audit::default_path(),
+            target,
+        );
     }
     if cli.chatgpt_connect {
         return chatgpt_oauth::connect(
@@ -213,12 +248,11 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("API-key authentication is disabled; the listener remains loopback-only");
     }
 
-    let pool = ObscuraPool::new(cfg.clone(), metrics).await?;
-    // Challenge pauses outlive restarts (#2223); kept beside the audit store.
-    if let Some(dir) = audit::default_path().parent().filter(|dir| dir.is_dir()) {
-        pool.provider_guard()
-            .attach_pause_file(dir.join("provider-challenge-pauses.json"));
-    }
+    // Provider leases, account limits and challenge pauses (#2223, #2319)
+    // are kept beside the audit store.
+    let audit_path = audit::default_path();
+    let state_dir = audit_path.parent().filter(|dir| dir.is_dir());
+    let pool = ObscuraPool::new(cfg.clone(), metrics, state_dir).await?;
     pool.warm_all().await?;
 
     if cli.all || cli.test_adapter.is_some() {
@@ -418,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
         tool_turn_memory: tool_turn_memory::ToolTurnMemory::new(cfg.server.refusal_memory_seconds),
     });
 
+    pool.start_lease_keeper();
     app::start_background_workers(&state);
 
     let app = Router::new()
@@ -576,9 +611,13 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         result = &mut server => result?,
         _ = &mut shutdown_rx => {
-            match tokio::time::timeout(std::time::Duration::from_secs(30), &mut server).await {
+            let grace = app::drain_timeout();
+            match tokio::time::timeout(grace, &mut server).await {
                 Ok(result) => result?,
-                Err(_) => tracing::warn!("graceful shutdown exceeded 30 seconds; forcing shutdown"),
+                Err(_) => tracing::warn!(
+                    seconds = grace.as_secs(),
+                    "graceful shutdown exceeded its limit; forcing shutdown"
+                ),
             }
         }
     }
@@ -1153,6 +1192,16 @@ async fn reset_provider_for_retry(
             "provider does not exist",
         );
     }
+    // The reset must reach the version that uses the provider, and no other
+    // version may write its older view afterwards.
+    let Ok(_use) = state.pool.join_for_change(&provider).await else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "provider_busy",
+            "another gateway version is finishing with this provider; retry",
+        );
+    };
     if state.provider_guard.reset_challenge(&provider).is_err()
         || state.provider_sessions.reset_for_retry(&provider).is_err()
     {
@@ -3263,6 +3312,10 @@ mod http_api_regression_tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "main_tests/upgrade_cutover_tests.rs"]
+mod upgrade_cutover_tests;
 
 #[cfg(test)]
 #[path = "main_tests/login_security_middleware_http_tests.rs"]

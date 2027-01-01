@@ -264,6 +264,8 @@ struct Shared {
     in_flight: Mutex<HashMap<String, Weak<TraceInner>>>,
     /// Retention results published by the writer thread.
     stats: Arc<RingStats>,
+    /// Dropped with the store, which is how other processes see it close.
+    presence: Mutex<Presence>,
 }
 
 impl Shared {
@@ -309,16 +311,11 @@ impl AuditStore {
             return Ok(Self::disabled());
         }
         let connection = open_connection(path)?;
-        let abandoned = connection.execute(
-            "UPDATE requests SET status = 'abandoned', answered = 0, finished_at_ms = ?1 \
-             WHERE status = 'in_flight'",
-            params![now_ms()],
-        )?;
-        if abandoned > 0 {
-            tracing::warn!(
-                abandoned,
-                "audit: requests left open by a previous gateway process were marked abandoned"
-            );
+        // Another version may be serving from this store right now (#2319):
+        // close open records only when no other process has it open.
+        let mut presence = Presence::enter(path);
+        if presence.alone() {
+            close_abandoned(&connection, now_ms(), &[])?;
         }
         let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
         let retention = Retention {
@@ -331,7 +328,7 @@ impl AuditStore {
         std::thread::Builder::new()
             .name("audit-writer".into())
             .spawn(move || writer_loop(connection, rx, retention, writer_stats))?;
-        Ok(Self {
+        let store = Self {
             shared: Some(Arc::new(Shared {
                 tx,
                 path: path.to_owned(),
@@ -341,8 +338,46 @@ impl AuditStore {
                 closed: Mutex::new(HashMap::new()),
                 in_flight: Mutex::new(HashMap::new()),
                 stats,
+                presence: Mutex::new(presence),
             })),
-        })
+        };
+        store.close_records_once_alone()?;
+        Ok(store)
+    }
+
+    /// If the store was opened beside another process, close what that one
+    /// left open once it is gone.
+    fn close_records_once_alone(&self) -> anyhow::Result<()> {
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+        if shared.presence.lock().is_ok_and(|presence| presence.alone) {
+            return Ok(());
+        }
+        let shared = Arc::downgrade(shared);
+        std::thread::Builder::new()
+            .name("audit-presence".into())
+            .spawn(move || {
+                while let Some(store) = shared.upgrade() {
+                    if store.presence.lock().is_ok_and(|mut it| it.alone()) {
+                        // Records opened after this moment are this process's own.
+                        let before_ms = now_ms();
+                        let own: Vec<String> = store
+                            .in_flight
+                            .lock()
+                            .map(|open| open.keys().cloned().collect())
+                            .unwrap_or_default();
+                        let closed = open_connection(&store.path)
+                            .and_then(|connection| close_abandoned(&connection, before_ms, &own));
+                        if closed.is_ok() {
+                            return;
+                        }
+                    }
+                    drop(store);
+                    std::thread::sleep(PRESENCE_TICK);
+                }
+            })?;
+        Ok(())
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -1028,6 +1063,64 @@ fn text_len(text: &Option<String>) -> i64 {
 
 fn blob_len(bytes: &Option<Vec<u8>>) -> i64 {
     bytes.as_ref().map_or(0, |bytes| bytes.len() as i64)
+}
+
+const PRESENCE_TICK: Duration = Duration::from_secs(1);
+
+/// A shared file lock held while a process has the audit store open. Without
+/// lock support a process counts as alone, as before #2319.
+struct Presence {
+    lock: Option<std::fs::File>,
+    alone: bool,
+}
+
+impl Presence {
+    fn enter(path: &FsPath) -> Self {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut presence = Self {
+            lock: options.open(path.with_extension("sqlite3.lock")).ok(),
+            alone: false,
+        };
+        presence.alone();
+        presence
+    }
+
+    /// True when no other process has the store open. Leaves the shared lock
+    /// in place either way.
+    fn alone(&mut self) -> bool {
+        self.alone = match &self.lock {
+            Some(lock) => {
+                let exclusive = fs2::FileExt::try_lock_exclusive(lock);
+                let _ = fs2::FileExt::lock_shared(lock);
+                !exclusive.is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+            }
+            None => true,
+        };
+        self.alone
+    }
+}
+
+/// Close records whose process is gone, except `own` (this process's).
+fn close_abandoned(connection: &Connection, before_ms: i64, own: &[String]) -> anyhow::Result<()> {
+    let abandoned = connection.execute(
+        "UPDATE requests SET status = 'abandoned', answered = 0, finished_at_ms = ?1 \
+         WHERE status = 'in_flight' AND started_at_ms <= ?1 \
+         AND request_id NOT IN (SELECT value FROM json_each(?2))",
+        params![before_ms, serde_json::to_string(own)?],
+    )?;
+    if abandoned > 0 {
+        tracing::warn!(
+            abandoned,
+            "audit: requests left open by a previous gateway process were marked abandoned"
+        );
+    }
+    Ok(())
 }
 
 struct Retention {
@@ -2464,6 +2557,41 @@ mod tests {
     }
 
     #[test]
+    fn a_second_version_leaves_the_serving_versions_records_open() {
+        let dir = temp_dir();
+        let path = dir.join("audit.sqlite3");
+        let status = |id: &str| {
+            get_request(&path, id).unwrap().unwrap()["request"]["status"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let old = store(&dir);
+        let running = old.begin(&request("req-live", None), b"{}").unwrap();
+        old.flush();
+        let new = store(&dir);
+        let own = new.begin(&request("req-new", None), b"{}").unwrap();
+        new.flush();
+        assert_eq!(status("req-live"), "in_flight");
+        running.finish("completed", b"{}", 2, false);
+        drop(running);
+        // This one is still open when the old version dies.
+        let lost = old.begin(&request("req-lost", None), b"{}").unwrap();
+        old.flush();
+        std::mem::forget(lost);
+        old.shared.as_ref().unwrap().presence.lock().unwrap().lock = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status("req-lost") == "in_flight" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(status("req-lost"), "abandoned");
+        assert_eq!(status("req-live"), "completed");
+        assert_eq!(status("req-new"), "in_flight");
+        drop(own);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn client_trace_groups_retries_and_restart_abandons_open_records() {
         let dir = temp_dir();
         let path = dir.join("audit.sqlite3");
@@ -2478,6 +2606,9 @@ mod tests {
             audit.flush();
             // Simulate a crash: the record never closes in this process.
             std::mem::forget(open);
+            // The kernel drops a dead process's file locks.
+            let shared = audit.shared.as_ref().unwrap();
+            shared.presence.lock().unwrap().lock = None;
         }
         let reopened = store(&dir);
         reopened.flush();

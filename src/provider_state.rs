@@ -158,6 +158,7 @@ struct CredentialProof {
 struct CredentialProofStore {
     by_provider: HashMap<String, CredentialProof>,
 }
+const BLOCK_NOTICE: &str = "provider reported a temporary block; cooling down before one retry";
 const MANUAL_VERIFICATION_NOTICE: &str =
     "provider manual verification required; resolve challenge and reset before retrying";
 
@@ -230,9 +231,78 @@ pub struct ProviderSessionRegistry {
     lifecycle: Arc<Mutex<LifecycleStore>>,
     /// Two known active providers only; new requests fence older completions.
     last_request_attempts: Arc<Mutex<RequestDiagnosticStore>>,
+    /// Off unless the gateway runs on a data directory.
+    leases: crate::provider_lease::ProviderLeases,
 }
 
 impl ProviderSessionRegistry {
+    /// The provider's block ladder step and when its cooldown ends (Unix ms),
+    /// for the gateway version that uses the provider next (#2320).
+    pub(crate) fn export_block(&self, provider: &str) -> (u32, Option<i64>) {
+        let Ok(lifecycle) = self.lifecycle.lock() else {
+            return (0, None);
+        };
+        let streak = lifecycle.block_streaks.get(provider).copied().unwrap_or(0);
+        let until = lifecycle
+            .states
+            .get(provider)
+            .filter(|status| streak > 0 && status.state == ProviderSessionState::Degraded)
+            .and_then(|status| status.retry_after)
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|at| at.as_millis().min(i64::MAX as u128) as i64);
+        (streak, until)
+    }
+
+    /// Honour a block that another gateway process was told about, or drop
+    /// one it has since seen lifted. Ordinary failures are not carried over:
+    /// they can belong to the version that is being replaced.
+    pub(crate) fn import_block(&self, provider: &str, streak: u32, until_ms: Option<i64>) {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return;
+        };
+        if streak == 0 {
+            if lifecycle.block_streaks.remove(provider).is_some()
+                && lifecycle
+                    .states
+                    .get(provider)
+                    .is_some_and(|status| status.state == ProviderSessionState::Degraded)
+            {
+                lifecycle.states.remove(provider);
+            }
+            return;
+        }
+        lifecycle.block_streaks.insert(provider.to_owned(), streak);
+        let until = until_ms
+            .and_then(|ms| u64::try_from(ms).ok())
+            .and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
+        let Some(until) = until.filter(|until| *until > SystemTime::now()) else {
+            return;
+        };
+        // A stepped clock cannot hold the provider longer than the ladder does.
+        let longest = BLOCK_COOLDOWNS[BLOCK_COOLDOWNS.len() - 1];
+        let until = SystemTime::now()
+            .checked_add(longest)
+            .map_or(until, |limit| until.min(limit));
+        lifecycle.states.insert(
+            provider.to_owned(),
+            ProviderSessionStatus {
+                state: ProviderSessionState::Degraded,
+                last_error: Some(BLOCK_NOTICE.to_owned()),
+                retry_after: Some(until),
+            },
+        );
+    }
+
+    /// Which providers this process may use now (#2319).
+    pub(crate) fn leases(&self) -> &crate::provider_lease::ProviderLeases {
+        &self.leases
+    }
+
+    pub(crate) fn with_leases(mut self, leases: crate::provider_lease::ProviderLeases) -> Self {
+        self.leases = leases;
+        self
+    }
+
     pub(crate) fn execution_epoch(&self, provider: &str) -> Option<ExecutionEpoch> {
         let mut lifecycle = self.lifecycle.lock().ok()?;
         lifecycle.execution_epochs.for_provider(provider).copied()
@@ -926,7 +996,7 @@ impl ProviderSessionRegistry {
                 "provider composer rejected input; check embedded browser compatibility"
             }
             GatewayErrorKind::ProviderBlocked => {
-                "provider reported a temporary block; cooling down before one retry"
+                BLOCK_NOTICE
             }
             GatewayErrorKind::Timeout
             | GatewayErrorKind::ProviderFailure
