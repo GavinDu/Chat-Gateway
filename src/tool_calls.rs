@@ -14,6 +14,12 @@ pub(crate) const FENCE_LANGUAGE: &str = "tool_call";
 const CATALOG_SOFT_LIMIT: usize = 16 * 1024;
 const TOOL_DESCRIPTION_CHARS: usize = 320;
 const PARAM_DESCRIPTION_CHARS: usize = 120;
+/// Tools whose description is their interface past the first paragraph
+/// (#2325): Hermes Agent's `tool_search` lists the tools it loads on demand,
+/// and `execute_code` the functions its code may import. Nothing else in the
+/// request names them.
+const INTERFACE_IN_DESCRIPTION: &[&str] = &["tool_search", "execute_code"];
+const INTERFACE_DESCRIPTION_CHARS: usize = 4_000;
 const MAX_TOOLS: usize = 128;
 /// Most tokens the whole tool protocol may take. Above it, whole tools are
 /// left out (see [`ToolSet::select`]).
@@ -375,7 +381,9 @@ impl ToolSet {
     /// The catalog for a provider whose input is capped (#2129): when the
     /// rendered protocol is over `max_chars`, leave out the tools models
     /// call least (by `usage`), the largest first among equals, never the
-    /// named choice or a tool this conversation already called. A provider with a 31,000-character limit otherwise spends
+    /// named choice or a tool this conversation already called. Shell, file
+    /// and search tools go last: a tool that was left out is never called,
+    /// so its count alone would keep it out for good (#2325). A provider with a 31,000-character limit otherwise spends
     /// 12k on tools a coding step never uses, has no room left to keep the
     /// files it just read, and the client re-reads them in a loop.
     /// `None` when the catalog already fits; otherwise the reduced set and
@@ -405,9 +413,13 @@ impl ToolSet {
             // Least used first; among equally used, the largest.
             let Some(largest) = (0..reduced.tools.len())
                 .filter(|&index| !needed(&reduced.tools[index]))
-                .map(|index| (index, usage.count(&reduced.tools[index].name), cost(index)))
-                .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
-                .map(|(index, _, _)| index)
+                .map(|index| {
+                    let name = &reduced.tools[index].name;
+                    let working = crate::tool_compaction::is_working_tool(name);
+                    (index, working, usage.count(name), cost(index))
+                })
+                .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)).then(b.3.cmp(&a.3)))
+                .map(|(index, ..)| index)
             else {
                 break;
             };
@@ -478,12 +490,17 @@ impl ToolSet {
                 out.push_str(&param.kind);
             }
             out.push(')');
-            let description = summary(&tool.description, TOOL_DESCRIPTION_CHARS);
-            if !description.is_empty() {
-                out.push_str(": ");
-                out.push_str(&description);
+            if INTERFACE_IN_DESCRIPTION.contains(&tool.name.as_str()) {
+                out.push_str(":\n");
+                out.push_str(&interface_description(&tool.description));
+            } else {
+                let description = summary(&tool.description, TOOL_DESCRIPTION_CHARS);
+                if !description.is_empty() {
+                    out.push_str(": ");
+                    out.push_str(&description);
+                }
+                out.push('\n');
             }
-            out.push('\n');
             if needs_full_schema(&tool.parameters) {
                 out.push_str("    JSON schema: ");
                 out.push_str(&tool.parameters.to_string());
@@ -787,6 +804,26 @@ fn summary(text: &str, limit: usize) -> String {
     }
 }
 
+/// The whole description, indented so that a listed name does not read as an
+/// entry of the gateway's own catalog. Cut at a line end, and says so.
+fn interface_description(text: &str) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    let mut lines = text.lines().map(str::trim_end).filter(|l| !l.is_empty());
+    while let Some(line) = lines.next() {
+        used += line.chars().count() + 1;
+        if used > INTERFACE_DESCRIPTION_CHARS {
+            let left = lines.count() + 1;
+            out.push_str(&format!("    [... {left} more lines left out ...]\n"));
+            break;
+        }
+        out.push_str("    ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 struct Block {
     language: String,
     body: String,
@@ -1027,7 +1064,7 @@ mod tests {
     #[test]
     fn tools_models_call_are_kept_before_larger_unused_ones() {
         let tools = json!([
-            catalog_tool("grep", 300, 8),
+            catalog_tool("diagram", 300, 8),
             catalog_tool("automation_pause", 40, 1),
             catalog_tool("automation_list", 40, 1),
             catalog_tool("read", 200, 2),
@@ -1036,29 +1073,79 @@ mod tests {
             .unwrap()
             .unwrap();
         // Exactly the room left once the two small unused tools are out.
-        let core = json!([catalog_tool("grep", 300, 8), catalog_tool("read", 200, 2)]);
+        let core = json!([
+            catalog_tool("diagram", 300, 8),
+            catalog_tool("read", 200, 2)
+        ]);
         let budget = ToolSet::from_request(Some(&core), None, None)
             .unwrap()
             .unwrap()
             .protocol()
             .len();
-        // Without usage the largest (grep) goes first.
+        // Without usage the largest (diagram) goes first.
         let (cold, _) = set
             .within_chars(budget, &[], &ToolUsage::default())
             .unwrap();
-        assert!(!cold.knows("grep"));
-        // Once models are seen calling grep, the unused tools go instead.
+        assert!(!cold.knows("diagram"));
+        // Once models are seen calling it, the unused tools go instead.
         let usage = ToolUsage::default();
         usage.seed(
-            &[(vec!["grep".to_owned(), "read".to_owned()], 0)],
+            &[(vec!["diagram".to_owned(), "read".to_owned()], 0)],
             7 * 86_400_000,
         );
-        assert_eq!(usage.count("grep"), 0.5);
+        assert_eq!(usage.count("diagram"), 0.5);
         let (warm, dropped) = set.within_chars(budget, &[], &usage).unwrap();
-        assert!(warm.knows("grep") && warm.knows("read"), "{dropped}");
+        assert!(warm.knows("diagram") && warm.knows("read"), "{dropped}");
         assert_eq!(dropped, 2);
         usage.record(["automation_list"]);
         assert_eq!(usage.count("automation_list"), 1.0);
+    }
+
+    #[test]
+    fn shell_file_and_search_tools_are_left_out_last() {
+        // The largest, and never called because never offered (#2325).
+        let tools = json!([
+            catalog_tool("clarify", 300, 4),
+            catalog_tool("search_files", 320, 8),
+            catalog_tool("terminal", 320, 10),
+            catalog_tool("web_search", 200, 2),
+        ]);
+        let set = ToolSet::from_request(Some(&tools), None, None)
+            .unwrap()
+            .unwrap();
+        let usage = ToolUsage::default();
+        usage.record(["clarify", "web_search"]);
+        let (reduced, dropped) = set
+            .within_chars(set.protocol().len() * 3 / 4, &[], &usage)
+            .unwrap();
+        assert!(reduced.knows("terminal") && reduced.knows("search_files"));
+        assert!(dropped > 0);
+    }
+
+    #[test]
+    fn a_tool_list_in_a_description_is_kept_up_to_a_limit() {
+        let listing = |rows: usize| {
+            let rows: String = (0..rows)
+                .map(|n| format!("- mcp__x__tool_{n}: Does one thing.\n"))
+                .collect();
+            let tools = json!([{"type": "function", "function": {
+                "name": "tool_search",
+                "description": format!("Search more tools.\n\nListed below:\n\n{rows}"),
+                "parameters": {"type": "object", "properties": {}}
+            }}]);
+            ToolSet::from_request(Some(&tools), None, None)
+                .unwrap()
+                .unwrap()
+                .protocol()
+        };
+        let small = listing(3);
+        assert!(small.contains(
+            "- tool_search():\n    Search more tools.\n    Listed below:\n    - mcp__x__tool_0: Does one thing.\n"
+        ));
+        assert!(!small.contains("left out"));
+        let large = listing(500);
+        assert!(large.len() < 8_000, "{}", large.len());
+        assert!(large.contains(" more lines left out ...]\nTOOLS_END"));
     }
 
     fn opencode_like() -> ToolSet {

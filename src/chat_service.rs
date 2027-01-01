@@ -1726,6 +1726,8 @@ pub(crate) struct PreparedChatContext {
     pub(crate) context_token_budget: usize,
     pub(crate) prompt: String,
     pub(crate) windowed: Vec<ChatMessage>,
+    /// What the prompt was rendered from, when that is not `windowed`.
+    pub(crate) replay: Option<Vec<ChatMessage>>,
     pub(crate) has_history: bool,
     pub(crate) dispatch_evidence: DispatchEvidence,
     pub(crate) snapshot_identity: crate::memory::AdmissionIdentity,
@@ -1740,6 +1742,7 @@ pub(crate) async fn prepare_chat_context(
     conversation_id: Option<&str>,
     incoming_messages: &[ChatMessage],
     canonical_only: bool,
+    agent_turn: bool,
     context_budget: usize,
 ) -> Result<PreparedChatContext, Box<Response>> {
     let memory_egress_policy = memory_egress::MemoryEgressPolicy::from_env().map_err(|_| {
@@ -1783,8 +1786,22 @@ pub(crate) async fn prepare_chat_context(
     .await?;
     prepared.context_token_budget = context_budget;
     if !canonical_only {
-        // A long tool loop pushes the user's task out of the window (#1996).
-        if let Some(prompt) =
+        // A long tool loop pushes the client's system prompt (#2323) and the
+        // user's task (#1996) out of the window.
+        if let Some(messages) = agent_turn
+            .then(|| {
+                context::window_with_instructions(
+                    &prepared.windowed,
+                    incoming_messages,
+                    context_budget,
+                    AGENT_INSTRUCTION_LIMIT,
+                )
+            })
+            .flatten()
+        {
+            prepared.prompt = context::render_prompt(&messages);
+            prepared.replay = Some(messages);
+        } else if let Some(prompt) =
             context::prompt_with_tool_loop_task(&prepared.windowed, incoming_messages)
         {
             prepared.prompt = prompt;
@@ -1810,6 +1827,9 @@ const COMPACTION_CONTEXT_BUDGET: usize = 24_000;
 /// ordinary window one source file pushed out the one before it, and the
 /// agent read the two in turn without end (#2031).
 const AGENT_CONTEXT_BUDGET: usize = 24_000;
+/// Most of an agent turn's window the client's system prompt may keep. It
+/// holds the working directory and the project's rules (#2323).
+const AGENT_INSTRUCTION_LIMIT: usize = AGENT_CONTEXT_BUDGET / 2;
 
 /// Context window for a request. The client-reported purpose only sizes the
 /// window; request validation still bounds every request, and it is never an
@@ -1817,7 +1837,8 @@ const AGENT_CONTEXT_BUDGET: usize = 24_000;
 ///
 /// A standard client does not label its requests, so one that replays its own
 /// transcript may be asking for a summary: cutting that history would empty
-/// it without notice (#1999). It gets the larger window.
+/// it without notice (#1999). It gets the larger window, and so does any
+/// unlabelled request that offers tools, from its first turn (#2323).
 pub(crate) fn context_budget_for(
     request_kind: &str,
     messages: &[ChatMessage],
@@ -1825,7 +1846,7 @@ pub(crate) fn context_budget_for(
 ) -> usize {
     match request_kind {
         "compaction" => COMPACTION_CONTEXT_BUDGET,
-        "primary" if offers_tools => AGENT_CONTEXT_BUDGET,
+        "primary" | "unspecified" if offers_tools => AGENT_CONTEXT_BUDGET,
         "unspecified" if messages.iter().any(|message| message.role == "assistant") => {
             COMPACTION_CONTEXT_BUDGET
         }
@@ -1941,6 +1962,7 @@ async fn prepare_chat_context_with_budget(
         context_token_budget,
         prompt,
         windowed,
+        replay: None,
         has_history,
         dispatch_evidence,
         snapshot_identity,
@@ -3881,6 +3903,7 @@ mod optional_memory_context_priority_tests {
                     None,
                     &incoming,
                     false,
+                    false,
                     context_budget_for(kind, &incoming, false),
                 )
                 .await
@@ -3907,6 +3930,10 @@ mod optional_memory_context_priority_tests {
         assert_eq!(
             context_budget_for("unspecified", &[], false),
             CANONICAL_CONTEXT_BUDGET
+        );
+        assert_eq!(
+            context_budget_for("unspecified", &[], true),
+            AGENT_CONTEXT_BUDGET
         );
         assert_eq!(
             context_budget_for("primary", &replayed, false),

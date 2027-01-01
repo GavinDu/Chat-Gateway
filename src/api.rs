@@ -43,6 +43,11 @@ pub(crate) struct ChatReq {
     pub(crate) max_tokens: Option<u64>,
     #[serde(default)]
     pub(crate) max_completion_tokens: Option<u64>,
+    /// How hard the model should think. Agent clients send it on every
+    /// request (Hermes Agent: "medium" by default, #2322). A browser
+    /// provider has no such control, so it is reported back as not applied.
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<serde_json::Value>,
     /// Validated tools of this request, set by request preparation.
     #[serde(skip)]
     pub(crate) tool_set: Option<crate::tool_calls::ToolSet>,
@@ -68,11 +73,15 @@ impl ChatReq {
     /// Accepted parameters the gateway cannot apply.
     pub(crate) fn ignored_parameters(&self) -> Vec<&'static str> {
         [
-            ("max_tokens", self.max_tokens),
-            ("max_completion_tokens", self.max_completion_tokens),
+            ("max_tokens", self.max_tokens.is_some()),
+            (
+                "max_completion_tokens",
+                self.max_completion_tokens.is_some(),
+            ),
+            ("reasoning_effort", self.reasoning_effort.is_some()),
         ]
         .into_iter()
-        .filter_map(|(name, value)| value.map(|_| name))
+        .filter_map(|(name, sent)| sent.then_some(name))
         .collect()
     }
 }
@@ -379,6 +388,16 @@ pub(crate) fn validate_chat_req(req: &ChatReq) -> Result<(), (&'static str, Stri
         return Err((
             "invalid_max_tokens",
             "max_tokens and max_completion_tokens must be at least 1".to_string(),
+        ));
+    }
+    if req
+        .reasoning_effort
+        .as_ref()
+        .is_some_and(|effort| !effort.is_string())
+    {
+        return Err((
+            "invalid_reasoning_effort",
+            "reasoning_effort must be a string".to_string(),
         ));
     }
     if !req.unsupported_fields.is_empty() {

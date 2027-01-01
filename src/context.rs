@@ -406,25 +406,73 @@ pub(crate) fn tool_loop_task(messages: &[ChatMessage]) -> Option<&ChatMessage> {
         .find(|message| message.role.eq_ignore_ascii_case("user"))
 }
 
-/// Prompt for a tool loop whose window no longer reaches back to the user's
-/// task: the task goes in front of the window as a quoted entry. `None` when
-/// the window already shows a user message or this is not a tool loop. Only
-/// the prompt changes; the selected window (what gets committed) does not.
+/// The user's task when a tool loop's window no longer reaches back to it.
+/// `None` when the window already shows a user message or this is not a tool
+/// loop.
+fn missing_tool_loop_task<'a>(
+    windowed: &[ChatMessage],
+    incoming: &'a [ChatMessage],
+) -> Option<&'a ChatMessage> {
+    tool_loop_task(incoming).filter(|_| {
+        !windowed
+            .iter()
+            .any(|message| message.role.eq_ignore_ascii_case("user"))
+    })
+}
+
+/// Prompt for a tool loop whose window lost the user's task: the task goes in
+/// front of the window as a quoted entry. Only the prompt changes; the
+/// selected window (what gets committed) does not.
 pub(crate) fn prompt_with_tool_loop_task(
     windowed: &[ChatMessage],
     incoming: &[ChatMessage],
 ) -> Option<String> {
-    let task = tool_loop_task(incoming)?;
-    if windowed
-        .iter()
-        .any(|message| message.role.eq_ignore_ascii_case("user"))
-    {
-        return None;
-    }
+    let task = missing_tool_loop_task(windowed, incoming)?;
     let mut messages = Vec::with_capacity(windowed.len() + 1);
     messages.push(task.clone());
     messages.extend_from_slice(windowed);
     Some(render_prompt(&messages))
+}
+
+fn is_instruction(message: &ChatMessage) -> bool {
+    message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer")
+}
+
+/// Messages to send for an agent turn whose window lost the client's system
+/// prompt (#2323): the leading system or developer messages, the task if the
+/// window lost that too, then the newest messages that still fit `budget`.
+/// The room for the instructions comes out of the history, so the prompt does
+/// not outgrow the window. `None` when nothing was lost, or when the
+/// instructions alone would take more than `limit` tokens.
+pub(crate) fn window_with_instructions(
+    windowed: &[ChatMessage],
+    incoming: &[ChatMessage],
+    budget: usize,
+    limit: usize,
+) -> Option<Vec<ChatMessage>> {
+    let lead = incoming.iter().take_while(|m| is_instruction(m)).count();
+    let (instructions, rest) = incoming.split_at(lead);
+    if instructions.is_empty() || rest.is_empty() || windowed.contains(&instructions[0]) {
+        return None;
+    }
+    let cost: usize = instructions.iter().map(message_tokens).sum();
+    if cost > limit {
+        return None;
+    }
+    let room = budget
+        .saturating_sub(cost)
+        .max(current_request_tokens(incoming));
+    // Any later instruction message still in the window is sent once.
+    let newest: Vec<ChatMessage> = windowed
+        .iter()
+        .filter(|message| !instructions.contains(message))
+        .cloned()
+        .collect();
+    let newest = select_context_messages(&newest, &[], room);
+    let mut messages = instructions.to_vec();
+    messages.extend(missing_tool_loop_task(&newest, incoming).cloned());
+    messages.extend(newest);
+    Some(messages)
 }
 
 /// The kept messages with one note standing exactly where the omitted ones
@@ -1889,5 +1937,46 @@ mod fit_replay_tests {
             message("user", &"t".repeat(10_000)),
         ];
         assert!(fit_replay_messages(&messages, 3_000, render_prompt).is_none());
+    }
+
+    #[test]
+    fn lost_instructions_come_back_within_the_same_budget() {
+        use super::{message_tokens, window_with_instructions, ContextBuilder};
+        let text = |role: &str, content: String| ChatMessage {
+            role: role.to_owned(),
+            content,
+        };
+        let mut incoming = vec![
+            text("system", "s".repeat(4_000)),
+            text("user", "the task".to_owned()),
+        ];
+        for index in 0..10 {
+            incoming.push(text("assistant", format!("call {index}")));
+            incoming.push(text("tool", format!("{index}{}", "r".repeat(4_000))));
+        }
+        let budget = 6_000;
+        let (_, windowed) = ContextBuilder::build(&[], &incoming, budget);
+        assert!(!windowed.contains(&incoming[0]), "the window lost it");
+        let kept = window_with_instructions(&windowed, &incoming, budget, 2_000).unwrap();
+        assert_eq!(kept[..2], incoming[..2], "instructions, then the task");
+        assert_eq!(kept.last(), incoming.last());
+        let cost: usize = kept.iter().map(message_tokens).sum();
+        assert!(cost <= budget + message_tokens(&incoming[1]), "{cost}");
+
+        // Larger than its share, nothing lost, or no instructions: unchanged.
+        assert!(window_with_instructions(&windowed, &incoming, budget, 900).is_none());
+        assert!(window_with_instructions(&incoming, &incoming, budget, 2_000).is_none());
+        assert!(window_with_instructions(&windowed, &incoming[1..], budget, 2_000).is_none());
+
+        // The current results stay whole even when they alone fill the room.
+        let big = vec![
+            text("system", "s".repeat(4_000)),
+            text("user", "the task".to_owned()),
+            text("assistant", "two calls".to_owned()),
+            text("tool", "a".repeat(20_000)),
+            text("tool", "b".repeat(20_000)),
+        ];
+        let kept = window_with_instructions(&big[3..], &big, 11_000, 2_000).unwrap();
+        assert_eq!(kept[2..], big[3..]);
     }
 }

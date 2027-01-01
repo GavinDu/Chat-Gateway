@@ -49,6 +49,12 @@ pub(crate) fn reserved_instruction_tokens(tools: Option<&ToolSet>) -> usize {
         .saturating_add(1)
 }
 
+/// Bytes the instructions and the tool catalog add to an agent prompt.
+pub(crate) fn instruction_bytes(tools: &ToolSet, agent_turn: bool) -> usize {
+    let variant = crate::translation_policy::champion("*");
+    render_with(variant, Some(tools), String::new(), agent_turn).len()
+}
+
 /// Most tokens the mandatory sections (instructions, tool protocol, the
 /// user's task and the current request) may take together. Deliberately
 /// separate from the history window: a file the client just read is the

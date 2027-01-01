@@ -4132,3 +4132,7 @@ mod gateway_completion_outcome_tests {
 #[cfg(test)]
 #[path = "main_tests/real_chat_router_scripted_backend_tests.rs"]
 mod real_chat_router_scripted_backend_tests;
+
+#[cfg(test)]
+#[path = "main_tests/hermes_agent_tests.rs"]
+mod hermes_agent_tests;

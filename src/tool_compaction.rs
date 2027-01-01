@@ -41,7 +41,9 @@ const EDIT_TOOLS: &[&str] = &[
     "str_replace",
     "str_replace_editor",
     "apply_patch",
+    "patch",
 ];
+const SEARCH_TOOLS: &[&str] = &["grep", "glob", "search_files"];
 const SHELL_TOOLS: &[&str] = &[
     "bash",
     "shell",
@@ -53,6 +55,15 @@ const SHELL_TOOLS: &[&str] = &[
 ];
 const PATH_KEYS: &[&str] = &["filePath", "file_path", "path", "file", "filename"];
 const COMMAND_KEYS: &[&str] = &["command", "cmd"];
+
+/// Whether a tool reads, edits, searches or runs a command. An agent cannot
+/// work without these, so a small catalog gives them up last (#2325).
+pub(crate) fn is_working_tool(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [READ_TOOLS, EDIT_TOOLS, SEARCH_TOOLS, SHELL_TOOLS]
+        .iter()
+        .any(|tools| tools.contains(&name.as_str()))
+}
 
 /// Content-free account of one compaction, for the audit span.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -603,21 +614,30 @@ mod tests {
 
     #[test]
     fn an_edited_file_drops_its_stale_read() {
-        let messages = vec![
-            msg("user", "task"),
-            call("read", serde_json::json!({"filePath": "a.rs"})),
-            result("read", &file(100)),
-            call(
+        // OpenCode's and Hermes Agent's edit tools.
+        for (tool, arguments) in [
+            (
                 "edit",
                 serde_json::json!({"filePath": "a.rs", "oldString": "x", "newString": "y"}),
             ),
-            result("edit", "Edit applied successfully."),
-            msg("user", "next"),
-        ];
-        let (out, report) = compact_tool_results(&messages);
-        assert_eq!(report.reads_superseded, 1);
-        assert!(out[2].content.contains("the file was changed later"));
-        assert_eq!(out[4], messages[4]);
+            (
+                "patch",
+                serde_json::json!({"path": "a.rs", "old_string": "x", "new_string": "y"}),
+            ),
+        ] {
+            let messages = vec![
+                msg("user", "task"),
+                call("read", serde_json::json!({"filePath": "a.rs"})),
+                result("read", &file(100)),
+                call(tool, arguments),
+                result(tool, "Edit applied successfully."),
+                msg("user", "next"),
+            ];
+            let (out, report) = compact_tool_results(&messages);
+            assert_eq!(report.reads_superseded, 1, "{tool}");
+            assert!(out[2].content.contains("the file was changed later"));
+            assert_eq!(out[4], messages[4]);
+        }
     }
 
     #[test]
