@@ -54,8 +54,12 @@ the Manus entry. To enable only ChatGPT and Meta AI in an existing config, run
 `python3 scripts/focus_providers.py --apply` (and `--restore` to undo); it
 changes only the `enabled` flags and never restarts the gateway.
 
-A restart starts a fresh process: in-memory state such as provider cooldowns,
-refusal memory and the per-day request counters starts again.
+To install a new version while the running one keeps serving, put the front
+door in place once: see [UPGRADES.md](UPGRADES.md).
+
+A restart continues the providers' daily counts, pacing and block cooldowns
+from the data volume (`provider-leases/`). Other in-memory state, such as
+refusal memory, starts again.
 
 ## Manual run on Linux
 
@@ -85,7 +89,8 @@ version; use the helper there.
   The manual workflow **Docker ARM64 Low Memory (Manual)** builds with 2 GiB
   and no swap; see [CI_PERFORMANCE.md](CI_PERFORMANCE.md).
 - A release build inside the Colima VM competes with the running gateway's
-  browser for CPU; build while the gateway is idle
+  browser for CPU. `python3 scripts/upgrade.py build --ref <commit>` builds
+  with a low CPU weight; otherwise build while the gateway is idle
   ([OPENCODE_OPERATIONS.md](OPENCODE_OPERATIONS.md)).
 
 ## Release checks

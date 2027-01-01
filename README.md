@@ -617,6 +617,7 @@ Provider send selectors avoid generic submit buttons and icon-only guesses when 
 | Working playbooks (develop, debug, verify) and pooling reference | [sdlc/](sdlc/README.md) |
 | Docker install and operation | [docs/DOCKER.md](docs/DOCKER.md) |
 | OpenCode and other agents | [docs/OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md), [integrations/opencode/](integrations/opencode/canonical-session/README.md) |
+| Upgrades while requests keep running | [docs/UPGRADES.md](docs/UPGRADES.md) |
 | Request audit, findings, triage, improvement loop | [docs/REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md) |
 | Metrics and logs | [docs/METRICS.md](docs/METRICS.md), [docs/PERFORMANCE_TELEMETRY.md](docs/PERFORMANCE_TELEMETRY.md) |
 | Conversation wire format | [docs/GATEWAY_CONVERSATION_IR.md](docs/GATEWAY_CONVERSATION_IR.md) |

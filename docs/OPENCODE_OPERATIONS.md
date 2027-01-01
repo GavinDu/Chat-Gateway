@@ -295,8 +295,9 @@ around a block (#1873). Ease off sustained traffic on that provider.
 The gateway's embedded browser runs on the same Colima VM CPUs as local
 Docker builds. A cargo release build in the VM starved ChatGPT's page tasks
 and failed three turns in a row; the same requests passed on an idle machine
-(#1874). Build and run E2E while the gateway is idle, or give Colima enough
-CPUs (`colima start --cpu <n>`) that a build cannot starve the gateway.
+(#1874). Build with `python3 scripts/upgrade.py build --ref <commit>`, which
+gives the gateway the CPU first ([UPGRADES.md](UPGRADES.md)), or build and run
+E2E while the gateway is idle.
 
 ## Where to look when something fails
 
