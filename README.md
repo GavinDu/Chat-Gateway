@@ -616,7 +616,7 @@ Provider send selectors avoid generic submit buttons and icon-only guesses when 
 | Development and release gates | [AGENTS.md](AGENTS.md), [docs/DEVELOPMENT_WORKFLOW.md](docs/DEVELOPMENT_WORKFLOW.md), [docs/TESTING_CHECKLIST.md](docs/TESTING_CHECKLIST.md), [docs/CI_PERFORMANCE.md](docs/CI_PERFORMANCE.md) |
 | Working playbooks (develop, debug, verify) and pooling reference | [sdlc/](sdlc/README.md) |
 | Docker install and operation | [docs/DOCKER.md](docs/DOCKER.md) |
-| OpenCode and other agents | [docs/OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md), [integrations/opencode/](integrations/opencode/canonical-session/README.md) |
+| OpenCode, Hermes Agent and other agents | [docs/OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md), [docs/HERMES_OPERATIONS.md](docs/HERMES_OPERATIONS.md), [integrations/opencode/](integrations/opencode/canonical-session/README.md) |
 | Request audit, findings, triage, improvement loop | [docs/REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md) |
 | Metrics and logs | [docs/METRICS.md](docs/METRICS.md), [docs/PERFORMANCE_TELEMETRY.md](docs/PERFORMANCE_TELEMETRY.md) |
 | Conversation wire format | [docs/GATEWAY_CONVERSATION_IR.md](docs/GATEWAY_CONVERSATION_IR.md) |

@@ -989,6 +989,7 @@ pub(super) async fn run(
         context_token_budget,
         prompt,
         windowed,
+        replay,
         has_history,
         dispatch_evidence,
         snapshot_identity,
@@ -998,6 +999,7 @@ pub(super) async fn run(
         conversation_id.as_deref(),
         &req.messages,
         canonical_only,
+        agent_turn && req.tool_set.is_some(),
         context_token_budget,
     )
     .await
@@ -1054,14 +1056,20 @@ pub(super) async fn run(
     // that receives only the new turn, so its full prompt size says nothing.
     // This runs before the refusal order, which outranks speed.
     if !has_history {
-        let slow = crate::providers::prefer_for_prompt_size(prompt.len(), &mut candidates);
+        // What is sent: the tool catalog and the gateway's instructions
+        // count too (#2324).
+        let prompt_bytes = prompt.len()
+            + req.tool_set.as_ref().map_or(0, |tools| {
+                crate::conversation_harness::instruction_bytes(tools, agent_turn)
+            });
+        let slow = crate::providers::prefer_for_prompt_size(prompt_bytes, &mut candidates);
         if !slow.is_empty() {
             state.audit.span(
                 &request_id,
                 "prompt_size_routing",
                 None,
                 None,
-                serde_json::json!({ "demoted": slow, "prompt_bytes": prompt.len() }),
+                serde_json::json!({ "demoted": slow, "prompt_bytes": prompt_bytes }),
             );
         }
     }
@@ -1297,7 +1305,7 @@ pub(super) async fn run(
                             None
                         } else {
                             crate::tool_compaction::fit_with_compaction(
-                                &windowed,
+                                replay.as_deref().unwrap_or(&windowed),
                                 limit,
                                 |messages| {
                                     crate::tool_calls::with_protocol_variant(
