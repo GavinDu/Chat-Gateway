@@ -20,20 +20,46 @@ attempts the client never saw because another provider answered (#1935).
 | `outcome`, `provider`, `attempts`, `trail` | Chat handler result, serving provider, and failover trail |
 | `response_body`, `response_text`, `response_errors` | Bytes as delivered (SSE or JSON), the answer text reassembled from them, and the error objects the client saw |
 | spans | `attempt_dispatched` (provider prompt; `translation_variant` and `variant_propensity`: the harness wording chosen for this attempt and the probability it was drawn, #2164), `translation_outcome` (a result credited to that variant in the online comparison: `variant` and `success`; reloaded at startup, weighted by age, #2164), `attempt_response` (the provider's own output of a completed attempt, before the gateway renders it for the client; `followed_up` when joined across follow-up turns), `backend_admitted`, `first_stream_event_failed`, `reducer_finished`, `attempt_failed` (stage, reason and normalized `outcome`), `attempt_partial_output`, `availability_wait`, `refusal_routing` (providers tried last because they refused this session recently), `refusal_routing_wait` (a refused provider held back while a preferred one was only busy, #2044), `prompt_size_routing` (providers tried last because they are slow to take a prompt this large, with its size), `follow_up` (attempt, reason, partial length), `tool_results_compacted` (before fitting a prompt to a provider's input limit, earlier tool results were shortened, #2179: file reads superseded by a later read or edit, shell results shortened to failures and summary, and the characters each saved; counts only), `tool_catalog_fitted` (a provider with an input limit got a smaller tool catalog, #2129: tools offered, kept, dropped, catalog size; the least-called tools go first), `tool_reply` (tool requests: tools offered, `outcome` calls/text/invalid/declined (the model said it will not use the tool format; never followed up), call count, the called tool names (never arguments; reloaded at startup to rank tools), reason, and `repaired: trailing_brackets` when extra closing brackets after a call were dropped, #2048), `tool_nudge` (one corrective follow-up; provider tool calls seen before it), `context_budget_rejected` (required and available tokens), `tool_selection` (counts of offered tools left out by the key's allowlist or the catalog limit): each with provider, attempt id (`span_id`), timings, worker receipt and `provider_error` |
-| join ids | `x-chat-gateway-episode-id`, `x-chat-gateway-task-id` and `x-opencode-session` request headers, kept only when id-shaped. A request with an episode id may get a challenger translation variant (one per provider per episode, Thompson sampling); every other request gets the champion. `scripts/translation_rewards.py` scores variants from these records (#2164) |
+| join ids | `x-chat-gateway-episode-id`, `x-chat-gateway-task-id`, `x-opencode-session`, `x-chat-gateway-client` and `x-chat-gateway-session` request headers, kept only when id-shaped. The last two say which client sent the request and in which of its sessions (`client` and `session` in the answers, #2333); they come from the client's configuration, never from the request body. A request with an episode id may get a challenger translation variant (one per provider per episode, Thompson sampling); every other request gets the champion. `scripts/translation_rewards.py` scores variants from these records (#2164) |
 
 A record is opened when the request arrives and is always closed. If the
 gateway is killed mid-request, the next start marks the record `abandoned`.
 
 ## Querying
 
-Both endpoints need the admin scope when API keys are configured.
+When API keys are configured, reading needs the `admin` or the `audit` scope.
+`audit` is for a client that reads its records, such as Hermes Agent (#2332):
+`GET` on all of `/v1/audit/`, `/metrics` and `/v1/admin/scorecard`, and nothing
+else. No endpoint changes or deletes a record.
+
+### Masked secrets
+
+Answers say `"secrets_masked": true` and show `[masked]` in place of a secret,
+because a reader that is an agent passes what it reads on to a provider. Only
+a key with the `admin` scope gets the stored text. Without configured keys
+every answer is masked; the stored records never change.
+
+Masked are:
+- values after a name such as `password`, `secret`, `api_key`, `access_token`,
+  `cookie` or `authorization`, in JSON, `NAME=value`, command flags, header
+  lines and "my password is …";
+- known key formats (OpenAI, GitHub, GitLab, Slack, AWS, Google, Hugging Face,
+  npm, Stripe, Telegram bots, this gateway, JSON web tokens), bearer and basic
+  credentials, private key blocks, and passwords in URLs;
+- a streamed `response_body`, which is replaced by a pointer to
+  `response_text`, since a secret split over its pieces could not be found.
+
+Masking can miss a secret that has neither a telling name nor a known format,
+a secret split over several raw capture frames, one that is encoded, and one
+described in words. It is a safety net, not a reason to paste secrets.
 
 ```sh
 # Newest requests plus a status summary; filter to what did not get an answer
 curl -s 'http://127.0.0.1:8080/v1/audit/requests?unanswered=1&limit=20' | jq
 # Evidence export pagination: limit is capped at 1000; offset is zero-based
 curl -s 'http://127.0.0.1:8080/v1/audit/requests?limit=1000&offset=1000' | jq
+# Requests of one client
+curl -s 'http://127.0.0.1:8080/v1/audit/requests?client=hermes' | jq
 # Other filters: status=client_disconnected, provider=chatgpt, path=/v1/chat/completions, since_ms=<epoch ms>.
 # offset supports paging; order is deterministic by started_at_ms and request_id.
 # Multi-page exports can still race with new writes or retention sweeps.
@@ -127,8 +153,7 @@ process.
   with the finding's provider or shard.
 
 Unlike the finding itself, the bundle contains content. It stays behind the
-same admin auth as the rest of `/v1/audit/*` and must never be filed
-publicly.
+same auth as the rest of `/v1/audit/*` and must never be filed publicly.
 
 ### Automatic triage and issue filing
 
@@ -207,6 +232,11 @@ python3 scripts/evolve.py --file                   # also file, comment and clos
    - `failover_rate`: share of requests that needed another provider; 15 %.
    - `availability_wait`: requests that waited for a provider; 10 % of
      requests with a median wait of 10 s or more.
+   - `client_invalid_calls`, `client_tools_left_out`, `client_history_left_out`:
+     tool turns of one client whose call could not be used (10 %), that did
+     not show the model every tool (20 %), or that left out part of the
+     conversation (30 %), per client and provider (#2336). The issue names the
+     client only if it is `hermes` or `opencode`.
    - `latency_regression`: time per prompt KB on the latest build against
      the build before it; 1.3 times or more.
 
@@ -223,8 +253,12 @@ python3 scripts/evolve.py --file                   # also file, comment and clos
    finding has not recurred for 7 days across at least 100 real requests;
    triage files a new issue naming it if it comes back.
 
+The loop's own requests (`audit_triage`, `self_improvement`) are labelled and
+left out of everything it measures (#2333).
+
 Fixes still go through the normal pull-request workflow; the loop only
-finds, ranks and verifies.
+finds, ranks and verifies. A problem of how Hermes Agent works, rather than of
+the gateway, goes to [Hermes' half of the loop](HERMES_EVOLUTION.md).
 
 Options: `--window-hours` (72), `--min-n` (5), `--quiet-days` (7),
 `--min-traffic` (100), `--max-issues` (3), `--store`, and `--api-key-env`.

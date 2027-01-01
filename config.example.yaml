@@ -1,5 +1,7 @@
 auth:
   # Empty keys keeps authentication disabled; the server remains loopback-only.
+  # Scopes: chat (send requests), audit (read records and metrics, secrets
+  # masked), admin. Example: {name: hermes, secret_hash: ..., scopes: [chat, audit]}
   keys: []
 
 server:

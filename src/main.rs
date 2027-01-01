@@ -1498,12 +1498,21 @@ fn authorize_api_request(
         || path.contains("/provider-threads/")
         || (path.starts_with("/v1/conversations/")
             && (*method == axum::http::Method::GET || *method == axum::http::Method::DELETE));
-    let required_scope = if admin_route { "admin" } else { "chat" };
-    if !key.scopes.iter().any(|scope| scope == required_scope) {
+    // Reading the records, metrics and scorecard, and nothing else (#2332).
+    let audit_read = *method == axum::http::Method::GET
+        && (path == "/metrics" || path == "/v1/admin/scorecard" || path.starts_with("/v1/audit/"));
+    let holds = |wanted: &str| key.scopes.iter().any(|scope| scope == wanted);
+    let allowed = if admin_route {
+        holds("admin") || (audit_read && holds("audit"))
+    } else {
+        holds("chat")
+    };
+    if !allowed {
         return Err(AuthFailure::InsufficientScope);
     }
     Ok(Some(AuthKeyContext {
         key_id: format!("key:{}", key.name),
+        admin: holds("admin"),
         provider_allowlist: key.provider_allowlist.clone(),
         tool_allowlist: key.tool_allowlist.clone(),
     }))
@@ -3452,6 +3461,68 @@ mod api_key_auth_tests {
             ),
             Err(AuthFailure::InsufficientScope)
         );
+    }
+
+    #[test]
+    fn audit_scope_reads_every_record_and_changes_nothing() {
+        use axum::http::Method;
+        let allowed = |path: &str, method: Method| {
+            authorize_api_request(
+                &auth(&["chat", "audit"]),
+                Some("Bearer test-secret"),
+                path,
+                &method,
+            )
+        };
+        for path in [
+            "/metrics",
+            "/v1/admin/scorecard",
+            "/v1/audit/requests",
+            "/v1/audit/requests/r-1",
+            "/v1/audit/findings",
+            "/v1/audit/findings/f-1",
+            "/v1/audit/ledger/s-1",
+        ] {
+            let context = allowed(path, Method::GET).unwrap().unwrap();
+            assert!(!context.admin, "{path}: secrets stay masked");
+            for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+                assert_eq!(
+                    allowed(path, method),
+                    Err(AuthFailure::InsufficientScope),
+                    "{path}"
+                );
+            }
+        }
+        for path in [
+            "/login/api/status",
+            "/relay/pairing",
+            "/v1/admin/provider-status",
+            "/v1/admin/providers/chatgpt/reset",
+            "/v1/admin/memory-egress-policy",
+            "/v1/memory/items",
+            "/v1/conversations",
+        ] {
+            for method in [Method::GET, Method::POST] {
+                assert_eq!(
+                    allowed(path, method),
+                    Err(AuthFailure::InsufficientScope),
+                    "{path}"
+                );
+            }
+        }
+        // The scope does not include sending requests, and chat does not
+        // include reading records.
+        for (scope, path) in [("audit", "/v1/models"), ("chat", "/v1/audit/requests")] {
+            assert_eq!(
+                authorize_api_request(
+                    &auth(&[scope]),
+                    Some("Bearer test-secret"),
+                    path,
+                    &Method::GET
+                ),
+                Err(AuthFailure::InsufficientScope)
+            );
+        }
     }
 
     #[test]

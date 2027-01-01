@@ -539,7 +539,7 @@ results; live provider behavior and host load can materially affect measurements
 
 ## Optional local API-key authentication
 
-The server binds to loopback only. For shared local development environments, configure `auth.keys[]` with a key name, the lowercase SHA-256 hash of its secret, and one or both scopes (`chat`, `admin`). Store only the hash in YAML; optionally limit a key with `provider_allowlist` and `tool_allowlist` (client tools it may offer to a provider); generate a one-time secret with `chat-gateway-rs --create-api-key NAME` and save the printed secret immediately. The plaintext is not persisted or logged. 
+The server binds to loopback only. For shared local development environments, configure `auth.keys[]` with a key name, the lowercase SHA-256 hash of its secret, and its scopes: `chat` (send requests), `audit` (read records, metrics and the scorecard, with secrets masked) and `admin`. Store only the hash in YAML; optionally limit a key with `provider_allowlist` and `tool_allowlist` (client tools it may offer to a provider); generate a one-time secret with `chat-gateway-rs --create-api-key NAME` and save the printed secret immediately. The plaintext is not persisted or logged. 
 
 When `auth.keys` is non-empty, every route except `/health` requires `Authorization: Bearer <secret>`. Chat routes require the `chat` scope; login/session-control routes and conversation export/deletion require `admin`. An empty key list disables API-key auth for backward-compatible loopback-only use; Host/Origin checks are not authentication and the listener must not be exposed remotely.
 

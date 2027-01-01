@@ -25,6 +25,7 @@
 //! responses) is stored ONLY here, owner-private like conversation memory.
 //! Logs stay content-free. `audit.capture_content: false` keeps metadata.
 mod findings;
+mod masking;
 pub(crate) mod provider_stats;
 pub(crate) use provider_stats::WINDOWS as PROVIDER_WINDOWS;
 /// Performance per provider and its recent findings (`provider_report`).
@@ -84,6 +85,10 @@ const KEPT_ID_HEADERS: &[&str] = &[
     "x-chat-gateway-episode-id",
     "x-chat-gateway-task-id",
     "x-opencode-session",
+    // Which client sent the request and in which of its sessions (#2333).
+    // Set in the client's configuration, so nothing in a prompt can claim it.
+    "x-chat-gateway-client",
+    "x-chat-gateway-session",
 ];
 
 pub(crate) fn id_shaped(value: &str) -> bool {
@@ -266,6 +271,8 @@ struct Shared {
     stats: Arc<RingStats>,
     /// Dropped with the store, which is how other processes see it close.
     presence: Mutex<Presence>,
+    /// Built with the first answer that needs it.
+    masker: std::sync::OnceLock<masking::Masker>,
 }
 
 impl Shared {
@@ -339,6 +346,7 @@ impl AuditStore {
                 in_flight: Mutex::new(HashMap::new()),
                 stats,
                 presence: Mutex::new(presence),
+                masker: std::sync::OnceLock::new(),
             })),
         };
         store.close_records_once_alone()?;
@@ -669,6 +677,15 @@ impl AuditStore {
             .and_then(|connection| provider_stats::tool_reply_counts(&connection, now_ms))
             .map_err(|error| tracing::warn!(%error, "audit: tool reply counts failed"))
             .unwrap_or_default()
+    }
+
+    fn mask(&self, body: &mut Value) {
+        if let Some(shared) = self.shared.as_ref() {
+            shared
+                .masker
+                .get_or_init(masking::Masker::new)
+                .mask_value(body);
+        }
     }
 
     fn db_path(&self) -> Option<PathBuf> {
@@ -1433,6 +1450,8 @@ pub(crate) struct ListQuery {
     provider: Option<String>,
     path: Option<String>,
     since_ms: Option<i64>,
+    /// `x-chat-gateway-client` of the requests.
+    client: Option<String>,
     /// Zero-based pagination offset for evidence export.
     offset: Option<u32>,
 }
@@ -1459,9 +1478,27 @@ fn query_failed() -> Response {
     )
 }
 
+/// The caller's key, when keys are configured.
+type Caller = Option<axum::Extension<crate::app_state::AuthKeyContext>>;
+
+/// An audit answer as this caller may see it: only an admin key gets secrets
+/// as they are stored (#2332).
+fn answer(audit: &AuditStore, mut body: Value, caller: &Caller) -> Value {
+    let masked = !caller.as_ref().is_some_and(|context| context.admin);
+    if masked {
+        audit.mask(&mut body);
+    }
+    if let Value::Object(map) = &mut body {
+        map.insert("secrets_masked".into(), Value::Bool(masked));
+    }
+    body
+}
+
 const SUMMARY_COLUMNS: &str = "request_id, trace_id, started_at_ms, duration_ms, method, path, \
      status, http_status, answered, outcome, model, request_kind, stream, idempotency_key, \
-     provider, attempts, trail, request_bytes, response_bytes";
+     provider, attempts, trail, request_bytes, response_bytes, \
+     json_extract(request_headers, '$.\"x-chat-gateway-client\"'), \
+     json_extract(request_headers, '$.\"x-chat-gateway-session\"')";
 
 fn summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -1484,6 +1521,8 @@ fn summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "trail": row.get::<_, Option<String>>(16)?,
         "request_bytes": row.get::<_, i64>(17)?,
         "response_bytes": row.get::<_, Option<i64>>(18)?,
+        "client": row.get::<_, Option<String>>(19)?,
+        "session": row.get::<_, Option<String>>(20)?,
     }))
 }
 
@@ -1507,6 +1546,7 @@ fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
          AND (?2 = 0 OR (status != 'in_flight' AND COALESCE(answered, 0) = 0)) \
          AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR provider = ?4 OR trail LIKE '%' || ?4 || '[%') \
          AND (?5 IS NULL OR path = ?5) \
+         AND (?8 IS NULL OR json_extract(request_headers, '$.\"x-chat-gateway-client\"') = ?8) \
          ORDER BY started_at_ms DESC, request_id DESC LIMIT ?6 OFFSET ?7"
     );
     let mut statement = connection.prepare(&sql)?;
@@ -1519,7 +1559,8 @@ fn list_requests(path: &FsPath, query: &ListQuery) -> rusqlite::Result<Value> {
                 query.provider,
                 query.path,
                 limit,
-                offset
+                offset,
+                query.client
             ],
             summary_row,
         )?
@@ -1649,20 +1690,20 @@ fn get_request(path: &FsPath, id: &str) -> rusqlite::Result<Option<Value>> {
         params![request_id],
         |row| {
             let mut summary = summary_row(row)?;
-            let response_body = body_text(row.get(23)?);
+            let response_body = body_text(row.get(25)?);
             let (response_text, response_errors) = reconstruct_response(&response_body);
             let extra = json!({
-                "parent_span_id": row.get::<_, Option<String>>(19)?,
-                "owner_key_id": row.get::<_, Option<String>>(20)?,
+                "parent_span_id": row.get::<_, Option<String>>(21)?,
+                "owner_key_id": row.get::<_, Option<String>>(22)?,
                 "request_headers": row
-                    .get::<_, Option<String>>(21)?
+                    .get::<_, Option<String>>(23)?
                     .and_then(|text| serde_json::from_str::<Value>(&text).ok()),
-                "request_body": body_text(row.get(22)?),
+                "request_body": body_text(row.get(24)?),
                 "response_body": response_body,
                 "response_text": response_text,
                 "response_errors": response_errors,
-                "response_truncated": row.get::<_, Option<bool>>(24)?,
-                "finished_at_ms": row.get::<_, Option<i64>>(25)?,
+                "response_truncated": row.get::<_, Option<bool>>(26)?,
+                "finished_at_ms": row.get::<_, Option<i64>>(27)?,
             });
             if let (Value::Object(base), Value::Object(extra)) = (&mut summary, extra) {
                 base.extend(extra);
@@ -1707,6 +1748,7 @@ fn get_request(path: &FsPath, id: &str) -> rusqlite::Result<Option<Value>> {
 /// `GET /v1/audit/requests`: newest records plus a status summary.
 pub(crate) async fn list_handler(
     State(state): State<Arc<crate::app_state::AppState>>,
+    caller: Caller,
     Query(query): Query<ListQuery>,
 ) -> Response {
     let audit = state.audit.clone();
@@ -1715,7 +1757,7 @@ pub(crate) async fn list_handler(
     };
     let result = tokio::task::spawn_blocking(move || {
         audit.flush();
-        list_requests(&path, &query)
+        list_requests(&path, &query).map(|body| answer(&audit, body, &caller))
     })
     .await;
     match result {
@@ -1833,6 +1875,7 @@ fn finding_bundle(path: &FsPath, fingerprint: &str) -> rusqlite::Result<Option<V
 /// or shard. Contains content; the finding itself stays content-free.
 pub(crate) async fn finding_handler(
     State(state): State<Arc<crate::app_state::AppState>>,
+    caller: Caller,
     Path(fingerprint): Path<String>,
 ) -> Response {
     let audit = state.audit.clone();
@@ -1842,7 +1885,8 @@ pub(crate) async fn finding_handler(
     let metrics = crate::api::ops::metrics_text(&state);
     let result = tokio::task::spawn_blocking(move || {
         audit.flush();
-        finding_bundle(&path, &fingerprint)
+        let bundle = finding_bundle(&path, &fingerprint)?;
+        Ok::<_, rusqlite::Error>(bundle.map(|body| answer(&audit, body, &caller)))
     })
     .await;
     match result {
@@ -1882,6 +1926,7 @@ pub(crate) async fn finding_handler(
 /// selects the newest matching request.
 pub(crate) async fn get_handler(
     State(state): State<Arc<crate::app_state::AppState>>,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> Response {
     let audit = state.audit.clone();
@@ -1890,7 +1935,7 @@ pub(crate) async fn get_handler(
     };
     let result = tokio::task::spawn_blocking(move || {
         audit.flush();
-        get_request(&path, &id)
+        Ok::<_, rusqlite::Error>(get_request(&path, &id)?.map(|body| answer(&audit, body, &caller)))
     })
     .await;
     match result {

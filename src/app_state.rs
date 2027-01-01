@@ -17,6 +17,8 @@ use crate::{
 pub(crate) struct AuthKeyContext {
     /// Stable configured key name; never the raw bearer secret.
     pub(crate) key_id: String,
+    /// The key has the `admin` scope; audit answers then hold stored text.
+    pub(crate) admin: bool,
     pub(crate) provider_allowlist: Option<Vec<String>>,
     pub(crate) tool_allowlist: Option<Vec<String>>,
 }

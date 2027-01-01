@@ -14,6 +14,7 @@ const binary = resolve(process.argv[2]);
 const owner = randomBytes(32).toString('hex');
 const chat = randomBytes(32).toString('hex');
 const scoped = randomBytes(32).toString('hex');
+const reader = randomBytes(32).toString('hex');
 let child, stage = 'initialization', count = 0;
 const delay = ms => new Promise(r => setTimeout(r, ms));
 const pass = label => { count++; console.log('PASS ' + label); };
@@ -42,6 +43,7 @@ const base = 'http://127.0.0.1:' + port;
 const keys = [
   { name:'owner', scopes:['admin','chat'], secret_hash:createHash('sha256').update(owner).digest('hex') },
   { name:'chat', scopes:['chat'], secret_hash:createHash('sha256').update(chat).digest('hex') },
+  { name:'reader', scopes:['audit'], secret_hash:createHash('sha256').update(reader).digest('hex') },
   { name:'restricted', scopes:['admin'], provider_allowlist:['claude'],
     secret_hash:createHash('sha256').update(scoped).digest('hex') }
 ];
@@ -91,6 +93,16 @@ try {
     headers:{...headers(),'Content-Type':'application/json'},body:'{'});
   assert.equal(invalid.status,400);assert(invalid.headers.get('x-request-id'));
   pass('unauthorized chat 401 and invalid JSON 400 with request ID');
+  stage = 'read-only audit key';
+  for (const path of ['/v1/audit/requests','/v1/audit/findings','/metrics','/v1/admin/scorecard'])
+    assert.equal((await fetch(base+path,{headers:headers(reader)})).status,200);
+  const records = await (await fetch(base+'/v1/audit/requests',{headers:headers(reader)})).json();
+  assert.equal(records.secrets_masked,true);
+  assert.equal((await fetch(base+'/v1/audit/requests',{headers:headers(chat)})).status,403);
+  for (const path of ['/v1/models','/v1/admin/provider-status','/v1/conversations','/login/api/status'])
+    assert.equal((await fetch(base+path,{headers:headers(reader)})).status,403);
+  assert.equal((await fetch(base+'/v1/admin/providers/chatgpt/reset',{method:'POST',headers:headers(reader)})).status,403);
+  pass('audit key reads records, metrics and scorecard, and nothing else');
   const remove = (key = owner, origin = base, provider = 'chatgpt') =>
     fetch(base+'/login/api/'+provider+'/browser/session',
       {method:'DELETE',headers:{Authorization:'Bearer '+key,Origin:origin}});

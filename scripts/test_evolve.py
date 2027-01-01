@@ -102,6 +102,20 @@ class DetectTests(unittest.TestCase):
         kinds, _ = self.kinds(before + [dict(r, duration_ms=10_500) for r in after])
         self.assertNotIn(("latency_regression", "metaai"), kinds)
 
+    def test_problems_of_one_client_are_found_beside_healthy_traffic(self):
+        healthy = [dict(row(f"o{i}"), client="opencode") for i in range(40)]
+        hermes = [dict(row(f"h{i}"), client="hermes", tools_dropped=3 if i < 6 else 0,
+                       tool_outcome="invalid" if i < 2 else "calls") for i in range(10)]
+        private = [dict(row(f"p{i}"), client="acme-payroll", tools_dropped=3) for i in range(10)]
+        kinds, judged = self.kinds(healthy + hermes + private)
+        self.assertLessEqual({("client_tools_left_out", "hermes/metaai"),
+                              ("client_invalid_calls", "hermes/metaai")}, kinds)
+        self.assertIn(("client_tools_left_out", "opencode/metaai"), judged)
+        self.assertNotIn(("client_tools_left_out", "opencode/metaai"), kinds)
+        # The repository is public: an unknown client label stays private.
+        self.assertIn(("client_tools_left_out", "other/metaai"), kinds)
+        self.assertNotIn("acme", str(kinds))
+
     def test_audit_triage_requests_are_not_judged(self):
         rows = [dict(row(f"t{i}", nudged=True), kind="audit_triage") for i in range(10)]
         self.assertEqual(self.kinds(rows), (set(), set()))

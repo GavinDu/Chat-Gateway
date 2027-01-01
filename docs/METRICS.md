@@ -1,8 +1,8 @@
 # Gateway metrics and request logs
 
 The gateway exposes Prometheus text metrics at `/metrics`. When API-key
-authentication is enabled, this endpoint requires a key with the `admin`
-scope. Keep the listener loopback-only; metrics are operational diagnostics,
+authentication is enabled, this endpoint requires a key with the `admin` or
+`audit` scope. Keep the listener loopback-only; metrics are operational diagnostics,
 not a public endpoint.
 
 The `gateway_provider_session_state` gauge emits four one-hot samples per configured provider, with the bounded `state` values `unknown`, `ready`, `needs_login`, and `degraded`. A value of `1` marks the current state and the other three values are `0`. Provider names are configured labels; never add conversation IDs, URLs, or session error details to these labels. `unknown` means no recognized state is currently recorded, not that a live health probe succeeded.
@@ -161,7 +161,8 @@ Additional measurements:
 
 - `gateway_chat_input_requests_total{kind,transport}` counts validated API inputs.
   Kind is a bounded, untrusted client hint from `X-Chat-Gateway-Request-Kind`;
-  `primary`, `title`, `compaction`, `generate`, `canary`, or `unspecified`.
+  `primary`, `title`, `compaction`, `generate`, `canary`, `audit_triage`,
+  `self_improvement`, or `unspecified`.
 - `gateway_request_ttft_ms{provider,kind,transport}` measures request start to first
   backend content availability, including pacing and queues. It does not measure
   the browser UI rendering that content or a JSON client's full response.

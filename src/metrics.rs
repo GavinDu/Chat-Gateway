@@ -18,6 +18,10 @@ pub(crate) fn chat_request_kind(value: Option<&str>) -> &'static str {
         Some("compaction") => "compaction",
         Some("generate") => "generate",
         Some("canary") => "canary",
+        // The gateway's own improvement loop (#2333): never an agent turn,
+        // and left out of what the loop measures.
+        Some("audit_triage") => "audit_triage",
+        Some("self_improvement") => "self_improvement",
         _ => "unspecified",
     }
 }

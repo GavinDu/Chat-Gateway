@@ -499,10 +499,10 @@ impl AppConfig {
                 || key
                     .scopes
                     .iter()
-                    .any(|scope| !matches!(scope.as_str(), "chat" | "admin"))
+                    .any(|scope| !matches!(scope.as_str(), "chat" | "admin" | "audit"))
             {
                 anyhow::bail!(
-                    "auth key '{}' scopes must contain chat and/or admin",
+                    "auth key '{}' scopes must be chat, audit or admin",
                     key.name
                 );
             }
