@@ -45,7 +45,7 @@ approvals:
 
 | Setting | Why |
 |---|---|
-| `default: auto` | Prompts above 32,000 bytes go to Meta AI first. Pinned to ChatGPT, a long agent prompt takes minutes to enter (#2031). |
+| `default: auto` | `GET /v1/models` lists `auto` first when a provider is available, so a client that picks from that list can choose it. Prompts above 32,000 bytes go to Meta AI first. Pinned to ChatGPT, a long agent prompt takes minutes to enter (#2031). |
 | `context_length: 64000` | Without it Hermes assumes 256,000 tokens. It refuses to start below 64,000. |
 | `threshold_tokens: 24000` | The provider sees 24,000 tokens of an agent turn. Without this, Hermes summarises at 54,400 tokens or later, after older steps are already gone. |
 | `title_generation` | Hermes' own title is kept. Otherwise it asks the model for one with a 30-second limit, which takes a provider slot and counts toward the daily cap. |
@@ -55,6 +55,9 @@ approvals:
 
 ## What the gateway does for Hermes
 
+- `GET /v1/models` lists `auto` (owned by `chat-gateway`) whenever at least
+  one enabled provider is available. Chat with `model: auto` routes by the
+  priority order in config and fails over to the next eligible provider.
 - `reasoning_effort`, which Hermes always sends, is accepted and reported as
   not applied (#2322).
 - Hermes' system prompt (working directory, project rules, skills, memory)
