@@ -1225,6 +1225,8 @@ pub(crate) struct CandidateAttemptRequest<'a> {
     pub(crate) personal_memory_items: &'a [CachedPersonalMemoryItem],
     /// The request's place in line between two gateway versions (#2319).
     pub(crate) place: &'a crate::provider_lease::Place,
+    /// Gateway request id, so phase timings can join the audit record.
+    pub(crate) request_id: &'a str,
 }
 
 pub(crate) struct CandidateAttempt {
@@ -1277,6 +1279,7 @@ pub(crate) async fn prepare_candidate_attempt(
         policy,
         personal_memory_items,
         place,
+        request_id,
     } = request;
     if !state.provider_eligible(
         provider,
@@ -1303,7 +1306,7 @@ pub(crate) async fn prepare_candidate_attempt(
             daily_cap: false,
         });
     }
-    let permit = match acquire_candidate_permit(state, provider, config, place).await {
+    let permit = match acquire_candidate_permit(state, provider, config, place, request_id).await {
         Ok(permit) => permit,
         Err(error) => {
             return Err(CandidateAttemptError::Skip {
@@ -1340,7 +1343,9 @@ pub(crate) async fn prepare_candidate_attempt(
         personal_memory_items,
     })
     .await;
-    state.metrics.record_chat_phase(
+    record_chat_phase(
+        state,
+        request_id,
         provider,
         "provider_context",
         context_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -1392,11 +1397,31 @@ pub(crate) async fn prepare_candidate_attempt(
 /// Reserve request pacing before acquiring the single-page provider permit.
 /// Holding the exclusive permit while waiting on rate limits would block
 /// otherwise useful sends to the same provider.
+/// Record a bounded chat phase on Prometheus and on the request audit.
+/// The audit write uses the existing non-blocking queue.
+pub(crate) fn record_chat_phase(
+    state: &AppState,
+    request_id: &str,
+    provider: &str,
+    phase: &'static str,
+    elapsed_ms: u64,
+) {
+    state.metrics.record_chat_phase(provider, phase, elapsed_ms);
+    state.audit.span(
+        request_id,
+        "chat_phase",
+        Some(provider),
+        None,
+        serde_json::json!({ "phase": phase, "elapsed_ms": elapsed_ms }),
+    );
+}
+
 pub(crate) async fn acquire_candidate_permit(
     state: &AppState,
     provider: &str,
     config: &crate::config::ProviderConfig,
     place: &crate::provider_lease::Place,
+    request_id: &str,
 ) -> anyhow::Result<crate::browser::pool::ObscuraPermit> {
     // Another gateway version may still be using the provider (#2319). Its
     // limits count for this request too, so join before pacing.
@@ -1422,7 +1447,9 @@ pub(crate) async fn acquire_candidate_permit(
                 .max(config.daily_request_cap),
         )
         .await;
-    state.metrics.record_chat_phase(
+    record_chat_phase(
+        state,
+        request_id,
         provider,
         "pacing",
         pacing_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -1431,7 +1458,9 @@ pub(crate) async fn acquire_candidate_permit(
     state.pool.save_limits(provider);
     let slot_started = Instant::now();
     let permit = state.pool.acquire_joined(provider, provider_use).await;
-    state.metrics.record_chat_phase(
+    record_chat_phase(
+        state,
+        request_id,
         provider,
         "slot",
         slot_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -1504,9 +1533,13 @@ pub(crate) async fn finalize_provider_attempt(
             .elapsed()
             .as_millis()
             .min(u64::MAX as u128) as u64;
-        state
-            .metrics
-            .record_chat_phase(telemetry.provider, "persistence", persistence_ms);
+        record_chat_phase(
+            state,
+            telemetry.request_id,
+            telemetry.provider,
+            "persistence",
+            persistence_ms,
+        );
         tracing::info!(
             request_id = telemetry.request_id,
             provider = telemetry.provider,

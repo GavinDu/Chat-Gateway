@@ -275,6 +275,93 @@ struct ChatLifecycle<'a> {
     total_ms: u64,
 }
 
+/// Shadow weights and the candidate order for this request. Numbers and
+/// provider names only: no prompt, answer, cookie or token.
+fn record_routing_decision(
+    state: &AppState,
+    request_id: &str,
+    model: &str,
+    candidates: &[String],
+    prompt_bytes: usize,
+) {
+    let now = Instant::now();
+    let availability: Vec<(String, f64)> = state
+        .cfg
+        .providers
+        .iter()
+        .filter(|provider| provider.enabled)
+        .map(|provider| {
+            let cap = state
+                .provider_guard
+                .cap_status(&provider.name, provider.daily_request_cap);
+            (
+                provider.name.clone(),
+                crate::routing_weights::availability(
+                    state.provider_eligible(
+                        &provider.name,
+                        crate::app_state::ProviderEligibilityMode::ReadOnly,
+                    ),
+                    cap.map_or(0, |(today, _, _)| today),
+                    cap.map(|(_, effective, _)| effective),
+                ),
+            )
+        })
+        .collect();
+    let weights = state
+        .router
+        .routing_weights(&availability, now)
+        .into_iter()
+        .map(|(provider, weight)| {
+            serde_json::json!({
+                "provider": provider,
+                "weight": weight.weight,
+                "stability": weight.stability,
+                "performance": weight.performance,
+                "balance": weight.balance,
+                "traffic_share": weight.traffic_share,
+                "availability": weight.availability,
+                "samples": weight.samples,
+                "latency_ms": weight.latency_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    state.audit.span(
+        request_id,
+        "routing_decision",
+        None,
+        None,
+        serde_json::json!({
+            "model": model,
+            "pool_strategy": state.cfg.server.pool_strategy,
+            "candidates": candidates,
+            "prompt_bytes": prompt_bytes,
+            "weights": weights,
+        }),
+    );
+}
+
+fn record_first_content_timing(
+    audit: &crate::audit::AuditStore,
+    request_id: &str,
+    provider: &str,
+    request_ttft_ms: u64,
+    provider_ttft_ms: u64,
+    transport: &'static str,
+) {
+    audit.span(
+        request_id,
+        "first_content_timing",
+        Some(provider),
+        None,
+        serde_json::json!({
+            "request_ttft_ms": request_ttft_ms,
+            "provider_ttft_ms": provider_ttft_ms,
+            "gateway_before_provider_ms": request_ttft_ms.saturating_sub(provider_ttft_ms),
+            "transport": transport,
+        }),
+    );
+}
+
 fn log_chat_lifecycle(lifecycle: ChatLifecycle<'_>) {
     lifecycle.metrics.record_chat_lifecycle(lifecycle.outcome);
     lifecycle
@@ -1143,6 +1230,19 @@ pub(super) async fn run(
         }
     };
 
+    // Content-free routing evidence (#2163 phase 1): the candidate order
+    // that will actually be tried, and the shadow weight snapshot.
+    record_routing_decision(
+        &state,
+        &request_id,
+        &req.model,
+        &candidates,
+        prompt.len()
+            + req.tool_set.as_ref().map_or(0, |tools| {
+                crate::conversation_harness::instruction_bytes(tools, agent_turn)
+            }),
+    );
+
     let candidate_count = candidates.len();
     // Pool loop: when a full candidate pass admits nothing, wait for the
     // earliest recoverable provider instead of failing fast, up to the
@@ -1261,6 +1361,7 @@ pub(super) async fn run(
                     policy: &memory_egress_policy,
                     personal_memory_items: &personal_memory_items,
                     place: &place,
+                    request_id: &request_id,
                 },
             )
             .await
@@ -1575,7 +1676,9 @@ pub(super) async fn run(
                     diagnostics.correlation(),
                 )
                 .await;
-            state.metrics.record_chat_phase(
+            chat_service::record_chat_phase(
+                &state,
+                &request_id,
                 &provider_name,
                 "backend_admission",
                 backend_admission_started
@@ -1786,16 +1889,28 @@ pub(super) async fn run(
                     last_err = Some(notice_error.to_string());
                     continue;
                 }
+                let request_ttft_ms =
+                    request_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let provider_ttft_ms =
+                    provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 state.metrics.record_request_first_content(
                     &provider_name,
                     request_kind,
                     true,
-                    request_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    request_ttft_ms,
                 );
-                state.router.first_output().record(
+                record_first_content_timing(
+                    &state.audit,
+                    &request_id,
                     &provider_name,
-                    provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    request_ttft_ms,
+                    provider_ttft_ms,
+                    "sse",
                 );
+                state
+                    .router
+                    .first_output()
+                    .record(&provider_name, provider_ttft_ms);
                 first_stream_chunk = Some(first);
             }
 

@@ -5747,6 +5747,208 @@ mod request_audit {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    fn span_named<'a>(record: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        record["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|span| span["name"] == name)
+            .unwrap_or_else(|| panic!("missing span {name}: {record:#?}"))
+    }
+
+    #[tokio::test]
+    async fn every_accepted_audited_chat_request_has_a_terminal_outcome() {
+        let (app, state, dir) = audited(&["chatgpt"], vec![response_events("done")]);
+        let response = send_prompt(
+            app,
+            false,
+            "chatgpt/fake-model",
+            "audit_terminal_001",
+            "SYNTHETIC-TERMINAL-PROMPT",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = request_id(&response);
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let record = state.audit.record_for_test(&id).expect("audit record");
+        assert_eq!(record["request"]["status"], "completed");
+        assert_eq!(record["request"]["terminal"], "completed");
+        assert_ne!(record["request"]["status"], "in_flight");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn routing_decision_and_first_content_timing_are_content_free() {
+        let (app, state, dir) = audited(
+            &["chatgpt", "claude"],
+            vec![
+                ScriptedSend::Events(vec![Err(GatewayError::provider_failure(
+                    "SYNTHETIC: This response couldn't load",
+                ))]),
+                response_events("SYNTHETIC answer from claude"),
+            ],
+        );
+        let prompt = "SYNTHETIC-ROUTE-PROMPT-MUST-NOT-APPEAR";
+        let response = send_prompt(app, false, "auto", "audit_route_001", prompt).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = request_id(&response);
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let record = state.audit.record_for_test(&id).expect("audit record");
+
+        let decision = span_named(&record, "routing_decision");
+        assert_eq!(decision["attrs"]["model"], "auto");
+        assert_eq!(decision["attrs"]["pool_strategy"], "priority");
+        let candidates = decision["attrs"]["candidates"].as_array().unwrap();
+        assert!(candidates.iter().any(|name| name == "chatgpt"));
+        assert!(candidates.iter().any(|name| name == "claude"));
+        assert!(decision["attrs"]["prompt_bytes"].as_u64().unwrap() > 0);
+        assert!(decision["attrs"]["weights"].as_array().unwrap().len() >= 2);
+        let decision_text = decision["attrs"].to_string();
+        assert!(!decision_text.contains(prompt), "{decision_text}");
+
+        let timing = span_named(&record, "first_content_timing");
+        assert_eq!(timing["provider"], "claude");
+        assert_eq!(timing["attrs"]["transport"], "json");
+        let request_ttft = timing["attrs"]["request_ttft_ms"].as_u64().unwrap();
+        let provider_ttft = timing["attrs"]["provider_ttft_ms"].as_u64().unwrap();
+        assert!(request_ttft >= provider_ttft, "{timing:#?}");
+        assert_eq!(
+            timing["attrs"]["gateway_before_provider_ms"],
+            request_ttft - provider_ttft
+        );
+        assert!(!timing["attrs"].to_string().contains(prompt));
+
+        let phases: Vec<_> = record["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|span| span["name"] == "chat_phase")
+            .collect();
+        assert!(
+            phases
+                .iter()
+                .any(|span| span["attrs"]["phase"] == "backend_admission"),
+            "{phases:#?}"
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|span| span["attrs"]["phase"] == "persistence"),
+            "{phases:#?}"
+        );
+        for span in &phases {
+            assert!(span["attrs"]["elapsed_ms"].as_u64().is_some());
+            assert!(!span["attrs"].to_string().contains(prompt));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn streamed_first_content_timing_splits_gateway_and_provider_wait() {
+        let (app, state, dir) = audited(
+            &["chatgpt"],
+            vec![response_events("SYNTHETIC streamed answer")],
+        );
+        let response = send(app, true, "chatgpt/fake-model", "audit_stream_timing").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = request_id(&response);
+        let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let record = state.audit.record_for_test(&id).unwrap();
+        let timing = span_named(&record, "first_content_timing");
+        assert_eq!(timing["attrs"]["transport"], "sse");
+        assert_eq!(record["request"]["terminal"], "completed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn notice_failover_keeps_routing_timing_and_terminal_evidence() {
+        let notice = "This response couldn't load";
+        let (app, state, dir) = audited(
+            &["chatgpt", "metaai"],
+            vec![
+                response_events(notice),
+                response_events("SYNTHETIC answer from metaai"),
+                response_events("renderer crashed"),
+            ],
+        );
+        let prompt = "SYNTHETIC-NOTICE-PROMPT-MUST-NOT-APPEAR";
+        let response = send_prompt(app, false, "auto", "audit_notice_failover", prompt).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = request_id(&response);
+        let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            payload["choices"][0]["message"]["content"],
+            "SYNTHETIC answer from metaai"
+        );
+
+        let record = state.audit.record_for_test(&id).expect("audit record");
+        assert_eq!(record["request"]["status"], "completed");
+        assert_eq!(record["request"]["terminal"], "completed");
+        assert_eq!(record["request"]["provider"], "metaai");
+        let decision = span_named(&record, "routing_decision");
+        let candidates = decision["attrs"]["candidates"].as_array().unwrap();
+        assert!(candidates.iter().any(|name| name == "chatgpt"));
+        assert!(candidates.iter().any(|name| name == "metaai"));
+        assert!(!decision["attrs"].to_string().contains(prompt));
+        assert!(!decision["attrs"].to_string().contains(notice));
+
+        let timings: Vec<_> = record["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|span| span["name"] == "first_content_timing")
+            .collect();
+        assert_eq!(timings.len(), 1, "{timings:#?}");
+        assert_eq!(timings[0]["provider"], "metaai");
+        assert!(record["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|span| { span["name"] == "attempt_failed" && span["provider"] == "chatgpt" }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Scripted JSON turns with audit on: used to compare request duration
+    /// before and after the new spans. Provider time is near zero here, so
+    /// this measures gateway and audit overhead, not live first-content.
+    #[tokio::test]
+    #[ignore]
+    async fn scripted_audited_json_turn_latency() {
+        let scripted = (0..40).map(|_| response_events("ok")).collect();
+        let (app, state, dir) = audited(&["chatgpt"], scripted);
+        let mut samples = Vec::new();
+        let mut ids = Vec::new();
+        for index in 0..40 {
+            let started = std::time::Instant::now();
+            let response = send(
+                app.clone(),
+                false,
+                "chatgpt/fake-model",
+                &format!("audit_latency_{index}"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            ids.push(request_id(&response));
+            let _ = to_bytes(response.into_body(), 65_536).await.unwrap();
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        for id in ids {
+            let record = state.audit.record_for_test(&id).unwrap();
+            assert_eq!(record["request"]["status"], "completed");
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |p: f64| samples[((samples.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+        eprintln!(
+            "scripted_audited_json_turn_latency n={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+            samples.len(),
+            pct(0.50),
+            pct(0.95),
+            samples[samples.len() - 1]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// #1938: after a refusal, the provider that refused must not make the pool
