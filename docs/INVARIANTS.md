@@ -56,3 +56,12 @@ function names under `src/`.
 | resilience | `two_versions_never_use_one_provider_at_the_same_time` | One provider account serves one version at a time. |
 | resilience | `every_request_is_answered_through_a_switch_and_the_account_sees_one_turn_at_a_time` | A switch of versions loses no request. |
 | resilience | `a_version_that_dies_on_a_chat_request_is_never_sent_it_again` | The front door never repeats a prompt. |
+
+## 5. Observability: every accepted request has a traceable ending
+
+| Invariant | Test | Proves |
+|---|---|---|
+| observability | `every_accepted_audited_chat_request_has_a_terminal_outcome` | An accepted chat request closes with a derived terminal class. |
+| observability | `routing_decision_and_first_content_timing_are_content_free` | Routing and first-content evidence is on the request and holds no prompt text. |
+| observability | `notice_failover_keeps_routing_timing_and_terminal_evidence` | A provider error notice fails over, and the request still records routing, first-content timing for the answering provider, and a terminal class. |
+| observability | `terminal_class_separates_timeouts_from_other_failures` | A timeout trail is classified `timed_out` without changing stored status. |

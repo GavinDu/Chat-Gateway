@@ -1628,7 +1628,40 @@ fn summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "response_bytes": row.get::<_, Option<i64>>(18)?,
         "client": row.get::<_, Option<String>>(19)?,
         "session": row.get::<_, Option<String>>(20)?,
+        "terminal": terminal_class(
+            &row.get::<_, String>(6)?,
+            row.get::<_, Option<bool>>(8)?,
+            row.get::<_, Option<String>>(9)?.as_deref(),
+            row.get::<_, Option<String>>(16)?.as_deref(),
+        ),
     }))
+}
+
+/// Derived ending of one audited request. Stored `status` stays the
+/// transport close reason so evolve, findings and the scorecard keep
+/// their existing classes. `timed_out` is visible when the failover trail
+/// recorded a provider timeout (`timeout@stage`).
+pub(crate) fn terminal_class(
+    status: &str,
+    answered: Option<bool>,
+    outcome: Option<&str>,
+    trail: Option<&str>,
+) -> &'static str {
+    match status {
+        "in_flight" => "in_flight",
+        "client_disconnected" => "client_disconnected",
+        "abandoned" => "abandoned",
+        "stream_error" => "stream_error",
+        "completed" if answered == Some(true) => "completed",
+        "completed"
+            if outcome == Some("timeout")
+                || trail.is_some_and(|trail| trail.contains("timeout@")) =>
+        {
+            "timed_out"
+        }
+        "completed" => "failed",
+        _ => "failed",
+    }
 }
 
 fn read_connection(path: &FsPath) -> rusqlite::Result<Connection> {
@@ -2329,7 +2362,38 @@ mod tests {
             .is_none());
         assert_eq!(detail["spans"][0]["name"], "attempt_dispatched");
         assert_eq!(detail["spans"][0]["attrs"]["prompt"], "SYNTH");
+        assert_eq!(request["terminal"], "completed");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn terminal_class_separates_timeouts_from_other_failures() {
+        assert_eq!(
+            terminal_class("completed", Some(true), Some("success"), None),
+            "completed"
+        );
+        assert_eq!(
+            terminal_class(
+                "completed",
+                Some(false),
+                Some("error"),
+                Some("tried: chatgpt[timeout@first_stream_event]")
+            ),
+            "timed_out"
+        );
+        assert_eq!(
+            terminal_class("completed", Some(false), Some("error"), None),
+            "failed"
+        );
+        assert_eq!(
+            terminal_class("client_disconnected", Some(false), None, None),
+            "client_disconnected"
+        );
+        assert_eq!(
+            terminal_class("abandoned", Some(false), None, None),
+            "abandoned"
+        );
+        assert_eq!(terminal_class("in_flight", None, None, None), "in_flight");
     }
 
     #[test]
@@ -2632,6 +2696,7 @@ mod tests {
         let path = dir.join("audit.sqlite3");
         let early = get_request(&path, "req-early").unwrap().unwrap();
         assert_eq!(early["request"]["status"], "client_disconnected");
+        assert_eq!(early["request"]["terminal"], "client_disconnected");
         assert_eq!(early["request"]["answered"], false);
         let mid = get_request(&path, "req-mid").unwrap().unwrap();
         assert_eq!(mid["request"]["status"], "client_disconnected");

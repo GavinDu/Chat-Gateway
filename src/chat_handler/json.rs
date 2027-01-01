@@ -44,26 +44,41 @@ pub(super) async fn json_provider_response(
             &mut diagnostics,
         )
         .await;
-    if let Some(first_content) = collected.first_event_elapsed {
-        let request_ttft = provider_started
-            .saturating_duration_since(request_started)
-            .saturating_add(first_content);
-        state.metrics.record_request_first_content(
-            provider,
-            request_kind,
-            false,
-            request_ttft.as_millis().min(u64::MAX as u128) as u64,
-        );
-    }
     let mut full = collected.content;
     let mut failed = collected.error;
     // A provider failure notice is not an answer: fail over, and ask the
     // same provider in a separate session to explain the notice.
-    if let Some(notice) = crate::provider_error_notice::notice_from_attempt(
+    let notice = crate::provider_error_notice::notice_from_attempt(
         provider,
         &full,
         failed.as_ref().map(|error| error.message.as_str()),
-    ) {
+    );
+    // First-content timing belongs to a real answer, not a failure notice
+    // that will fail over.
+    if notice.is_none() {
+        if let Some(first_content) = collected.first_event_elapsed {
+            let request_ttft = provider_started
+                .saturating_duration_since(request_started)
+                .saturating_add(first_content);
+            let request_ttft_ms = request_ttft.as_millis().min(u64::MAX as u128) as u64;
+            let provider_ttft_ms = first_content.as_millis().min(u64::MAX as u128) as u64;
+            state.metrics.record_request_first_content(
+                provider,
+                request_kind,
+                false,
+                request_ttft_ms,
+            );
+            super::record_first_content_timing(
+                &state.audit,
+                request_id,
+                provider,
+                request_ttft_ms,
+                provider_ttft_ms,
+                "json",
+            );
+        }
+    }
+    if let Some(notice) = notice {
         diagnose_queue.consider(
             request_id,
             provider,
