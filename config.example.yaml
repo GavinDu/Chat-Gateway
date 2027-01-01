@@ -53,9 +53,9 @@ server:
   # over to another provider and, in a separate session, ask the original
   # provider to explain the error. Diagnose never delays the client answer
   # and is left out of traffic metrics. Skipped for login, challenge and
-  # missing-composer failures.
+  # missing-composer failures. Set provider_diagnose.enabled to false to
+  # skip the explain session (default on).
   provider_diagnose:
-    enabled: true
     daily_cap: 20              # 1-100 diagnose chats per provider per UTC day
     min_interval_seconds: 30   # 0-3600
     prompt: "explain the {error}"

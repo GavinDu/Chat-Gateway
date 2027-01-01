@@ -53,10 +53,10 @@ text are masked for non-admin readers like any other stored content.
 ```yaml
 server:
   provider_diagnose:
-    enabled: true
     daily_cap: 20
     min_interval_seconds: 30
     prompt: "explain the {error}"
+    # enabled: false   # skip the explain session; default is on
 ```
 
 Diagnose still uses the provider's pacing and daily request cap. The
