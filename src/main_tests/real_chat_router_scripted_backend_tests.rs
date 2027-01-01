@@ -5902,9 +5902,11 @@ mod request_audit {
             .collect();
         assert_eq!(timings.len(), 1, "{timings:#?}");
         assert_eq!(timings[0]["provider"], "metaai");
-        assert!(record["spans"].as_array().unwrap().iter().any(|span| {
-            span["name"] == "attempt_failed" && span["provider"] == "chatgpt"
-        }));
+        assert!(record["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|span| { span["name"] == "attempt_failed" && span["provider"] == "chatgpt" }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
