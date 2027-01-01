@@ -162,7 +162,8 @@ Additional measurements:
 - `gateway_chat_input_requests_total{kind,transport}` counts validated API inputs.
   Kind is a bounded, untrusted client hint from `X-Chat-Gateway-Request-Kind`;
   `primary`, `title`, `compaction`, `generate`, `canary`, `audit_triage`,
-  `self_improvement`, or `unspecified`.
+  `self_improvement`, `provider_diagnose`, or `unspecified`. Diagnose chats
+  do not go through `/v1/chat/completions`, so they are not counted here.
 - `gateway_request_ttft_ms{provider,kind,transport}` measures request start to first
   backend content availability, including pacing and queues. It does not measure
   the browser UI rendering that content or a JSON client's full response.

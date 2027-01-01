@@ -20,6 +20,7 @@ function names under `src/`.
 | conversation-integrity | `commit_receipt_rejects_valid_write_side_transcript_mutation` | A commit must match the transcript that was planned. |
 | conversation-integrity | `real_router_interleaved_conversations_never_send_other_threads_context` | Conversations never leak into each other. |
 | conversation-integrity | `separate_connections_observe_commits_instead_of_stale_caches` | No stale cached history can be served. |
+| conversation-integrity | `provider_error_text_fails_over_and_diagnose_asks_the_original_provider` | Diagnose traffic never enters the client conversation or memory. |
 
 ## 2. Execution integrity: one owner, no fabricated tool execution
 
@@ -43,6 +44,7 @@ function names under `src/`.
 | safe-retry | `only_post_admission_timeouts_end_the_request_as_delivery_unknown` | Only a possibly delivered send is treated as ambiguous. |
 | safe-retry | `real_router_empty_or_closed_first_content_can_fail_over_without_partial_commit` | A send known not to be answered can fail over, committing nothing. |
 | safe-retry | `real_router_refused_request_is_not_retried_and_returns_400` | A refused request is not re-sent. |
+| safe-retry | `provider_error_text_fails_over_and_diagnose_asks_the_original_provider` | Provider error text is not delivered as the answer; another provider answers, and diagnose uses a separate session. |
 
 ## 4. Operational resilience: provider blocks survive restarts
 

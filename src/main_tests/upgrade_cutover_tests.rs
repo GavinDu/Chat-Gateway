@@ -140,6 +140,7 @@ async fn start_version(
         audit: audit::AuditStore::open(&cfg.audit, &data.join("audit.sqlite3")).unwrap(),
         refusal_memory: refusal_memory::RefusalMemory::new(0),
         tool_turn_memory: tool_turn_memory::ToolTurnMemory::new(0),
+        diagnose_limiter: crate::provider_diagnose::DiagnoseLimiter::new(),
     });
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))

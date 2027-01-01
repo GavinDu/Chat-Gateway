@@ -45,6 +45,8 @@ mod memory_api;
 mod memory_egress;
 mod metaai_timing;
 mod metrics;
+mod provider_diagnose;
+mod provider_error_notice;
 mod provider_guard;
 mod provider_lease;
 mod provider_state;
@@ -450,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
         audit: audit::AuditStore::open(&cfg.audit, &audit::default_path())?,
         refusal_memory: refusal_memory::RefusalMemory::new(cfg.server.refusal_memory_seconds),
         tool_turn_memory: tool_turn_memory::ToolTurnMemory::new(cfg.server.refusal_memory_seconds),
+        diagnose_limiter: provider_diagnose::DiagnoseLimiter::new(),
     });
 
     pool.start_lease_keeper();
@@ -4207,3 +4210,7 @@ mod real_chat_router_scripted_backend_tests;
 #[cfg(test)]
 #[path = "main_tests/hermes_agent_tests.rs"]
 mod hermes_agent_tests;
+
+#[cfg(test)]
+#[path = "main_tests/provider_diagnose_tests.rs"]
+mod provider_diagnose_tests;

@@ -231,6 +231,13 @@ and fail over, and prompts are never reworded to pass a provider's filter.
 Details, OpenCode configuration and known gaps:
 [OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md).
 
+## Provider error notices
+
+If a provider returns its own error text instead of a reply, the gateway
+fails over to another provider and can ask the original provider, in a
+separate session, to explain the error. The client never sees the notice
+or the diagnose chat. See [PROVIDER_ERROR_DIAGNOSE.md](docs/PROVIDER_ERROR_DIAGNOSE.md).
+
 ## Request audit and automatic issue detection
 
 Every request is recorded with its attempts, spans and outcome (content is
@@ -622,6 +629,7 @@ Provider send selectors avoid generic submit buttons and icon-only guesses when 
 | OpenCode and other agents | [docs/OPENCODE_OPERATIONS.md](docs/OPENCODE_OPERATIONS.md), [integrations/opencode/](integrations/opencode/canonical-session/README.md) |
 | Upgrades while requests keep running | [docs/UPGRADES.md](docs/UPGRADES.md) |
 | Request audit, findings, triage, improvement loop | [docs/REQUEST_AUDIT.md](docs/REQUEST_AUDIT.md) |
+| Provider error diagnose and failover | [docs/PROVIDER_ERROR_DIAGNOSE.md](docs/PROVIDER_ERROR_DIAGNOSE.md) |
 | Metrics and logs | [docs/METRICS.md](docs/METRICS.md), [docs/PERFORMANCE_TELEMETRY.md](docs/PERFORMANCE_TELEMETRY.md) |
 | Conversation wire format | [docs/GATEWAY_CONVERSATION_IR.md](docs/GATEWAY_CONVERSATION_IR.md) |
 | Browser extension and relay | [docs/BROWSER_EXTENSION.md](docs/BROWSER_EXTENSION.md), [docs/NATIVE_MESSAGING_BRIDGE.md](docs/NATIVE_MESSAGING_BRIDGE.md), [docs/adr/0001-browser-relay.md](docs/adr/0001-browser-relay.md) |

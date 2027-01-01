@@ -46,6 +46,8 @@ pub(crate) struct AppState {
     pub(crate) refusal_memory: crate::refusal_memory::RefusalMemory,
     /// Providers whose nudged tool turns keep ending as text (#2214).
     pub(crate) tool_turn_memory: crate::tool_turn_memory::ToolTurnMemory,
+    /// Daily cap and pacing for isolated provider-error diagnose chats.
+    pub(crate) diagnose_limiter: crate::provider_diagnose::DiagnoseLimiter,
 }
 
 /// A read-only eligibility probe must not consume a degraded provider's

@@ -54,7 +54,7 @@ ROW_FIELDS = (
     "queue_ms", "wait_ms", "client", "session", "tools_dropped", "history_omitted",
 )
 # The loop's own requests (#2333) are never part of what it measures.
-OWN_KINDS = ("audit_triage", "self_improvement")
+OWN_KINDS = ("audit_triage", "self_improvement", "provider_diagnose")
 # Client labels that may stand in a public issue; any other is "other".
 PUBLIC_CLIENTS = ("hermes", "opencode")
 

@@ -816,40 +816,7 @@ fn is_new_response_node(baseline_count: usize, current_count: usize) -> bool {
 /// Exact whole-text matches only, so a reply that merely quotes one of these
 /// sentences is never discarded.
 fn is_provider_failure_notice(provider: &str, text: Option<&str>) -> bool {
-    const CHATGPT: &[&str] = &[
-        "this response couldn't load",
-        "this response couldn\u{2019}t load",
-        "something went wrong while generating the response.",
-        "something went wrong. if this issue persists please contact us through our help center at help.openai.com.",
-        "there was an error generating a response",
-    ];
-    // Gemini's own failure bubble (#2107): seen as the whole reply to an
-    // OpenCode compaction request, which then failed as a bad summary.
-    const GEMINI: &[&str] = &[
-        "i encountered an error doing what you asked. could you try again?",
-        "something went wrong. please try again.",
-        "i'm having a hard time fulfilling your request. can i help you with something else instead?",
-        "i seem to be encountering an error. can i try something else for you?",
-    ];
-    let Some(text) = text else {
-        return false;
-    };
-    let mut normalized = text.trim().to_lowercase();
-    if provider == "gemini" {
-        // The visually hidden response heading may still be read with it.
-        if let Some(rest) = normalized.strip_prefix("gemini said") {
-            normalized = rest.trim().to_owned();
-        }
-    }
-    let normalized = normalized.trim_end_matches(['.', '!', '?']);
-    let notices = match provider {
-        "chatgpt" => CHATGPT,
-        "gemini" => GEMINI,
-        _ => return false,
-    };
-    notices
-        .iter()
-        .any(|notice| notice.trim_end_matches(['.', '!', '?']) == normalized)
+    crate::provider_error_notice::is_failure_notice(provider, text)
 }
 
 #[cfg(test)]
@@ -948,6 +915,8 @@ mod provider_failure_notice_tests {
             assert!(!is_provider_failure_notice("chatgpt", Some(text)), "{text}");
         }
         assert!(!is_provider_failure_notice("chatgpt", None));
+        // ChatGPT-specific wording stays ChatGPT-only; generic notices such as
+        // "something went wrong" are recognized on every provider.
         assert!(!is_provider_failure_notice(
             "metaai",
             Some("This response couldn't load")
@@ -3676,10 +3645,11 @@ async fn run_send_loop(
                         polls = poll_count,
                         "provider rendered its own failure notice instead of a reply"
                     );
+                    let notice = final_probe.text.as_deref().unwrap_or("").trim();
                     let _ = chunks
                         .send(Err(anyhow::anyhow!(
-                            "provider '{}' failed to produce a reply",
-                            adapter.name()
+                            "{}",
+                            crate::provider_error_notice::notice_error_message(notice)
                         )))
                         .await;
                     return;

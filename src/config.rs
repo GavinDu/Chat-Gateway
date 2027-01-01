@@ -99,6 +99,50 @@ pub struct ServerConfig {
     /// Follow-up request sent when an answer stops partway.
     #[serde(default)]
     pub follow_up: FollowUpConfig,
+    /// Isolated follow-up that asks a provider to explain its own error text.
+    #[serde(default)]
+    pub provider_diagnose: ProviderDiagnoseConfig,
+}
+
+/// After a provider returns a failure notice, optionally open a separate
+/// conversation on that provider and ask it to explain the error. The client
+/// request still fails over immediately; diagnose never delays that answer.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderDiagnoseConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Diagnose chats per provider per UTC day (1-100).
+    #[serde(default = "default_diagnose_daily_cap")]
+    pub daily_cap: u32,
+    /// Minimum seconds between diagnose chats on one provider (0-3600).
+    #[serde(default = "default_diagnose_min_interval_seconds")]
+    pub min_interval_seconds: u64,
+    /// Follow-up text. `{error}` is replaced with the provider's error text.
+    #[serde(default = "default_diagnose_prompt")]
+    pub prompt: String,
+}
+
+impl Default for ProviderDiagnoseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            daily_cap: default_diagnose_daily_cap(),
+            min_interval_seconds: default_diagnose_min_interval_seconds(),
+            prompt: default_diagnose_prompt(),
+        }
+    }
+}
+
+fn default_diagnose_daily_cap() -> u32 {
+    20
+}
+
+fn default_diagnose_min_interval_seconds() -> u64 {
+    30
+}
+
+fn default_diagnose_prompt() -> String {
+    "explain the {error}".to_owned()
 }
 
 /// Follow-up for an answer that stopped after partial output (stall, idle
@@ -154,6 +198,7 @@ impl Default for ServerConfig {
             busy_wait_seconds: default_busy_wait_seconds(),
             refusal_memory_seconds: default_refusal_memory_seconds(),
             follow_up: FollowUpConfig::default(),
+            provider_diagnose: ProviderDiagnoseConfig::default(),
         }
     }
 }
@@ -426,6 +471,18 @@ impl AppConfig {
         }
         if !(1..=3).contains(&follow_up.max_attempts) {
             anyhow::bail!("server.follow_up.max_attempts must be between 1 and 3");
+        }
+        let diagnose = &self.server.provider_diagnose;
+        if !(1..=100).contains(&diagnose.daily_cap) {
+            anyhow::bail!("server.provider_diagnose.daily_cap must be between 1 and 100");
+        }
+        if diagnose.min_interval_seconds > 3_600 {
+            anyhow::bail!(
+                "server.provider_diagnose.min_interval_seconds must be between 0 and 3600"
+            );
+        }
+        if diagnose.prompt.trim().is_empty() || diagnose.prompt.chars().count() > 500 {
+            anyhow::bail!("server.provider_diagnose.prompt must be 1 to 500 characters");
         }
         for provider in &self.providers {
             if !(1..=100).contains(&provider.routing_share) {
@@ -861,6 +918,16 @@ mod tests {
         assert!(!configured.server.follow_up.applies_to("chatgpt"));
         let disabled = config("server:\n  follow_up:\n    enabled: false\nproviders: []\n");
         assert!(!disabled.server.follow_up.applies_to("metaai"));
+        let diagnose = config(
+            "server:\n  provider_diagnose:\n    enabled: true\n    daily_cap: 5\n    min_interval_seconds: 0\n    prompt: explain the {error}\nproviders: []\n",
+        );
+        assert!(diagnose.validate().is_ok());
+        assert_eq!(diagnose.server.provider_diagnose.daily_cap, 5);
+        assert!(
+            config("server:\n  provider_diagnose:\n    daily_cap: 0\nproviders: []\n")
+                .validate()
+                .is_err()
+        );
         for bad in [
             "server:\n  refusal_wait_seconds: 601\nproviders: []\n",
             "server:\n  refusal_memory_seconds: 86401\nproviders: []\n",

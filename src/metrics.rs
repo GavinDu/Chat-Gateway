@@ -22,6 +22,7 @@ pub(crate) fn chat_request_kind(value: Option<&str>) -> &'static str {
         // and left out of what the loop measures.
         Some("audit_triage") => "audit_triage",
         Some("self_improvement") => "self_improvement",
+        Some("provider_diagnose") => "provider_diagnose",
         _ => "unspecified",
     }
 }
