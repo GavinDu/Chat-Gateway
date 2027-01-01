@@ -54,9 +54,9 @@ in the user's app (#2034). OpenCode's system prompt is passed on as ordinary
 conversation after the tool list.
 
 Standard request fields: `stream_options.include_usage` works.
-`max_tokens` and `max_completion_tokens` are accepted but **not applied**: a
-browser provider has no such control. The answer lists them in
-`x_gateway_ignored_parameters`. `temperature`, `top_p` and other unknown
+`max_tokens`, `max_completion_tokens` and `reasoning_effort` are accepted but
+**not applied**: a browser provider has no such control. The answer lists them
+in `x_gateway_ignored_parameters`. `temperature`, `top_p` and other unknown
 fields are rejected with `unsupported_parameter`.
 
 An optional plugin can label requests (`x-chat-gateway-request-kind`) and
@@ -70,7 +70,7 @@ summaries work.
 
 | Provider | Chat | Client tools | Evidence |
 |---|---|---|---|
-| ChatGPT | yes | supported | live OpenCode agent runs since 2026-12-18, account default model (#1984). It sometimes tries its own sandbox first and needs the gateway's follow-up. Prompts above 32,000 bytes are slow to enter and go to Meta AI first (#2031) |
+| ChatGPT | yes | supported | live OpenCode agent runs since 2026-12-18, account default model (#1984). It sometimes tries its own sandbox first and needs the gateway's follow-up. Prompts above 32,000 bytes, tool catalog included, are slow to enter and go to Meta AI first (#2031, #2324) |
 | Meta AI | yes | supported | live OpenCode agent runs through `auto` since 2026-12-20 with harness version 2 (#2034, #1980). It refuses some long prompts (seen at 50–80 KB, #1873); the refusal is final and the turn fails over |
 | Qwen, Claude, Gemini, Grok, Manus, Mistral, Perplexity | not verified here | unknown | none |
 
@@ -126,7 +126,9 @@ tool; OpenCode does.
   provider prompt: each tool's complete signature (every enum value, nested
   field and constraint; the full JSON schema when a signature cannot express
   it), the first paragraph of its description, and short parameter notes
-  (dropped above 16 KB). It asks the
+  (dropped above 16 KB). `tool_search` and `execute_code` keep their whole
+  description, up to 4,000 characters, because it lists what they can reach
+  (#2325). It asks the
   model to answer with fenced `tool_call` blocks and not to use its own
   tools or connectors.
 - **Response:** a block naming an offered tool becomes an OpenAI `tool_calls`
@@ -210,9 +212,12 @@ connector enabled.
 
 The provider sees only a recent window of the conversation: 8,000 tokens for
 an ordinary turn, 24,000 tokens for an agent turn (one that offers tools,
-#2031), and 24,000 tokens for a compaction (the OpenCode plugin
+labelled or not, #2031, #2323), and 24,000 tokens for a compaction (the OpenCode plugin
 labels it with `x-chat-gateway-request-kind: compaction`). Requests are also
 capped at 512 KiB of message text and 128 KiB in the newest message.
+In an agent turn the client's leading system prompt stays in front of that
+window, and older steps make room for it, as long as it takes at most 12,000
+tokens (#2323).
 
 Without a model `limit`, OpenCode compacts only when its own window is full.
 A session at ~374K tokens failed compaction with HTTP 400 (#1928); with a
