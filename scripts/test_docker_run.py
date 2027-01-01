@@ -31,7 +31,8 @@ if args[:2] == ["buildx", "build"]:
 if args and args[0] == "run" and args[-1] == "/vault/pairing-admin.key":
     print("test-only-pairing-admin-secret-32chars")
 if args[:2] == ["container", "inspect"]:
-    raise SystemExit(0 if os.environ.get("CONTAINER_EXISTS") == "1" else 1)
+    wanted = "EDGE_EXISTS" if args[2].endswith("-edge") else "CONTAINER_EXISTS"
+    raise SystemExit(0 if os.environ.get(wanted) == "1" else 1)
 """,
             encoding="utf-8",
         )
@@ -202,6 +203,42 @@ raise SystemExit(1 if os.environ.get("CURL_FAIL") == "1" else 0)
             )
             self.assertIn("is healthy", result.stdout)
 
+
+    def version_call(self, *args, **overrides):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir, calls = self.make_tools(root)
+            config = root / "config.yaml"
+            config.write_text("providers: []\n", encoding="utf-8")
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                   "DOCKER_CALLS": str(calls), "CHAT_GATEWAY_CONFIG": str(config),
+                   "CHAT_GATEWAY_IMAGE": "gateway:test", "PORT": "18080", **overrides}
+            result = subprocess.run(["bash", str(HELPER), *args], cwd=ROOT, env=env,
+                                    text=True, capture_output=True, check=False)
+            text = calls.read_text() if calls.exists() else ""
+            found = [json.loads(line) for line in text.splitlines()]
+            return result, [call for call in found if call[:2] == ["run", "-d"]]
+
+    def test_a_version_behind_the_front_door_publishes_no_port(self):
+        result, [call] = self.version_call("start-version", "chat-gateway-v-abc-2", "version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("-p", call)
+        self.assertIn("type=volume,source=chat-gateway-data,target=/app/data", call)
+        self.assertIn("type=volume,source=chat-gateway-vault-key,target=/run/secrets,readonly", call)
+        self.assertEqual(call[-3:], ["gateway:test", "--config",
+                                     "/run/config/chat-gateway-v-abc-2.yaml"])
+        for name in ("../x", "a b", ""):
+            result, calls = self.version_call("start-version", name, "version")
+            self.assertEqual((result.returncode, calls), (2, []))
+
+    def test_the_front_door_owns_the_loopback_port_and_no_private_volume(self):
+        result, [call] = self.version_call("start-edge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("127.0.0.1:18080:18080", call)
+        self.assertFalse(any("0.0.0.0" in arg for arg in call))
+        mounts = [arg for arg in call if arg.startswith("type=volume")]
+        self.assertEqual(mounts, ["type=volume,source=chat-gateway-edge,target=/edge"])
+        self.assertEqual(call[-2:], ["gateway:test", "--edge"])
 
     def test_start_fails_closed_when_health_check_never_succeeds(self):
         with tempfile.TemporaryDirectory() as directory:

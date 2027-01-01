@@ -2063,7 +2063,8 @@ pub(super) fn browser_thread(
                     }
                 }
                 // Keep only a bounded working set; other providers open on demand.
-                for pcfg in cfg.providers.iter().filter(|pcfg| pcfg.enabled && !pcfg.uses_oauth()).take(cfg.obscura.max_cached_provider_pages) {
+                // A provider that another gateway version uses stays closed here (#2319).
+                for pcfg in cfg.providers.iter().filter(|pcfg| pcfg.enabled && !pcfg.uses_oauth() && provider_sessions.leases().holds(&pcfg.name)).take(cfg.obscura.max_cached_provider_pages) {
                     let Some(provider) = Provider::from_name(&pcfg.name) else { continue };
                     let active = matches!(provider, Provider::ChatGPT | Provider::MetaAI);
                     let epoch = provider_sessions.execution_epoch(provider.name());
@@ -2806,6 +2807,31 @@ pub(super) fn browser_thread(
                                 // lease and lock guards have been dropped. Remote
                                 // termination and successful page restoration are separate.
                                 trace.record("local_work_returned", None);
+                            });
+                        }
+                        Command::SetPage { provider, open, reply } => {
+                            let browser = browser.clone();
+                            let pages = pages.clone();
+                            let operation_gate = operation_gate.clone();
+                            let applied_imports = applied_imports.clone();
+                            let lock = locks.borrow().get(&provider).cloned();
+                            tokio::task::spawn_local(async move {
+                                let result = async {
+                                    // Not a browser provider here: no page to open or close.
+                                    let Some(lock) = lock else { return Ok(()) };
+                                    let _operation = operation_gate.lock().await;
+                                    let _page = lock.lock().await;
+                                    if open {
+                                        ensure_provider_page(&browser, &pages, provider).await?;
+                                    } else {
+                                        // As when the page cache evicts it. The next use reads
+                                        // the session that the other version saved last.
+                                        applied_imports.borrow_mut().remove(&provider);
+                                        pages.borrow_mut().remove(&provider);
+                                    }
+                                    Ok(())
+                                }.await;
+                                let _ = reply.send(result);
                             });
                         }
                         Command::CurrentUrl { provider, reply } => {

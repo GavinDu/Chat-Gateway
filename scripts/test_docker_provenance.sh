@@ -13,7 +13,8 @@ case "$1" in
     if [[ "$2" == version ]]; then exit 0; fi
     if [[ "$2" == build ]]; then printf '%s\n' "$@" > "$MOCK_BUILD_ARGS"; exit 0; fi
     exit 1 ;;
-  container) [[ "$2" == inspect ]] ;;
+  # No front door, so the helper looks at the single container.
+  container) [[ "$2" == inspect && "$*" != *-edge* ]] ;;
   ps) printf 'mock-container up\n' ;;
   inspect)
     if [[ "$*" == *'.Image'* ]]; then

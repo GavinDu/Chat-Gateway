@@ -49,3 +49,8 @@ function names under `src/`.
 | Invariant | Test | Proves |
 |---|---|---|
 | resilience | `a_challenge_pause_survives_a_restart_until_the_owner_resets_it` | A challenge pause is never lost on restart. |
+| resilience | `the_daily_cap_counts_across_versions_and_restarts` | A restart or second version cannot exceed a daily cap. |
+| resilience | `a_block_cooldown_follows_the_account_until_a_success` | A provider's block is honoured by the next version. |
+| resilience | `two_versions_never_use_one_provider_at_the_same_time` | One provider account serves one version at a time. |
+| resilience | `every_request_is_answered_through_a_switch_and_the_account_sees_one_turn_at_a_time` | A switch of versions loses no request. |
+| resilience | `a_version_that_dies_on_a_chat_request_is_never_sent_it_again` | The front door never repeats a prompt. |

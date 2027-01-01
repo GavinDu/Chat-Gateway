@@ -104,6 +104,10 @@ jobs:
         run: docker run --rm --entrypoint /usr/local/bin/chat-gateway-rs chat-gateway-rs:ci --help
       - name: Verify isolated Docker HTTP and graceful-shutdown smoke
         run: bash scripts/docker-runtime-smoke.sh chat-gateway-rs:ci
+      - name: Rehearse upgrades and rollbacks under constant load
+        run: >-
+          python3 -B scripts/upgrade_rehearsal.py --gateway-image chat-gateway-rs:ci
+          --python-image mirror.gcr.io/library/python:3.13-alpine
 
   # The vendored obscura-net/render crates are not root workspace members and
   # need upstream files outside crates/; the runner rebuilds Obscura's layout

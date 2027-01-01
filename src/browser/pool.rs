@@ -3,6 +3,9 @@ use crate::config::AppConfig;
 use crate::login::{self, LoginAction, LoginView};
 use crate::metrics::MetricsRegistry;
 use crate::provider_guard::ProviderGuard;
+use crate::provider_lease::{
+    AccountLimits, Place, ProviderLeases, ProviderPages, ProviderUse, Purpose,
+};
 use crate::provider_state::ProviderSessionRegistry;
 use crate::providers::{self, Provider, ProviderChunk};
 use crate::session::{self, SessionWriteTracker};
@@ -341,6 +344,7 @@ pub struct ObscuraPool {
     provider_guard: ProviderGuard,
     provider_sessions: ProviderSessionRegistry,
     metrics: MetricsRegistry,
+    leases: ProviderLeases,
 }
 
 /// One browser thread (current-thread runtime + LocalSet) with its own
@@ -480,6 +484,12 @@ enum Command {
         thread_observation: oneshot::Sender<crate::chat_backend::RemoteThreadObservation>,
         correlation: Option<crate::chat_backend::AttemptCorrelation>,
         worker_receipts: mpsc::Sender<crate::chat_backend::WorkerReceipt>,
+    },
+    /// Open or close the provider's page as its lease comes or goes (#2319).
+    SetPage {
+        provider: Provider,
+        open: bool,
+        reply: oneshot::Sender<Result<()>>,
     },
     CurrentUrl {
         provider: Provider,
@@ -650,6 +660,8 @@ pub struct TestAdapterReport {
 
 pub struct ObscuraPermit {
     _permit: OwnedSemaphorePermit,
+    /// Dropped with the permit: another gateway version may take over then.
+    _provider_use: ProviderUse,
     pub queue_ms: u128,
 }
 
@@ -680,19 +692,49 @@ impl ObscuraPool {
             provider_guard: ProviderGuard::default(),
             provider_sessions: ProviderSessionRegistry::default(),
             metrics: MetricsRegistry::default(),
+            leases: ProviderLeases::default(),
         })
+    }
+
+    /// As [`Self::for_scripted_backend_tests`], sharing providers with other
+    /// gateways on the same directory.
+    #[cfg(test)]
+    pub(crate) fn for_scripted_backend_tests_with_leases(
+        cfg: Arc<AppConfig>,
+        dir: &std::path::Path,
+    ) -> Arc<Self> {
+        let mut pool = Arc::into_inner(Self::for_scripted_backend_tests(cfg)).expect("sole owner");
+        pool.leases = ProviderLeases::open(dir);
+        pool.provider_sessions = pool.provider_sessions.with_leases(pool.leases.clone());
+        Arc::new(pool)
     }
 
     /// Spawn the browser thread (browser build + page warm-up happen
     /// there; call warm_all() to await readiness).
-    pub async fn new(cfg: Arc<AppConfig>, metrics: MetricsRegistry) -> Result<Arc<Self>> {
-        Self::new_with_worker_spawner(cfg, metrics, Arc::new(browser_thread)).await
+    /// `state_dir` is the gateway's data directory, if it has one: provider
+    /// leases, account limits and challenge pauses live there.
+    pub async fn new(
+        cfg: Arc<AppConfig>,
+        metrics: MetricsRegistry,
+        state_dir: Option<&std::path::Path>,
+    ) -> Result<Arc<Self>> {
+        Self::new_in(cfg, metrics, Arc::new(browser_thread), state_dir).await
     }
 
+    #[cfg(test)]
     async fn new_with_worker_spawner(
         cfg: Arc<AppConfig>,
         metrics: MetricsRegistry,
         worker_spawner: BrowserWorkerSpawner,
+    ) -> Result<Arc<Self>> {
+        Self::new_in(cfg, metrics, worker_spawner, None).await
+    }
+
+    async fn new_in(
+        cfg: Arc<AppConfig>,
+        metrics: MetricsRegistry,
+        worker_spawner: BrowserWorkerSpawner,
+        state_dir: Option<&std::path::Path>,
     ) -> Result<Arc<Self>> {
         let semaphores = DashMap::new();
         for p in &cfg.providers {
@@ -713,7 +755,23 @@ impl ObscuraPool {
             }
         }
         let shutting_down = Arc::new(AtomicBool::new(false));
-        let provider_sessions = ProviderSessionRegistry::default();
+        let leases = state_dir.map_or_else(ProviderLeases::default, |dir| {
+            ProviderLeases::open(&dir.join("provider-leases"))
+        });
+        let provider_sessions = ProviderSessionRegistry::default().with_leases(leases.clone());
+        let provider_guard = ProviderGuard::default();
+        if let Some(dir) = state_dir {
+            // Challenge pauses outlive restarts (#2223).
+            provider_guard.attach_pause_file(dir.join("provider-challenge-pauses.json"));
+        }
+        // Take every free provider before the workers warm their pages. The
+        // ones another version still uses are opened when it lets go.
+        let limits = AccountLimits::new(provider_guard.clone(), provider_sessions.clone());
+        for provider in cfg.providers.iter().filter(|provider| provider.enabled) {
+            if leases.hold_if_free(&provider.name, &limits) {
+                leases.page_opened(&provider.name);
+            }
+        }
         let session_writes = SessionWriteTracker::default();
         let mut shards = Vec::new();
         for (label, shard_cfg, providers) in shard_plan(&cfg) {
@@ -758,10 +816,82 @@ impl ObscuraPool {
             semaphores,
             cfg,
             shutting_down,
-            provider_guard: ProviderGuard::default(),
+            provider_guard,
             provider_sessions,
             metrics,
+            leases,
         }))
+    }
+
+    pub(crate) fn limits(&self) -> AccountLimits {
+        AccountLimits::new(self.provider_guard.clone(), self.provider_sessions.clone())
+    }
+
+    /// Which providers this process may use now.
+    pub(crate) fn leases(&self) -> &ProviderLeases {
+        &self.leases
+    }
+
+    /// Hand idle providers to another gateway version that asks for them.
+    pub(crate) fn start_lease_keeper(self: &Arc<Self>) {
+        tokio::spawn(self.leases.clone().keep(
+            self.limits(),
+            crate::provider_lease::warm_providers(&self.cfg),
+            self.clone(),
+        ));
+    }
+
+    /// Wait until this process may use the provider; `ProviderBusyError` when
+    /// another gateway version still does at the end of the queue timeout.
+    async fn join(&self, provider: &str, purpose: Purpose<'_>) -> Result<ProviderUse> {
+        // The name becomes a file name, and some callers take it from a URL.
+        if Provider::from_name(provider).is_none() {
+            anyhow::bail!("unknown provider");
+        }
+        let timeout = self.queue_timeout(provider);
+        self.leases
+            .join(provider, timeout, purpose, &self.limits())
+            .await
+    }
+
+    /// For a chat request, before it is counted against the account's limits.
+    pub(crate) async fn join_for_chat(&self, provider: &str, place: &Place) -> Result<ProviderUse> {
+        self.join(provider, Purpose::Chat(place)).await
+    }
+
+    /// For session and operator changes. Uses can nest.
+    pub(crate) async fn join_for_change(&self, provider: &str) -> Result<ProviderUse> {
+        self.join(provider, Purpose::Change).await
+    }
+
+    /// Persist the account's limits now: a request was just counted.
+    pub(crate) fn save_limits(&self, provider: &str) {
+        self.leases.save(provider, &self.limits());
+    }
+
+    fn queue_timeout(&self, provider: &str) -> Duration {
+        Duration::from_secs(
+            self.cfg
+                .provider(provider)
+                .map(|p| p.queue_timeout_seconds)
+                .unwrap_or(30),
+        )
+    }
+
+    async fn set_page(&self, name: &str, open: bool) -> Result<()> {
+        let provider =
+            Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
+        let (tx, rx) = oneshot::channel();
+        self.command_tx(provider)
+            .await
+            .send(Command::SetPage {
+                provider,
+                open,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| browser_worker_unavailable())?;
+        rx.await.map_err(|_| browser_worker_unavailable())?
     }
 
     /// The shard that owns `provider`; the shared shard for any provider
@@ -848,26 +978,33 @@ impl ObscuraPool {
     }
 
     /// Bound concurrent sends per provider (v1 pool semantics).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn acquire(&self, provider: &str) -> Result<ObscuraPermit> {
+        let provider_use = {
+            let place = self.leases.place(Instant::now());
+            self.join_for_chat(provider, &place).await?
+        };
+        self.acquire_joined(provider, provider_use).await
+    }
+
+    /// As [`Self::acquire`], for a caller that already joined the provider.
+    pub(crate) async fn acquire_joined(
+        &self,
+        provider: &str,
+        provider_use: ProviderUse,
+    ) -> Result<ObscuraPermit> {
         let start = std::time::Instant::now();
         let sem = self
             .semaphores
             .get(provider)
             .map(|v| v.clone())
             .unwrap_or_else(|| Arc::new(Semaphore::new(2)));
-        let queue_timeout_seconds = self
-            .cfg
-            .provider(provider)
-            .map(|p| p.queue_timeout_seconds)
-            .unwrap_or(30);
-        let permit = tokio::time::timeout(
-            Duration::from_secs(queue_timeout_seconds),
-            sem.acquire_owned(),
-        )
-        .await
-        .map_err(|_| anyhow::Error::new(ProviderBusyError))??;
+        let permit = tokio::time::timeout(self.queue_timeout(provider), sem.acquire_owned())
+            .await
+            .map_err(|_| anyhow::Error::new(ProviderBusyError))??;
         Ok(ObscuraPermit {
             _permit: permit,
+            _provider_use: provider_use,
             queue_ms: start.elapsed().as_millis(),
         })
     }
@@ -879,6 +1016,7 @@ impl ObscuraPool {
                 .await
                 .map_err(Into::into);
         }
+        let _use = self.join_for_change(name).await?;
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
@@ -987,6 +1125,10 @@ impl ObscuraPool {
     /// NOT first-party account authentication. Use the separate source-backed
     /// verify_first_party_account command when account proof is required.
     pub async fn verify_session(&self, name: &str) -> Result<bool> {
+        // Another version owns the page; this one has nothing to verify.
+        if !self.leases.holds(name) {
+            return Ok(false);
+        }
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
@@ -1011,6 +1153,7 @@ impl ObscuraPool {
         &self,
         name: &str,
     ) -> Result<FirstPartyAccountObservation> {
+        let _use = self.join_for_change(name).await?;
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider"))?;
         let (tx, rx) = oneshot::channel();
@@ -1029,6 +1172,7 @@ impl ObscuraPool {
     /// phases, restored-tree form): session check → selector probe →
     /// dummy prompt send → up to 45s response-token wait.
     pub async fn test_adapter(&self, name: &str) -> Result<TestAdapterReport> {
+        let _use = self.join_for_change(name).await?;
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
@@ -1056,6 +1200,7 @@ impl ObscuraPool {
 
     async fn refresh_session_inner(&self, name: &str, publish_ready: bool) -> Result<()> {
         let provider = self.login_provider(name)?;
+        let _use = self.join_for_change(name).await?;
         let (tx, rx) = oneshot::channel();
         self.command_tx(provider)
             .await
@@ -1072,6 +1217,7 @@ impl ObscuraPool {
 
     /// Clear provider cookies and page storage before deleting its saved session.
     pub async fn unlink_session(&self, name: &str) -> Result<bool> {
+        let _use = self.join_for_change(name).await?;
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
         let (tx, rx) = oneshot::channel();
@@ -1101,6 +1247,7 @@ impl ObscuraPool {
     /// provider is dropped). Returns the page's URL.
     pub async fn login_start(&self, name: &str) -> Result<String> {
         let provider = self.login_provider(name)?;
+        let _use = self.join_for_change(name).await?;
         let (tx, rx) = oneshot::channel();
         self.command_tx(provider)
             .await
@@ -1136,6 +1283,7 @@ impl ObscuraPool {
     /// the new session immediately.
     pub async fn login_complete(&self, name: &str) -> Result<LoginCompleted> {
         let provider = self.login_provider(name)?;
+        let _use = self.join_for_change(name).await?;
         let (tx, rx) = oneshot::channel();
         self.command_tx(provider)
             .await
@@ -1234,7 +1382,28 @@ impl ObscuraPool {
                 first_error.get_or_insert(error);
             }
         }
+        // The pages are gone, so a waiting version may take the providers.
+        self.leases.release_all(&self.limits());
         first_error.map_or(Ok(()), Err)
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderPages for ObscuraPool {
+    async fn close_page(&self, provider: &str) -> Result<()> {
+        match self.set_page(provider, false).await {
+            // The browser thread is gone, and its pages with it.
+            Err(error) if error.is::<BrowserWorkerUnavailableError>() => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn open_page(&self, provider: &str) -> Result<()> {
+        self.set_page(provider, true).await
+    }
+
+    fn stopping(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 }
 

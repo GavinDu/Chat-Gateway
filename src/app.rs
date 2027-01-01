@@ -4,6 +4,13 @@ use std::{sync::Arc, time::Duration};
 /// Stop accepting new connections on SIGINT/SIGTERM and let Axum drain
 /// in-flight requests before the process exits.
 pub(crate) async fn shutdown_signal(state: Arc<AppState>) {
+    termination_signal().await;
+    embedded_login::shutdown_all(&state.embedded_login).await;
+    tracing::info!("shutdown signal received; draining in-flight HTTP requests");
+}
+
+/// Resolves on SIGINT or SIGTERM.
+pub(crate) async fn termination_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -26,9 +33,41 @@ pub(crate) async fn shutdown_signal(state: Arc<AppState>) {
             tracing::warn!(%error, "failed to listen for Ctrl-C");
         }
     }
+}
 
-    embedded_login::shutdown_all(&state.embedded_login).await;
-    tracing::info!("shutdown signal received; draining in-flight HTTP requests");
+/// How long requests in flight may finish after SIGTERM. Installs that
+/// replace a version raise it above the longest provider turn (#2318); keep
+/// the container's stop timeout above this value.
+pub(crate) fn drain_timeout() -> Duration {
+    parse_drain_timeout(std::env::var("CHAT_GATEWAY_DRAIN_SECONDS").ok().as_deref())
+}
+
+fn parse_drain_timeout(value: Option<&str>) -> Duration {
+    Duration::from_secs(
+        value
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|seconds| (1..=3600).contains(seconds))
+            .unwrap_or(30),
+    )
+}
+
+#[cfg(test)]
+mod drain_timeout_tests {
+    use super::parse_drain_timeout;
+
+    #[test]
+    fn only_a_bounded_number_of_seconds_changes_the_default() {
+        for (value, seconds) in [
+            (None, 30),
+            (Some(""), 30),
+            (Some("0"), 30),
+            (Some("99999"), 30),
+            (Some("x"), 30),
+            (Some(" 330 "), 330),
+        ] {
+            assert_eq!(parse_drain_timeout(value).as_secs(), seconds);
+        }
+    }
 }
 
 pub(crate) async fn refresh_models(state: &Arc<AppState>) {

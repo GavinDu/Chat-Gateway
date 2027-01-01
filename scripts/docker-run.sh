@@ -12,6 +12,11 @@ NETWORK="${CHAT_GATEWAY_NETWORK:-chat-gateway-local}"
 PORT="${PORT:-8080}"
 CONFIG="${CHAT_GATEWAY_CONFIG:-$ROOT/config.yaml}"
 EXTENSION_ID="${CHAT_GATEWAY_EXTENSION_ID:-}"
+# Front door of an installation that upgrades without a gap (docs/UPGRADES.md).
+EDGE_CONTAINER="${CHAT_GATEWAY_EDGE_CONTAINER:-$CONTAINER-edge}"
+EDGE_VOLUME="${CHAT_GATEWAY_EDGE_VOLUME:-$CONTAINER-edge}"
+# A gateway gets CPU before builds and checks, which run with a low weight.
+CPU_SHARES="${CHAT_GATEWAY_CPU_SHARES:-4096}"
 MEMORY_LIMIT="${CHAT_GATEWAY_MEMORY_LIMIT:-4g}"
 MEMORY_SWAP_LIMIT="${CHAT_GATEWAY_MEMORY_SWAP_LIMIT:-4g}"
 
@@ -42,6 +47,7 @@ Environment:
   CHAT_GATEWAY_EXTENSION_ID    Chrome extension ID from chrome://extensions
   CHAT_GATEWAY_CONFIG          Config file (default: ./config.yaml)
   CHAT_GATEWAY_CONFIG_VOLUME  Private config volume (default: chat-gateway-config)
+  CHAT_GATEWAY_CPU_SHARES      Runtime CPU weight (default: 4096)
   CHAT_GATEWAY_MEMORY_LIMIT    Runtime memory ceiling (default: 4g)
   CHAT_GATEWAY_MEMORY_SWAP_LIMIT Memory + swap ceiling (default: 4g)
   CHAT_GATEWAY_IMAGE           Image tag (default: chat-gateway-rs:local)
@@ -49,6 +55,10 @@ Environment:
   CHAT_GATEWAY_BUILD_TARGET    Optional Dockerfile target (for example builder)
   CHAT_GATEWAY_BUILD_CACHE_FROM Optional Buildx cache source
   CHAT_GATEWAY_BUILD_CACHE_TO   Optional Buildx cache destination
+
+With the front door installed (docs/UPGRADES.md), start, stop and restart go
+through scripts/upgrade.py: restart installs CHAT_GATEWAY_IMAGE beside the
+running version and then sends new requests to it.
 
 The gateway port is published on 127.0.0.1 only. Provider sessions are stored
 in an encrypted vault inside Docker-managed volumes. The vault key is stored
@@ -280,25 +290,27 @@ ensure_volumes_and_key() {
 copy_private_config() {
   # Transfer through Docker stdin so an owner-only host config never needs to
   # become world-readable or be accessible through the VM's host bind mounts.
+  # Each version keeps the config it started with, so going back to it after
+  # an upgrade does not pick up a newer file.
+  local target="${1:-config.yaml}"
   docker run --rm --interactive --network none \
     --mount "type=volume,source=$CONFIG_VOLUME,target=/config" \
     alpine:3.22 sh -eu -c '
       umask 077
       chmod 700 /config
       chown 65532:65532 /config
-      cat > /config/config.yaml.tmp
-      chmod 600 /config/config.yaml.tmp
-      chown 65532:65532 /config/config.yaml.tmp
-      mv /config/config.yaml.tmp /config/config.yaml
-    ' < "$CONFIG" >/dev/null
+      cat > "/config/$1.tmp"
+      chmod 600 "/config/$1.tmp"
+      chown 65532:65532 "/config/$1.tmp"
+      mv "/config/$1.tmp" "/config/$1"
+    ' sh "$target" < "$CONFIG" >/dev/null
 }
 
 container_exists() {
   docker container inspect "$CONTAINER" >/dev/null 2>&1
 }
 
-start_gateway() {
-  require_docker
+check_start_settings() {
   absolute_config
   if [[ ! -f "$CONFIG" ]]; then
     echo "Missing $CONFIG. Run '$0 init' and edit it first." >&2
@@ -308,20 +320,17 @@ start_gateway() {
     echo "PORT must be between 1 and 65535" >&2
     exit 1
   fi
-
-  ensure_volumes_and_key
-  copy_private_config
-  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    bash "$0" build
+  if [[ ! "$CPU_SHARES" =~ ^[0-9]+$ ]]; then
+    echo "CHAT_GATEWAY_CPU_SHARES must be a number" >&2
+    exit 1
   fi
-  if container_exists; then
-    docker rm -f "$CONTAINER" >/dev/null
-  fi
+}
 
-  local args=(
-    run -d --name "$CONTAINER" --restart unless-stopped --network "$NETWORK"
+# Fills GATEWAY_ARGS with what every gateway container has in common.
+gateway_args() {
+  GATEWAY_ARGS=(
+    --network "$NETWORK" --cpu-shares "$CPU_SHARES"
     --memory "$MEMORY_LIMIT" --memory-swap "$MEMORY_SWAP_LIMIT"
-    -p "127.0.0.1:$PORT:$PORT"
     -e "PORT=$PORT"
     -e "CHAT_GATEWAY_DOCKER_LOCAL_BIND=1"
     -e "CHAT_GATEWAY_LOCAL_RELAY_NO_PAIRING=1"
@@ -334,23 +343,91 @@ start_gateway() {
     --mount "type=volume,source=$KEY_VOLUME,target=/run/secrets,readonly"
   )
   if [[ -n "$EXTENSION_ID" ]]; then
-    args+=(-e "CHAT_GATEWAY_EXTENSION_ID=$EXTENSION_ID")
+    GATEWAY_ARGS+=(-e "CHAT_GATEWAY_EXTENSION_ID=$EXTENSION_ID")
   fi
   # Opt-in raw provider traffic capture (owner debugging only). Files stay
   # inside the private data volume; copy them out with docker cp.
   if [[ "${CHAT_GATEWAY_PROVIDER_RAW_CAPTURE:-}" == "1" ]]; then
-    args+=(-e "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_DIR=/app/data/raw-capture")
+    GATEWAY_ARGS+=(-e "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_DIR=/app/data/raw-capture")
     if [[ -n "${CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES:-}" ]]; then
       if [[ ! "$CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES" =~ ^[1-9][0-9]*$ ]]; then
         echo "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES must be a positive byte count" >&2
         exit 1
       fi
-      args+=(-e "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES=$CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES")
+      GATEWAY_ARGS+=(-e "CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES=$CHAT_GATEWAY_PROVIDER_RAW_CAPTURE_MAX_BYTES")
     fi
     echo "WARNING: provider raw capture enabled; raw provider responses are written to /app/data/raw-capture" >&2
   fi
-  args+=("$IMAGE" --config /run/config/config.yaml)
-  docker "${args[@]}" >/dev/null
+}
+
+# One version behind the front door, or a candidate under test. It publishes
+# no port; only containers on its network reach it. Called by upgrade.py.
+start_version() {
+  local name="$1" role="$2" restart="unless-stopped"
+  if [[ ! "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ || ! "$role" =~ ^(version|check)$ ]]; then
+    echo "Usage: $0 start-version <name> <version|check>" >&2
+    exit 2
+  fi
+  [[ "$role" == "check" ]] && restart="no"
+  require_docker
+  check_start_settings
+  ensure_volumes_and_key
+  copy_private_config "$name.yaml"
+  gateway_args
+  # The front door waits for the last request before it stops a version; the
+  # long limits only matter when a version is stopped by hand.
+  docker run -d --name "$name" --restart "$restart" --stop-timeout 345 \
+    --label "chat-gateway.owner=$CONTAINER" --label "chat-gateway.role=$role" \
+    -e "CHAT_GATEWAY_DRAIN_SECONDS=330" \
+    "${GATEWAY_ARGS[@]}" "$IMAGE" --config "/run/config/$name.yaml" >/dev/null
+}
+
+# The only container that publishes the port, on host loopback.
+start_edge() {
+  require_docker
+  check_start_settings
+  docker volume create "$EDGE_VOLUME" >/dev/null
+  docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create "$NETWORK" >/dev/null
+  docker run --rm --network none --mount "type=volume,source=$EDGE_VOLUME,target=/edge" \
+    alpine:3.22 sh -eu -c 'chmod 700 /edge; chown 65532:65532 /edge' >/dev/null
+  docker run -d --name "$EDGE_CONTAINER" --restart unless-stopped --stop-timeout 345 \
+    --network "$NETWORK" --cpu-shares "$CPU_SHARES" --memory 512m --memory-swap 512m \
+    --label "chat-gateway.owner=$CONTAINER" --label "chat-gateway.role=edge" \
+    --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -p "127.0.0.1:$PORT:$PORT" \
+    -e "PORT=$PORT" -e "CHAT_GATEWAY_DOCKER_LOCAL_BIND=1" \
+    -e "CHAT_GATEWAY_EDGE_DIR=/edge" -e "CHAT_GATEWAY_DRAIN_SECONDS=330" \
+    --mount "type=volume,source=$EDGE_VOLUME,target=/edge" \
+    "$IMAGE" --edge >/dev/null
+}
+
+has_edge() {
+  docker container inspect "$EDGE_CONTAINER" >/dev/null 2>&1
+}
+
+# Behind a front door, commands about "the gateway" mean the active version.
+use_active_version() {
+  if has_edge; then
+    CONTAINER="$(python3 "$ROOT/scripts/upgrade.py" active)"
+  fi
+}
+
+start_gateway() {
+  require_docker
+  check_start_settings
+  ensure_volumes_and_key
+  copy_private_config
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    bash "$0" build
+  fi
+  if container_exists; then
+    docker rm -f "$CONTAINER" >/dev/null
+  fi
+
+  gateway_args
+  docker run -d --name "$CONTAINER" --restart unless-stopped \
+    -p "127.0.0.1:$PORT:$PORT" \
+    "${GATEWAY_ARGS[@]}" "$IMAGE" --config /run/config/config.yaml >/dev/null
 
   local startup_timeout="${CHAT_GATEWAY_STARTUP_TIMEOUT_SECONDS:-60}"
   if [[ ! "$startup_timeout" =~ ^[0-9]+$ ]] || (( startup_timeout < 1 || startup_timeout > 600 )); then
@@ -395,21 +472,33 @@ case "${1:-}" in
   build)
     build_image
     ;;
+  start-version)
+    start_version "${2:-}" "${3:-}"
+    ;;
+  start-edge)
+    start_edge
+    ;;
   start)
+    require_docker
+    if has_edge; then exec python3 "$ROOT/scripts/upgrade.py" start; fi
     start_gateway
     ;;
   stop)
     require_docker
-    docker stop "$CONTAINER" >/dev/null 2>&1 || true
+    if has_edge; then exec python3 "$ROOT/scripts/upgrade.py" stop; fi
+    # Longer than the gateway's own 30 s drain, which Docker's default 10 s cut.
+    docker stop --time 45 "$CONTAINER" >/dev/null 2>&1 || true
     ;;
   restart)
     require_docker
-    docker stop "$CONTAINER" >/dev/null 2>&1 || true
+    if has_edge; then exec python3 "$ROOT/scripts/upgrade.py" deploy --image "$IMAGE" --again; fi
+    docker stop --time 45 "$CONTAINER" >/dev/null 2>&1 || true
     docker rm "$CONTAINER" >/dev/null 2>&1 || true
     start_gateway
     ;;
   status)
     require_docker
+    use_active_version
     if container_exists; then
       docker ps --filter "name=^/$CONTAINER$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
       if curl --fail --silent --max-time 5 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
@@ -458,10 +547,12 @@ except (ValueError, TypeError, AttributeError, UnicodeDecodeError):
     ;;
   logs)
     require_docker
+    use_active_version
     docker logs --follow "$CONTAINER"
     ;;
   pairing-code)
     require_docker
+    use_active_version
     if ! container_exists; then
       echo "Gateway container not found. Start the gateway first." >&2
       exit 1

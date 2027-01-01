@@ -53,6 +53,51 @@ struct ProviderBudget {
     limit_probes: usize,
 }
 
+impl ProviderBudget {
+    fn unused() -> Self {
+        Self {
+            next_start: Instant::now(),
+            utc_day: current_utc_day(),
+            daily_requests: 0,
+            disabled_reason: None,
+            effective_cap: None,
+            limit_signal_day: None,
+            limit_signal_at: None,
+            limit_probes: 0,
+            learned_cap: None,
+        }
+    }
+}
+
+/// [`ProviderBudget`] in wall-clock terms, so another process can go on
+/// counting. Numbers only: no prompt, account or credential data.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ProviderLimits {
+    pub(crate) utc_day: u64,
+    pub(crate) daily_requests: u32,
+    pub(crate) next_start_ms: i64,
+    pub(crate) effective_cap: Option<u32>,
+    pub(crate) learned_cap: Option<u32>,
+    pub(crate) limit_signal_day: Option<u64>,
+    pub(crate) limit_signal_at_ms: Option<i64>,
+    pub(crate) limit_probes: usize,
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            elapsed.as_millis().min(i64::MAX as u128) as i64
+        })
+}
+
+fn read_pauses(path: &std::path::Path) -> HashMap<String, u64> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 /// A quota reservation is not an admitted request until its paced wait ends.
 /// Dropping a canceled async future releases only its matching UTC-day slot.
 /// The conservative next_start timestamp is retained to preserve spacing.
@@ -123,17 +168,9 @@ impl ProviderGuard {
                 .budgets
                 .lock()
                 .map_err(|_| anyhow::anyhow!("provider pacing state is unavailable"))?;
-            let entry = map.entry(provider.to_owned()).or_insert(ProviderBudget {
-                next_start: now,
-                utc_day,
-                daily_requests: 0,
-                disabled_reason: None,
-                effective_cap: None,
-                limit_signal_day: None,
-                limit_signal_at: None,
-                limit_probes: 0,
-                learned_cap: None,
-            });
+            let entry = map
+                .entry(provider.to_owned())
+                .or_insert_with(ProviderBudget::unused);
             if let Some(reason) = entry.disabled_reason {
                 anyhow::bail!("provider '{provider}' is disabled: {reason}");
             }
@@ -309,26 +346,15 @@ impl ProviderGuard {
     /// waiting for the owner to clear a bot check (#2223). Only provider
     /// names and pause times are stored.
     pub fn attach_pause_file(&self, path: std::path::PathBuf) {
-        let restored = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HashMap<String, u64>>(&bytes).ok())
-            .unwrap_or_default();
+        let restored = read_pauses(&path);
         if self.pause_file.set(path).is_err() {
             return;
         }
         if let Ok(mut map) = self.budgets.lock() {
             for provider in restored.keys() {
-                let entry = map.entry(provider.clone()).or_insert(ProviderBudget {
-                    next_start: Instant::now(),
-                    utc_day: current_utc_day(),
-                    daily_requests: 0,
-                    disabled_reason: None,
-                    effective_cap: None,
-                    limit_signal_day: None,
-                    limit_signal_at: None,
-                    limit_probes: 0,
-                    learned_cap: None,
-                });
+                let entry = map
+                    .entry(provider.clone())
+                    .or_insert_with(ProviderBudget::unused);
                 entry
                     .disabled_reason
                     .get_or_insert(RESTORED_CHALLENGE_REASON);
@@ -342,56 +368,124 @@ impl ProviderGuard {
         }
     }
 
-    /// Write the current challenge pauses; keeps earlier pause times.
-    fn save_pauses(&self) {
+    /// Record or clear one provider's challenge pause; keeps earlier pause
+    /// times and every other provider's entry, because another gateway version
+    /// may be using those providers at the same moment (#2319).
+    fn save_pause(&self, provider: &str) {
         let Some(path) = self.pause_file.get() else {
             return;
         };
-        let previous = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HashMap<String, u64>>(&bytes).ok())
-            .unwrap_or_default();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let paused: HashMap<String, u64> = match self.budgets.lock() {
-            Ok(map) => map
-                .iter()
-                .filter(|(_, budget)| budget.disabled_reason.is_some())
-                .map(|(provider, _)| {
-                    let since = previous.get(provider).copied().unwrap_or(now_ms);
-                    (provider.clone(), since)
-                })
-                .collect(),
-            Err(_) => return,
-        };
-        let Ok(bytes) = serde_json::to_vec(&paused) else {
-            return;
-        };
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+        let paused = self.provider_disabled_reason(provider).is_some();
+        let written = (|| -> std::io::Result<()> {
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path.with_extension("json.lock"))?;
+            fs2::FileExt::lock_exclusive(&lock)?;
+            let mut pauses = read_pauses(path);
+            if paused {
+                pauses
+                    .entry(provider.to_owned())
+                    .or_insert_with(|| unix_ms().max(0) as u64);
+            } else {
+                pauses.remove(provider);
+            }
+            let bytes = serde_json::to_vec(&pauses)?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, path)
+        })();
         if written.is_err() {
             tracing::warn!("provider challenge pauses could not be saved");
         }
     }
 
+    /// The limits the provider's account is under, for the gateway version
+    /// that uses it next (#2320). `None` until the provider was used.
+    pub(crate) fn export_limits(&self, provider: &str) -> Option<ProviderLimits> {
+        let map = self.budgets.lock().ok()?;
+        let entry = map.get(provider)?;
+        let (now, now_ms) = (Instant::now(), unix_ms());
+        Some(ProviderLimits {
+            utc_day: entry.utc_day,
+            daily_requests: entry.daily_requests,
+            // 0 once it has passed, so an idle provider's limits stay the same.
+            next_start_ms: match entry.next_start.saturating_duration_since(now).as_millis() {
+                0 => 0,
+                wait => now_ms + wait.min(i64::MAX as u128) as i64,
+            },
+            effective_cap: entry.effective_cap,
+            learned_cap: entry.learned_cap,
+            limit_signal_day: entry.limit_signal_day,
+            limit_signal_at_ms: entry
+                .limit_signal_at
+                // Whole seconds: two clocks read a moment apart differ by less.
+                .map(|at| {
+                    (now_ms / 1000 - now.saturating_duration_since(at).as_secs() as i64) * 1000
+                }),
+            limit_probes: entry.limit_probes,
+        })
+    }
+
+    /// Continue from the limits another gateway process left behind. They
+    /// replace this process's own view: only the process that uses a provider
+    /// counts for it. A challenge pause comes from the pause file.
+    pub(crate) fn import_limits(&self, provider: &str, limits: &ProviderLimits) {
+        let (now, now_ms) = (Instant::now(), unix_ms());
+        // A stepped clock must not park the provider: the longest real wait
+        // is the pacing interval, far below this bound.
+        let wait_ms = limits
+            .next_start_ms
+            .saturating_sub(now_ms)
+            .clamp(0, 600_000);
+        if let Ok(mut map) = self.budgets.lock() {
+            let entry = map
+                .entry(provider.to_owned())
+                .or_insert_with(ProviderBudget::unused);
+            entry.utc_day = limits.utc_day;
+            entry.daily_requests = limits.daily_requests;
+            entry.next_start = now + Duration::from_millis(wait_ms as u64);
+            entry.effective_cap = limits.effective_cap;
+            entry.learned_cap = limits.learned_cap;
+            entry.limit_signal_day = limits.limit_signal_day;
+            entry.limit_signal_at = limits.limit_signal_at_ms.map(|at_ms| {
+                let ago = Duration::from_millis(now_ms.saturating_sub(at_ms).max(0) as u64);
+                // `Instant` cannot go before boot; then the episode counts
+                // from now, which only waits longer.
+                now.checked_sub(ago).unwrap_or(now)
+            });
+            entry.limit_probes = limits.limit_probes;
+        }
+    }
+
+    /// Re-read one provider's challenge pause: the process that used it last
+    /// may have detected a challenge, or its owner may have cleared one.
+    pub(crate) fn reload_pause(&self, provider: &str) {
+        let Some(path) = self.pause_file.get() else {
+            return;
+        };
+        let paused = read_pauses(path).contains_key(provider);
+        if let Ok(mut map) = self.budgets.lock() {
+            if paused {
+                map.entry(provider.to_owned())
+                    .or_insert_with(ProviderBudget::unused)
+                    .disabled_reason
+                    .get_or_insert(RESTORED_CHALLENGE_REASON);
+            } else if let Some(entry) = map.get_mut(provider) {
+                entry.disabled_reason = None;
+            }
+        }
+    }
+
     pub fn disable_provider(&self, provider: &str, reason: &'static str) {
         if let Ok(mut map) = self.budgets.lock() {
-            let entry = map.entry(provider.to_owned()).or_insert(ProviderBudget {
-                next_start: Instant::now(),
-                utc_day: current_utc_day(),
-                daily_requests: 0,
-                disabled_reason: None,
-                effective_cap: None,
-                limit_signal_day: None,
-                limit_signal_at: None,
-                limit_probes: 0,
-                learned_cap: None,
-            });
+            let entry = map
+                .entry(provider.to_owned())
+                .or_insert_with(ProviderBudget::unused);
             entry.disabled_reason = Some(reason);
         }
-        self.save_pauses();
+        self.save_pause(provider);
     }
 
     /// Explicit owner reset of the challenge circuit breaker. The pacing and
@@ -406,7 +500,7 @@ impl ProviderGuard {
             budget.disabled_reason = None;
         }
         drop(budgets);
-        self.save_pauses();
+        self.save_pause(provider);
         Ok(())
     }
 

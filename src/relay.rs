@@ -2442,7 +2442,20 @@ pub async fn import_session(
     // verification epoch only AFTER non-destructive replay checks pass.
     // Explicit unlink/reset and worker restart still invalidate old proofs.
     let tail_metrics_app = Arc::clone(&app);
+    // A version that is finishing its last turn saves the session it used.
+    // Import after that, so the older session cannot replace the new one.
+    let provider_use = match app.pool.join_for_change(&provider).await {
+        Ok(provider_use) => provider_use,
+        Err(_) => {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session_import_busy",
+                "another gateway version is finishing with this provider; retry shortly",
+            )
+        }
+    };
     let task = run_provider_mutation_detached_with_tail(provider_import_guard, async move {
+        let _provider_use = provider_use;
         let store_started = Instant::now();
         let provider_for_persist = provider.clone();
         let imported = session_snapshot_io_off_reactor(move || {

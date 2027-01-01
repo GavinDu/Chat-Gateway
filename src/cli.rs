@@ -30,6 +30,37 @@ pub struct Cli {
     )]
     pub all: bool,
 
+    #[arg(
+        long,
+        conflicts_with_all = ["all", "test_adapter"],
+        help = "Run as the front door that forwards requests to the active gateway version"
+    )]
+    pub edge: bool,
+
+    #[arg(
+        long,
+        value_name = "JSON",
+        conflicts_with = "edge",
+        help = "Send one command to the front door in this container, e.g. '{\"do\":\"status\"}'"
+    )]
+    pub edge_ctl: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "URL",
+        conflicts_with = "edge",
+        help = "GET a gateway version's local URL and print status and JSON body"
+    )]
+    pub probe: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "NEW_DIR",
+        conflicts_with = "edge",
+        help = "Copy the conversation database and the audit's empty tables for an upgrade check"
+    )]
+    pub snapshot_data: Option<std::path::PathBuf>,
+
     #[arg(long, help = "Emit machine-readable JSON for adapter diagnostics")]
     pub json: bool,
 

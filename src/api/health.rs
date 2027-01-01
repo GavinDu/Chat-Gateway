@@ -15,6 +15,11 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> impl IntoRespo
         "engine": "obscura-native (embedded)",
         "sessions_loaded": "sessions/<provider> (restored on demand)",
         "providers": provider_entries(&state),
+        // Two versions can run side by side only while leases are on (#2319).
+        "provider_leases": {
+            "enabled": state.pool.leases().enabled(),
+            "held": state.pool.leases().held(),
+        },
     }))
 }
 

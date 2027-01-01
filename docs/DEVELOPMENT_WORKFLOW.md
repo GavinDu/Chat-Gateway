@@ -80,7 +80,7 @@ Merge the PR only when all required CI checks on its current head and the MCP sa
 Only after all applicable merged-main E2E checklist items pass:
 
 1. Build the current merged code with `bash scripts/docker-run.sh build`.
-2. Install/start it with `bash scripts/docker-run.sh restart` (add `CHAT_GATEWAY_PROVIDER_RAW_CAPTURE=1` to keep raw provider capture on). A restart interrupts requests in flight and resets in-memory state (cooldowns, refusal memory, daily request counters), so restart between client runs.
+2. Install it with `bash scripts/docker-run.sh restart` (add `CHAT_GATEWAY_PROVIDER_RAW_CAPTURE=1` to keep raw provider capture on). With the front door in place ([UPGRADES.md](UPGRADES.md)), the running version keeps serving while the new one is checked, and requests in flight finish. Without it, a restart closes the port and can cut off a running turn, so restart between client runs. Steps 1 and 2 are one command with a throttled build: `python3 scripts/upgrade.py run --ref <merge commit>`.
 3. Confirm `/health` reports the merge commit as `build.source_sha` and `/ready` succeeds. Preserve the existing Docker data, sessions, and vault-key volumes.
 
 ## PR checklist
