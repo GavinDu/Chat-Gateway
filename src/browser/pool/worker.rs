@@ -58,9 +58,6 @@ impl WorkerAttemptTrace {
         page_id: uuid::Uuid,
         receipt: Option<super::page_cache::SnapshotReplayObservation>,
     ) {
-        if !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
-            return;
-        }
         if let Some(ids) = self.correlation {
             let replay_id = receipt.map(|value| value.id);
             let replay_age_ms = receipt.map(|value| {
@@ -89,9 +86,6 @@ impl WorkerAttemptTrace {
         page_id: Option<uuid::Uuid>,
         browser_owner_id: Option<uuid::Uuid>,
     ) {
-        if !matches!(self.provider, Provider::ChatGPT | Provider::MetaAI) {
-            return;
-        }
         if let Some(ids) = self.correlation {
             tracing::info!(
                 request_id = %ids.request_id,
@@ -201,6 +195,38 @@ fn test_adapter_browser(
         )?))
     } else {
         Ok(live.clone())
+    }
+}
+
+#[cfg(test)]
+mod cached_page_health_probe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn health_probe_accepts_a_complete_same_document_and_rejects_blank_pages() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        assert_eq!(probe_cached_page_health(&page, Provider::Gemini), "origin");
+        page.goto("data:text/html,<textarea id='composer'></textarea>")
+            .await
+            .unwrap();
+        assert_eq!(probe_cached_page_health(&page, Provider::Gemini), "ok");
+        let attrs = crate::chat_backend::BrowserSetupTiming {
+            pool_hit: true,
+            health_probe: Some("ok"),
+            page_reuse_count: 3,
+            composer_ready_ms: 4,
+            ..crate::chat_backend::BrowserSetupTiming::default()
+        }
+        .audit_attrs();
+        let text = attrs.to_string();
+        assert!(!text.contains("prompt"));
+        assert!(!text.contains("textarea"));
+        assert_eq!(attrs["health_probe"], "ok");
+        assert_eq!(attrs["pool_hit"], true);
     }
 }
 
@@ -1943,11 +1969,39 @@ fn retire_rejected_live_session(
     );
 }
 
+pub(super) struct PageEnsureReport {
+    pub just_opened: bool,
+    pub recycle_reason: Option<&'static str>,
+    pub page_age_ms: u64,
+    pub page_reuse_count: u64,
+}
+
 pub(super) async fn ensure_provider_page(
     browser: &obscura_core::Browser,
     pages: &SharedPages,
     provider: Provider,
 ) -> Result<bool> {
+    Ok(ensure_provider_page_with_policy(
+        browser,
+        pages,
+        provider,
+        &crate::config::WarmPagesConfig::default(),
+    )
+    .await?
+    .just_opened)
+}
+
+pub(super) async fn ensure_provider_page_with_policy(
+    browser: &obscura_core::Browser,
+    pages: &SharedPages,
+    provider: Provider,
+    policy: &crate::config::WarmPagesConfig,
+) -> Result<PageEnsureReport> {
+    let recycle_reason = {
+        let mut cache = pages.borrow_mut();
+        cache.require_cached_context_safe(provider)?;
+        cache.recycle_if_needed(provider, policy)
+    };
     {
         let cache = pages.borrow();
         // Even a non-cold page is unsafe if a legacy fallback accidentally
@@ -1955,7 +2009,16 @@ pub(super) async fn ensure_provider_page(
         // return must not bypass the private-context requirement.
         cache.require_cached_context_safe(provider)?;
         if cache.contains_key(&provider) {
-            return Ok(false);
+            let (_, page_age_ms, page_reuse_count) =
+                cache
+                    .cached_page_stats(provider)
+                    .unwrap_or((uuid::Uuid::nil(), 0, 0));
+            return Ok(PageEnsureReport {
+                just_opened: false,
+                recycle_reason,
+                page_age_ms,
+                page_reuse_count,
+            });
         }
         // An evicted private context must never be silently recreated on
         // the shared Browser; fail before opening a Page or reading cookies.
@@ -1978,7 +2041,66 @@ pub(super) async fn ensure_provider_page(
     if snapshot.is_some() {
         pages.borrow_mut().record_snapshot_replay(provider);
     }
-    Ok(true)
+    Ok(PageEnsureReport {
+        just_opened: true,
+        recycle_reason,
+        page_age_ms: 0,
+        page_reuse_count: 0,
+    })
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// Cheap pre-reuse check. A failed probe recycles the page; it never reads
+/// prompt text or copies the page URL into audit output.
+fn probe_cached_page_health(page: &obscura_core::Page, provider: Provider) -> &'static str {
+    if crate::provider_guard::is_challenge_page(page) {
+        return "challenge";
+    }
+    if providers::common::check_session(provider.name(), page).is_err() {
+        return "session";
+    }
+    let url = page.url();
+    if url.is_empty() || url == "about:blank" {
+        return "origin";
+    }
+    if !url.starts_with("data:")
+        && !pool_policy::provider_thread_url_is_same_origin(&url, provider.login_url())
+    {
+        return "origin";
+    }
+    match page.evaluate("document.readyState") {
+        serde_json::Value::String(state) if state == "complete" || state == "interactive" => "ok",
+        _ => "ready_state",
+    }
+}
+
+struct BrowserSetupSink {
+    tx: Option<tokio::sync::oneshot::Sender<crate::chat_backend::BrowserSetupTiming>>,
+    timing: crate::chat_backend::BrowserSetupTiming,
+}
+
+impl BrowserSetupSink {
+    fn new(tx: tokio::sync::oneshot::Sender<crate::chat_backend::BrowserSetupTiming>) -> Self {
+        Self {
+            tx: Some(tx),
+            timing: crate::chat_backend::BrowserSetupTiming::default(),
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(self.timing.clone());
+        }
+    }
+}
+
+impl Drop for BrowserSetupSink {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 pub(super) fn browser_thread(
@@ -2276,7 +2398,7 @@ pub(super) fn browser_thread(
                                 let _ = reply.send(res);
                             });
                         }
-                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation, worker_receipts } => {
+                        Command::Send { queued_at, provider, prompt, model, has_history, thread_url, timeout, completion_idle, provider_guard, chunks, thread_observation, correlation, worker_receipts, browser_setup } => {
                             let trace = WorkerAttemptTrace { worker_id, worker_started, command_received: Instant::now(), provider, correlation };
                             trace.record("command_received", None);
                             // A request can be cancelled while waiting in the
@@ -2310,8 +2432,10 @@ pub(super) fn browser_thread(
                             let timing_metrics = request_metrics.clone();
                             let execution_sessions = provider_sessions.clone();
                             let execution_login_pages = login_pages.clone();
+                            let warm_pages = cfg.obscura.warm_pages.clone();
                             tokio::task::spawn_local(async move {
                                 let work = async move {
+                                let mut setup = BrowserSetupSink::new(browser_setup);
                                 use crate::metaai_timing::{Step, Timer};
                                 use providers::chatgpt::attempt_diagnostics::{self as observation,Stage};
                                 observation::command_queue(queued_at.elapsed());
@@ -2324,12 +2448,14 @@ pub(super) fn browser_thread(
                                 let queue_deadline =
                                     tokio::time::Instant::now() + operation_queue_timeout;
                                 let operation_timer = Timer::start(Step::OperationGate);
+                                let operation_gate_started = Instant::now();
                                 let Some(operation) = send_unless_disconnected(&chunks,
                                     tokio::time::timeout_at(queue_deadline, operation_gate.lock())).await else {
                                     trace.record("operation_gate_consumer_closed", None);
                                     return;
                                 };
                                 drop(operation_timer);
+                                setup.timing.operation_gate_ms = elapsed_ms(operation_gate_started);
                                 let _operation = match operation {
                                     Ok(guard) => guard,
                                     Err(_) => { trace.record("operation_gate_deadline", None); let _ = chunks.send(Err(anyhow::Error::new(ProviderBusyError))).await; return; }
@@ -2343,9 +2469,10 @@ pub(super) fn browser_thread(
                                     trace.record("page_lock_consumer_closed", None);
                                     return;
                                 };
+                                setup.timing.page_lock_ms = elapsed_ms(page_lock_started);
                                 request_metrics.record_provider_page_lock_wait(
                                     &provider_name,
-                                    page_lock_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                                    setup.timing.page_lock_ms,
                                 );
                                 let _guard = match page_lock {
                                     Ok(guard) => guard,
@@ -2385,16 +2512,23 @@ pub(super) fn browser_thread(
                                     execution_epoch);
                                 observation::stage(Stage::PageRestore);
                                 let ensure_timer = Timer::start(Step::PageEnsure);
+                                let page_ensure_started = Instant::now();
                                 let Some(opened) = send_unless_disconnected(&chunks,
-                                    ensure_provider_page(&browser_for_save, &pages, provider)).await else {
+                                    ensure_provider_page_with_policy(&browser_for_save, &pages, provider, &warm_pages)).await else {
                                     trace.record("page_ensure_consumer_closed", None);
                                     return;
                                 };
                                 drop(ensure_timer);
-                                let just_opened = match opened {
-                                    Ok(opened) => opened,
+                                setup.timing.page_ensure_ms = elapsed_ms(page_ensure_started);
+                                let ensure_report = match opened {
+                                    Ok(report) => report,
                                     Err(error) => { trace.record("page_ensure_failed", None); let _ = chunks.send(Err(error)).await; return; }
                                 };
+                                let mut just_opened = ensure_report.just_opened;
+                                setup.timing.pool_hit = !just_opened;
+                                setup.timing.recycle_reason = ensure_report.recycle_reason;
+                                setup.timing.page_age_ms = ensure_report.page_age_ms;
+                                setup.timing.page_reuse_count = ensure_report.page_reuse_count;
                                 trace.record(if just_opened { "page_opened" } else { "page_reused" }, None);
                                 // Do not lose the last applied digest when a ChatGPT
                                 // or Meta AI request reuses its original page/jar.
@@ -2406,6 +2540,44 @@ pub(super) fn browser_thread(
                                     Ok(page) => page,
                                     Err(error) => { let _ = chunks.send(Err(error)).await; return; }
                                 };
+                                if !just_opened {
+                                    let probe_started = Instant::now();
+                                    let probe = probe_cached_page_health(&page, provider);
+                                    setup.timing.health_probe_ms = elapsed_ms(probe_started);
+                                    setup.timing.health_probe = Some(probe);
+                                    if probe != "ok" {
+                                        trace.record("health_probe_failed", Some(page.observation_id()));
+                                        page.retire_on_drop();
+                                        drop(page);
+                                        applied_imports.borrow_mut().remove(&provider);
+                                        let reopen_started = Instant::now();
+                                        let Some(reopened) = send_unless_disconnected(&chunks,
+                                            ensure_provider_page_with_policy(&browser_for_save, &pages, provider, &warm_pages)).await else {
+                                            trace.record("page_ensure_consumer_closed", None);
+                                            return;
+                                        };
+                                        setup.timing.page_ensure_ms = setup.timing.page_ensure_ms.saturating_add(elapsed_ms(reopen_started));
+                                        if let Err(error) = reopened {
+                                            trace.record("page_ensure_failed", None);
+                                            let _ = chunks.send(Err(error)).await;
+                                            return;
+                                        }
+                                        just_opened = true;
+                                        setup.timing.pool_hit = false;
+                                        setup.timing.recycle_reason = Some("health_probe");
+                                        setup.timing.page_age_ms = 0;
+                                        setup.timing.page_reuse_count = 0;
+                                        page = match PageLease::take(&pages, provider) {
+                                            Ok(page) => page,
+                                            Err(error) => { let _ = chunks.send(Err(error)).await; return; }
+                                        };
+                                    }
+                                } else {
+                                    setup.timing.health_probe = Some("skipped_cold");
+                                }
+                                setup.timing.page_id = Some(page.observation_id());
+                                setup.timing.page_age_ms = page.page_age_ms();
+                                setup.timing.page_reuse_count = page.reuse_count();
                                 let page_id = Some(page.observation_id());
                                 if provider == Provider::ChatGPT {
                                     observation::bind_page(
@@ -2439,6 +2611,8 @@ pub(super) fn browser_thread(
                                 ) {
                                     observation::stage(Stage::Navigation);
                                     let _navigation_timer = Timer::start(Step::Navigation);
+                                    let navigation_started = Instant::now();
+                                    setup.timing.navigated = true;
                                     page.clear_bootstrap_403_before_navigation();
                                     let mut navigation_observer = crate::metaai_timing::Navigation::new(&mut page, target_url);
                                     let Some(navigation) = send_unless_disconnected(&chunks,
@@ -2447,6 +2621,7 @@ pub(super) fn browser_thread(
                                         return;
                                     };
                                     drop(navigation_observer);
+                                    setup.timing.navigation_ms = elapsed_ms(navigation_started);
                                     if provider == Provider::Qwen {
                                         page_session::log_qwen_navigation_probe(&page, "qwen", "request_navigation", navigation.is_ok());
                                     }
@@ -2465,6 +2640,7 @@ pub(super) fn browser_thread(
                                     }
                                     trace.record("navigation_returned", page_id);
                                 }
+                                let settle_started = Instant::now();
                                 if let Err(error) = providers::common::check_session(provider.name(), &page) {
                                     trace.record("session_precheck_failed", page_id);
                                     let _ = chunks.send(Err(error)).await;
@@ -2481,11 +2657,13 @@ pub(super) fn browser_thread(
                                 // refresh is not misdiagnosed as selector drift.
                                 if provider == Provider::ChatGPT {
                                     observation::stage(Stage::AccountReadiness);
+                                    let account_started = Instant::now();
                                     let Some(account) = send_unless_disconnected(&chunks,
                                         providers::chatgpt::verify_credentials(&mut page)).await else {
                                         trace.record("account_check_consumer_closed", page_id);
                                         return;
                                     };
+                                    setup.timing.account_check_ms = elapsed_ms(account_started);
                                     if let Err(error) = account {
                                         trace.record("account_check_failed", page_id);
                                         if providers::chatgpt::live_session_rejected(&error) {
@@ -2504,20 +2682,25 @@ pub(super) fn browser_thread(
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
+                                    page.note_account_check();
                                     trace.record("account_check_returned", page_id);
                                 }
                                 // #1329: a signed-out Meta AI page is a typed session
                                 // expiry, not a composer/selector failure. Absent
                                 // flags are not evidence either way and continue.
-                                if provider == Provider::MetaAI
-                                    && providers::metaai::metaai_account_state(&mut page)
-                                        == providers::metaai::MetaAiAccountState::SignedOut
-                                {
-                                    trace.record("account_check_failed", page_id);
-                                    let _ = chunks
-                                        .send(Err(anyhow::Error::new(super::ProviderSessionExpiredError)))
-                                        .await;
-                                    return;
+                                if provider == Provider::MetaAI {
+                                    let account_started = Instant::now();
+                                    let signed_out = providers::metaai::metaai_account_state(&mut page)
+                                        == providers::metaai::MetaAiAccountState::SignedOut;
+                                    setup.timing.account_check_ms = elapsed_ms(account_started);
+                                    if signed_out {
+                                        trace.record("account_check_failed", page_id);
+                                        let _ = chunks
+                                            .send(Err(anyhow::Error::new(super::ProviderSessionExpiredError)))
+                                            .await;
+                                        return;
+                                    }
+                                    page.note_account_check();
                                 }
                                 // #2176: Proton opens a saved session only under its /u/<slot>/ path.
                                 if provider == Provider::Lumo {
@@ -2527,14 +2710,18 @@ pub(super) fn browser_thread(
                                         return;
                                     }
                                 }
+                                setup.timing.settle_ms = elapsed_ms(settle_started);
                                 observation::stage(Stage::ComposerReady);
                                 let composer_timer = Timer::start(Step::ComposerReady);
+                                let composer_started = Instant::now();
                                 let Some(composer) = send_unless_disconnected(&chunks,
                                     providers::common::wait_for_selector(&mut page, &adapter.effective_selectors().input_refs(), providers::common::COMPOSER_READY_TIMEOUT_MS)).await else {
                                     trace.record("composer_wait_consumer_closed", page_id);
                                     return;
                                 };
                                 drop(composer_timer);
+                                setup.timing.composer_ready_ms = elapsed_ms(composer_started);
+                                setup.finish();
                                 if let Err(error) = composer {
                                     trace.record("composer_wait_failed", page_id);
                                     // #2278: keep the page as it was when the wait
@@ -3613,7 +3800,7 @@ mod queued_send_cancellation_tests {
         let request_id = uuid::Uuid::new_v4().to_string();
         let first = AttemptCorrelation::new(&request_id, uuid::Uuid::new_v4()).unwrap();
         let second = AttemptCorrelation::new(&request_id, uuid::Uuid::new_v4()).unwrap();
-        let (old_events, _old_thread, mut old_receipts) = pool
+        let (old_events, _old_thread, mut old_receipts, _old_setup) = pool
             .send_stream_correlated(
                 "chatgpt",
                 "synthetic".into(),
@@ -3652,7 +3839,7 @@ mod queued_send_cancellation_tests {
         .await
         .expect("replacement command channel must become ready");
 
-        let (new_events, _new_thread, mut new_receipts) = pool
+        let (new_events, _new_thread, mut new_receipts, _new_setup) = pool
             .send_stream_correlated(
                 "chatgpt",
                 "synthetic".into(),

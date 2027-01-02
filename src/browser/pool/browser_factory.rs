@@ -113,7 +113,7 @@ mod shard_storage_tests {
         std::fs::create_dir_all(root.0.as_path().join("localStorage")).unwrap();
         std::fs::write(root.0.as_path().join("localStorage/origin.json"), "{}").unwrap();
         let dedicated: AppConfig = serde_yaml::from_str("providers:\n  - name: chatgpt\n").unwrap();
-        let shared: AppConfig = serde_yaml::from_str("providers:\n  - name: metaai\n").unwrap();
+        let shared: AppConfig = serde_yaml::from_str("providers:\n  - name: manus\n").unwrap();
 
         assert_eq!(
             shard_storage_dir(&shared, root.0.as_path()),

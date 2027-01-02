@@ -56,8 +56,9 @@ the shared deadline expired. None is evidence of a successful answer.
 ## Browser-thread loop lag
 
 Provider pages run on browser threads (each a single Tokio `LocalSet`, because
-Obscura pages are not `Send`). By default ChatGPT has its own thread and all
-other providers share one (`obscura.dedicated_provider_threads`, #1912).
+Obscura pages are not `Send`). By default ChatGPT, Meta AI, Gemini and Lumo
+each have their own thread and remaining providers share one
+(`obscura.dedicated_provider_threads`, #1912).
 Synchronous work on a thread, such as a long `page.evaluate`, a page script
 forcing layout or V8 garbage collection, delays every provider on that thread.
 A monitor ticks on each thread every 100 ms and records how late each tick ran

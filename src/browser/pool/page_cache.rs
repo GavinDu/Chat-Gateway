@@ -34,6 +34,43 @@ pub(super) struct CachedProviderPage {
     browser_owner: Option<Rc<Browser>>,
     observation_id: uuid::Uuid,
     snapshot_replay: Option<SnapshotReplayObservation>,
+    created_at: Instant,
+    last_used_at: Instant,
+    reuse_count: u64,
+    last_account_check_at: Option<Instant>,
+}
+
+impl CachedProviderPage {
+    fn fresh(
+        page: Rc<Page>,
+        browser_owner: Option<Rc<Browser>>,
+        observation_id: uuid::Uuid,
+        snapshot_replay: Option<SnapshotReplayObservation>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            page,
+            browser_owner,
+            observation_id,
+            snapshot_replay,
+            created_at: now,
+            last_used_at: now,
+            reuse_count: 0,
+            last_account_check_at: None,
+        }
+    }
+
+    pub(super) fn created_at(&self) -> Instant {
+        self.created_at
+    }
+
+    pub(super) fn last_used_at(&self) -> Instant {
+        self.last_used_at
+    }
+
+    pub(super) fn reuse_count(&self) -> u64 {
+        self.reuse_count
+    }
 }
 
 impl std::ops::Deref for CachedProviderPage {
@@ -101,12 +138,7 @@ impl ProviderPageCache {
     ) {
         self.insert_entry(
             provider,
-            CachedProviderPage {
-                page,
-                browser_owner: None,
-                observation_id: uuid::Uuid::new_v4(),
-                snapshot_replay: None,
-            },
+            CachedProviderPage::fresh(page, None, uuid::Uuid::new_v4(), None),
             script_403,
         );
     }
@@ -141,12 +173,12 @@ impl ProviderPageCache {
         }
         self.insert_entry(
             provider,
-            CachedProviderPage {
-                page: Rc::new(page),
-                browser_owner: Some(browser_owner),
-                observation_id: uuid::Uuid::new_v4(),
-                snapshot_replay: None,
-            },
+            CachedProviderPage::fresh(
+                Rc::new(page),
+                Some(browser_owner),
+                uuid::Uuid::new_v4(),
+                None,
+            ),
             script_403,
         );
     }
@@ -226,6 +258,41 @@ impl ProviderPageCache {
         self.epochs.remove(provider);
         self.pages.remove(provider)
     }
+
+    /// Drop a cached page that exceeded reuse, age or idle limits. Returns
+    /// the reason when a page was removed so the next ensure opens cold.
+    pub(super) fn recycle_if_needed(
+        &mut self,
+        provider: Provider,
+        policy: &crate::config::WarmPagesConfig,
+    ) -> Option<&'static str> {
+        self.recycle_if_needed_at(provider, policy, Instant::now())
+    }
+
+    pub(super) fn recycle_if_needed_at(
+        &mut self,
+        provider: Provider,
+        policy: &crate::config::WarmPagesConfig,
+        now: Instant,
+    ) -> Option<&'static str> {
+        let entry = self.pages.get(&provider)?;
+        let reason = policy.recycle_reason(
+            entry.reuse_count(),
+            now.saturating_duration_since(entry.created_at()),
+            now.saturating_duration_since(entry.last_used_at()),
+        )?;
+        self.remove(&provider);
+        Some(reason)
+    }
+
+    pub(super) fn cached_page_stats(&self, provider: Provider) -> Option<(uuid::Uuid, u64, u64)> {
+        let entry = self.pages.get(&provider)?;
+        Some((
+            entry.observation_id,
+            entry.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            entry.reuse_count(),
+        ))
+    }
 }
 impl Deref for ProviderPageCache {
     type Target = HashMap<Provider, CachedProviderPage>;
@@ -246,6 +313,9 @@ pub(super) struct PageLease {
     epoch: u64,
     observation_id: uuid::Uuid,
     snapshot_replay: Option<SnapshotReplayObservation>,
+    created_at: Instant,
+    reuse_count: u64,
+    last_account_check_at: Option<Instant>,
     return_to_cache: bool,
 }
 impl PageLease {
@@ -271,6 +341,10 @@ impl PageLease {
             browser_owner,
             observation_id,
             snapshot_replay,
+            created_at,
+            last_used_at: _,
+            reuse_count,
+            last_account_check_at,
         } = cached;
         match Rc::try_unwrap(page) {
             Ok(page) => Ok(Self {
@@ -282,6 +356,9 @@ impl PageLease {
                 epoch,
                 observation_id,
                 snapshot_replay,
+                created_at,
+                reuse_count,
+                last_account_check_at,
                 return_to_cache: true,
             }),
             Err(page) => {
@@ -292,6 +369,10 @@ impl PageLease {
                         browser_owner,
                         observation_id,
                         snapshot_replay,
+                        created_at,
+                        last_used_at: Instant::now(),
+                        reuse_count,
+                        last_account_check_at,
                     },
                     observed,
                 );
@@ -323,6 +404,18 @@ impl PageLease {
 
     pub(super) fn snapshot_replay(&self) -> Option<SnapshotReplayObservation> {
         self.snapshot_replay
+    }
+
+    pub(super) fn reuse_count(&self) -> u64 {
+        self.reuse_count
+    }
+
+    pub(super) fn page_age_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub(super) fn note_account_check(&mut self) {
+        self.last_account_check_at = Some(Instant::now());
     }
 
     /// Alias the actual Browser owner selected for this lease. This identifies
@@ -392,6 +485,10 @@ impl Drop for PageLease {
                         browser_owner: self.browser_owner.take(),
                         observation_id: self.observation_id,
                         snapshot_replay: self.snapshot_replay,
+                        created_at: self.created_at,
+                        last_used_at: Instant::now(),
+                        reuse_count: self.reuse_count.saturating_add(1),
+                        last_account_check_at: self.last_account_check_at,
                     },
                     self.bootstrap_403.take(),
                 );
@@ -1077,5 +1174,115 @@ mod tests {
             .query_selector("textarea")
             .is_some());
         assert_eq!(pages.borrow().len(), 2);
+    }
+
+    fn recycle_policy(
+        max_reuses: u64,
+        max_age_secs: u64,
+        idle_ttl_secs: u64,
+    ) -> crate::config::WarmPagesConfig {
+        crate::config::WarmPagesConfig {
+            max_reuses_per_page: max_reuses,
+            max_page_age_secs: max_age_secs,
+            idle_ttl_secs,
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_page_recycles_after_max_reuses_and_preserves_generation_fence() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let page = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, page);
+        let policy = recycle_policy(2, 0, 0);
+        for _ in 0..2 {
+            let lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+            drop(lease);
+        }
+        assert_eq!(
+            pages
+                .borrow()
+                .cached_page_stats(Provider::ChatGPT)
+                .unwrap()
+                .2,
+            2
+        );
+        assert_eq!(
+            pages
+                .borrow_mut()
+                .recycle_if_needed(Provider::ChatGPT, &policy),
+            Some("max_reuses")
+        );
+        assert!(!pages.borrow().contains_key(&Provider::ChatGPT));
+        let replacement = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, replacement);
+        let lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+        assert_eq!(lease.reuse_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cached_page_recycles_after_max_age_or_idle_ttl() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let page = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::MetaAI, page);
+        let created = pages.borrow().get(&Provider::MetaAI).unwrap().created_at();
+        assert_eq!(
+            pages.borrow_mut().recycle_if_needed_at(
+                Provider::MetaAI,
+                &recycle_policy(0, 60, 0),
+                created + std::time::Duration::from_secs(59),
+            ),
+            None
+        );
+        assert_eq!(
+            pages.borrow_mut().recycle_if_needed_at(
+                Provider::MetaAI,
+                &recycle_policy(0, 60, 0),
+                created + std::time::Duration::from_secs(60),
+            ),
+            Some("max_age")
+        );
+
+        let page = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::Gemini, page);
+        let last_used = pages
+            .borrow()
+            .get(&Provider::Gemini)
+            .unwrap()
+            .last_used_at();
+        assert_eq!(
+            pages.borrow_mut().recycle_if_needed_at(
+                Provider::Gemini,
+                &recycle_policy(0, 0, 30),
+                last_used + std::time::Duration::from_secs(30),
+            ),
+            Some("idle_ttl")
+        );
+        assert!(!pages.borrow().contains_key(&Provider::Gemini));
+    }
+
+    #[tokio::test]
+    async fn recycled_lease_return_keeps_created_at_and_reuse_count() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let page = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::Lumo, page);
+        let created = pages.borrow().get(&Provider::Lumo).unwrap().created_at();
+        let lease = PageLease::take(&pages, Provider::Lumo).unwrap();
+        drop(lease);
+        let cached = pages.borrow();
+        let entry = cached.get(&Provider::Lumo).unwrap();
+        assert_eq!(entry.created_at(), created);
+        assert_eq!(entry.reuse_count(), 1);
     }
 }

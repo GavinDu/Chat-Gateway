@@ -176,10 +176,54 @@ impl RemoteThreadObservation {
     }
 }
 
+/// Content-free page-setup timings for one browser attempt. Durations are
+/// milliseconds; missing steps stay zero. Never carries a URL, prompt or DOM.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserSetupTiming {
+    pub pool_hit: bool,
+    pub recycle_reason: Option<&'static str>,
+    pub health_probe: Option<&'static str>,
+    pub page_id: Option<uuid::Uuid>,
+    pub page_age_ms: u64,
+    pub page_reuse_count: u64,
+    pub operation_gate_ms: u64,
+    pub page_lock_ms: u64,
+    pub page_ensure_ms: u64,
+    pub health_probe_ms: u64,
+    pub navigation_ms: u64,
+    pub settle_ms: u64,
+    pub composer_ready_ms: u64,
+    pub account_check_ms: u64,
+    pub navigated: bool,
+}
+
+impl BrowserSetupTiming {
+    pub(crate) fn audit_attrs(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pool_hit": self.pool_hit,
+            "recycle_reason": self.recycle_reason,
+            "health_probe": self.health_probe,
+            "page_id": self.page_id.map(|id| id.to_string()),
+            "page_age_ms": self.page_age_ms,
+            "page_reuse_count": self.page_reuse_count,
+            "operation_gate_ms": self.operation_gate_ms,
+            "page_lock_ms": self.page_lock_ms,
+            "page_ensure_ms": self.page_ensure_ms,
+            "health_probe_ms": self.health_probe_ms,
+            "navigation_ms": self.navigation_ms,
+            "settle_ms": self.settle_ms,
+            "composer_ready_ms": self.composer_ready_ms,
+            "account_check_ms": self.account_check_ms,
+            "navigated": self.navigated,
+        })
+    }
+}
+
 pub struct ObservedChatStream {
     pub(crate) events: mpsc::Receiver<Result<ChatEvent, GatewayError>>,
     pub(crate) thread_observation: Option<oneshot::Receiver<RemoteThreadObservation>>,
     pub(crate) worker_receipts: Option<mpsc::Receiver<WorkerReceipt>>,
+    pub(crate) browser_setup: Option<oneshot::Receiver<BrowserSetupTiming>>,
 }
 
 impl From<ProviderChunk> for ChatEvent {
@@ -448,6 +492,7 @@ pub trait ChatBackend: Send + Sync {
             events: self.send_stream(request).await?,
             thread_observation: None,
             worker_receipts: None,
+            browser_setup: None,
         })
     }
 
@@ -655,7 +700,7 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
         request: ChatRequest,
         correlation: Option<AttemptCorrelation>,
     ) -> std::result::Result<ObservedChatStream, GatewayError> {
-        let (source, observation, worker_receipts) =
+        let (source, observation, worker_receipts, browser_setup) =
             crate::browser::pool::ObscuraPool::send_stream_correlated(
                 self,
                 request.provider.as_str(),
@@ -673,6 +718,7 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
             events: rx,
             thread_observation: Some(observation),
             worker_receipts: Some(worker_receipts),
+            browser_setup: Some(browser_setup),
         })
     }
 }
@@ -682,8 +728,8 @@ impl ChatBackend for crate::browser::pool::ObscuraPool {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{
-        AttemptCorrelation, ChatBackend, ChatEvent, ChatRequest, GatewayError, ObservedChatStream,
-        ProviderId, RemoteThreadObservation, WorkerReceipt, WorkerReceiptStage,
+        AttemptCorrelation, BrowserSetupTiming, ChatBackend, ChatEvent, ChatRequest, GatewayError,
+        ObservedChatStream, ProviderId, RemoteThreadObservation, WorkerReceipt, WorkerReceiptStage,
     };
     use crate::provider_state::ExecutionEpoch;
     use std::{collections::VecDeque, time::Duration};
@@ -812,10 +858,21 @@ pub(crate) mod test_support {
                             .await
                             .expect("scripted receiver is still held by this function");
                     }
+                    let (setup_tx, setup_rx) = oneshot::channel();
+                    let _ = setup_tx.send(BrowserSetupTiming {
+                        pool_hit: true,
+                        health_probe: Some("ok"),
+                        page_age_ms: 12,
+                        page_reuse_count: 3,
+                        operation_gate_ms: 1,
+                        composer_ready_ms: 4,
+                        ..BrowserSetupTiming::default()
+                    });
                     Ok(ObservedChatStream {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: Some(setup_rx),
                     })
                 }
                 ScriptedSend::ObservedEvents(events, observation) => {
@@ -831,6 +888,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: Some(proof_rx),
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::Delay(delay, events) => {
@@ -851,6 +909,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::DelayAdmission(delay, events) => {
@@ -865,6 +924,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::Hold(cancelled) => {
@@ -877,6 +937,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::PartialThenRelease(first, release, started) => {
@@ -903,6 +964,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::ContentThenRelease(content, release) => {
@@ -927,6 +989,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::ReceiptThenRelease {
@@ -974,6 +1037,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: Some(receipt_rx),
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::PartialErrorThenHold(cancelled) => {
@@ -996,6 +1060,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
                 ScriptedSend::PartialThenHold(first, cancelled) => {
@@ -1010,6 +1075,7 @@ pub(crate) mod test_support {
                         events: rx,
                         thread_observation: None,
                         worker_receipts: None,
+                        browser_setup: None,
                     })
                 }
             }

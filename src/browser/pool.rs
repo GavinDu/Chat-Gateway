@@ -484,6 +484,7 @@ enum Command {
         thread_observation: oneshot::Sender<crate::chat_backend::RemoteThreadObservation>,
         correlation: Option<crate::chat_backend::AttemptCorrelation>,
         worker_receipts: mpsc::Sender<crate::chat_backend::WorkerReceipt>,
+        browser_setup: oneshot::Sender<crate::chat_backend::BrowserSetupTiming>,
     },
     /// Open or close the provider's page as its lease comes or goes (#2319).
     SetPage {
@@ -1048,7 +1049,7 @@ impl ObscuraPool {
     ) -> Result<mpsc::Receiver<Result<ProviderChunk>>> {
         self.send_stream_correlated(name, prompt, model, has_history, thread_url, None)
             .await
-            .map(|(events, _, _)| events)
+            .map(|(events, _, _, _)| events)
     }
 
     pub(crate) async fn send_stream_correlated(
@@ -1063,6 +1064,7 @@ impl ObscuraPool {
         mpsc::Receiver<Result<ProviderChunk>>,
         oneshot::Receiver<crate::chat_backend::RemoteThreadObservation>,
         mpsc::Receiver<crate::chat_backend::WorkerReceipt>,
+        oneshot::Receiver<crate::chat_backend::BrowserSetupTiming>,
     )> {
         let provider =
             Provider::from_name(name).ok_or_else(|| anyhow::anyhow!("unknown provider {name}"))?;
@@ -1081,6 +1083,7 @@ impl ObscuraPool {
         let (tx, rx) = mpsc::channel(32);
         let (observation_tx, observation_rx) = oneshot::channel();
         let (receipt_tx, receipt_rx) = mpsc::channel(2);
+        let (setup_tx, setup_rx) = oneshot::channel();
         self.command_tx(provider)
             .await
             .send(Command::Send {
@@ -1097,10 +1100,11 @@ impl ObscuraPool {
                 thread_observation: observation_tx,
                 correlation,
                 worker_receipts: receipt_tx,
+                browser_setup: setup_tx,
             })
             .await
             .map_err(|_| browser_worker_unavailable())?;
-        Ok((rx, observation_rx, receipt_rx))
+        Ok((rx, observation_rx, receipt_rx, setup_rx))
     }
 
     /// Diagnostic only: never use a separate active-page read as send evidence.
@@ -1534,17 +1538,23 @@ mod worker_shard_tests {
     }
 
     #[test]
-    fn chatgpt_gets_its_own_thread_by_default_and_others_share_one() {
+    fn active_providers_get_their_own_thread_by_default_and_others_share_one() {
         let cfg = config(
-            "providers:\n  - name: chatgpt\n  - name: metaai\n  - name: grok\n    enabled: false\n",
+            "providers:\n  - name: chatgpt\n  - name: metaai\n  - name: gemini\n  - name: lumo\n  - name: grok\n    enabled: false\n  - name: manus\n",
         );
         let plan = shard_plan(&cfg);
-        assert_eq!(plan.len(), 2);
+        assert_eq!(plan.len(), 5);
         let (label, shared_cfg, owned) = &plan[0];
         assert_eq!(label, SHARED_SHARD);
-        assert_eq!(owned, &vec!["metaai".to_owned()]);
-        assert_eq!(enabled(shared_cfg), vec!["metaai".to_owned()]);
+        assert_eq!(owned, &vec!["manus".to_owned()]);
+        assert_eq!(enabled(shared_cfg), vec!["manus".to_owned()]);
         assert_eq!(shard_label(shared_cfg), SHARED_SHARD);
+        let labels: Vec<_> = plan
+            .iter()
+            .skip(1)
+            .map(|(label, _, _)| label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["chatgpt", "metaai", "gemini", "lumo"]);
         let (label, chatgpt_cfg, owned) = &plan[1];
         assert_eq!(label, "chatgpt");
         assert_eq!(owned, &vec!["chatgpt".to_owned()]);
@@ -1557,7 +1567,7 @@ mod worker_shard_tests {
         for yaml in [
             "obscura:\n  dedicated_provider_threads: []\nproviders:\n  - name: chatgpt\n  - name: metaai\n",
             "obscura:\n  dedicated_provider_threads: [nope]\nproviders:\n  - name: chatgpt\n",
-            "providers:\n  - name: chatgpt\n    enabled: false\n  - name: metaai\n",
+            "obscura:\n  dedicated_provider_threads: [chatgpt]\nproviders:\n  - name: chatgpt\n    enabled: false\n  - name: metaai\n",
         ] {
             let plan = shard_plan(&config(yaml));
             assert_eq!(plan.len(), 1, "{yaml}");
@@ -1615,7 +1625,7 @@ mod worker_shard_tests {
         assert_eq!(pool.discover("chatgpt").await.unwrap(), vec!["chatgpt"]);
         assert_eq!(pool.discover("metaai").await.unwrap(), vec!["metaai"]);
         // Providers without a dedicated thread (here disabled) go to shared.
-        assert_eq!(pool.discover("grok").await.unwrap(), vec!["metaai"]);
+        assert_eq!(pool.discover("grok").await.unwrap(), Vec::<String>::new());
         assert!(pool.login_status_all().await.unwrap().is_empty());
         pool.shutdown().await.unwrap();
         assert!(!pool.worker_alive());

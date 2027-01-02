@@ -245,14 +245,77 @@ pub struct ObscuraConfig {
     /// other enabled providers share one thread.
     #[serde(default = "default_dedicated_provider_threads")]
     pub dedicated_provider_threads: Vec<String>,
+    /// Cached-page reuse limits and idle recycle. Fresh chats still fully
+    /// navigate; these knobs only decide when a warm page is discarded.
+    #[serde(default)]
+    pub warm_pages: WarmPagesConfig,
+}
+
+/// Recycle a cached provider page after too many turns, too long a life, or
+/// too long idle. `0` disables that particular limit.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WarmPagesConfig {
+    #[serde(default = "default_max_reuses_per_page")]
+    pub max_reuses_per_page: u64,
+    #[serde(default = "default_max_page_age_secs")]
+    pub max_page_age_secs: u64,
+    #[serde(default = "default_idle_ttl_secs")]
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for WarmPagesConfig {
+    fn default() -> Self {
+        Self {
+            max_reuses_per_page: default_max_reuses_per_page(),
+            max_page_age_secs: default_max_page_age_secs(),
+            idle_ttl_secs: default_idle_ttl_secs(),
+        }
+    }
+}
+
+impl WarmPagesConfig {
+    pub(crate) fn recycle_reason(
+        &self,
+        reuse_count: u64,
+        age: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> Option<&'static str> {
+        if self.max_reuses_per_page > 0 && reuse_count >= self.max_reuses_per_page {
+            return Some("max_reuses");
+        }
+        if self.max_page_age_secs > 0 && age.as_secs() >= self.max_page_age_secs {
+            return Some("max_age");
+        }
+        if self.idle_ttl_secs > 0 && idle.as_secs() >= self.idle_ttl_secs {
+            return Some("idle_ttl");
+        }
+        None
+    }
 }
 
 fn default_cached_provider_pages() -> usize {
-    2
+    6
 }
 
 fn default_dedicated_provider_threads() -> Vec<String> {
-    vec!["chatgpt".to_owned()]
+    vec![
+        "chatgpt".to_owned(),
+        "metaai".to_owned(),
+        "gemini".to_owned(),
+        "lumo".to_owned(),
+    ]
+}
+
+fn default_max_reuses_per_page() -> u64 {
+    50
+}
+
+fn default_max_page_age_secs() -> u64 {
+    21_600
+}
+
+fn default_idle_ttl_secs() -> u64 {
+    3_600
 }
 
 impl Default for ObscuraConfig {
@@ -264,6 +327,7 @@ impl Default for ObscuraConfig {
             user_agent: None,
             storage_dir: None,
             dedicated_provider_threads: default_dedicated_provider_threads(),
+            warm_pages: WarmPagesConfig::default(),
         }
     }
 }
@@ -532,6 +596,21 @@ impl AppConfig {
         ];
         if !(1..=9).contains(&self.obscura.max_cached_provider_pages) {
             anyhow::bail!("obscura.max_cached_provider_pages must be between 1 and 9");
+        }
+        if self.obscura.warm_pages.max_reuses_per_page > 10_000 {
+            anyhow::bail!(
+                "obscura.warm_pages.max_reuses_per_page must be 0 (disabled) or at most 10000"
+            );
+        }
+        if self.obscura.warm_pages.max_page_age_secs > 604_800 {
+            anyhow::bail!(
+                "obscura.warm_pages.max_page_age_secs must be 0 (disabled) or at most 604800"
+            );
+        }
+        if self.obscura.warm_pages.idle_ttl_secs > 604_800 {
+            anyhow::bail!(
+                "obscura.warm_pages.idle_ttl_secs must be 0 (disabled) or at most 604800"
+            );
         }
         let mut auth_key_names = HashSet::new();
         for key in &self.auth.keys {
@@ -1144,7 +1223,19 @@ mod browser_resource_limits_tests {
     #[test]
     fn browser_defaults_bound_cached_pages_and_do_not_eagerly_discover_apps() {
         let cfg: AppConfig = serde_yaml::from_str("{}").unwrap();
-        assert_eq!(cfg.obscura.max_cached_provider_pages, 2);
+        assert_eq!(cfg.obscura.max_cached_provider_pages, 6);
+        assert_eq!(
+            cfg.obscura.dedicated_provider_threads,
+            vec![
+                "chatgpt".to_owned(),
+                "metaai".to_owned(),
+                "gemini".to_owned(),
+                "lumo".to_owned()
+            ]
+        );
+        assert_eq!(cfg.obscura.warm_pages.max_reuses_per_page, 50);
+        assert_eq!(cfg.obscura.warm_pages.max_page_age_secs, 21_600);
+        assert_eq!(cfg.obscura.warm_pages.idle_ttl_secs, 3_600);
         assert!(!cfg.obscura.discover_models_on_startup);
         for capacity in [0, 10] {
             let cfg: AppConfig = serde_yaml::from_str(&format!(
@@ -1152,6 +1243,64 @@ mod browser_resource_limits_tests {
             ))
             .unwrap();
             assert!(cfg.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn warm_page_recycle_knobs_parse_and_reject_out_of_range_values() {
+        let cfg: AppConfig = serde_yaml::from_str(
+            "obscura:\n  warm_pages:\n    max_reuses_per_page: 0\n    max_page_age_secs: 0\n    idle_ttl_secs: 0\n",
+        )
+        .unwrap();
+        cfg.validate().expect("zero disables each recycle limit");
+        assert_eq!(cfg.obscura.warm_pages.max_reuses_per_page, 0);
+        assert!(cfg
+            .obscura
+            .warm_pages
+            .recycle_reason(
+                50,
+                std::time::Duration::from_secs(21_600),
+                std::time::Duration::from_secs(3_600)
+            )
+            .is_none());
+
+        let parsed: AppConfig = serde_yaml::from_str(
+            "obscura:\n  warm_pages:\n    max_reuses_per_page: 12\n    max_page_age_secs: 90\n    idle_ttl_secs: 30\n",
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.obscura.warm_pages.recycle_reason(
+                12,
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(1)
+            ),
+            Some("max_reuses")
+        );
+        assert_eq!(
+            parsed.obscura.warm_pages.recycle_reason(
+                1,
+                std::time::Duration::from_secs(90),
+                std::time::Duration::from_secs(1)
+            ),
+            Some("max_age")
+        );
+        assert_eq!(
+            parsed.obscura.warm_pages.recycle_reason(
+                1,
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(30)
+            ),
+            Some("idle_ttl")
+        );
+
+        for yaml in [
+            "obscura:\n  warm_pages:\n    max_reuses_per_page: 10001\n",
+            "obscura:\n  warm_pages:\n    max_page_age_secs: 604801\n",
+            "obscura:\n  warm_pages:\n    idle_ttl_secs: 604801\n",
+        ] {
+            let cfg: AppConfig = serde_yaml::from_str(yaml).unwrap();
+            assert!(cfg.validate().is_err(), "{yaml}");
         }
     }
 }

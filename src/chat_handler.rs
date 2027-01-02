@@ -142,6 +142,7 @@ struct JsonAttempt<'a> {
         tokio::sync::mpsc::Receiver<Result<chat_backend::ChatEvent, chat_backend::GatewayError>>,
     thread_observation:
         Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
+    browser_setup: Option<tokio::sync::oneshot::Receiver<chat_backend::BrowserSetupTiming>>,
     diagnostics: chat_service::AttemptDiagnostics,
     diagnostic_epoch: Option<uuid::Uuid>,
     /// Mid-response stall cutoff (provider completion_idle_ms); only arms
@@ -337,6 +338,29 @@ fn record_routing_decision(
             "prompt_bytes": prompt_bytes,
             "weights": weights,
         }),
+    );
+}
+
+async fn record_browser_setup(
+    audit: &crate::audit::AuditStore,
+    request_id: &str,
+    provider: &str,
+    attempt_id: Option<&str>,
+    setup: Option<tokio::sync::oneshot::Receiver<chat_backend::BrowserSetupTiming>>,
+) {
+    let Some(setup) = setup else {
+        return;
+    };
+    let Ok(Ok(timing)) = tokio::time::timeout(std::time::Duration::from_secs(2), setup).await
+    else {
+        return;
+    };
+    audit.span(
+        request_id,
+        "browser_setup",
+        Some(provider),
+        attempt_id,
+        timing.audit_attrs(),
     );
 }
 
@@ -1690,6 +1714,7 @@ pub(super) async fn run(
                 events: mut rx,
                 thread_observation,
                 worker_receipts,
+                mut browser_setup,
             } = match backend_admission {
                 Ok(stream) => stream,
                 Err(e) => {
@@ -1759,6 +1784,14 @@ pub(super) async fn run(
                     first_event_cap,
                 );
                 let first_event = first_event(&mut rx, first_chunk_timeout).await;
+                record_browser_setup(
+                    &state.audit,
+                    &request_id,
+                    &provider_name,
+                    Some(&diagnostics.attempt_id().to_string()),
+                    browser_setup.take(),
+                )
+                .await;
                 let first_failure_reason = match &first_event {
                     chat_service::FirstEvent::Timeout => TIMEOUT_REASON,
                     chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
@@ -2012,6 +2045,7 @@ pub(super) async fn run(
                 prompt_tokens: estimate_tokens(&provider_prompt).max(client_prompt_tokens),
                 receiver: rx,
                 thread_observation,
+                browser_setup,
                 diagnostics,
                 diagnostic_epoch,
                 idle_timeout: provider_idle_timeout,
