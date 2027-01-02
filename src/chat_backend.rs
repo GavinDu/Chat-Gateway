@@ -198,6 +198,7 @@ pub struct BrowserSetupTiming {
     pub reset_method: Option<&'static str>,
     pub reset_ms: u64,
     pub reset_fallback_reason: Option<&'static str>,
+    pub leak_suspected: bool,
 }
 
 impl BrowserSetupTiming {
@@ -221,6 +222,7 @@ impl BrowserSetupTiming {
             "reset_method": self.reset_method,
             "reset_ms": self.reset_ms,
             "reset_fallback_reason": self.reset_fallback_reason,
+            "leak_suspected": self.leak_suspected,
         })
     }
 }

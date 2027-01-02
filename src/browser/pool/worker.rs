@@ -2612,6 +2612,10 @@ pub(super) fn browser_thread(
                                         target_url,
                                         thread_url.is_some(),
                                     );
+                                let pre_reset_thread_id = thread_url
+                                    .is_none()
+                                    .then(|| navigation::thread_id_from_url(&page.url()))
+                                    .flatten();
                                 if thread_url.is_none()
                                     && !just_opened
                                     && warm_pages.in_page_new_chat_for(provider.name())
@@ -2905,6 +2909,7 @@ pub(super) fn browser_thread(
                                             request_id: trace
                                                 .correlation
                                                 .map(|c| c.request_id.to_string()),
+                                            pre_reset_thread_id: pre_reset_thread_id.clone(),
                                         },
                                         save_tx,
                                         &mut terminal_url,
@@ -2936,6 +2941,14 @@ pub(super) fn browser_thread(
                                     return;
                                 }
                                 trace.record("send_loop_returned", page_id);
+                                if pre_reset_thread_id.as_deref().is_some_and(|previous| {
+                                    navigation::thread_id_from_url(&page.url()).as_deref()
+                                        == Some(previous)
+                                }) {
+                                    setup.timing.leak_suspected = true;
+                                    page.retire_on_drop();
+                                    trace.record("leak_suspected", page_id);
+                                }
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.

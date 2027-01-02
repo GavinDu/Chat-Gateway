@@ -183,6 +183,9 @@ pub(super) struct FreshChatResetSnapshot<'a> {
     pub response_count: usize,
     pub populated_count: usize,
     pub user_turn_count: usize,
+    pub leftover_turn_count: usize,
+    pub turn_probe_ok: bool,
+    pub empty_state_marker: bool,
 }
 
 /// Fail-closed verifier for an in-page new-chat reset. A data: fixture URL
@@ -191,11 +194,20 @@ pub(super) struct FreshChatResetSnapshot<'a> {
 pub(super) fn fresh_chat_reset_ready(
     snapshot: FreshChatResetSnapshot<'_>,
 ) -> Result<(), &'static str> {
+    if !snapshot.turn_probe_ok {
+        return Err("turn_probe_failed");
+    }
+    if snapshot.leftover_turn_count > 0 {
+        return Err("prior_turn");
+    }
     if snapshot.response_count > 0 || snapshot.populated_count > 0 {
         return Err("prior_response");
     }
     if snapshot.user_turn_count > 0 {
         return Err("prior_user_turn");
+    }
+    if !snapshot.empty_state_marker {
+        return Err("empty_state_unknown");
     }
     if !snapshot.composer_ready {
         return Err("composer_missing");
@@ -228,7 +240,7 @@ fn previous_thread_still_visible(previous_url: &str, actual_url: &str) -> bool {
         || actual_url.contains(&previous_id)
 }
 
-fn thread_id_from_url(url: &str) -> Option<String> {
+pub(super) fn thread_id_from_url(url: &str) -> Option<String> {
     let uri = url.parse::<axum::http::Uri>().ok()?;
     let path = uri.path();
     if path.contains("/c/") {
@@ -306,6 +318,50 @@ fn user_turn_count(page: &obscura_core::Page, provider: &str) -> usize {
         .unwrap_or(0) as usize
 }
 
+fn leftover_turn_selector(provider: &str) -> &'static str {
+    match provider {
+        "gemini" => "user-query, model-response, section[data-test-id=\"model-response\"], [data-test-id=\"user-query\"], .user-query-container",
+        "lumo" => "div.user-msg-container, div.assistant-msg-container",
+        "metaai" => "[data-testid=\"bot-message\"], [data-testid=\"user-message\"], div.prose, [data-message-author-role]",
+        _ => "[data-message-author-role], [data-turn], article[data-testid^=\"conversation-turn\"], [data-testid^=\"conversation-turn\"], [data-testid=\"conversation-turn\"], [data-message-id]",
+    }
+}
+
+fn empty_state_selector(provider: &str) -> &'static str {
+    match provider {
+        "gemini" => {
+            "rich-textarea, div[data-test-id=\"prompt-input\"], div[contenteditable=\"true\"]"
+        }
+        "lumo" => "textarea.composer",
+        "metaai" => "div[contenteditable=\"true\"][role=\"textbox\"]",
+        _ => "#prompt-textarea, [data-testid=\"prompt-textarea\"], form[data-chatgpt-composer]",
+    }
+}
+
+fn leftover_turn_probe(page: &obscura_core::Page, provider: &str) -> (bool, usize, bool) {
+    let Ok(turns) = serde_json::to_string(leftover_turn_selector(provider)) else {
+        return (false, 0, false);
+    };
+    let Ok(empty) = serde_json::to_string(empty_state_selector(provider)) else {
+        return (false, 0, false);
+    };
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            try {{
+                const leftover = document.querySelectorAll({turns}).length;
+                const marker = !!document.querySelector({empty});
+                return {{ ok: true, leftover, marker }};
+            }} catch (_) {{
+                return {{ ok: false, leftover: 0, marker: false }};
+            }}
+        }})()"#
+    ));
+    let ok = value.get("ok").and_then(|v| v.as_bool()) == Some(true);
+    let leftover = value.get("leftover").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let marker = value.get("marker").and_then(|v| v.as_bool()) == Some(true);
+    (ok, leftover, marker)
+}
+
 fn current_reset_snapshot<'a>(
     page: &'a obscura_core::Page,
     adapter: &'a dyn providers::SiteAdapter,
@@ -317,6 +373,8 @@ fn current_reset_snapshot<'a>(
     let inputs = selectors.input_refs();
     let responses = selectors.response_refs();
     let probe = providers::common::response_probe(page, &responses, false);
+    let (turn_probe_ok, leftover_turn_count, empty_state_marker) =
+        leftover_turn_probe(page, adapter.name());
     let snapshot = FreshChatResetSnapshot {
         provider: adapter.name(),
         actual_url: "",
@@ -327,6 +385,9 @@ fn current_reset_snapshot<'a>(
         response_count: probe.count,
         populated_count: probe.populated_count,
         user_turn_count: user_turn_count(page, adapter.name()),
+        leftover_turn_count,
+        turn_probe_ok,
+        empty_state_marker,
     };
     (actual, snapshot)
 }
@@ -373,7 +434,12 @@ pub(super) async fn try_in_page_new_chat(
         match fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)) {
             Ok(()) => return Ok("in_page_click"),
             Err(reason) if tokio::time::Instant::now() >= deadline => return Err(reason),
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            Err(_) => {
+                // Obscura applies SPA layout only while the page is driven.
+                // Sleeping alone left a successful New chat click looking like
+                // composer_missing until the full timeout elapsed.
+                providers::common::drive_page(page, std::time::Duration::from_millis(50)).await;
+            }
         }
     }
 }
@@ -431,6 +497,9 @@ mod fresh_chat_reset_tests {
             response_count: 0,
             populated_count: 0,
             user_turn_count: 0,
+            leftover_turn_count: 0,
+            turn_probe_ok: true,
+            empty_state_marker: true,
         }
     }
 
@@ -477,6 +546,18 @@ mod fresh_chat_reset_tests {
         missing.composer_ready = false;
         missing.composer_empty = false;
         assert_eq!(fresh_chat_reset_ready(missing), Err("composer_missing"));
+        let mut unknown = clean();
+        unknown.empty_state_marker = false;
+        assert_eq!(fresh_chat_reset_ready(unknown), Err("empty_state_unknown"));
+        let mut leftover_turns = clean();
+        leftover_turns.leftover_turn_count = 1;
+        assert_eq!(fresh_chat_reset_ready(leftover_turns), Err("prior_turn"));
+        let mut probe_failed = clean();
+        probe_failed.turn_probe_ok = false;
+        assert_eq!(
+            fresh_chat_reset_ready(probe_failed),
+            Err("turn_probe_failed")
+        );
     }
 
     async fn fixture_page(html: &str) -> obscura_core::Page {
@@ -591,7 +672,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("prior_response"));
+        assert_eq!(outcome, Err("prior_turn"));
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -679,7 +760,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("prior_response"), "{provider_name}");
+        assert_eq!(outcome, Err("prior_turn"), "{provider_name}");
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -787,6 +868,52 @@ mod fresh_chat_reset_tests {
             </body></html>"##,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn chatgpt_conversation_turn_leftovers_fail_closed() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <button data-initial-home-action="new-chat">New chat</button>
+            <article data-testid="conversation-turn-2" data-turn="assistant">CANARY-LEAK</article>
+            <div id="prompt-textarea" contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(outcome, Err("prior_turn"));
+        assert!(page
+            .evaluate("document.body.textContent")
+            .as_str()
+            .unwrap_or_default()
+            .contains("CANARY-LEAK"));
+    }
+
+    #[tokio::test]
+    async fn unmatched_empty_page_without_marker_fails_closed() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <button data-initial-home-action="new-chat">New chat</button>
+            <div>no composer marker</div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(outcome, Err("empty_state_unknown"));
     }
 
     #[tokio::test]
