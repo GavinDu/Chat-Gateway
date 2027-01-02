@@ -1245,6 +1245,30 @@ const EXPLICIT_DONE_IDLE_TICKS: u32 = 3; // One-second grace at the default poll
 /// Settle time after a provider stream explicitly marked the reply complete.
 const STREAM_DONE_IDLE: Duration = Duration::from_secs(1);
 
+fn conversation_id_from_url(url: &str) -> Option<String> {
+    let uri = url.parse::<axum::http::Uri>().ok()?;
+    let path = uri.path();
+    if path.contains("/c/") {
+        let id = path.rsplit("/c/").next()?.trim_matches('/');
+        if !id.is_empty() {
+            return Some(id.to_owned());
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/app/") {
+        let id = rest.trim_matches('/');
+        if !id.is_empty() && !id.contains('/') {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn post_submit_reused_previous_thread(previous: Option<&str>, url: &str) -> bool {
+    previous.is_some_and(|previous| {
+        conversation_id_from_url(url).is_some_and(|current| current == previous)
+    })
+}
+
 fn confirm_consecutive_signal(previous: bool, current: bool, saw_absent_since_send: bool) -> bool {
     // A copy/feedback button left over from the previous answer must not
     // count as the terminal affordance for the new generation.
@@ -1305,6 +1329,9 @@ pub struct ProviderSendPolicy {
     /// stall/cancel snapshots) to chat lifecycle lines. Counted, never
     /// content: the loop never sees prompts or responses as text.
     pub request_id: Option<String>,
+    /// Previous conversation id captured before an in-page new-chat reset.
+    /// After submit, the first response URL must not reuse this id.
+    pub pre_reset_thread_id: Option<String>,
 }
 
 /// After any adapter accepts Send, a later redirect to an unrelated
@@ -1494,6 +1521,7 @@ mod response_origin_guard_tests {
                 provider_guard: guard.clone(),
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
+                pre_reset_thread_id: None,
             },
             sender,
         )
@@ -1691,6 +1719,7 @@ mod baseline_provenance_before_send_tests {
                 provider_guard: guard.clone(),
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
+                pre_reset_thread_id: None,
             },
             sender,
         )
@@ -1884,6 +1913,7 @@ mod closed_consumer_before_dispatch_tests {
                 provider_guard: crate::provider_guard::ProviderGuard::default(),
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
+                pre_reset_thread_id: None,
             },
             sender,
         )
@@ -2153,6 +2183,7 @@ mod submission_timeout_cancellation_tests {
                 provider_guard: crate::provider_guard::ProviderGuard::default(),
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
+                pre_reset_thread_id: None,
             },
             sender,
         )
@@ -2626,6 +2657,7 @@ async fn run_send_loop(
         provider_guard,
         metrics,
         request_id: loop_request_id,
+        pre_reset_thread_id,
     } = policy;
     // A disconnected HTTP consumer must never cause a new provider Send.
     // The later polling-loop check cannot undo a prompt already dispatched.
@@ -2746,7 +2778,14 @@ async fn run_send_loop(
         return;
     };
     match submission {
-        Ok(Ok(())) => observation::submission_returned(),
+        Ok(Ok(())) => {
+            observation::submission_returned();
+            if post_submit_reused_previous_thread(pre_reset_thread_id.as_deref(), &page.url()) {
+                cancel_generation_if_trusted(adapter.as_ref(), page);
+                let _ = chunks.send(Err(anyhow::anyhow!("leak_suspected"))).await;
+                return;
+            }
+        }
         Ok(Err(error)) => {
             // A provider can redirect to manual verification while the
             // composer is being typed or the Send control is settling.
@@ -3292,6 +3331,12 @@ async fn run_send_loop(
                 stable_ticks = 0;
                 continue;
             }
+        }
+
+        if post_submit_reused_previous_thread(pre_reset_thread_id.as_deref(), &page.url()) {
+            cancel_generation_if_trusted(adapter.as_ref(), page);
+            let _ = chunks.send(Err(anyhow::anyhow!("leak_suspected"))).await;
+            return;
         }
 
         if let Some(txt) = probe.text {
@@ -5076,6 +5121,7 @@ mod timeout_terminal_regression_tests {
                     provider_guard: crate::provider_guard::ProviderGuard::default(),
                     metrics: metrics.clone(),
                     request_id: None,
+                    pre_reset_thread_id: None,
                 },
                 tx,
             ),
@@ -5157,6 +5203,7 @@ mod timeout_terminal_regression_tests {
                     provider_guard: crate::provider_guard::ProviderGuard::default(),
                     metrics: metrics.clone(),
                     request_id: None,
+                    pre_reset_thread_id: None,
                 },
                 tx,
             ),
@@ -5230,6 +5277,7 @@ mod timeout_terminal_regression_tests {
                     provider_guard: guard.clone(),
                     metrics: crate::metrics::MetricsRegistry::default(),
                     request_id: None,
+                    pre_reset_thread_id: None,
                 },
                 tx,
             ),
@@ -5323,6 +5371,7 @@ mod live_dom_send_tests {
                     provider_guard: crate::provider_guard::ProviderGuard::default(),
                     metrics: crate::metrics::MetricsRegistry::default(),
                     request_id: None,
+                    pre_reset_thread_id: None,
                 },
                 tx,
             ),
@@ -5461,6 +5510,7 @@ mod image_only_send_terminal_tests {
                 provider_guard: crate::provider_guard::ProviderGuard::default(),
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
+                pre_reset_thread_id: None,
             },
             sender,
         )
@@ -5695,6 +5745,7 @@ mod provider_refusal_send_terminal_tests {
                 provider_guard: crate::provider_guard::ProviderGuard::default(),
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
+                pre_reset_thread_id: None,
             },
             sender,
         )
@@ -5893,6 +5944,7 @@ mod chatgpt_reply_stream_loop_tests {
                 provider_guard: crate::provider_guard::ProviderGuard::default(),
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
+                pre_reset_thread_id: None,
             },
             sender,
             &mut None,

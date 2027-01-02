@@ -7,6 +7,7 @@ selectors:
     - 'div#model-switcher'
   input:
     - '#prompt-textarea'
+    - '[data-testid="prompt-textarea"]'
     - 'div#prompt-textarea[contenteditable="true"]'
     - 'textarea[data-id="root"]'
     - 'textarea#mobile-composer-prompt[name="prompt"]'
