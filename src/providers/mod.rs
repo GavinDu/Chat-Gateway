@@ -1290,48 +1290,6 @@ fn conversation_id_from_url(url: &str) -> Option<String> {
     None
 }
 
-fn reset_submit_safe_to_retry(provider: &str, page: &Page, previous: Option<&str>) -> bool {
-    let (user_turns, _) = fresh_response_turn_counts(provider, page);
-    if user_turns > 0 {
-        return false;
-    }
-    match conversation_id_from_url(&page.url()) {
-        Some(current) if previous.is_some_and(|previous| previous != current) => false,
-        Some(current) if previous.is_none() && !current.is_empty() => false,
-        _ => true,
-    }
-}
-
-fn fresh_response_turn_counts(provider: &str, page: &Page) -> (u64, u64) {
-    let (user, assistant) = match provider {
-        "gemini" => (
-            "user-query, [data-test-id=\"user-query\"], .user-query-container",
-            "model-response, section[data-test-id=\"model-response\"]",
-        ),
-        "lumo" => ("div.user-msg-container", "div.assistant-msg-container"),
-        "metaai" => (
-            "[data-testid=\"user-message\"], [data-message-author-role=\"user\"], [data-turn=\"user\"]",
-            "[data-testid=\"bot-message\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
-        ),
-        _ => (
-            "[data-transcript-key^=\"user-message\"], [data-user-message-bubble], h4[data-conversation-role=\"user\"], [data-message-author-role=\"user\"], [data-turn=\"user\"]",
-            "[data-transcript-key^=\"assistant-message\"], h4[data-conversation-role=\"assistant\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
-        ),
-    };
-    let user_json = serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into());
-    let assistant_json = serde_json::to_string(assistant).unwrap_or_else(|_| "\"\"".into());
-    let value = page.evaluate(&format!(
-        "(() => [document.querySelectorAll({user_json}).length, document.querySelectorAll({assistant_json}).length])()"
-    ));
-    let read = |index: usize| {
-        value
-            .get(index)
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
-            .unwrap_or(0)
-    };
-    (read(0), read(1))
-}
-
 fn post_submit_reused_previous_thread(previous: Option<&str>, url: &str) -> bool {
     previous.is_some_and(|previous| {
         conversation_id_from_url(url).is_some_and(|current| current == previous)
@@ -1993,6 +1951,44 @@ mod closed_consumer_before_dispatch_tests {
             sender,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn in_page_send_failure_retries_once_on_the_landing_page() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = test_page(&browser).await;
+        let landing = page.url();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = mpsc::channel(4);
+        super::run_send(
+            spy(&sends, None),
+            &mut page,
+            "private test prompt".to_owned(),
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            ProviderSendPolicy {
+                completion_idle: Duration::from_millis(80),
+                provider_guard: crate::provider_guard::ProviderGuard::default(),
+                metrics: crate::metrics::MetricsRegistry::default(),
+                request_id: None,
+                pre_reset_thread_id: Some("old-thread".into()),
+                reset_landing_url: Some(landing),
+            },
+            tx,
+        )
+        .await;
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
+        let error = rx
+            .recv()
+            .await
+            .expect("retry still reports the failure")
+            .unwrap_err();
+        assert!(error
+            .downcast_ref::<common::ProviderSubmissionUnacknowledgedError>()
+            .is_some());
     }
 
     #[tokio::test]
@@ -2831,7 +2827,8 @@ async fn run_send_loop(
     if chunks.is_closed() {
         return;
     }
-    let start = Instant::now();
+    let mut start = Instant::now();
+    let mut cold_retried = false;
     // The consumer may disconnect after Send was clicked but before the
     // framework reports an acknowledged submission. Drop the incomplete
     // mutable-page future before using the page for guarded Stop cleanup.
@@ -2857,19 +2854,31 @@ async fn run_send_loop(
     {
         submission = Some(Ok(Ok(())));
     }
-    if let (Some(Ok(Err(error))), Some(landing)) =
-        (submission.as_ref(), reset_landing_url.as_deref())
-    {
-        if error.is::<common::ProviderSubmissionUnacknowledgedError>()
-            && reset_submit_safe_to_retry(adapter.name(), page, pre_reset_thread_id.as_deref())
-        {
+    let gate_blocked = page
+        .evaluate("!!(window.__cgConversationGate && window.__cgConversationGate.blocked)")
+        .as_bool()
+        == Some(true);
+    if let Some(landing) = reset_landing_url.as_deref() {
+        let submit_failed = match submission.as_ref() {
+            Some(Ok(Err(error))) => {
+                !error.is::<common::ProviderUsageLimitedError>()
+                    && login_redirect_error(adapter.name(), &page.url()).is_none()
+            }
+            Some(Err(_)) => true,
+            _ => false,
+        };
+        if gate_blocked || submit_failed {
             tracing::warn!(
                 provider = adapter.name(),
-                "in-page reset submit was not confirmed; reloading and submitting once"
+                leak_blocked = gate_blocked,
+                "in-page reset send failed; reloading a cold page and submitting once"
             );
             cancel_generation_if_trusted(adapter.as_ref(), page);
             if page.goto(landing).await.is_ok() {
                 common::drive_page(page, Duration::from_millis(200)).await;
+                let _ = page.evaluate(
+                    "(() => { const gate = window.__cgConversationGate; if (gate) { gate.armed = false; gate.blocked = false; } return true; })()",
+                );
                 submission = tokio::select! {
                     result = tokio::time::timeout(timeout, adapter.send_prompt(page, &prompt)) => Some(result),
                     _ = chunks.closed() => None,
@@ -3075,6 +3084,26 @@ async fn run_send_loop(
             // generating. Stop it before another send reuses this warm page.
             // Cancellation is best effort; the timeout remains an error.
             cancel_generation_if_trusted(adapter.as_ref(), page);
+            if last_delta_at.is_none() && !cold_retried {
+                cold_retried = true;
+                if let Some(landing) = reset_landing_url.as_deref() {
+                    tracing::warn!(
+                        provider = adapter.name(),
+                        "in-page reset produced no reply; reloading a cold page and submitting once"
+                    );
+                    if page.goto(landing).await.is_ok() {
+                        common::drive_page(page, Duration::from_millis(200)).await;
+                        let retry =
+                            tokio::time::timeout(timeout, adapter.send_prompt(page, &prompt)).await;
+                        if matches!(retry, Ok(Ok(()))) {
+                            // Give the cold page one more bounded wait by
+                            // continuing the same loop from a fresh start.
+                            start = Instant::now();
+                            continue;
+                        }
+                    }
+                }
+            }
             let _ = chunks
                 .send(Err(anyhow::Error::new(common::ProviderTimeoutError::new(
                     adapter.name(),

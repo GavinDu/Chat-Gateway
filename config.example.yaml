@@ -101,6 +101,7 @@ obscura:
     in_page_new_chat_providers: []  # empty means every provider when enabled
     new_chat_timeout_ms: 3000       # 100-15000; then cold navigation
     account_check_ttl_secs: 300     # skip a recent warm ChatGPT account check; 0 always checks
+    in_page_rewrite_new_conversation: true  # rewrite a send that still names the previous chat
 # Conservative provider pacing defaults; adjust only within each provider's rules.
 providers:
   - name: qwen

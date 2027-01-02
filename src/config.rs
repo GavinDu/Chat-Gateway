@@ -273,6 +273,11 @@ pub struct WarmPagesConfig {
     /// this. `0` always re-checks. Cold pages always re-check.
     #[serde(default = "default_account_check_ttl_secs")]
     pub account_check_ttl_secs: u64,
+    /// After an in-page reset, rewrite a ChatGPT send that still names the
+    /// previous conversation so it starts a new one. Default on with the
+    /// in-page reset; set false to block that send instead.
+    #[serde(default = "default_true")]
+    pub in_page_rewrite_new_conversation: bool,
 }
 
 impl Default for WarmPagesConfig {
@@ -285,6 +290,7 @@ impl Default for WarmPagesConfig {
             in_page_new_chat_providers: Vec::new(),
             new_chat_timeout_ms: default_new_chat_timeout_ms(),
             account_check_ttl_secs: default_account_check_ttl_secs(),
+            in_page_rewrite_new_conversation: true,
         }
     }
 }

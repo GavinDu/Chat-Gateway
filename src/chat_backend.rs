@@ -214,6 +214,9 @@ pub struct BrowserSetupTiming {
     pub fresh_chat: bool,
     pub leak_blocked: bool,
     pub request_new_conversation: bool,
+    pub reset_action: Option<&'static str>,
+    pub dom_cleared: bool,
+    pub request_rewritten: bool,
 }
 
 impl BrowserSetupTiming {
@@ -249,6 +252,9 @@ impl BrowserSetupTiming {
             "fresh_chat": self.fresh_chat,
             "leak_blocked": self.leak_blocked,
             "request_new_conversation": self.request_new_conversation,
+            "reset_action": self.reset_action,
+            "dom_cleared": self.dom_cleared,
+            "request_rewritten": self.request_rewritten,
         })
     }
 }

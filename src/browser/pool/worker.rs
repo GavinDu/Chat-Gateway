@@ -2646,7 +2646,9 @@ pub(super) fn browser_thread(
                                         );
                                     }
                                     match reset {
-                                        Ok(_) => {
+                                        Ok(reset) => {
+                                            setup.timing.reset_action = Some(reset.action);
+                                            setup.timing.dom_cleared = reset.dom_cleared;
                                             // Wait until the client route is home and the
                                             // hydrated composer is visible again.
                                             let rebound = navigation::wait_for_home_composer(
@@ -2942,6 +2944,7 @@ pub(super) fn browser_thread(
                                     navigation::arm_conversation_gate(
                                         &page,
                                         pre_reset_thread_id.as_deref(),
+                                        warm_pages.in_page_rewrite_new_conversation,
                                     );
                                 }
 
@@ -3049,10 +3052,18 @@ pub(super) fn browser_thread(
                                 setup.timing.post_response_user_turns = user_turns;
                                 setup.timing.post_response_assistant_turns = assistant_turns;
                                 let earlier = page.seen_conversation_ids().to_vec();
-                                let (blocked, saw_send, request_new) =
+                                let (blocked, saw_send, request_new, rewritten) =
                                     navigation::conversation_gate_result(&page);
                                 setup.timing.leak_blocked = blocked;
+                                setup.timing.request_rewritten = rewritten;
                                 setup.timing.request_new_conversation = saw_send && request_new && !blocked;
+                                let send_meta = navigation::conversation_gate_metadata(&page);
+                                if !send_meta.is_null() {
+                                    crate::browser::raw_capture::capture_send_metadata(
+                                        provider,
+                                        &send_meta,
+                                    );
+                                }
                                 setup.timing.page_leak = blocked
                                     || navigation::page_leak_detected(
                                         setup.timing.fresh_chat,
