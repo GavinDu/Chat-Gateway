@@ -292,10 +292,11 @@ impl Default for WarmPagesConfig {
 impl WarmPagesConfig {
     pub(crate) fn in_page_new_chat_for(&self, provider: &str) -> bool {
         self.in_page_new_chat_enabled
-            && self
-                .in_page_new_chat_providers
-                .iter()
-                .any(|name| name == provider)
+            && (self.in_page_new_chat_providers.is_empty()
+                || self
+                    .in_page_new_chat_providers
+                    .iter()
+                    .any(|name| name == provider))
     }
 }
 
@@ -1369,6 +1370,11 @@ mod browser_resource_limits_tests {
         enabled.validate().unwrap();
         assert!(enabled.obscura.warm_pages.in_page_new_chat_for("chatgpt"));
         assert!(!enabled.obscura.warm_pages.in_page_new_chat_for("gemini"));
+        let all: AppConfig =
+            serde_yaml::from_str("obscura:\n  warm_pages:\n    in_page_new_chat_enabled: true\n")
+                .unwrap();
+        assert!(all.obscura.warm_pages.in_page_new_chat_for("gemini"));
+        assert!(all.obscura.warm_pages.in_page_new_chat_for("lumo"));
         let disabled: AppConfig = serde_yaml::from_str(
             "obscura:\n  warm_pages:\n    in_page_new_chat_enabled: false\n    in_page_new_chat_providers: [chatgpt]\n",
         )

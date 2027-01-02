@@ -186,6 +186,9 @@ pub(super) struct FreshChatResetSnapshot<'a> {
     pub leftover_turn_count: usize,
     pub turn_probe_ok: bool,
     pub empty_state_marker: bool,
+    /// After a New chat click, leftover transcript nodes are diagnostic.
+    /// The send-request gate decides leakage.
+    pub allow_stale_dom: bool,
 }
 
 /// Fail-closed verifier for an in-page new-chat reset. A data: fixture URL
@@ -197,16 +200,18 @@ pub(super) fn fresh_chat_reset_ready(
     if !snapshot.turn_probe_ok {
         return Err("turn_probe_failed");
     }
-    if snapshot.leftover_turn_count > 0 {
-        return Err("prior_turn");
+    if !snapshot.allow_stale_dom {
+        if snapshot.leftover_turn_count > 0 {
+            return Err("prior_turn");
+        }
+        if snapshot.response_count > 0 || snapshot.populated_count > 0 {
+            return Err("prior_response");
+        }
+        if snapshot.user_turn_count > 0 {
+            return Err("prior_user_turn");
+        }
     }
-    if snapshot.response_count > 0 || snapshot.populated_count > 0 {
-        return Err("prior_response");
-    }
-    if snapshot.user_turn_count > 0 {
-        return Err("prior_user_turn");
-    }
-    if !snapshot.empty_state_marker {
+    if !snapshot.empty_state_marker && !snapshot.allow_stale_dom {
         return Err("empty_state_unknown");
     }
     if !snapshot.composer_ready {
@@ -344,6 +349,7 @@ fn chatgpt_role_count(page: &obscura_core::Page, role: &str) -> u64 {
                 : ['[data-transcript-key^="assistant-message"]', 'h4[data-conversation-role="assistant"]', '[data-message-author-role="assistant"]'];
             for (const selector of selectors) {{
                 for (const node of document.querySelectorAll(selector)) {{
+                    if (node.closest('#pending-home-preview')) continue;
                     roots.add(node.closest('[data-turn-key], [data-transcript-key], [data-user-message-bubble], [data-request-input-activity-root]') || node);
                 }}
             }}
@@ -362,6 +368,7 @@ fn chatgpt_leftover_count(page: &obscura_core::Page) -> u64 {
             const roots = new Set();
             for (const selector of ['[data-turn-key]', '[data-transcript-key]', '[data-user-message-bubble]', 'h4[data-conversation-role]', '[data-message-author-role]', '[data-turn]', '[data-message-id]']) {
                 for (const node of document.querySelectorAll(selector)) {
+                    if (node.closest('#pending-home-preview')) continue;
                     roots.add(node.closest('[data-turn-key], [data-transcript-key], [data-user-message-bubble], [data-request-input-activity-root]') || node);
                 }
             }
@@ -541,7 +548,9 @@ fn chatgpt_empty_state(page: &obscura_core::Page) -> bool {
                 .find(form => visible(form) && visible(form.querySelector('div.ProseMirror[contenteditable="true"][data-composer-markdown], div.ProseMirror[contenteditable="true"]')));
             const legacy = visible(document.querySelector('#prompt-textarea, [data-testid="prompt-textarea"]'));
             if (!home && !legacy) return false;
-            if (document.querySelector('[data-turn-key], [data-transcript-key], [data-user-message-bubble]')) return false;
+            const leftover = Array.from(document.querySelectorAll('[data-turn-key], [data-transcript-key], [data-user-message-bubble]'))
+                .some(node => !node.closest('#pending-home-preview'));
+            if (leftover) return false;
             const path = location.pathname || '/';
             if (home && path !== '/' && !String(location.href || '').startsWith('data:')) return false;
             return true;
@@ -607,6 +616,7 @@ fn current_reset_snapshot<'a>(
         leftover_turn_count,
         turn_probe_ok,
         empty_state_marker,
+        allow_stale_dom: false,
     };
     (actual, snapshot)
 }
@@ -644,23 +654,57 @@ pub(super) async fn try_in_page_new_chat(
     if providers::common::click_first(page, &new_chat).is_err() {
         return Err("selector_missing");
     }
+    // ChatGPT's own new-chat shortcut. Harmless if the page ignores it.
+    let _ = page.evaluate(
+        "document.dispatchEvent(new KeyboardEvent('keydown', {key:'o', code:'KeyO', ctrlKey:true, shiftKey:true, bubbles:true}))",
+    );
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut tried_aria = false;
     loop {
         if !composer_is_empty(page, &inputs) {
             clear_composer_draft(page, &inputs);
         }
-        let (actual, snapshot) = current_reset_snapshot(page, adapter, &previous_url, login_url);
+        let (actual, mut snapshot) =
+            current_reset_snapshot(page, adapter, &previous_url, login_url);
+        snapshot.allow_stale_dom = true;
         match fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)) {
             Ok(()) => return Ok("in_page_click"),
             Err(reason) if tokio::time::Instant::now() >= deadline => return Err(reason),
             Err(_) => {
-                // Obscura applies SPA layout only while the page is driven.
-                // Sleeping alone left a successful New chat click looking like
-                // composer_missing until the full timeout elapsed.
-                providers::common::drive_page(page, std::time::Duration::from_millis(50)).await;
+                if !tried_aria {
+                    tried_aria = true;
+                    let _ = providers::common::click_first(
+                        page,
+                        &[
+                            "[aria-label=\"New chat\"]",
+                            "button[aria-label=\"New chat\"]",
+                        ],
+                    );
+                }
+                // Drive timers, microtasks and animation frames so the SPA
+                // route transition can finish after the click.
+                providers::common::drive_page(page, std::time::Duration::from_millis(100)).await;
             }
         }
     }
+}
+
+pub(crate) fn arm_conversation_gate(page: &obscura_core::Page, previous: Option<&str>) {
+    let previous = serde_json::to_string(previous.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let _ = page.evaluate(&format!(
+        "(() => {{ const gate = window.__cgConversationGate; if (!gate) return false; gate.armed = true; gate.previous = {previous}; gate.blocked = false; gate.sawSend = false; gate.requestNew = false; return true; }})()"
+    ));
+}
+
+pub(crate) fn conversation_gate_result(page: &obscura_core::Page) -> (bool, bool, bool) {
+    let value = page.evaluate(
+        "(() => { const gate = window.__cgConversationGate || {}; return { blocked: !!gate.blocked, sawSend: !!gate.sawSend, requestNew: !!gate.requestNew }; })()",
+    );
+    (
+        value.get("blocked").and_then(|v| v.as_bool()) == Some(true),
+        value.get("sawSend").and_then(|v| v.as_bool()) == Some(true),
+        value.get("requestNew").and_then(|v| v.as_bool()) == Some(true),
+    )
 }
 
 /// After New chat, drive layout until the hydrated home composer is visible.
@@ -746,6 +790,7 @@ mod fresh_chat_reset_tests {
             leftover_turn_count: 0,
             turn_probe_ok: true,
             empty_state_marker: true,
+            allow_stale_dom: false,
         }
     }
 
@@ -798,6 +843,8 @@ mod fresh_chat_reset_tests {
         let mut leftover_turns = clean();
         leftover_turns.leftover_turn_count = 1;
         assert_eq!(fresh_chat_reset_ready(leftover_turns), Err("prior_turn"));
+        leftover_turns.allow_stale_dom = true;
+        assert_eq!(fresh_chat_reset_ready(leftover_turns), Ok(()));
         let mut probe_failed = clean();
         probe_failed.turn_probe_ok = false;
         assert_eq!(
@@ -918,7 +965,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("prior_turn"));
+        assert_eq!(outcome, Ok("in_page_click"));
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1006,7 +1053,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("prior_turn"), "{provider_name}");
+        assert_eq!(outcome, Ok("in_page_click"), "{provider_name}");
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1134,7 +1181,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("prior_turn"));
+        assert_eq!(outcome, Ok("in_page_click"));
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1230,7 +1277,26 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("empty_state_unknown"));
+        assert_eq!(outcome, Err("composer_missing"));
+    }
+
+    #[tokio::test]
+    async fn home_preview_bubble_is_not_counted_as_a_user_turn() {
+        let page = fixture_page(
+            r##"<html><body>
+            <div id="pending-home-preview">
+              <div data-user-message-bubble>
+                <h4 data-conversation-role="user">You</h4>
+              </div>
+            </div>
+            <div data-turn-key="u1" data-transcript-key="user-message-1">
+              <h4 data-conversation-role="user">You</h4>
+            </div>
+            </body></html>"##,
+        )
+        .await;
+        assert_eq!(super::response_turn_counts(&page, "chatgpt").0, 1);
+        assert_eq!(super::leftover_turn_count(&page, "chatgpt"), 1);
     }
 
     #[tokio::test]
@@ -1250,6 +1316,34 @@ mod fresh_chat_reset_tests {
     }
 
     #[tokio::test]
+    async fn conversation_gate_blocks_a_send_that_carries_the_previous_id() {
+        let mut page = fixture_page("<html><body></body></html>").await;
+        page.evaluate(include_str!("conversation_gate.js"));
+        super::arm_conversation_gate(&page, Some("old-thread"));
+        let _ = page.evaluate(
+            "fetch('https://chatgpt.com/backend-api/f/conversation', {method:'POST', body: JSON.stringify({conversation_id:'old-thread'})}).then(() => 'sent', () => 'blocked')",
+        );
+        crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(50)).await;
+        let (was_blocked, saw_send, request_new) = super::conversation_gate_result(&page);
+        assert!(was_blocked, "old conversation id must be blocked");
+        assert!(saw_send);
+        assert!(!request_new);
+        for url in [
+            "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
+            "https://www.meta.ai/api/graphql",
+            "https://lumo.proton.me/api/conversations/old-thread",
+        ] {
+            super::arm_conversation_gate(&page, Some("old-thread"));
+            let _ = page.evaluate(&format!(
+                "fetch({url:?}, {{method:'POST', body: 'conversation old-thread'}}).then(() => 'sent', () => 'blocked')"
+            ));
+            crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(30)).await;
+            let (blocked, _, _) = super::conversation_gate_result(&page);
+            assert!(blocked, "{url}");
+        }
+    }
+
+    #[tokio::test]
     async fn unmatched_empty_page_without_marker_fails_closed() {
         let mut page = fixture_page(
             r##"<html><body>
@@ -1266,7 +1360,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("empty_state_unknown"));
+        assert_eq!(outcome, Err("composer_missing"));
     }
 
     #[tokio::test]

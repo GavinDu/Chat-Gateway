@@ -468,14 +468,23 @@ pub(crate) fn capture_structure_snapshot(
     };
     let structure = page.evaluate(
         r#"(() => {
+            const redact = (name, value) => {
+                const text = String(value || '');
+                if (/email|uuid|account-id|user-id|conversation|transcript-key|turn-key|message-id/i.test(name)) return '<id>';
+                if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(text)) return '<id>';
+                if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(text)) return '<id>';
+                if (name === 'href' && /\/c\/|conversation|thread/i.test(text)) return '<id>';
+                return text.slice(0, 180);
+            };
             const walk = (node, depth) => {
-                if (!node || depth > 40) return null;
+                if (!node || depth > 80) return null;
                 if (node.nodeType === 3) return null;
                 if (node.nodeType !== 1) return null;
+                if (node.matches && node.matches('nav, [data-testid="sidebar"], #sidebar')) return { tag: node.tagName, attrs: { pruned: 'sidebar' }, children: [] };
                 const attrs = {};
                 for (const attr of Array.from(node.attributes || [])) {
-                    if (/^(value|placeholder|aria-label|title|alt)$/i.test(attr.name) && attr.name !== 'aria-label') continue;
-                    attrs[attr.name] = String(attr.value || '').slice(0, 180);
+                    if (/^(value|placeholder|title|alt)$/i.test(attr.name)) continue;
+                    attrs[attr.name] = redact(attr.name, attr.value);
                 }
                 const children = [];
                 for (const child of Array.from(node.children || [])) {

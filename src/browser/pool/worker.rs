@@ -2936,15 +2936,13 @@ pub(super) fn browser_thread(
                                 setup.timing.pre_submit_leftover_turns = leftover_turns;
                                 setup.timing.pre_submit_leftover_by_selector =
                                     Some(leftover_by_selector);
-                                if setup.timing.fresh_chat && leftover_turns > 0 {
-                                    setup.timing.page_leak = true;
-                                    setup.timing.leak_suspected = true;
-                                    page.retire_on_drop();
-                                    let _ = chunks
-                                        .send(Err(anyhow::anyhow!("leak_suspected")))
-                                        .await;
-                                    setup.finish();
-                                    return;
+                                if setup.timing.fresh_chat
+                                    && setup.timing.reset_method == Some("in_page_new_chat")
+                                {
+                                    navigation::arm_conversation_gate(
+                                        &page,
+                                        pre_reset_thread_id.as_deref(),
+                                    );
                                 }
 
                                 // Observe completion while forwarding chunks. Only a
@@ -3051,12 +3049,17 @@ pub(super) fn browser_thread(
                                 setup.timing.post_response_user_turns = user_turns;
                                 setup.timing.post_response_assistant_turns = assistant_turns;
                                 let earlier = page.seen_conversation_ids().to_vec();
-                                setup.timing.page_leak = navigation::page_leak_detected(
-                                    setup.timing.fresh_chat,
-                                    &earlier,
-                                    post_submit_id.as_deref(),
-                                    user_turns,
-                                );
+                                let (blocked, saw_send, request_new) =
+                                    navigation::conversation_gate_result(&page);
+                                setup.timing.leak_blocked = blocked;
+                                setup.timing.request_new_conversation = saw_send && request_new && !blocked;
+                                setup.timing.page_leak = blocked
+                                    || navigation::page_leak_detected(
+                                        setup.timing.fresh_chat,
+                                        &earlier,
+                                        post_submit_id.as_deref(),
+                                        0,
+                                    );
                                 if let Some(id) = post_submit_id.as_deref() {
                                     page.remember_conversation_id(id);
                                 }

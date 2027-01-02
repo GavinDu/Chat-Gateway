@@ -15,6 +15,10 @@ selectors:
   send:
     - 'button[aria-label="Send"]'
     - 'button.send-button'
+  new_chat:
+    - 'button[aria-label="New chat"]'
+    - 'a[aria-label="New chat"]'
+    - 'a[href="/"]'
   response:
     - 'div[data-testid="grok-response"]'
     - 'div.markdown'

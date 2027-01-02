@@ -13,6 +13,10 @@ selectors:
   # and falls back to Enter when Claude's send button is not discoverable.
   send:
     - 'button[aria-label="Send Message"]'
+  new_chat:
+    - 'button[aria-label="New chat"]'
+    - 'a[aria-label="New chat"]'
+    - 'a[href="/new"]'
   response:
     - 'div[data-testid="assistant-message"]'
     - 'div.font-claude-response'

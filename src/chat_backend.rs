@@ -212,6 +212,8 @@ pub struct BrowserSetupTiming {
     pub post_response_assistant_turns: u64,
     pub page_leak: bool,
     pub fresh_chat: bool,
+    pub leak_blocked: bool,
+    pub request_new_conversation: bool,
 }
 
 impl BrowserSetupTiming {
@@ -245,6 +247,8 @@ impl BrowserSetupTiming {
             "post_response_assistant_turns": self.post_response_assistant_turns,
             "page_leak": self.page_leak,
             "fresh_chat": self.fresh_chat,
+            "leak_blocked": self.leak_blocked,
+            "request_new_conversation": self.request_new_conversation,
         })
     }
 }
