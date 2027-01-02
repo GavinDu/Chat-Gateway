@@ -9,6 +9,12 @@ selectors:
   # The same button stops a running answer; it is clicked once per prompt.
   send:
     - 'button.composer-submit-button__action'
+  new_chat:
+    # Proton Lumo source: sidebar New chat button, then the homepage logo.
+    - 'button.sidebar-item-main-action[aria-label="New chat"]'
+    - 'button[aria-label="New chat"]'
+    - 'a.lumo-logo-link[aria-label="Go to Lumo homepage"]'
+    - 'a.lumo-logo-link'
   response:
     - 'div.assistant-msg-container'
 model_keywords: 'lumo'

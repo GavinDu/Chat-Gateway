@@ -166,8 +166,9 @@ pages recycle after `obscura.warm_pages.max_reuses_per_page` (50),
 `max_page_age_secs` (21600) or `idle_ttl_secs` (3600); `0` disables that
 limit. A cheap health probe runs before reuse and falls back to a cold page
 open. Fresh chats still fully navigate unless
-`obscura.warm_pages.in_page_new_chat_enabled` is on for ChatGPT; a failed
-clean-reset check falls back to that same full navigation. Other enabled providers open
+`obscura.warm_pages.in_page_new_chat_enabled` is on and the provider is listed
+in `in_page_new_chat_providers`; a failed clean-reset check falls back to that
+same full navigation. Other enabled providers open
 on demand; idle pages are evicted and restored from the encrypted session vault
 when needed. Browser-driving operations are serialized to bound transient heaps;
 chat admission waits use the configured provider queue timeout. The Docker

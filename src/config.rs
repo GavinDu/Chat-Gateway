@@ -261,7 +261,7 @@ pub struct WarmPagesConfig {
     #[serde(default = "default_idle_ttl_secs")]
     pub idle_ttl_secs: u64,
     /// Global switch for in-page "New chat". Default off until a live canary
-    /// confirms the ChatGPT selectors and the fail-closed fallback.
+    /// confirms each opted-in provider and the fail-closed fallback.
     #[serde(default)]
     pub in_page_new_chat_enabled: bool,
     /// Providers allowed to try in-page new chat when the global switch is on.

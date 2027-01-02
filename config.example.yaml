@@ -95,10 +95,10 @@ obscura:
     max_reuses_per_page: 50   # 0 disables; max 10000
     max_page_age_secs: 21600  # 6 hours; 0 disables; max 604800
     idle_ttl_secs: 3600       # 1 hour idle; 0 disables; max 604800
-    # ChatGPT in-page New chat. Default off: enable only after a live canary.
+    # In-page New chat. Default off: enable only after a live canary.
     # A failed clean-reset check falls back to the existing full navigation.
     in_page_new_chat_enabled: false
-    in_page_new_chat_providers: []  # e.g. [chatgpt] after the canary
+    in_page_new_chat_providers: []  # e.g. [chatgpt, gemini, lumo, metaai]
     new_chat_timeout_ms: 3000       # 100-15000; then cold navigation
     account_check_ttl_secs: 300     # skip a recent warm ChatGPT account check; 0 always checks
 # Conservative provider pacing defaults; adjust only within each provider's rules.

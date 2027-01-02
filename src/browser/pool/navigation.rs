@@ -239,6 +239,13 @@ fn thread_id_from_url(url: &str) -> Option<String> {
             }
         }
     }
+    // Gemini conversations are /app/<id>. Bare /app is the fresh landing.
+    if let Some(rest) = path.strip_prefix("/app/") {
+        let id = rest.trim_matches('/');
+        if !id.is_empty() && !id.contains('/') {
+            return Some(id.to_owned());
+        }
+    }
     None
 }
 
@@ -282,12 +289,21 @@ fn clear_composer_draft(page: &obscura_core::Page, selectors: &[&str]) {
     ));
 }
 
-fn user_turn_count(page: &obscura_core::Page) -> usize {
-    page.evaluate(
-        r#"document.querySelectorAll('[data-message-author-role="user"], [data-testid="user-message"]').length"#,
-    )
-    .as_u64()
-    .unwrap_or(0) as usize
+fn user_turn_selector(provider: &str) -> &'static str {
+    match provider {
+        "gemini" => "user-query, [data-test-id=\"user-query\"], .user-query-container",
+        "lumo" => "div.user-msg-container",
+        "metaai" => "[data-testid=\"user-message\"], [data-message-author-role=\"user\"]",
+        _ => "[data-message-author-role=\"user\"], [data-testid=\"user-message\"]",
+    }
+}
+
+fn user_turn_count(page: &obscura_core::Page, provider: &str) -> usize {
+    let selector =
+        serde_json::to_string(user_turn_selector(provider)).unwrap_or_else(|_| "\"\"".into());
+    page.evaluate(&format!("document.querySelectorAll({selector}).length"))
+        .as_u64()
+        .unwrap_or(0) as usize
 }
 
 fn current_reset_snapshot<'a>(
@@ -310,7 +326,7 @@ fn current_reset_snapshot<'a>(
         composer_empty: composer_is_empty(page, &inputs),
         response_count: probe.count,
         populated_count: probe.populated_count,
-        user_turn_count: user_turn_count(page),
+        user_turn_count: user_turn_count(page, adapter.name()),
     };
     (actual, snapshot)
 }
@@ -323,7 +339,7 @@ fn snapshot_with_url<'a>(
     snapshot
 }
 
-/// Try an in-page ChatGPT new-chat reset. Any failed check returns a closed
+/// Try an in-page new-chat reset. Any failed check returns a closed
 /// reason so the caller can fall back to a full document navigation.
 pub(super) async fn try_in_page_new_chat(
     page: &mut obscura_core::Page,
@@ -434,6 +450,29 @@ mod fresh_chat_reset_tests {
         let mut stuck = clean();
         stuck.actual_url = "https://chatgpt.com/c/thread-a";
         assert_eq!(fresh_chat_reset_ready(stuck), Err("thread_unchanged"));
+        let mut gemini = clean();
+        gemini.provider = "gemini";
+        gemini.login_url = "https://gemini.google.com/app";
+        gemini.previous_url = "https://gemini.google.com/app/thread-g";
+        gemini.actual_url = "https://gemini.google.com/app/thread-g";
+        assert_eq!(fresh_chat_reset_ready(gemini), Err("thread_unchanged"));
+        gemini.actual_url = "https://gemini.google.com/app";
+        assert_eq!(fresh_chat_reset_ready(gemini), Ok(()));
+        let mut lumo = clean();
+        lumo.provider = "lumo";
+        lumo.login_url = "https://lumo.proton.me/";
+        lumo.previous_url = "https://lumo.proton.me/u/1/c/thread-l";
+        lumo.actual_url = "https://lumo.proton.me/u/1/c/thread-l";
+        assert_eq!(fresh_chat_reset_ready(lumo), Err("thread_unchanged"));
+        lumo.actual_url = "https://lumo.proton.me/u/1/";
+        assert_eq!(fresh_chat_reset_ready(lumo), Ok(()));
+        let mut meta = clean();
+        meta.provider = "metaai";
+        meta.login_url = "https://www.meta.ai/";
+        meta.previous_url = "https://www.meta.ai/";
+        meta.actual_url = "https://www.meta.ai/";
+        meta.response_count = 1;
+        assert_eq!(fresh_chat_reset_ready(meta), Err("prior_response"));
         let mut missing = clean();
         missing.composer_ready = false;
         missing.composer_empty = false;
@@ -453,24 +492,67 @@ mod fresh_chat_reset_tests {
         page
     }
 
-    fn chatgpt_adapter() -> std::sync::Arc<dyn crate::providers::SiteAdapter> {
+    fn adapter_for(
+        name: &str,
+        provider: crate::providers::Provider,
+    ) -> std::sync::Arc<dyn crate::providers::SiteAdapter> {
         let cfg: crate::config::AppConfig =
-            serde_yaml::from_str("providers:\n  - name: chatgpt\n").unwrap();
+            serde_yaml::from_str(&format!("providers:\n  - name: {name}\n")).unwrap();
         crate::providers::build_registry(&cfg)
-            .get(&crate::providers::Provider::ChatGPT)
+            .get(&provider)
             .unwrap()
             .clone()
+    }
+
+    fn chatgpt_adapter() -> std::sync::Arc<dyn crate::providers::SiteAdapter> {
+        adapter_for("chatgpt", crate::providers::Provider::ChatGPT)
+    }
+
+    #[test]
+    fn new_chat_selectors_prefer_the_current_control_and_keep_fallbacks() {
+        assert_eq!(
+            crate::providers::chatgpt::SELECTORS
+                .new_chat
+                .first()
+                .copied(),
+            Some("button[data-initial-home-action=\"new-chat\"]")
+        );
+        assert!(crate::providers::chatgpt::SELECTORS
+            .new_chat
+            .contains(&"button[data-testid=\"create-new-chat-button\"]"));
+        assert_eq!(
+            crate::providers::gemini::SELECTORS
+                .new_chat
+                .first()
+                .copied(),
+            Some("a[data-test-id=\"new-chat-button\"]")
+        );
+        assert!(!crate::providers::gemini::SELECTORS
+            .new_chat
+            .iter()
+            .any(|selector| selector.contains("side-nav-sparkle-button")));
+        assert_eq!(
+            crate::providers::lumo::SELECTORS.new_chat.first().copied(),
+            Some("button.sidebar-item-main-action[aria-label=\"New chat\"]")
+        );
+        assert_eq!(
+            crate::providers::metaai::SELECTORS
+                .new_chat
+                .first()
+                .copied(),
+            Some("a[data-testid=\"new-chat-button\"]")
+        );
     }
 
     #[tokio::test]
     async fn in_page_new_chat_click_clears_prior_turns_without_goto() {
         let mut page = fixture_page(
             r##"<html><body>
-            <a data-testid="create-new-chat-button" href="#" onclick="
+            <button data-initial-home-action="new-chat" onclick="
                 document.querySelectorAll('[data-message-author-role]').forEach(n => n.remove());
                 document.getElementById('prompt-textarea').textContent = '';
                 history.pushState({}, '', '/');
-                return false;">New chat</a>
+                ">New chat</button>
             <div data-message-author-role="user">old prompt</div>
             <div data-message-author-role="assistant">old answer</div>
             <div id="prompt-textarea" contenteditable="true"></div>
@@ -495,7 +577,7 @@ mod fresh_chat_reset_tests {
     async fn leaky_new_chat_click_fails_closed() {
         let mut page = fixture_page(
             r##"<html><body>
-            <button data-testid="create-new-chat-button">New chat</button>
+            <button data-initial-home-action="new-chat">New chat</button>
             <div data-message-author-role="assistant">CANARY-LEAK</div>
             <div id="prompt-textarea" contenteditable="true"></div>
             </body></html>"##,
@@ -534,5 +616,196 @@ mod fresh_chat_reset_tests {
         )
         .await;
         assert_eq!(outcome, Ok("zero_click"));
+    }
+
+    #[tokio::test]
+    async fn chatgpt_legacy_new_chat_selector_still_matches_as_fallback() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <button data-testid="create-new-chat-button" onclick="
+                document.querySelectorAll('[data-message-author-role]').forEach(n => n.remove());
+                ">New chat</button>
+            <div data-message-author-role="assistant">old answer</div>
+            <div id="prompt-textarea" contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(outcome, Ok("in_page_click"));
+    }
+
+    async fn assert_provider_reset(
+        provider_name: &str,
+        provider: crate::providers::Provider,
+        login_url: &str,
+        html: &str,
+        leftover_selector: &str,
+    ) {
+        let mut page = fixture_page(html).await;
+        let adapter = adapter_for(provider_name, provider);
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            login_url,
+            std::time::Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(outcome, Ok("in_page_click"), "{provider_name}");
+        assert!(
+            page.query_selector(leftover_selector).is_none(),
+            "{provider_name} leftover {leftover_selector}"
+        );
+    }
+
+    async fn assert_provider_leak_fails_closed(
+        provider_name: &str,
+        provider: crate::providers::Provider,
+        login_url: &str,
+        html: &str,
+    ) {
+        let mut page = fixture_page(html).await;
+        let adapter = adapter_for(provider_name, provider);
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            login_url,
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(outcome, Err("prior_response"), "{provider_name}");
+        assert!(page
+            .evaluate("document.body.textContent")
+            .as_str()
+            .unwrap_or_default()
+            .contains("CANARY-LEAK"));
+    }
+
+    #[tokio::test]
+    async fn gemini_in_page_new_chat_clears_prior_turns() {
+        assert_provider_reset(
+            "gemini",
+            crate::providers::Provider::Gemini,
+            "https://gemini.google.com/app",
+            r##"<html><body>
+            <a data-test-id="new-chat-button" href="#" onclick="
+                document.querySelectorAll('model-response, user-query').forEach(n => n.remove());
+                return false;">New chat</a>
+            <user-query>old prompt</user-query>
+            <model-response>old answer</model-response>
+            <div contenteditable="true"></div>
+            </body></html>"##,
+            "model-response",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn gemini_leaky_new_chat_fails_closed() {
+        assert_provider_leak_fails_closed(
+            "gemini",
+            crate::providers::Provider::Gemini,
+            "https://gemini.google.com/app",
+            r##"<html><body>
+            <a data-test-id="new-chat-button" href="#">New chat</a>
+            <model-response>CANARY-LEAK</model-response>
+            <div contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lumo_in_page_new_chat_clears_prior_turns() {
+        assert_provider_reset(
+            "lumo",
+            crate::providers::Provider::Lumo,
+            "https://lumo.proton.me/",
+            r##"<html><body>
+            <button class="sidebar-item-main-action" aria-label="New chat" onclick="
+                document.querySelectorAll('.assistant-msg-container, .user-msg-container').forEach(n => n.remove());
+                ">New chat</button>
+            <div class="user-msg-container">old prompt</div>
+            <div class="assistant-msg-container">old answer</div>
+            <textarea class="composer"></textarea>
+            </body></html>"##,
+            "div.assistant-msg-container",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lumo_leaky_new_chat_fails_closed() {
+        assert_provider_leak_fails_closed(
+            "lumo",
+            crate::providers::Provider::Lumo,
+            "https://lumo.proton.me/",
+            r##"<html><body>
+            <button class="sidebar-item-main-action" aria-label="New chat">New chat</button>
+            <div class="assistant-msg-container">CANARY-LEAK</div>
+            <textarea class="composer"></textarea>
+            </body></html>"##,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn metaai_in_page_new_chat_clears_prior_turns() {
+        assert_provider_reset(
+            "metaai",
+            crate::providers::Provider::MetaAI,
+            "https://www.meta.ai/",
+            r##"<html><body>
+            <a data-testid="new-chat-button" href="#" onclick="
+                document.querySelectorAll('[data-testid=bot-message], [data-testid=user-message]').forEach(n => n.remove());
+                return false;">New chat</a>
+            <div data-testid="user-message">old prompt</div>
+            <div data-testid="bot-message">old answer</div>
+            <div contenteditable="true" role="textbox"></div>
+            </body></html>"##,
+            "div[data-testid=\"bot-message\"]",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn metaai_leaky_new_chat_fails_closed() {
+        assert_provider_leak_fails_closed(
+            "metaai",
+            crate::providers::Provider::MetaAI,
+            "https://www.meta.ai/",
+            r##"<html><body>
+            <a data-testid="new-chat-button" href="#">New chat</a>
+            <div data-testid="bot-message">CANARY-LEAK</div>
+            <div contenteditable="true" role="textbox"></div>
+            </body></html>"##,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_new_chat_control_fails_closed() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <div data-message-author-role="assistant">old answer</div>
+            <div id="prompt-textarea" contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(outcome, Err("selector_missing"));
     }
 }
