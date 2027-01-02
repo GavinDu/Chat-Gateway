@@ -4,8 +4,11 @@
 selectors:
   picker: []
   input:
+    - 'div.ProseMirror.composer[contenteditable="true"]'
+    - '.composer-text-wrapper [contenteditable="true"]'
     - 'textarea.composer'
     - 'textarea[placeholder]'
+    - '[contenteditable="true"].composer'
   # The same button stops a running answer; it is clicked once per prompt.
   send:
     - 'button.composer-submit-button__action'

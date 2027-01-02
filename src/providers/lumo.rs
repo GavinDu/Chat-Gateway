@@ -46,13 +46,17 @@ impl SiteAdapter for LumoAdapter {
     }
 
     async fn send_prompt(&self, page: &mut Page, prompt: &str) -> Result<()> {
-        let sent = common::send_prompt(
-            self.name(),
-            page,
-            &SELECTORS.effective(&self.cfg.selectors),
-            prompt,
-        )
-        .await;
+        let selectors = SELECTORS.effective(&self.cfg.selectors);
+        let mut sent = common::send_prompt(self.name(), page, &selectors, prompt).await;
+        if sent.as_ref().err().is_some_and(|error| {
+            error
+                .downcast_ref::<common::ProviderComposerInputRejectedError>()
+                .is_some()
+        }) {
+            // The editor can drop the first fill. Retry once, and only submit
+            // if the composer then holds the prompt.
+            sent = common::send_prompt(self.name(), page, &selectors, prompt).await;
+        }
         // Page errors around the send (content-free probe, #2176).
         crate::browser::pool::log_qwen_navigation_probe(page, "lumo", "after_send", sent.is_ok());
         sent

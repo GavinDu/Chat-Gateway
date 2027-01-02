@@ -326,7 +326,7 @@ fn clear_composer_draft(page: &obscura_core::Page, selectors: &[&str]) {
 
 fn user_turn_selector(provider: &str) -> &'static str {
     match provider {
-        "gemini" => "user-query, [data-test-id=\"user-query\"], .user-query-container",
+        "gemini" => "main user-query, main [data-test-id=\"user-query\"], main .user-query-container",
         "lumo" => "div.user-msg-container",
         "metaai" => "[data-testid=\"user-message\"], [data-message-author-role=\"user\"]",
         _ => "[data-transcript-key^=\"user-message\"], [data-user-message-bubble], h4[data-conversation-role=\"user\"], [data-message-author-role=\"user\"], [data-testid=\"user-message\"]",
@@ -472,8 +472,8 @@ pub(crate) fn leftover_turn_counts(page: &obscura_core::Page, provider: &str) ->
 pub(crate) fn response_turn_counts(page: &obscura_core::Page, provider: &str) -> (u64, u64) {
     let (user, assistant) = match provider {
         "gemini" => (
-            "user-query, [data-test-id=\"user-query\"], .user-query-container",
-            "model-response, section[data-test-id=\"model-response\"]",
+            "main user-query, main [data-test-id=\"user-query\"], main .user-query-container",
+            "main model-response, main section[data-test-id=\"model-response\"]",
         ),
         "lumo" => ("div.user-msg-container", "div.assistant-msg-container"),
         "metaai" => (
@@ -526,7 +526,7 @@ pub(crate) fn page_leak_detected(
 
 fn leftover_turn_selector(provider: &str) -> &'static str {
     match provider {
-        "gemini" => "user-query, model-response, section[data-test-id=\"model-response\"], [data-test-id=\"user-query\"], .user-query-container",
+        "gemini" => "main user-query, main model-response, main section[data-test-id=\"model-response\"], [data-test-id=\"conversation\"] user-query, [data-test-id=\"conversation\"] model-response",
         "lumo" => "div.user-msg-container, div.assistant-msg-container",
         "metaai" => "[data-testid=\"bot-message\"], [data-testid=\"user-message\"], div.prose, [data-message-author-role]",
         _ => "[data-turn-key], [data-transcript-key], [data-user-message-bubble], h4[data-conversation-role], [data-message-author-role], [data-turn], article[data-testid^=\"conversation-turn\"], [data-testid^=\"conversation-turn\"], [data-message-id]",
@@ -538,7 +538,7 @@ fn empty_state_selector(provider: &str) -> &'static str {
         "gemini" => {
             "rich-textarea, div[data-test-id=\"prompt-input\"], div[contenteditable=\"true\"]"
         }
-        "lumo" => "textarea.composer",
+        "lumo" => "div.ProseMirror.composer[contenteditable=\"true\"], textarea.composer, [contenteditable=\"true\"].composer",
         "metaai" => "div[contenteditable=\"true\"][role=\"textbox\"]",
         // Live empty state is the hydrated home composer. Legacy fixtures
         // may still expose #prompt-textarea. The unhydrated shell is not enough.
@@ -611,6 +611,12 @@ fn current_reset_snapshot<'a>(
         leftover_turn_count = chatgpt_leftover_count(page) as usize;
         empty_state_marker = chatgpt_empty_state(page);
     }
+    let (response_count, populated_count) = if adapter.name() == "gemini" {
+        let (users, assistants) = response_turn_counts(page, "gemini");
+        (assistants as usize, assistants as usize + users as usize)
+    } else {
+        (probe.count, probe.populated_count)
+    };
     let snapshot = FreshChatResetSnapshot {
         provider: adapter.name(),
         actual_url: "",
@@ -618,8 +624,8 @@ fn current_reset_snapshot<'a>(
         previous_url,
         composer_ready: providers::common::visible_composer_exists(page, &inputs),
         composer_empty: composer_is_empty(page, &inputs),
-        response_count: probe.count,
-        populated_count: probe.populated_count,
+        response_count,
+        populated_count,
         user_turn_count: user_turn_count(page, adapter.name()),
         leftover_turn_count,
         turn_probe_ok,
@@ -980,7 +986,7 @@ mod fresh_chat_reset_tests {
                 .new_chat
                 .first()
                 .copied(),
-            Some("a[data-test-id=\"new-chat-button\"]")
+            Some("side-nav-action-button[data-test-id=\"new-chat-button\"] button")
         );
         assert!(!crate::providers::gemini::SELECTORS
             .new_chat
@@ -1137,7 +1143,7 @@ mod fresh_chat_reset_tests {
         let mut page = fixture_page(
             r##"<html><body>
             <a data-test-id="new-chat-button" href="#">New chat</a>
-            <model-response>CANARY-LEAK</model-response>
+            <main><model-response>CANARY-LEAK</model-response></main>
             <div contenteditable="true"></div>
             </body></html>"##,
         )
@@ -1188,13 +1194,15 @@ mod fresh_chat_reset_tests {
             "https://gemini.google.com/app",
             r##"<html><body>
             <a data-test-id="new-chat-button" href="#" onclick="
-                document.querySelectorAll('model-response, user-query').forEach(n => n.remove());
+                document.querySelectorAll('main model-response, main user-query').forEach(n => n.remove());
+                history.pushState({}, '', '/app');
                 return false;">New chat</a>
-            <user-query>old prompt</user-query>
-            <model-response>old answer</model-response>
+            <nav><model-response>sidebar history</model-response></nav>
+            <main><user-query>old prompt</user-query>
+            <model-response>old answer</model-response></main>
             <div contenteditable="true"></div>
             </body></html>"##,
-            "model-response",
+            "main model-response",
         )
         .await;
     }
@@ -1204,7 +1212,7 @@ mod fresh_chat_reset_tests {
         let mut page = fixture_page(
             r##"<html><body>
             <a data-test-id="new-chat-button" href="#">New chat</a>
-            <model-response>CANARY-LEAK</model-response>
+            <main><model-response>CANARY-LEAK</model-response></main>
             <div contenteditable="true"></div>
             </body></html>"##,
         )
