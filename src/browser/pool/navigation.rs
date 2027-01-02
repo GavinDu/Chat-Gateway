@@ -266,8 +266,16 @@ pub(crate) fn thread_id_from_url(url: &str) -> Option<String> {
             }
         }
     }
-    // Gemini conversations are /app/<id>. Bare /app is the fresh landing.
-    if let Some(rest) = path.strip_prefix("/app/") {
+    // Gemini conversations are /app/<id> or /u/<slot>/app/<id>. Bare /app is
+    // the fresh landing.
+    if let Some(index) = path.find("/app/") {
+        let id = path[index + 5..].trim_matches('/');
+        if !id.is_empty() && !id.contains('/') {
+            return Some(id.to_owned());
+        }
+    }
+    // Meta AI conversations are addressed as /prompt/<id>.
+    if let Some(rest) = path.strip_prefix("/prompt/") {
         let id = rest.trim_matches('/');
         if !id.is_empty() && !id.contains('/') {
             return Some(id.to_owned());
@@ -687,7 +695,14 @@ pub(super) async fn try_in_page_new_chat(
         return Err("selector_missing");
     }
     if providers::common::click_first(page, &new_chat).is_err() {
-        return Err("selector_missing");
+        // A collapsed Lumo sidebar hides the New chat button. The shortcut
+        // still starts a new chat, so a missing visible control is not final.
+        if adapter.name() != "lumo" {
+            return Err("selector_missing");
+        }
+        let _ = page.evaluate(
+            "document.dispatchEvent(new KeyboardEvent('keydown', {key:'j', code:'KeyJ', metaKey:true, ctrlKey:true, bubbles:true}))",
+        );
     }
     let mut action = "click";
     let deadline = tokio::time::Instant::now() + timeout;
@@ -699,16 +714,19 @@ pub(super) async fn try_in_page_new_chat(
         }
         let (actual, mut snapshot) =
             current_reset_snapshot(page, adapter, &previous_url, login_url);
-        snapshot.allow_stale_dom = true;
+        // ChatGPT may keep stale transcript nodes. Gemini must leave the old
+        // /app/<id> route and clear its turns before the reset counts.
+        snapshot.allow_stale_dom = adapter.name() != "gemini";
         let ready = fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)).is_ok()
-            && client_conversation_cleared(page, adapter.name());
+            && client_conversation_cleared(page, adapter.name())
+            && (adapter.name() != "gemini" || leftover_turn_count(page, "gemini") == 0);
         if ready {
             return Ok(reset_report(page, adapter.name(), "in_page_click", action));
         }
         if tokio::time::Instant::now() >= deadline {
             let (actual, mut snapshot) =
                 current_reset_snapshot(page, adapter, &previous_url, login_url);
-            snapshot.allow_stale_dom = true;
+            snapshot.allow_stale_dom = adapter.name() != "gemini";
             return Err(fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot))
                 .err()
                 .unwrap_or("conversation_uncleared"));
@@ -716,9 +734,12 @@ pub(super) async fn try_in_page_new_chat(
         if !tried_shortcut {
             tried_shortcut = true;
             action = "shortcut";
-            let _ = page.evaluate(
-                "document.dispatchEvent(new KeyboardEvent('keydown', {key:'o', code:'KeyO', metaKey:true, ctrlKey:true, shiftKey:true, bubbles:true}))",
-            );
+            let shortcut = if adapter.name() == "lumo" {
+                "document.dispatchEvent(new KeyboardEvent('keydown', {key:'j', code:'KeyJ', metaKey:true, ctrlKey:true, bubbles:true}))"
+            } else {
+                "document.dispatchEvent(new KeyboardEvent('keydown', {key:'o', code:'KeyO', metaKey:true, ctrlKey:true, shiftKey:true, bubbles:true}))"
+            };
+            let _ = page.evaluate(shortcut);
         } else if !tried_sidebar {
             tried_sidebar = true;
             action = "sidebar";
@@ -760,7 +781,7 @@ pub(crate) fn conversation_gate_result(page: &obscura_core::Page) -> (bool, bool
 
 pub(crate) fn conversation_gate_metadata(page: &obscura_core::Page) -> serde_json::Value {
     page.evaluate(
-        "(() => { const gate = window.__cgConversationGate || {}; return JSON.stringify(gate.meta || null); })()",
+        "(() => { const gate = window.__cgConversationGate || {}; const meta = gate.meta || {}; if (gate.responseConversationId) meta.responseConversationId = gate.responseConversationId; return JSON.stringify(gate.meta ? meta : null); })()",
     )
     .as_str()
     .and_then(|text| serde_json::from_str(text).ok())
@@ -1111,6 +1132,27 @@ mod fresh_chat_reset_tests {
         );
     }
 
+    #[tokio::test]
+    async fn gemini_reset_requires_the_old_turns_to_clear() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <a data-test-id="new-chat-button" href="#">New chat</a>
+            <model-response>CANARY-LEAK</model-response>
+            <div contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = adapter_for("gemini", crate::providers::Provider::Gemini);
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://gemini.google.com/app",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+    }
+
     async fn assert_provider_leak_fails_closed(
         provider_name: &str,
         provider: crate::providers::Provider,
@@ -1159,10 +1201,7 @@ mod fresh_chat_reset_tests {
 
     #[tokio::test]
     async fn gemini_leaky_new_chat_fails_closed() {
-        assert_provider_leak_fails_closed(
-            "gemini",
-            crate::providers::Provider::Gemini,
-            "https://gemini.google.com/app",
+        let mut page = fixture_page(
             r##"<html><body>
             <a data-test-id="new-chat-button" href="#">New chat</a>
             <model-response>CANARY-LEAK</model-response>
@@ -1170,6 +1209,15 @@ mod fresh_chat_reset_tests {
             </body></html>"##,
         )
         .await;
+        let adapter = adapter_for("gemini", crate::providers::Provider::Gemini);
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://gemini.google.com/app",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert!(outcome.is_err(), "{outcome:?}");
     }
 
     #[tokio::test]
@@ -1455,6 +1503,44 @@ mod fresh_chat_reset_tests {
             Some("new")
         );
         assert!(meta.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn conversation_ids_include_gemini_slot_and_meta_prompt_urls() {
+        assert_eq!(
+            super::thread_id_from_url("https://gemini.google.com/u/0/app/thread-g").as_deref(),
+            Some("thread-g")
+        );
+        assert_eq!(
+            super::thread_id_from_url("https://www.meta.ai/prompt/thread-m").as_deref(),
+            Some("thread-m")
+        );
+        assert_eq!(
+            super::thread_id_from_url("https://lumo.proton.me/u/0/c/thread-l").as_deref(),
+            Some("thread-l")
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_gate_reads_f_req_and_rejects_the_previous_conversation() {
+        let mut page = fixture_page("<html><body></body></html>").await;
+        page.evaluate(include_str!("conversation_gate.js"));
+        super::arm_conversation_gate(&page, Some("old-gemini"), false);
+        let _ = page.evaluate(
+            "fetch('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', {method:'POST', body: 'f.req=' + encodeURIComponent(JSON.stringify(['old-gemini']))}).then(() => 'sent', () => 'blocked')",
+        );
+        crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(50)).await;
+        let (blocked, saw_send, request_new, _) = super::conversation_gate_result(&page);
+        assert!(blocked && saw_send && !request_new);
+        let meta = super::conversation_gate_metadata(&page);
+        assert_eq!(
+            meta.get("endpoint").and_then(|v| v.as_str()),
+            Some("gemini_stream")
+        );
+        assert_eq!(
+            meta.get("previousIdPresent").and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 
     #[tokio::test]
