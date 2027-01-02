@@ -21,6 +21,7 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
                 "leak_blocked": False,
                 "pre_reset_conversation_id": "old",
                 "post_submit_conversation_id": "new",
+                "pre_submit_leftover_turns": 0,
                 "post_response_user_turns": 2,
             },
             "token-a",
@@ -82,6 +83,22 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
         ok, reason = canary.judge(424, {"page_leak": False})
         self.assertFalse(ok)
         self.assertEqual(reason, "delivery_unknown")
+
+    def test_leftover_turns_before_submit_fail(self):
+        ok, reason = canary.judge(
+            200,
+            {
+                "fresh_chat": True,
+                "reset_method": "in_page_new_chat",
+                "request_new_conversation": True,
+                "pre_submit_leftover_turns": 2,
+                "post_submit_conversation_id": "new",
+            },
+            "token-a",
+            "token-a",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "leftover_turns")
 
 
 if __name__ == "__main__":

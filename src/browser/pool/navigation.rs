@@ -186,9 +186,6 @@ pub(super) struct FreshChatResetSnapshot<'a> {
     pub leftover_turn_count: usize,
     pub turn_probe_ok: bool,
     pub empty_state_marker: bool,
-    /// After a New chat click, leftover transcript nodes are diagnostic.
-    /// The send-request gate decides leakage.
-    pub allow_stale_dom: bool,
 }
 
 /// Fail-closed verifier for an in-page new-chat reset. A data: fixture URL
@@ -200,18 +197,16 @@ pub(super) fn fresh_chat_reset_ready(
     if !snapshot.turn_probe_ok {
         return Err("turn_probe_failed");
     }
-    if !snapshot.allow_stale_dom {
-        if snapshot.leftover_turn_count > 0 {
-            return Err("prior_turn");
-        }
-        if snapshot.response_count > 0 || snapshot.populated_count > 0 {
-            return Err("prior_response");
-        }
-        if snapshot.user_turn_count > 0 {
-            return Err("prior_user_turn");
-        }
+    if snapshot.leftover_turn_count > 0 {
+        return Err("prior_turn");
     }
-    if !snapshot.empty_state_marker && !snapshot.allow_stale_dom {
+    if snapshot.response_count > 0 || snapshot.populated_count > 0 {
+        return Err("prior_response");
+    }
+    if snapshot.user_turn_count > 0 {
+        return Err("prior_user_turn");
+    }
+    if !snapshot.empty_state_marker {
         return Err("empty_state_unknown");
     }
     if !snapshot.composer_ready {
@@ -630,7 +625,6 @@ fn current_reset_snapshot<'a>(
         leftover_turn_count,
         turn_probe_ok,
         empty_state_marker,
-        allow_stale_dom: false,
     };
     (actual, snapshot)
 }
@@ -737,11 +731,10 @@ pub(super) async fn try_in_page_new_chat(
         if !composer_is_empty(page, &inputs) {
             clear_composer_draft(page, &inputs);
         }
-        let (actual, mut snapshot) =
-            current_reset_snapshot(page, adapter, &previous_url, login_url);
-        // ChatGPT may keep stale transcript nodes. Gemini must leave the old
-        // /app/<id> route and clear its turns before the reset counts.
-        snapshot.allow_stale_dom = adapter.name() != "gemini";
+        let (actual, snapshot) = current_reset_snapshot(page, adapter, &previous_url, login_url);
+        // A reset is accepted only when leftover turns are gone. ChatGPT home
+        // preview nodes are excluded from the leftover count; every other
+        // remaining turn fails closed so the caller can cold-navigate.
         if adapter.name() == "gemini" && gemini_dialog_open(page) && !confirmed_dialog {
             confirmed_dialog = true;
             let _ = providers::common::click_first(
@@ -760,9 +753,8 @@ pub(super) async fn try_in_page_new_chat(
             return Ok(reset_report(page, adapter.name(), "in_page_click", action));
         }
         if tokio::time::Instant::now() >= deadline {
-            let (actual, mut snapshot) =
+            let (actual, snapshot) =
                 current_reset_snapshot(page, adapter, &previous_url, login_url);
-            snapshot.allow_stale_dom = adapter.name() != "gemini";
             return Err(fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot))
                 .err()
                 .unwrap_or("conversation_uncleared"));
@@ -911,7 +903,6 @@ mod fresh_chat_reset_tests {
             leftover_turn_count: 0,
             turn_probe_ok: true,
             empty_state_marker: true,
-            allow_stale_dom: false,
         }
     }
 
@@ -964,8 +955,6 @@ mod fresh_chat_reset_tests {
         let mut leftover_turns = clean();
         leftover_turns.leftover_turn_count = 1;
         assert_eq!(fresh_chat_reset_ready(leftover_turns), Err("prior_turn"));
-        leftover_turns.allow_stale_dom = true;
-        assert_eq!(fresh_chat_reset_ready(leftover_turns), Ok(()));
         let mut probe_failed = clean();
         probe_failed.turn_probe_ok = false;
         assert_eq!(
@@ -1089,10 +1078,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(
-            outcome.as_ref().map(|reset| reset.method),
-            Ok("in_page_click")
-        );
+        assert!(outcome.is_err(), "{outcome:?}");
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1210,11 +1196,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(
-            outcome.as_ref().map(|reset| reset.method),
-            Ok("in_page_click"),
-            "{provider_name}"
-        );
+        assert!(outcome.is_err(), "{provider_name}: {outcome:?}");
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1398,10 +1380,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(
-            outcome.as_ref().map(|reset| reset.method),
-            Ok("in_page_click")
-        );
+        assert!(outcome.is_err(), "{outcome:?}");
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1500,7 +1479,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("composer_missing"));
+        assert_eq!(outcome, Err("empty_state_unknown"));
     }
 
     #[tokio::test]
@@ -1520,6 +1499,41 @@ mod fresh_chat_reset_tests {
         .await;
         assert_eq!(super::response_turn_counts(&page, "chatgpt").0, 1);
         assert_eq!(super::leftover_turn_count(&page, "chatgpt"), 1);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_home_preview_does_not_block_a_clean_reset() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <button data-initial-home-action="new-chat" onclick="
+                document.querySelectorAll('[data-turn-key]').forEach(n => n.remove());
+                history.pushState({}, '', '/');
+                ">New chat</button>
+            <div id="pending-home-preview">
+              <div data-user-message-bubble>
+                <h4 data-conversation-role="user">You</h4>
+              </div>
+            </div>
+            <div data-turn-key="a1" data-transcript-key="assistant-message-1">
+              <h4 data-conversation-role="assistant">old answer</h4>
+            </div>
+            <div id="prompt-textarea" contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click")
+        );
+        assert_eq!(super::leftover_turn_count(&page, "chatgpt"), 0);
     }
 
     #[tokio::test]
@@ -1665,7 +1679,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Err("composer_missing"));
+        assert_eq!(outcome, Err("empty_state_unknown"));
     }
 
     #[tokio::test]

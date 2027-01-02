@@ -69,6 +69,9 @@ def judge(status: int, attrs: dict, answer: str = "", token: str = "") -> tuple[
         return False, "browser_setup_missing"
     if attrs.get("leak_blocked") is True or attrs.get("page_leak") is True:
         return False, "leak_blocked" if attrs.get("leak_blocked") else "page_leak"
+    leftover = attrs.get("pre_submit_leftover_turns")
+    if leftover not in (None, 0):
+        return False, "leftover_turns"
     if attrs.get("fresh_chat") is True:
         if attrs.get("reset_method") == "in_page_new_chat" and attrs.get("request_new_conversation") is not True:
             return False, "request_not_new"
