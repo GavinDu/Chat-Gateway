@@ -24,6 +24,7 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         permit,
         receiver: mut rx,
         thread_observation,
+        browser_setup,
         first_chunk,
         diagnostics,
         diagnostic_epoch,
@@ -202,6 +203,14 @@ pub(super) fn streamed_provider_response(attempt: StreamingAttempt) -> Response 
         record_tool_turn(&state_c, &provider_c, tools.as_ref(), tool_nudge.is_some(), nudge_kept, &collected.content);
         let followed_up = follow_ups_sent > 0 || nudged;
         diagnostics.reducer_finished();
+        super::record_browser_setup(
+            &state_c.audit,
+            &request_id_c,
+            &provider_c,
+            Some(&diagnostics.attempt_id().to_string()),
+            browser_setup,
+        )
+        .await;
         let full = collected.content;
         let ttft_ms = collected
             .first_event_elapsed

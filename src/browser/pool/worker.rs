@@ -2616,6 +2616,11 @@ pub(super) fn browser_thread(
                                     .is_none()
                                     .then(|| navigation::thread_id_from_url(&page.url()))
                                     .flatten();
+                                setup.timing.fresh_chat = thread_url.is_none();
+                                setup.timing.pre_reset_conversation_id = pre_reset_thread_id.clone();
+                                if let Some(previous) = pre_reset_thread_id.as_deref() {
+                                    page.remember_conversation_id(previous);
+                                }
                                 if thread_url.is_none()
                                     && !just_opened
                                     && warm_pages.in_page_new_chat_for(provider.name())
@@ -2631,9 +2636,28 @@ pub(super) fn browser_thread(
                                     setup.timing.reset_ms = elapsed_ms(reset_started);
                                     match reset {
                                         Ok(_) => {
-                                            setup.timing.reset_method = Some("in_page_new_chat");
-                                            needs_navigation = false;
-                                            trace.record("in_page_new_chat_returned", page_id);
+                                            // React can remount the home composer after the
+                                            // click. Re-query it before any prompt is typed.
+                                            providers::common::drive_page(
+                                                &mut page,
+                                                Duration::from_millis(150),
+                                            )
+                                            .await;
+                                            let rebound = providers::common::visible_composer_exists(
+                                                &page,
+                                                &adapter.effective_selectors().input_refs(),
+                                            );
+                                            if rebound {
+                                                setup.timing.reset_method = Some("in_page_new_chat");
+                                                needs_navigation = false;
+                                                trace.record("in_page_new_chat_returned", page_id);
+                                            } else {
+                                                setup.timing.reset_method = Some("fallback");
+                                                setup.timing.reset_fallback_reason =
+                                                    Some("composer_unbound");
+                                                needs_navigation = true;
+                                                trace.record("in_page_new_chat_fallback", page_id);
+                                            }
                                         }
                                         Err(reason) => {
                                             setup.timing.reset_method = Some("fallback");
@@ -2687,6 +2711,7 @@ pub(super) fn browser_thread(
                                 } else if setup.timing.reset_method.is_none() {
                                     setup.timing.reset_method = Some("none");
                                 }
+                                setup.timing.post_reset_path = navigation::audit_path(&page.url());
                                 let settle_started = Instant::now();
                                 if let Err(error) = providers::common::check_session(provider.name(), &page) {
                                     trace.record("session_precheck_failed", page_id);
@@ -2779,7 +2804,34 @@ pub(super) fn browser_thread(
                                 };
                                 drop(composer_timer);
                                 setup.timing.composer_ready_ms = elapsed_ms(composer_started);
-                                setup.finish();
+                                let mut composer = composer;
+                                if composer.is_err()
+                                    && setup.timing.reset_method == Some("in_page_new_chat")
+                                {
+                                    // Nothing has been typed yet. Reload the landing
+                                    // page and wait for a freshly bound composer.
+                                    setup.timing.reset_method = Some("fallback");
+                                    setup.timing.reset_fallback_reason = Some("composer_unbound");
+                                    setup.timing.navigated = true;
+                                    page.clear_bootstrap_403_before_navigation();
+                                    if navigation::navigate_provider_document(
+                                        &mut page,
+                                        target_url,
+                                        Duration::from_secs(30),
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        composer = providers::common::wait_for_selector(
+                                            &mut page,
+                                            &adapter.effective_selectors().input_refs(),
+                                            providers::common::COMPOSER_READY_TIMEOUT_MS,
+                                        )
+                                        .await;
+                                        setup.timing.post_reset_path =
+                                            navigation::audit_path(&page.url());
+                                    }
+                                }
                                 if let Err(error) = composer {
                                     trace.record("composer_wait_failed", page_id);
                                     // #2278: keep the page as it was when the wait
@@ -2860,6 +2912,24 @@ pub(super) fn browser_thread(
                                 // or generate a new saved provider session.
                                 if chunks.is_closed() { return; }
 
+                                let leftover_turns =
+                                    navigation::leftover_turn_count(&page, provider.name());
+                                let (_, leftover_by_selector) =
+                                    navigation::leftover_turn_counts(&page, provider.name());
+                                setup.timing.pre_submit_leftover_turns = leftover_turns;
+                                setup.timing.pre_submit_leftover_by_selector =
+                                    Some(leftover_by_selector);
+                                if setup.timing.fresh_chat && leftover_turns > 0 {
+                                    setup.timing.page_leak = true;
+                                    setup.timing.leak_suspected = true;
+                                    page.retire_on_drop();
+                                    let _ = chunks
+                                        .send(Err(anyhow::anyhow!("leak_suspected")))
+                                        .await;
+                                    setup.finish();
+                                    return;
+                                }
+
                                 // Observe completion while forwarding chunks. Only a
                                 // successful done chunk triggers a session snapshot;
                                 // expired/failed sends must never persist stale state.
@@ -2910,6 +2980,9 @@ pub(super) fn browser_thread(
                                                 .correlation
                                                 .map(|c| c.request_id.to_string()),
                                             pre_reset_thread_id: pre_reset_thread_id.clone(),
+                                            reset_landing_url: (setup.timing.reset_method
+                                                == Some("in_page_new_chat"))
+                                            .then(|| provider.login_url().to_owned()),
                                         },
                                         save_tx,
                                         &mut terminal_url,
@@ -2941,14 +3014,33 @@ pub(super) fn browser_thread(
                                     return;
                                 }
                                 trace.record("send_loop_returned", page_id);
+                                let post_submit_id = navigation::thread_id_from_url(&page.url());
+                                setup.timing.post_submit_conversation_id = post_submit_id.clone();
+                                let (user_turns, assistant_turns) =
+                                    navigation::response_turn_counts(&page, provider.name());
+                                setup.timing.post_response_user_turns = user_turns;
+                                setup.timing.post_response_assistant_turns = assistant_turns;
+                                let earlier = page.seen_conversation_ids().to_vec();
+                                setup.timing.page_leak = navigation::page_leak_detected(
+                                    setup.timing.fresh_chat,
+                                    &earlier,
+                                    post_submit_id.as_deref(),
+                                    user_turns,
+                                );
+                                if let Some(id) = post_submit_id.as_deref() {
+                                    page.remember_conversation_id(id);
+                                }
                                 if pre_reset_thread_id.as_deref().is_some_and(|previous| {
                                     navigation::thread_id_from_url(&page.url()).as_deref()
                                         == Some(previous)
-                                }) {
+                                }) || setup.timing.page_leak
+                                {
                                     setup.timing.leak_suspected = true;
+                                    setup.timing.page_leak = true;
                                     page.retire_on_drop();
                                     trace.record("leak_suspected", page_id);
                                 }
+                                setup.finish();
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.

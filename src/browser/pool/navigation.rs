@@ -240,7 +240,7 @@ fn previous_thread_still_visible(previous_url: &str, actual_url: &str) -> bool {
         || actual_url.contains(&previous_id)
 }
 
-pub(super) fn thread_id_from_url(url: &str) -> Option<String> {
+pub(crate) fn thread_id_from_url(url: &str) -> Option<String> {
     let uri = url.parse::<axum::http::Uri>().ok()?;
     let path = uri.path();
     if path.contains("/c/") {
@@ -318,6 +318,129 @@ fn user_turn_count(page: &obscura_core::Page, provider: &str) -> usize {
         .unwrap_or(0) as usize
 }
 
+/// Path only. Query strings and fragments stay out of audit spans.
+pub(crate) fn audit_path(url: &str) -> Option<String> {
+    let uri = url.parse::<axum::http::Uri>().ok()?;
+    let path = uri.path();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_owned())
+    }
+}
+
+pub(crate) fn leftover_turn_count(page: &obscura_core::Page, provider: &str) -> u64 {
+    let selector =
+        serde_json::to_string(leftover_turn_selector(provider)).unwrap_or_else(|_| "\"\"".into());
+    page.evaluate(&format!("document.querySelectorAll({selector}).length"))
+        .as_u64()
+        .or_else(|| {
+            page.evaluate(&format!("document.querySelectorAll({selector}).length"))
+                .as_f64()
+                .map(|n| n as u64)
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn leftover_turn_counts(page: &obscura_core::Page, provider: &str) -> (u64, String) {
+    let selectors: &[&str] = match provider {
+        "gemini" => &[
+            "user-query",
+            "model-response",
+            "section[data-test-id=\"model-response\"]",
+            "[data-test-id=\"user-query\"]",
+            ".user-query-container",
+        ],
+        "lumo" => &["div.user-msg-container", "div.assistant-msg-container"],
+        "metaai" => &[
+            "[data-testid=\"bot-message\"]",
+            "[data-testid=\"user-message\"]",
+            "div.prose",
+            "[data-message-author-role]",
+        ],
+        _ => &[
+            "[data-message-author-role]",
+            "[data-turn]",
+            "article[data-testid^=\"conversation-turn\"]",
+            "[data-testid^=\"conversation-turn\"]",
+            "[data-message-id]",
+        ],
+    };
+    let Ok(encoded) = serde_json::to_string(selectors) else {
+        return (0, String::new());
+    };
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const selectors = {encoded};
+            return selectors.map(selector => {{
+                try {{ return document.querySelectorAll(selector).length; }}
+                catch (_) {{ return -1; }}
+            }});
+        }})()"#
+    ));
+    let counts = value.as_array().cloned().unwrap_or_default();
+    let mut total = 0u64;
+    let mut parts = Vec::new();
+    for (selector, count) in selectors.iter().zip(counts.iter()) {
+        let n = count
+            .as_u64()
+            .or_else(|| count.as_f64().map(|v| v as u64))
+            .unwrap_or(0);
+        total = total.saturating_add(n);
+        parts.push(format!("{selector}={n}"));
+    }
+    (total, parts.join(","))
+}
+
+pub(crate) fn response_turn_counts(page: &obscura_core::Page, provider: &str) -> (u64, u64) {
+    let (user, assistant) = match provider {
+        "gemini" => (
+            "user-query, [data-test-id=\"user-query\"], .user-query-container",
+            "model-response, section[data-test-id=\"model-response\"]",
+        ),
+        "lumo" => ("div.user-msg-container", "div.assistant-msg-container"),
+        "metaai" => (
+            "[data-testid=\"user-message\"], [data-message-author-role=\"user\"], [data-turn=\"user\"]",
+            "[data-testid=\"bot-message\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
+        ),
+        _ => (
+            "[data-message-author-role=\"user\"], [data-testid=\"user-message\"], [data-turn=\"user\"], article[data-testid^=\"conversation-turn\"][data-turn=\"user\"]",
+            "[data-message-author-role=\"assistant\"], [data-turn=\"assistant\"], article[data-testid^=\"conversation-turn\"][data-turn=\"assistant\"]",
+        ),
+    };
+    let user_json = serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into());
+    let assistant_json = serde_json::to_string(assistant).unwrap_or_else(|_| "\"\"".into());
+    let value = page.evaluate(&format!(
+        "(() => [document.querySelectorAll({user_json}).length, document.querySelectorAll({assistant_json}).length])()"
+    ));
+    let user_count = value
+        .get(0)
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
+        .unwrap_or(0);
+    let assistant_count = value
+        .get(1)
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
+        .unwrap_or(0);
+    (user_count, assistant_count)
+}
+
+/// Fresh-chat leak: the submitted conversation reused an earlier id on this
+/// page, or the DOM still holds more than one user turn after the response.
+pub(crate) fn page_leak_detected(
+    fresh_chat: bool,
+    earlier_ids: &[String],
+    post_submit_id: Option<&str>,
+    post_response_user_turns: u64,
+) -> bool {
+    if !fresh_chat {
+        return false;
+    }
+    if post_submit_id.is_some_and(|id| earlier_ids.iter().any(|earlier| earlier == id)) {
+        return true;
+    }
+    post_response_user_turns > 1
+}
+
 fn leftover_turn_selector(provider: &str) -> &'static str {
     match provider {
         "gemini" => "user-query, model-response, section[data-test-id=\"model-response\"], [data-test-id=\"user-query\"], .user-query-container",
@@ -334,7 +457,10 @@ fn empty_state_selector(provider: &str) -> &'static str {
         }
         "lumo" => "textarea.composer",
         "metaai" => "div[contenteditable=\"true\"][role=\"textbox\"]",
-        _ => "#prompt-textarea, [data-testid=\"prompt-textarea\"], form[data-chatgpt-composer]",
+        // Current ChatGPT home/new-chat markup dropped #prompt-textarea.
+        // A visible home composer or ProseMirror editor is the positive
+        // empty-state marker; a missing match still fails closed.
+        _ => "#prompt-textarea, [data-testid=\"prompt-textarea\"], form[data-chatgpt-composer], form[data-composer-placement=\"home\"], [data-composer-markdown], div.ProseMirror[contenteditable=\"true\"][role=\"textbox\"]",
     }
 }
 
@@ -349,7 +475,9 @@ fn leftover_turn_probe(page: &obscura_core::Page, provider: &str) -> (bool, usiz
         r#"(() => {{
             try {{
                 const leftover = document.querySelectorAll({turns}).length;
-                const marker = !!document.querySelector({empty});
+                const marker = Array.from(document.querySelectorAll({empty})).some(el => {{
+                    try {{ return el.getClientRects().length > 0; }} catch (_) {{ return false; }}
+                }});
                 return {{ ok: true, leftover, marker }};
             }} catch (_) {{
                 return {{ ok: false, leftover: 0, marker: false }};
@@ -894,6 +1022,56 @@ mod fresh_chat_reset_tests {
             .as_str()
             .unwrap_or_default()
             .contains("CANARY-LEAK"));
+    }
+
+    #[tokio::test]
+    async fn chatgpt_home_prosemirror_counts_as_empty_state() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <button data-initial-home-action="new-chat" onclick="
+                document.querySelectorAll('[data-message-author-role]').forEach(n => n.remove());
+                document.body.insertAdjacentHTML('beforeend',
+                  '<form data-chatgpt-composer data-composer-placement=home><div class=ProseMirror contenteditable=true role=textbox data-composer-markdown></div></form>');
+            ">New chat</button>
+            <div data-message-author-role="assistant">old answer</div>
+            <form data-chatgpt-composer>
+              <div class="ProseMirror" contenteditable="true" role="textbox" data-composer-markdown></div>
+            </form>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(outcome, Ok("in_page_click"));
+    }
+
+    #[test]
+    fn page_leak_uses_conversation_ids_and_user_turns() {
+        assert!(!super::page_leak_detected(
+            true,
+            &["old".into()],
+            Some("new"),
+            1
+        ));
+        assert!(super::page_leak_detected(
+            true,
+            &["old".into()],
+            Some("old"),
+            1
+        ));
+        assert!(super::page_leak_detected(true, &[], Some("new"), 2));
+        assert!(!super::page_leak_detected(
+            false,
+            &["old".into()],
+            Some("old"),
+            4
+        ));
     }
 
     #[tokio::test]
