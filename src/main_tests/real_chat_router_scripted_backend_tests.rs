@@ -5825,6 +5825,7 @@ mod request_audit {
             assert!(setup["attrs"]["settle_ms"].as_u64().is_some());
             assert!(setup["attrs"]["composer_ready_ms"].as_u64().is_some());
             assert!(setup["attrs"]["account_check_ms"].as_u64().is_some());
+            assert!(setup["attrs"]["reset_ms"].as_u64().is_some());
             let setup_text = setup["attrs"].to_string();
             assert!(!setup_text.contains(prompt), "{setup_text}");
         }

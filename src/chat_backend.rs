@@ -195,6 +195,9 @@ pub struct BrowserSetupTiming {
     pub composer_ready_ms: u64,
     pub account_check_ms: u64,
     pub navigated: bool,
+    pub reset_method: Option<&'static str>,
+    pub reset_ms: u64,
+    pub reset_fallback_reason: Option<&'static str>,
 }
 
 impl BrowserSetupTiming {
@@ -215,6 +218,9 @@ impl BrowserSetupTiming {
             "composer_ready_ms": self.composer_ready_ms,
             "account_check_ms": self.account_check_ms,
             "navigated": self.navigated,
+            "reset_method": self.reset_method,
+            "reset_ms": self.reset_ms,
+            "reset_fallback_reason": self.reset_fallback_reason,
         })
     }
 }

@@ -290,6 +290,7 @@ pub struct SelectorSet {
     pub input: &'static [&'static str],
     pub send: &'static [&'static str],
     pub response: &'static [&'static str],
+    pub new_chat: &'static [&'static str],
     /// JS regex alternation used to filter discovered model labels.
     pub model_keywords: &'static str,
     /// Model-picker trigger→option pairs (Go's modelSelectors). Taken
@@ -307,6 +308,7 @@ pub struct EffectiveSelectorSet {
     pub input: Vec<String>,
     pub send: Vec<String>,
     pub response: Vec<String>,
+    pub new_chat: Vec<String>,
 }
 
 impl EffectiveSelectorSet {
@@ -321,6 +323,7 @@ impl EffectiveSelectorSet {
             input: collect(base.input, &overrides.input),
             send: collect(base.send, &overrides.send),
             response: collect(base.response, &overrides.response),
+            new_chat: collect(base.new_chat, &overrides.new_chat),
         }
     }
 
@@ -335,6 +338,9 @@ impl EffectiveSelectorSet {
     }
     pub fn picker_refs(&self) -> Vec<&str> {
         self.picker.iter().map(String::as_str).collect()
+    }
+    pub fn new_chat_refs(&self) -> Vec<&str> {
+        self.new_chat.iter().map(String::as_str).collect()
     }
     pub fn adapter_selectors(&self) -> crate::providers::AdapterSelectors {
         crate::providers::AdapterSelectors {
@@ -4938,6 +4944,7 @@ mod manus_unique_composer_tests {
             input: vec!["textarea".to_owned(), "#chat".to_owned()],
             send: vec!["#send".to_owned()],
             response: vec![],
+            new_chat: vec![],
         }
     }
 
@@ -8198,6 +8205,7 @@ mod perplexity_enter_fallback_tests {
             input: vec!["#ask".to_owned()],
             send: vec!["button[aria-label='Submit']".to_owned()],
             response: vec![],
+            new_chat: vec![],
         };
         let error = send_prompt("perplexity", &mut page, &set, "private fixture request")
             .await
@@ -8246,6 +8254,7 @@ mod perplexity_enter_fallback_tests {
             input: vec!["#ask".to_owned()],
             send: vec!["button[aria-label='Submit']".to_owned()],
             response: vec![],
+            new_chat: vec![],
         };
         send_prompt("perplexity", &mut page, &set, "private fixture request")
             .await

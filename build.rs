@@ -34,6 +34,8 @@ struct Roles {
     input: Vec<String>,
     send: Vec<String>,
     response: Vec<String>,
+    #[serde(default)]
+    new_chat: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -85,8 +87,9 @@ fn generate(file: &str, dom: &ProviderDom) -> String {
         ("INPUT", "input", &dom.selectors.input),
         ("SEND", "send", &dom.selectors.send),
         ("RESPONSE", "response", &dom.selectors.response),
+        ("NEW_CHAT", "new_chat", &dom.selectors.new_chat),
     ] {
-        let required = role != "picker";
+        let required = role != "picker" && role != "new_chat";
         writeln!(
             out,
             "pub const {name}: &[&str] = {};",

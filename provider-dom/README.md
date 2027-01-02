@@ -10,6 +10,7 @@ selectors:          # fallback lists, tried in order
   input: []         # the prompt composer
   send: []          # the send control (Enter is the fallback)
   response: []      # assistant reply roots
+  new_chat: []      # optional in-page New chat controls; empty skips the warm reset
 model_keywords: 'a|b'   # JS regex alternation filtering discovered model labels
 model_pairs:            # model menu trigger -> option selectors
   - trigger: '...'

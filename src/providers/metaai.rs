@@ -116,6 +116,7 @@ pub const SELECTORS: SelectorSet = SelectorSet {
     input: dom::INPUT,
     send: dom::SEND,
     response: dom::RESPONSE,
+    new_chat: dom::NEW_CHAT,
     model_keywords: dom::MODEL_KEYWORDS,
     model_pairs: dom::MODEL_PAIRS,
 };

@@ -171,6 +171,197 @@ providers:
     }
 }
 
+/// Content-free snapshot of whether a page is a clean fresh conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FreshChatResetSnapshot<'a> {
+    pub provider: &'a str,
+    pub actual_url: &'a str,
+    pub login_url: &'a str,
+    pub previous_url: &'a str,
+    pub composer_ready: bool,
+    pub composer_empty: bool,
+    pub response_count: usize,
+    pub populated_count: usize,
+    pub user_turn_count: usize,
+}
+
+/// Fail-closed verifier for an in-page new-chat reset. A data: fixture URL
+/// skips the HTTPS landing policy so offline SPA tests can exercise the DOM
+/// checks; production pages are always HTTPS provider origins.
+pub(super) fn fresh_chat_reset_ready(
+    snapshot: FreshChatResetSnapshot<'_>,
+) -> Result<(), &'static str> {
+    if snapshot.response_count > 0 || snapshot.populated_count > 0 {
+        return Err("prior_response");
+    }
+    if snapshot.user_turn_count > 0 {
+        return Err("prior_user_turn");
+    }
+    if !snapshot.composer_ready {
+        return Err("composer_missing");
+    }
+    if !snapshot.composer_empty {
+        return Err("composer_not_empty");
+    }
+    if previous_thread_still_visible(snapshot.previous_url, snapshot.actual_url) {
+        return Err("thread_unchanged");
+    }
+    if snapshot.actual_url.starts_with("data:") {
+        return Ok(());
+    }
+    if !landing_navigation_snapshot_ready(
+        snapshot.actual_url,
+        snapshot.login_url,
+        snapshot.provider,
+        snapshot.composer_ready,
+    ) {
+        return Err("route");
+    }
+    Ok(())
+}
+
+fn previous_thread_still_visible(previous_url: &str, actual_url: &str) -> bool {
+    let Some(previous_id) = thread_id_from_url(previous_url) else {
+        return false;
+    };
+    thread_id_from_url(actual_url).is_some_and(|actual_id| actual_id == previous_id)
+        || actual_url.contains(&previous_id)
+}
+
+fn thread_id_from_url(url: &str) -> Option<String> {
+    let uri = url.parse::<axum::http::Uri>().ok()?;
+    let path = uri.path();
+    if path.contains("/c/") {
+        if let Some(id) = path.rsplit("/c/").next() {
+            let id = id.trim_matches('/');
+            if !id.is_empty() {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn composer_is_empty(page: &obscura_core::Page, selectors: &[&str]) -> bool {
+    let Ok(selectors) = serde_json::to_string(selectors) else {
+        return false;
+    };
+    page.evaluate(&format!(
+        r#"(() => {{
+            for (const selector of {selectors}) {{
+                for (const input of document.querySelectorAll(selector)) {{
+                    if (input.getClientRects().length === 0) continue;
+                    const text = (input.value ?? input.innerText ?? input.textContent ?? '').trim();
+                    return text.length === 0;
+                }}
+            }}
+            return false;
+        }})()"#
+    ))
+    .as_bool()
+        == Some(true)
+}
+
+fn clear_composer_draft(page: &obscura_core::Page, selectors: &[&str]) {
+    let Ok(selectors) = serde_json::to_string(selectors) else {
+        return;
+    };
+    let _ = page.evaluate(&format!(
+        r#"(() => {{
+            for (const selector of {selectors}) {{
+                for (const input of document.querySelectorAll(selector)) {{
+                    if (input.getClientRects().length === 0) continue;
+                    if ('value' in input) input.value = '';
+                    if (input.isContentEditable) input.textContent = '';
+                    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    return true;
+                }}
+            }}
+            return false;
+        }})()"#
+    ));
+}
+
+fn user_turn_count(page: &obscura_core::Page) -> usize {
+    page.evaluate(
+        r#"document.querySelectorAll('[data-message-author-role="user"], [data-testid="user-message"]').length"#,
+    )
+    .as_u64()
+    .unwrap_or(0) as usize
+}
+
+fn current_reset_snapshot<'a>(
+    page: &'a obscura_core::Page,
+    adapter: &'a dyn providers::SiteAdapter,
+    previous_url: &'a str,
+    login_url: &'a str,
+) -> (String, FreshChatResetSnapshot<'a>) {
+    let actual = page.url();
+    let selectors = adapter.effective_selectors();
+    let inputs = selectors.input_refs();
+    let responses = selectors.response_refs();
+    let probe = providers::common::response_probe(page, &responses, false);
+    let snapshot = FreshChatResetSnapshot {
+        provider: adapter.name(),
+        actual_url: "",
+        login_url,
+        previous_url,
+        composer_ready: providers::common::visible_composer_exists(page, &inputs),
+        composer_empty: composer_is_empty(page, &inputs),
+        response_count: probe.count,
+        populated_count: probe.populated_count,
+        user_turn_count: user_turn_count(page),
+    };
+    (actual, snapshot)
+}
+
+fn snapshot_with_url<'a>(
+    actual: &'a str,
+    mut snapshot: FreshChatResetSnapshot<'a>,
+) -> FreshChatResetSnapshot<'a> {
+    snapshot.actual_url = actual;
+    snapshot
+}
+
+/// Try an in-page ChatGPT new-chat reset. Any failed check returns a closed
+/// reason so the caller can fall back to a full document navigation.
+pub(super) async fn try_in_page_new_chat(
+    page: &mut obscura_core::Page,
+    adapter: &dyn providers::SiteAdapter,
+    login_url: &str,
+    timeout: std::time::Duration,
+) -> Result<&'static str, &'static str> {
+    let previous_url = page.url();
+    let effective = adapter.effective_selectors();
+    let inputs = effective.input_refs();
+    if !composer_is_empty(page, &inputs) {
+        clear_composer_draft(page, &inputs);
+    }
+    let (actual, snapshot) = current_reset_snapshot(page, adapter, &previous_url, login_url);
+    if fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)).is_ok() {
+        return Ok("zero_click");
+    }
+    let new_chat = effective.new_chat_refs();
+    if new_chat.is_empty() {
+        return Err("selector_missing");
+    }
+    if providers::common::click_first(page, &new_chat).is_err() {
+        return Err("selector_missing");
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !composer_is_empty(page, &inputs) {
+            clear_composer_draft(page, &inputs);
+        }
+        let (actual, snapshot) = current_reset_snapshot(page, adapter, &previous_url, login_url);
+        match fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)) {
+            Ok(()) => return Ok("in_page_click"),
+            Err(reason) if tokio::time::Instant::now() >= deadline => return Err(reason),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+}
+
 /// Unlike assigning window.location through evaluate, goto actually consumes
 /// navigation work in the pinned browser and creates a fresh document.
 pub(super) async fn navigate_provider_document(
@@ -206,5 +397,142 @@ mod real_navigation_tests {
             serde_json::json!("undefined")
         );
         assert!(page.query_selector("#composer").is_some());
+    }
+}
+
+#[cfg(test)]
+mod fresh_chat_reset_tests {
+    use super::{fresh_chat_reset_ready, try_in_page_new_chat, FreshChatResetSnapshot};
+
+    fn clean() -> FreshChatResetSnapshot<'static> {
+        FreshChatResetSnapshot {
+            provider: "chatgpt",
+            actual_url: "https://chatgpt.com/",
+            login_url: "https://chatgpt.com/",
+            previous_url: "https://chatgpt.com/c/thread-a",
+            composer_ready: true,
+            composer_empty: true,
+            response_count: 0,
+            populated_count: 0,
+            user_turn_count: 0,
+        }
+    }
+
+    #[test]
+    fn fresh_reset_accepts_clean_landing_and_rejects_leakage() {
+        assert_eq!(fresh_chat_reset_ready(clean()), Ok(()));
+        let mut leftover = clean();
+        leftover.response_count = 1;
+        leftover.populated_count = 1;
+        assert_eq!(fresh_chat_reset_ready(leftover), Err("prior_response"));
+        let mut user = clean();
+        user.user_turn_count = 1;
+        assert_eq!(fresh_chat_reset_ready(user), Err("prior_user_turn"));
+        let mut draft = clean();
+        draft.composer_empty = false;
+        assert_eq!(fresh_chat_reset_ready(draft), Err("composer_not_empty"));
+        let mut stuck = clean();
+        stuck.actual_url = "https://chatgpt.com/c/thread-a";
+        assert_eq!(fresh_chat_reset_ready(stuck), Err("thread_unchanged"));
+        let mut missing = clean();
+        missing.composer_ready = false;
+        missing.composer_empty = false;
+        assert_eq!(fresh_chat_reset_ready(missing), Err("composer_missing"));
+    }
+
+    async fn fixture_page(html: &str) -> obscura_core::Page {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let mut page = browser.new_page().await.unwrap();
+        let encoded: String = html.bytes().map(|b| format!("%{b:02X}")).collect();
+        page.goto(&format!("data:text/html,{encoded}"))
+            .await
+            .unwrap();
+        page
+    }
+
+    fn chatgpt_adapter() -> std::sync::Arc<dyn crate::providers::SiteAdapter> {
+        let cfg: crate::config::AppConfig =
+            serde_yaml::from_str("providers:\n  - name: chatgpt\n").unwrap();
+        crate::providers::build_registry(&cfg)
+            .get(&crate::providers::Provider::ChatGPT)
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn in_page_new_chat_click_clears_prior_turns_without_goto() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <a data-testid="create-new-chat-button" href="#" onclick="
+                document.querySelectorAll('[data-message-author-role]').forEach(n => n.remove());
+                document.getElementById('prompt-textarea').textContent = '';
+                history.pushState({}, '', '/');
+                return false;">New chat</a>
+            <div data-message-author-role="user">old prompt</div>
+            <div data-message-author-role="assistant">old answer</div>
+            <div id="prompt-textarea" contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(outcome, Ok("in_page_click"));
+        assert!(page
+            .query_selector("[data-message-author-role='assistant']")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn leaky_new_chat_click_fails_closed() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <button data-testid="create-new-chat-button">New chat</button>
+            <div data-message-author-role="assistant">CANARY-LEAK</div>
+            <div id="prompt-textarea" contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(outcome, Err("prior_response"));
+        assert!(page
+            .evaluate("document.body.textContent")
+            .as_str()
+            .unwrap_or_default()
+            .contains("CANARY-LEAK"));
+    }
+
+    #[tokio::test]
+    async fn already_clean_landing_uses_zero_click_path() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <div id="prompt-textarea" contenteditable="true"></div>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(outcome, Ok("zero_click"));
     }
 }
