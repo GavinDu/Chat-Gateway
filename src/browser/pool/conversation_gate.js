@@ -18,8 +18,20 @@
     const text = String(url || '');
     return /\/backend-api\/(?:f\/)?conversation(?:$|[/?])/.test(text)
       || /StreamGenerate|BardChatUi|batchexecute/.test(text)
+      || /gemini\.google\.com/.test(text) && /f\.req|StreamGenerate|batchexecute|BardChatUi/.test(text)
       || /graphql/i.test(text)
       || /\/api\/.*(?:conversation|chat|completion)/i.test(text);
+  };
+  const endpointKind = (url) => {
+    const text = String(url || '');
+    if (/\/backend-api\/(?:f\/)?conversation/.test(text)) return 'chatgpt_conversation';
+    if (/StreamGenerate|BardChatUi|batchexecute|gemini\.google\.com/.test(text)) return 'gemini_stream';
+    if (/graphql/i.test(text)) return 'graphql';
+    return 'conversation_api';
+  };
+  const responseConversationId = (text) => {
+    const match = String(text || '').match(/"(?:conversation_id|conversationId|thread_id|threadId)"\s*:\s*"([^"]+)"/);
+    return match ? match[1] : '';
   };
   const chatgptSend = (url) => /\/backend-api\/(?:f\/)?conversation(?:$|[/?])/.test(String(url || ''));
   const freshRoot = () => {
@@ -40,6 +52,11 @@
     state.sawSend = true;
     const haystack = String(url || '') + '\n' + String(bodyText || '');
     const reused = !!(state.previous && haystack.includes(state.previous));
+    state.meta = Object.assign({}, state.meta || {}, {
+      endpoint: endpointKind(url),
+      previousIdPresent: reused,
+      sawFreq: /(?:^|[&?])f\.req=/.test(String(bodyText || '')) || String(bodyText || '').includes('f.req'),
+    });
     if (!reused) {
       state.blocked = false;
       state.requestNew = true;
@@ -81,11 +98,13 @@
           }
         }
       }
-      if (state.previous && text.includes(state.previous)) conversation = 'old';
-      else if (/"conversation_id"\s*:\s*"[^"]+"/.test(text)) conversation = 'new';
+      const responseId = responseConversationId(text);
+      if (state.previous && (text.includes(state.previous) || responseId === state.previous)) conversation = 'old';
+      else if (responseId || /"conversation_id"\s*:\s*"[^"]+"/.test(text)) conversation = 'new';
       parent = /"parent_message_id"\s*:/.test(text) || /parent_message_id/.test(String(url));
+      state.responseConversationId = responseId;
     } catch (_) {}
-    state.meta = {
+    state.meta = Object.assign({}, state.meta || {}, {
       status: response.status || 0,
       contentType: String((response.headers && response.headers.get && response.headers.get('content-type')) || ''),
       bytes,
@@ -94,10 +113,14 @@
       parent,
       rewritten: !!state.rewritten,
       blocked: !!state.blocked,
-    };
+      responseConversationId: state.responseConversationId || '',
+    });
   };
   const readBody = async (input, init) => {
     if (init && typeof init.body === 'string') return init.body;
+    if (init && init.body && typeof init.body.toString === 'function' && typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) {
+      return init.body.toString();
+    }
     if (typeof Request !== 'undefined' && input instanceof Request) {
       try { return await input.clone().text(); } catch (_) { return ''; }
     }

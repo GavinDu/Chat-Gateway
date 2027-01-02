@@ -217,6 +217,8 @@ pub struct BrowserSetupTiming {
     pub reset_action: Option<&'static str>,
     pub dom_cleared: bool,
     pub request_rewritten: bool,
+    pub request_endpoint: Option<String>,
+    pub request_previous_id_present: bool,
 }
 
 impl BrowserSetupTiming {
@@ -255,6 +257,8 @@ impl BrowserSetupTiming {
             "reset_action": self.reset_action,
             "dom_cleared": self.dom_cleared,
             "request_rewritten": self.request_rewritten,
+            "request_endpoint": self.request_endpoint,
+            "request_previous_id_present": self.request_previous_id_present,
         })
     }
 }

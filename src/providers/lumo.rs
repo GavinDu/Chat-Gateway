@@ -63,6 +63,17 @@ impl SiteAdapter for LumoAdapter {
             page,
             &SELECTORS.effective(&self.cfg.selectors).response_refs(),
         )
+        .and_then(|text| answer_without_status(&text))
+    }
+
+    fn response_probe(&self, page: &Page, check_body_challenge: bool) -> common::ResponseProbe {
+        let mut probe = common::response_probe(
+            page,
+            &self.effective_selectors().response_refs(),
+            check_body_challenge,
+        );
+        probe.text = probe.text.as_deref().and_then(answer_without_status);
+        probe
     }
 
     fn selectors(&self) -> AdapterSelectors {
@@ -73,6 +84,24 @@ impl SiteAdapter for LumoAdapter {
     }
     fn effective_selectors(&self) -> common::EffectiveSelectorSet {
         SELECTORS.effective(&self.cfg.selectors)
+    }
+}
+
+/// Thinking and tool-status labels are not the answer. A reply that is only
+/// one of these labels is still in progress.
+fn answer_without_status(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    let status = first.starts_with("Worked through your question")
+        || first.starts_with("Thought this through");
+    if !status {
+        return Some(text.trim().to_owned());
+    }
+    let rest = lines.collect::<Vec<_>>().join("\n");
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest)
     }
 }
 
@@ -272,9 +301,23 @@ mod slot_tests {
 #[cfg(test)]
 mod limit_tests {
     use super::{
-        is_limits_response, limit_check, limits_state, LIMIT_AVAILABLE, LIMIT_UNKNOWN,
-        LIMIT_USED_UP,
+        answer_without_status, is_limits_response, limit_check, limits_state, LIMIT_AVAILABLE,
+        LIMIT_UNKNOWN, LIMIT_USED_UP,
     };
+
+    #[test]
+    fn thinking_status_labels_are_not_the_answer() {
+        assert_eq!(answer_without_status("Worked through your question"), None);
+        assert_eq!(answer_without_status("Thought this through"), None);
+        assert_eq!(
+            answer_without_status("Worked through your question\nThe token is abc."),
+            Some("The token is abc.".into())
+        );
+        assert_eq!(
+            answer_without_status("The token is abc."),
+            Some("The token is abc.".into())
+        );
+    }
     use crate::providers::common::ProviderUsageLimitedError;
 
     #[test]

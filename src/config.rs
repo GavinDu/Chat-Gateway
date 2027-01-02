@@ -278,6 +278,15 @@ pub struct WarmPagesConfig {
     /// in-page reset; set false to block that send instead.
     #[serde(default = "default_true")]
     pub in_page_rewrite_new_conversation: bool,
+    /// In-page New chat reuses allowed on one page before the next fresh chat
+    /// uses a full navigation. `0` disables this cap. Separate from
+    /// `max_reuses_per_page`, which recycles the page entirely.
+    #[serde(default = "default_in_page_reuse_cap")]
+    pub in_page_reuse_cap: u64,
+    /// Recycle a warm page when this many transcript turns are still mounted.
+    /// `0` disables the weight check.
+    #[serde(default = "default_max_transcript_turns")]
+    pub max_transcript_turns: u64,
 }
 
 impl Default for WarmPagesConfig {
@@ -291,6 +300,8 @@ impl Default for WarmPagesConfig {
             new_chat_timeout_ms: default_new_chat_timeout_ms(),
             account_check_ttl_secs: default_account_check_ttl_secs(),
             in_page_rewrite_new_conversation: true,
+            in_page_reuse_cap: default_in_page_reuse_cap(),
+            max_transcript_turns: default_max_transcript_turns(),
         }
     }
 }
@@ -341,6 +352,14 @@ fn default_dedicated_provider_threads() -> Vec<String> {
 
 fn default_max_reuses_per_page() -> u64 {
     50
+}
+
+fn default_in_page_reuse_cap() -> u64 {
+    3
+}
+
+fn default_max_transcript_turns() -> u64 {
+    12
 }
 
 fn default_max_page_age_secs() -> u64 {
@@ -653,6 +672,16 @@ impl AppConfig {
         if self.obscura.warm_pages.idle_ttl_secs > 604_800 {
             anyhow::bail!(
                 "obscura.warm_pages.idle_ttl_secs must be 0 (disabled) or at most 604800"
+            );
+        }
+        if self.obscura.warm_pages.in_page_reuse_cap > 10_000 {
+            anyhow::bail!(
+                "obscura.warm_pages.in_page_reuse_cap must be 0 (disabled) or at most 10000"
+            );
+        }
+        if self.obscura.warm_pages.max_transcript_turns > 10_000 {
+            anyhow::bail!(
+                "obscura.warm_pages.max_transcript_turns must be 0 (disabled) or at most 10000"
             );
         }
         if !(100..=15_000).contains(&self.obscura.warm_pages.new_chat_timeout_ms) {

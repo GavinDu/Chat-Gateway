@@ -2621,9 +2621,17 @@ pub(super) fn browser_thread(
                                 if let Some(previous) = pre_reset_thread_id.as_deref() {
                                     page.remember_conversation_id(previous);
                                 }
+                                let transcript_turns =
+                                    navigation::leftover_turn_count(&page, provider.name());
+                                let reuse_capped = warm_pages.in_page_reuse_cap > 0
+                                    && page.reuse_count() >= warm_pages.in_page_reuse_cap;
+                                let page_heavy = warm_pages.max_transcript_turns > 0
+                                    && transcript_turns > warm_pages.max_transcript_turns;
                                 if thread_url.is_none()
                                     && !just_opened
                                     && warm_pages.in_page_new_chat_for(provider.name())
+                                    && !reuse_capped
+                                    && !page_heavy
                                 {
                                     let reset_started = Instant::now();
                                     let reset = navigation::try_in_page_new_chat(
@@ -3034,8 +3042,24 @@ pub(super) fn browser_thread(
                                     return;
                                 }
                                 trace.record("send_loop_returned", page_id);
+                                let gate_meta = navigation::conversation_gate_metadata(&page);
+                                setup.timing.request_endpoint = gate_meta
+                                    .get("endpoint")
+                                    .and_then(|value| value.as_str())
+                                    .map(str::to_owned);
+                                setup.timing.request_previous_id_present = gate_meta
+                                    .get("previousIdPresent")
+                                    .and_then(|value| value.as_bool())
+                                    .unwrap_or(false);
                                 let post_submit_id = observed_conversation_id
                                     .clone()
+                                    .or_else(|| {
+                                        gate_meta
+                                            .get("responseConversationId")
+                                            .and_then(|value| value.as_str())
+                                            .filter(|id| !id.is_empty())
+                                            .map(str::to_owned)
+                                    })
                                     .or_else(|| navigation::thread_id_from_url(&page.url()))
                                     .or_else(|| {
                                         page.evaluate("location.pathname")

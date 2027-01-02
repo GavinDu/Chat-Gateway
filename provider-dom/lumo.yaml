@@ -10,9 +10,12 @@ selectors:
   send:
     - 'button.composer-submit-button__action'
   new_chat:
-    # Proton Lumo source: sidebar New chat button, then the homepage logo.
+    # Lumo 2 sidebar button keeps aria-label "New chat". The header control
+    # uses title "New chat" and a visually hidden label. Cmd/Ctrl+J is the
+    # shortcut when the sidebar control is collapsed.
     - 'button.sidebar-item-main-action[aria-label="New chat"]'
     - 'button[aria-label="New chat"]'
+    - 'button[title="New chat"]'
     - 'a.lumo-logo-link[aria-label="Go to Lumo homepage"]'
     - 'a.lumo-logo-link'
   response:

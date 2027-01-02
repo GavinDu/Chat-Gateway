@@ -102,6 +102,8 @@ obscura:
     new_chat_timeout_ms: 3000       # 100-15000; then cold navigation
     account_check_ttl_secs: 300     # skip a recent warm ChatGPT account check; 0 always checks
     in_page_rewrite_new_conversation: true  # rewrite a send that still names the previous chat
+    in_page_reuse_cap: 3            # full navigation after this many in-page reuses; 0 disables
+    max_transcript_turns: 12        # recycle when this many turns are still mounted; 0 disables
 # Conservative provider pacing defaults; adjust only within each provider's rules.
 providers:
   - name: qwen
