@@ -17,6 +17,9 @@ selectors:
     - 'button[aria-label="Send prompt"]'
     - 'form:has(textarea#mobile-composer-prompt[name="prompt"]) button[aria-label="Send message"]'
   new_chat:
+    # Live canary 2027-01-02: the current control is this button. Older
+    # test-id and aria-label selectors stay as fallbacks.
+    - 'button[data-initial-home-action="new-chat"]'
     - 'a[data-testid="create-new-chat-button"]'
     - 'button[data-testid="create-new-chat-button"]'
     - 'a[aria-label="New chat"]'

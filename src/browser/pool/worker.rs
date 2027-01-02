@@ -2614,7 +2614,6 @@ pub(super) fn browser_thread(
                                     );
                                 if thread_url.is_none()
                                     && !just_opened
-                                    && provider == Provider::ChatGPT
                                     && warm_pages.in_page_new_chat_for(provider.name())
                                 {
                                     let reset_started = Instant::now();

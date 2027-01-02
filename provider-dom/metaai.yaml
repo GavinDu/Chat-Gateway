@@ -12,6 +12,14 @@ selectors:
   send:
     - 'button[aria-label="Send"]'
     - 'button:has(svg[data-testid="send"])'
+  new_chat:
+    # Repo fixtures do not include the New chat control. These are the
+    # design and public-driver candidates; a miss falls back to navigation.
+    - 'a[data-testid="new-chat-button"]'
+    - 'button[data-testid="new-chat-button"]'
+    - 'a[aria-label="New chat"]'
+    - 'button[aria-label="New chat"]'
+    - 'a[href="/"]'
   response:
     - 'div[data-testid="bot-message"]'
     - 'div.message.assistant'

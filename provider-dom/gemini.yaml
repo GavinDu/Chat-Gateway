@@ -13,6 +13,14 @@ selectors:
   send:
     - 'button[aria-label="Send message"]'
     - 'button.send-button'
+  new_chat:
+    # Do not use side-nav-sparkle-button: current Gemini uses that control
+    # to open the sidebar, not to start a new chat.
+    - 'a[data-test-id="new-chat-button"]'
+    - '[data-test-id="new-chat-button"]'
+    - 'a[href="/app"][aria-label="New chat"]'
+    - 'button[aria-label="New chat"]'
+    - 'a[aria-label="New chat"]'
   response:
     # 2026-12 redesign (#2276): the reply body is the section's first div;
     # its sibling toolbar holds labelled buttons and must not be read.
