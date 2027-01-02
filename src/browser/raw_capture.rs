@@ -495,15 +495,33 @@ pub(crate) fn capture_structure_snapshot(
                 return { tag: node.tagName, attrs, children };
             };
             try {
-                return { path: location.pathname, tree: walk(document.documentElement, 0) };
+                return JSON.stringify({ path: location.pathname, tree: walk(document.documentElement, 0) });
             } catch (e) {
-                return { error: String(e) };
+                return JSON.stringify({ error: String(e) });
             }
         })()"#,
     );
+    let structure = structure
+        .as_str()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .unwrap_or(structure);
     sink.record_dom_snapshot(
         reason,
         &serde_json::json!({ "part": "structure", "value": structure }),
+    );
+}
+
+/// Content-free metadata for an in-page send. Never records bodies or text.
+pub(crate) fn capture_send_metadata(provider: Provider, meta: &serde_json::Value) {
+    if capture_dir().is_none() {
+        return;
+    }
+    let Some(sink) = RawCaptureSink::open(provider.name(), "http") else {
+        return;
+    };
+    sink.record_dom_snapshot(
+        "in_page_send",
+        &serde_json::json!({ "part": "send_metadata", "value": meta }),
     );
 }
 

@@ -631,12 +631,47 @@ fn snapshot_with_url<'a>(
 
 /// Try an in-page new-chat reset. Any failed check returns a closed
 /// reason so the caller can fall back to a full document navigation.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct InPageReset {
+    pub method: &'static str,
+    pub action: &'static str,
+    pub dom_cleared: bool,
+}
+
+fn reset_report(
+    page: &obscura_core::Page,
+    provider: &str,
+    method: &'static str,
+    action: &'static str,
+) -> InPageReset {
+    InPageReset {
+        method,
+        action,
+        dom_cleared: leftover_turn_count(page, provider) == 0,
+    }
+}
+
+fn client_conversation_cleared(page: &obscura_core::Page, provider: &str) -> bool {
+    if provider != "chatgpt" || page.url().starts_with("data:") {
+        return true;
+    }
+    let path_home = page
+        .url()
+        .parse::<axum::http::Uri>()
+        .ok()
+        .is_some_and(|uri| uri.path() == "/");
+    let current = page.evaluate(
+        "document.querySelector('a[href*=\"/c/\"][aria-current=\"page\"], nav a[aria-current=\"page\"][href*=\"/c/\"]') ? 'busy' : 'clear'",
+    );
+    path_home && current.as_str() == Some("clear")
+}
+
 pub(super) async fn try_in_page_new_chat(
     page: &mut obscura_core::Page,
     adapter: &dyn providers::SiteAdapter,
     login_url: &str,
     timeout: std::time::Duration,
-) -> Result<&'static str, &'static str> {
+) -> Result<InPageReset, &'static str> {
     let previous_url = page.url();
     let effective = adapter.effective_selectors();
     let inputs = effective.input_refs();
@@ -645,7 +680,7 @@ pub(super) async fn try_in_page_new_chat(
     }
     let (actual, snapshot) = current_reset_snapshot(page, adapter, &previous_url, login_url);
     if fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)).is_ok() {
-        return Ok("zero_click");
+        return Ok(reset_report(page, adapter.name(), "zero_click", "none"));
     }
     let new_chat = effective.new_chat_refs();
     if new_chat.is_empty() {
@@ -654,12 +689,10 @@ pub(super) async fn try_in_page_new_chat(
     if providers::common::click_first(page, &new_chat).is_err() {
         return Err("selector_missing");
     }
-    // ChatGPT's own new-chat shortcut. Harmless if the page ignores it.
-    let _ = page.evaluate(
-        "document.dispatchEvent(new KeyboardEvent('keydown', {key:'o', code:'KeyO', ctrlKey:true, shiftKey:true, bubbles:true}))",
-    );
+    let mut action = "click";
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut tried_aria = false;
+    let mut tried_shortcut = false;
+    let mut tried_sidebar = false;
     loop {
         if !composer_is_empty(page, &inputs) {
             clear_composer_draft(page, &inputs);
@@ -667,44 +700,71 @@ pub(super) async fn try_in_page_new_chat(
         let (actual, mut snapshot) =
             current_reset_snapshot(page, adapter, &previous_url, login_url);
         snapshot.allow_stale_dom = true;
-        match fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)) {
-            Ok(()) => return Ok("in_page_click"),
-            Err(reason) if tokio::time::Instant::now() >= deadline => return Err(reason),
-            Err(_) => {
-                if !tried_aria {
-                    tried_aria = true;
-                    let _ = providers::common::click_first(
-                        page,
-                        &[
-                            "[aria-label=\"New chat\"]",
-                            "button[aria-label=\"New chat\"]",
-                        ],
-                    );
-                }
-                // Drive timers, microtasks and animation frames so the SPA
-                // route transition can finish after the click.
-                providers::common::drive_page(page, std::time::Duration::from_millis(100)).await;
-            }
+        let ready = fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)).is_ok()
+            && client_conversation_cleared(page, adapter.name());
+        if ready {
+            return Ok(reset_report(page, adapter.name(), "in_page_click", action));
         }
+        if tokio::time::Instant::now() >= deadline {
+            let (actual, mut snapshot) =
+                current_reset_snapshot(page, adapter, &previous_url, login_url);
+            snapshot.allow_stale_dom = true;
+            return Err(fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot))
+                .err()
+                .unwrap_or("conversation_uncleared"));
+        }
+        if !tried_shortcut {
+            tried_shortcut = true;
+            action = "shortcut";
+            let _ = page.evaluate(
+                "document.dispatchEvent(new KeyboardEvent('keydown', {key:'o', code:'KeyO', metaKey:true, ctrlKey:true, shiftKey:true, bubbles:true}))",
+            );
+        } else if !tried_sidebar {
+            tried_sidebar = true;
+            action = "sidebar";
+            let _ = providers::common::click_first(
+                page,
+                &[
+                    "a[aria-label=\"New chat\"]",
+                    "button[aria-label=\"New chat\"]",
+                    "[aria-label=\"New chat\"]",
+                ],
+            );
+        }
+        providers::common::drive_page(page, std::time::Duration::from_millis(100)).await;
     }
 }
 
-pub(crate) fn arm_conversation_gate(page: &obscura_core::Page, previous: Option<&str>) {
+pub(crate) fn arm_conversation_gate(
+    page: &obscura_core::Page,
+    previous: Option<&str>,
+    rewrite: bool,
+) {
     let previous = serde_json::to_string(previous.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
     let _ = page.evaluate(&format!(
-        "(() => {{ const gate = window.__cgConversationGate; if (!gate) return false; gate.armed = true; gate.previous = {previous}; gate.blocked = false; gate.sawSend = false; gate.requestNew = false; return true; }})()"
+        "(() => {{ const gate = window.__cgConversationGate; if (!gate) return false; gate.armed = true; gate.previous = {previous}; gate.rewrite = {rewrite}; gate.blocked = false; gate.rewritten = false; gate.sawSend = false; gate.requestNew = false; gate.meta = null; return true; }})()"
     ));
 }
 
-pub(crate) fn conversation_gate_result(page: &obscura_core::Page) -> (bool, bool, bool) {
+pub(crate) fn conversation_gate_result(page: &obscura_core::Page) -> (bool, bool, bool, bool) {
     let value = page.evaluate(
-        "(() => { const gate = window.__cgConversationGate || {}; return { blocked: !!gate.blocked, sawSend: !!gate.sawSend, requestNew: !!gate.requestNew }; })()",
+        "(() => { const gate = window.__cgConversationGate || {}; return { blocked: !!gate.blocked, sawSend: !!gate.sawSend, requestNew: !!gate.requestNew, rewritten: !!gate.rewritten }; })()",
     );
     (
         value.get("blocked").and_then(|v| v.as_bool()) == Some(true),
         value.get("sawSend").and_then(|v| v.as_bool()) == Some(true),
         value.get("requestNew").and_then(|v| v.as_bool()) == Some(true),
+        value.get("rewritten").and_then(|v| v.as_bool()) == Some(true),
     )
+}
+
+pub(crate) fn conversation_gate_metadata(page: &obscura_core::Page) -> serde_json::Value {
+    page.evaluate(
+        "(() => { const gate = window.__cgConversationGate || {}; return JSON.stringify(gate.meta || null); })()",
+    )
+    .as_str()
+    .and_then(|text| serde_json::from_str(text).ok())
+    .unwrap_or(serde_json::Value::Null)
 }
 
 /// After New chat, drive layout until the hydrated home composer is visible.
@@ -941,7 +1001,10 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(800),
         )
         .await;
-        assert_eq!(outcome, Ok("in_page_click"));
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click")
+        );
         assert!(page
             .query_selector("[data-message-author-role='assistant']")
             .is_none());
@@ -965,7 +1028,10 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Ok("in_page_click"));
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click")
+        );
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -989,7 +1055,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Ok("zero_click"));
+        assert_eq!(outcome.as_ref().map(|reset| reset.method), Ok("zero_click"));
     }
 
     #[tokio::test]
@@ -1012,7 +1078,10 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(800),
         )
         .await;
-        assert_eq!(outcome, Ok("in_page_click"));
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click")
+        );
     }
 
     async fn assert_provider_reset(
@@ -1031,7 +1100,11 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(800),
         )
         .await;
-        assert_eq!(outcome, Ok("in_page_click"), "{provider_name}");
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click"),
+            "{provider_name}"
+        );
         assert!(
             page.query_selector(leftover_selector).is_none(),
             "{provider_name} leftover {leftover_selector}"
@@ -1053,7 +1126,11 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Ok("in_page_click"), "{provider_name}");
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click"),
+            "{provider_name}"
+        );
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1181,7 +1258,10 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert_eq!(outcome, Ok("in_page_click"));
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click")
+        );
         assert!(page
             .evaluate("document.body.textContent")
             .as_str()
@@ -1213,7 +1293,10 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(800),
         )
         .await;
-        assert_eq!(outcome, Ok("in_page_click"));
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.method),
+            Ok("in_page_click")
+        );
     }
 
     #[test]
@@ -1319,28 +1402,72 @@ mod fresh_chat_reset_tests {
     async fn conversation_gate_blocks_a_send_that_carries_the_previous_id() {
         let mut page = fixture_page("<html><body></body></html>").await;
         page.evaluate(include_str!("conversation_gate.js"));
-        super::arm_conversation_gate(&page, Some("old-thread"));
+        super::arm_conversation_gate(&page, Some("old-thread"), false);
         let _ = page.evaluate(
             "fetch('https://chatgpt.com/backend-api/f/conversation', {method:'POST', body: JSON.stringify({conversation_id:'old-thread'})}).then(() => 'sent', () => 'blocked')",
         );
         crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(50)).await;
-        let (was_blocked, saw_send, request_new) = super::conversation_gate_result(&page);
+        let (was_blocked, saw_send, request_new, rewritten) =
+            super::conversation_gate_result(&page);
         assert!(was_blocked, "old conversation id must be blocked");
         assert!(saw_send);
         assert!(!request_new);
+        assert!(!rewritten);
         for url in [
             "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
             "https://www.meta.ai/api/graphql",
             "https://lumo.proton.me/api/conversations/old-thread",
         ] {
-            super::arm_conversation_gate(&page, Some("old-thread"));
+            super::arm_conversation_gate(&page, Some("old-thread"), false);
             let _ = page.evaluate(&format!(
                 "fetch({url:?}, {{method:'POST', body: 'conversation old-thread'}}).then(() => 'sent', () => 'blocked')"
             ));
             crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(30)).await;
-            let (blocked, _, _) = super::conversation_gate_result(&page);
+            let (blocked, _, _, _) = super::conversation_gate_result(&page);
             assert!(blocked, "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn conversation_gate_rewrites_a_chatgpt_send_that_names_the_old_conversation() {
+        let mut page = fixture_page("<html><body></body></html>").await;
+        page.evaluate(
+            "globalThis.fetch = async (url, init) => { globalThis.sentBody = init && init.body; return new Response('data: {\"conversation_id\":\"fresh-thread\"}\\n', {status: 200, headers: {'content-type': 'text/event-stream'}}); }",
+        );
+        page.evaluate(include_str!("conversation_gate.js"));
+        super::arm_conversation_gate(&page, Some("old-thread"), true);
+        let _ = page.evaluate(
+            "fetch('https://chatgpt.com/backend-api/f/conversation', {method:'POST', body: JSON.stringify({conversation_id:'old-thread', parent_message_id:'old-parent', messages:[{id:'m'}]})})",
+        );
+        crate::providers::common::drive_page(&mut page, std::time::Duration::from_millis(80)).await;
+        let sent = page.evaluate("String(globalThis.sentBody || '')");
+        let sent = sent.as_str().unwrap_or_default();
+        assert!(!sent.contains("old-thread"), "{sent}");
+        assert!(sent.contains("\"conversation_id\":null"), "{sent}");
+        assert!(sent.contains("messages"), "{sent}");
+        let (_, _, request_new, rewritten) = super::conversation_gate_result(&page);
+        assert!(request_new);
+        assert!(rewritten);
+        let meta = super::conversation_gate_metadata(&page);
+        assert_eq!(meta.get("status").and_then(|v| v.as_u64()), Some(200));
+        assert_eq!(
+            meta.get("conversation").and_then(|v| v.as_str()),
+            Some("new")
+        );
+        assert!(meta.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn structure_snapshot_script_returns_json_text() {
+        let page =
+            fixture_page("<html><body><form data-chatgpt-composer=\"\"></form></body></html>")
+                .await;
+        let value = page.evaluate(
+            "JSON.stringify({ path: location.pathname, tree: { tag: document.documentElement.tagName } })",
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(value.as_str().expect("snapshot must be JSON text")).unwrap();
+        assert_eq!(parsed["tree"]["tag"], "HTML");
     }
 
     #[tokio::test]
