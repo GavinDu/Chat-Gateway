@@ -167,8 +167,10 @@ pages recycle after `obscura.warm_pages.max_reuses_per_page` (50),
 limit. A cheap health probe runs before reuse and falls back to a cold page
 open. Fresh chats still fully navigate unless
 `obscura.warm_pages.in_page_new_chat_enabled` is on and the provider is listed
-in `in_page_new_chat_providers`; a failed clean-reset check falls back to that
-same full navigation. Other enabled providers open
+in `in_page_new_chat_providers`; leftover conversation turns after the reset
+fail closed and fall back to that same full navigation. Qwen stays deferred.
+Meta AI stays ineligible until its transcript selectors can see a completed
+reply. The live canary model id for Meta AI is `meta-ai`. Other enabled providers open
 on demand; idle pages are evicted and restored from the encrypted session vault
 when needed. Browser-driving operations are serialized to bound transient heaps;
 chat admission waits use the configured provider queue timeout. The Docker

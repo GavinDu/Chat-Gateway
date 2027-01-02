@@ -69,6 +69,13 @@ def judge(status: int, attrs: dict, answer: str = "", token: str = "") -> tuple[
         return False, "browser_setup_missing"
     if attrs.get("leak_blocked") is True or attrs.get("page_leak") is True:
         return False, "leak_blocked" if attrs.get("leak_blocked") else "page_leak"
+    leftover = attrs.get("pre_submit_leftover_turns")
+    if leftover is None or leftover > 0:
+        return False, "leftover_turns"
+    user_turns = attrs.get("post_response_user_turns")
+    assistant_turns = attrs.get("post_response_assistant_turns")
+    if user_turns == 0 and assistant_turns == 0:
+        return False, "turn_probe_blind"
     if attrs.get("fresh_chat") is True:
         if attrs.get("reset_method") == "in_page_new_chat" and attrs.get("request_new_conversation") is not True:
             return False, "request_not_new"
@@ -86,10 +93,16 @@ def judge(status: int, attrs: dict, answer: str = "", token: str = "") -> tuple[
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=os.environ.get("CHAT_GATEWAY_URL", "http://127.0.0.1:8080"))
-    parser.add_argument("--model", default=os.environ.get("CANARY_CHATGPT_MODEL", "chatgpt"))
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("CANARY_CHATGPT_MODEL", "chatgpt"),
+        help="Model id: chatgpt, meta-ai, gemini, or lumo. metaai is accepted as an alias for meta-ai.",
+    )
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
+    if args.model == "metaai":
+        args.model = "meta-ai"
     api_key = os.environ.get("CHAT_GATEWAY_API_KEY", "")
     base = args.base_url.rstrip("/")
 

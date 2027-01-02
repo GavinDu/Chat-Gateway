@@ -40,6 +40,9 @@ pub(super) struct CachedProviderPage {
     in_page_reuses: u64,
     last_account_check_at: Option<Instant>,
     seen_conversation_ids: Vec<String>,
+    /// Set after a completed reply whose user and assistant turn counts were
+    /// both zero. A later leftover=0 cannot prove the transcript cleared.
+    turn_probe_blind: bool,
 }
 
 impl CachedProviderPage {
@@ -61,6 +64,7 @@ impl CachedProviderPage {
             in_page_reuses: 0,
             last_account_check_at: None,
             seen_conversation_ids: Vec::new(),
+            turn_probe_blind: false,
         }
     }
 
@@ -322,6 +326,7 @@ pub(super) struct PageLease {
     in_page_reuses: u64,
     last_account_check_at: Option<Instant>,
     seen_conversation_ids: Vec<String>,
+    turn_probe_blind: bool,
     return_to_cache: bool,
 }
 impl PageLease {
@@ -353,6 +358,7 @@ impl PageLease {
             in_page_reuses,
             last_account_check_at,
             seen_conversation_ids,
+            turn_probe_blind,
         } = cached;
         match Rc::try_unwrap(page) {
             Ok(page) => Ok(Self {
@@ -369,6 +375,7 @@ impl PageLease {
                 in_page_reuses,
                 last_account_check_at,
                 seen_conversation_ids,
+                turn_probe_blind,
                 return_to_cache: true,
             }),
             Err(page) => {
@@ -385,6 +392,7 @@ impl PageLease {
                         in_page_reuses,
                         last_account_check_at,
                         seen_conversation_ids,
+                        turn_probe_blind,
                     },
                     observed,
                 );
@@ -458,6 +466,14 @@ impl PageLease {
         if self.seen_conversation_ids.len() > 32 {
             self.seen_conversation_ids.remove(0);
         }
+    }
+
+    pub(super) fn turn_probe_blind(&self) -> bool {
+        self.turn_probe_blind
+    }
+
+    pub(super) fn note_turn_probe(&mut self, user_turns: u64, assistant_turns: u64) {
+        self.turn_probe_blind = user_turns == 0 && assistant_turns == 0;
     }
 
     pub(super) fn account_check_fresh(&self, ttl: std::time::Duration) -> bool {
@@ -540,6 +556,7 @@ impl Drop for PageLease {
                         in_page_reuses: self.in_page_reuses,
                         last_account_check_at: self.last_account_check_at,
                         seen_conversation_ids: self.seen_conversation_ids.clone(),
+                        turn_probe_blind: self.turn_probe_blind,
                     },
                     self.bootstrap_403.take(),
                 );

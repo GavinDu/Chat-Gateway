@@ -2630,6 +2630,7 @@ pub(super) fn browser_thread(
                                 if thread_url.is_none()
                                     && !just_opened
                                     && warm_pages.in_page_new_chat_for(provider.name())
+                                    && !page.turn_probe_blind()
                                     && !reuse_capped
                                     && !page_heavy
                                 {
@@ -2941,13 +2942,82 @@ pub(super) fn browser_thread(
                                     provider,
                                     &format!("before_submit:{request_tag}"),
                                 );
-                                let leftover_turns =
+                                let mut leftover_turns =
                                     navigation::leftover_turn_count(&page, provider.name());
                                 let (_, leftover_by_selector) =
                                     navigation::leftover_turn_counts(&page, provider.name());
                                 setup.timing.pre_submit_leftover_turns = leftover_turns;
                                 setup.timing.pre_submit_leftover_by_selector =
                                     Some(leftover_by_selector);
+                                // Isolation is fail-closed: leftover turns after an
+                                // in-page reset mean the previous conversation is
+                                // still mounted. Fall back to a full navigation
+                                // before typing or sending.
+                                if setup.timing.fresh_chat
+                                    && setup.timing.reset_method == Some("in_page_new_chat")
+                                    && leftover_turns > 0
+                                {
+                                    setup.timing.reset_method = Some("fallback");
+                                    setup.timing.reset_fallback_reason = Some("prior_turn");
+                                    setup.timing.navigated = true;
+                                    page.reset_in_page_reuses();
+                                    page.clear_bootstrap_403_before_navigation();
+                                    let Some(navigation) = send_unless_disconnected(
+                                        &chunks,
+                                        navigation::navigate_provider_document(
+                                            &mut page,
+                                            target_url,
+                                            Duration::from_secs(30),
+                                        ),
+                                    )
+                                    .await
+                                    else {
+                                        trace.record("navigation_consumer_closed", page_id);
+                                        return;
+                                    };
+                                    if let Err(error) = navigation {
+                                        trace.record("navigation_failed", page_id);
+                                        let _ = chunks.send(Err(error)).await;
+                                        return;
+                                    }
+                                    let Some(composer) = send_unless_disconnected(
+                                        &chunks,
+                                        providers::common::wait_for_selector(
+                                            &mut page,
+                                            &adapter.effective_selectors().input_refs(),
+                                            providers::common::COMPOSER_READY_TIMEOUT_MS,
+                                        ),
+                                    )
+                                    .await
+                                    else {
+                                        trace.record("composer_wait_consumer_closed", page_id);
+                                        return;
+                                    };
+                                    if let Err(error) = composer {
+                                        trace.record("composer_wait_failed", page_id);
+                                        let _ = chunks.send(Err(error)).await;
+                                        return;
+                                    }
+                                    leftover_turns =
+                                        navigation::leftover_turn_count(&page, provider.name());
+                                    let (_, leftover_by_selector) =
+                                        navigation::leftover_turn_counts(&page, provider.name());
+                                    setup.timing.pre_submit_leftover_turns = leftover_turns;
+                                    setup.timing.pre_submit_leftover_by_selector =
+                                        Some(leftover_by_selector);
+                                    setup.timing.post_reset_path =
+                                        navigation::audit_path(&page.url());
+                                    if leftover_turns > 0 {
+                                        page.retire_on_drop();
+                                        let _ = chunks
+                                            .send(Err(anyhow::anyhow!(
+                                                "fresh chat still shows prior conversation turns after navigation"
+                                            )))
+                                            .await;
+                                        return;
+                                    }
+                                    trace.record("in_page_new_chat_fallback", page_id);
+                                }
                                 if setup.timing.fresh_chat
                                     && setup.timing.reset_method == Some("in_page_new_chat")
                                 {
@@ -3083,6 +3153,7 @@ pub(super) fn browser_thread(
                                     navigation::response_turn_counts(&page, provider.name());
                                 setup.timing.post_response_user_turns = user_turns;
                                 setup.timing.post_response_assistant_turns = assistant_turns;
+                                page.note_turn_probe(user_turns, assistant_turns);
                                 let earlier = page.seen_conversation_ids().to_vec();
                                 let (blocked, saw_send, request_new, rewritten) =
                                     navigation::conversation_gate_result(&page);
@@ -3101,7 +3172,7 @@ pub(super) fn browser_thread(
                                         setup.timing.fresh_chat,
                                         &earlier,
                                         post_submit_id.as_deref(),
-                                        0,
+                                        user_turns,
                                     );
                                 if let Some(id) = post_submit_id.as_deref() {
                                     page.remember_conversation_id(id);
@@ -3120,6 +3191,14 @@ pub(super) fn browser_thread(
                                 // Save only after the send loop has finished and while
                                 // this provider's page lock is still held. A cancelled send
                                 // returns above without persisting a partial session.
+                                if setup.timing.leak_suspected {
+                                    if terminal.is_some() {
+                                        let _ = chunks
+                                            .send(Err(anyhow::anyhow!("leak_suspected")))
+                                            .await;
+                                    }
+                                    return;
+                                }
                                 if let Some(terminal) = terminal {
                                     // Capture before the terminal event is visible to HTTP, while
                                     // the original attempt still owns the worker page lock.
