@@ -1040,6 +1040,33 @@ fn reply_source_validation_blocked(
 
 /// The attempt's own completion stream was the provider's usage-limit
 /// notice (Qwen, #2217): no reply exists and the prompt was not served.
+fn reply_source_rate_limited(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> bool {
+    source
+        .and_then(|source| source.lock().ok().map(|source| source.rate_limited()))
+        .unwrap_or(false)
+}
+
+fn reply_source_started(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> bool {
+    source
+        .and_then(|source| source.lock().ok().map(|source| source.stream_started()))
+        .unwrap_or(false)
+}
+
+fn reply_source_conversation_id(
+    source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
+) -> Option<String> {
+    source.and_then(|source| {
+        source
+            .lock()
+            .ok()
+            .and_then(|source| source.conversation_id().map(str::to_owned))
+    })
+}
+
 fn reply_source_usage_limited(
     source: Option<&std::sync::Mutex<chatgpt::reply_stream::ReplyStream>>,
 ) -> bool {
@@ -1287,8 +1314,8 @@ fn fresh_response_turn_counts(provider: &str, page: &Page) -> (u64, u64) {
             "[data-testid=\"bot-message\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
         ),
         _ => (
-            "[data-message-author-role=\"user\"], [data-testid=\"user-message\"], [data-turn=\"user\"]",
-            "[data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
+            "[data-transcript-key^=\"user-message\"], [data-user-message-bubble], h4[data-conversation-role=\"user\"], [data-message-author-role=\"user\"], [data-turn=\"user\"]",
+            "[data-transcript-key^=\"assistant-message\"], h4[data-conversation-role=\"assistant\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
         ),
     };
     let user_json = serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into());
@@ -2473,6 +2500,7 @@ pub async fn run_send(
     chunks: mpsc::Sender<Result<ProviderChunk>>,
 ) {
     let mut terminal_url = None;
+    let mut observed_conversation_id = None;
     run_send_with_terminal_url(
         adapter,
         page,
@@ -2482,6 +2510,7 @@ pub async fn run_send(
         policy,
         chunks,
         &mut terminal_url,
+        &mut observed_conversation_id,
     )
     .await;
 }
@@ -2520,7 +2549,9 @@ pub(crate) async fn run_send_with_terminal_url(
     policy: ProviderSendPolicy,
     chunks: mpsc::Sender<Result<ProviderChunk>>,
     terminal_url: &mut Option<String>,
+    observed_conversation_id: &mut Option<String>,
 ) {
+    *observed_conversation_id = None;
     let metrics = policy.metrics.clone();
     let request_id_for_log = policy.request_id.clone();
     let provider_name = adapter.name().to_owned();
@@ -2551,6 +2582,7 @@ pub(crate) async fn run_send_with_terminal_url(
         let response_id = page.on_response(Arc::new(move |info, response| {
             if is_reply(&info.method, &info.url) {
                 if let Ok(mut source) = on_response.lock() {
+                    source.note_http_status(response.status);
                     if qwen {
                         source.qwen_response_finished(&response.body);
                     } else {
@@ -2574,6 +2606,7 @@ pub(crate) async fn run_send_with_terminal_url(
     )
     .await;
     if let Some((source, request_id, response_id)) = reply_source {
+        *observed_conversation_id = reply_source_conversation_id(Some(source.as_ref()));
         page.off_request(request_id);
         page.off_response(response_id);
         let calls = source
@@ -2812,6 +2845,18 @@ async fn run_send_loop(
     // not confirmed and the page still shows no new user turn and no new
     // conversation id, reload the landing page and submit once more so the
     // client does not receive delivery_unknown from the reset.
+    if reply_source_rate_limited(reply_source) {
+        let _ = chunks
+            .send(Err(anyhow::Error::new(common::ProviderUsageLimitedError)))
+            .await;
+        return;
+    }
+    if adapter.name() == "chatgpt"
+        && matches!(submission.as_ref(), Some(Ok(Err(error))) if error.is::<common::ProviderSubmissionUnacknowledgedError>())
+        && reply_source_started(reply_source)
+    {
+        submission = Some(Ok(Ok(())));
+    }
     if let (Some(Ok(Err(error))), Some(landing)) =
         (submission.as_ref(), reset_landing_url.as_deref())
     {

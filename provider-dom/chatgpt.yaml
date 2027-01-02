@@ -6,19 +6,24 @@ selectors:
     - 'text:button=ChatGPT'
     - 'div#model-switcher'
   input:
+    # Live ChatGPT 2027-01: ProseMirror inside the hydrated composer form.
+    # The unhydrated shell (pending textarea, home-feed composer) is not a match.
+    - 'form[data-chatgpt-composer] div[data-composer-input] div.ProseMirror[contenteditable="true"][role="textbox"][data-composer-markdown]'
+    - 'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"][data-composer-markdown]'
+    - 'form[data-composer-placement="home"] [data-composer-markdown][contenteditable="true"]'
+    - '[data-composer-markdown][contenteditable="true"][role="textbox"]'
+    - 'div.ProseMirror[contenteditable="true"][role="textbox"]'
     - '#prompt-textarea'
     - '[data-testid="prompt-textarea"]'
     - 'div#prompt-textarea[contenteditable="true"]'
     - 'textarea[data-id="root"]'
     - 'textarea#mobile-composer-prompt[name="prompt"]'
-    - 'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]'
-    # 2026 home/new-chat shell: ProseMirror editor, often without #prompt-textarea.
-    - 'form[data-composer-placement="home"] [data-composer-markdown][contenteditable="true"]'
-    - '[data-composer-markdown][contenteditable="true"][role="textbox"]'
-    - 'div.ProseMirror[contenteditable="true"][role="textbox"]'
   send:
+    # The primary action is Send only while the editor has text. Start Voice
+    # and Stop share the same slot and must not be clicked as Send.
+    - 'form[data-chatgpt-composer] [data-composer-primary-action][aria-label="Send"]'
+    - 'form[data-chatgpt-composer] button[type="submit"][aria-label="Send"]'
     - 'form[data-chatgpt-composer] button[aria-label="Send"]'
-    - 'form[data-chatgpt-composer] button[type="submit"]'
     - 'button[data-composer-submit]'
     - 'button[data-testid="send-button"]'
     - 'button[aria-label="Send prompt"]'
@@ -34,6 +39,8 @@ selectors:
     - 'nav a[href="/"]'
     - 'a[href="/"]'
   response:
+    - '[data-transcript-key^="assistant-message"]'
+    - 'h4[data-conversation-role="assistant"]'
     - '[class*="DilResponseRoot-"]'
     - '[data-message-author-role="assistant"] div.markdown'
     - '[data-message-author-role="assistant"] .prose'

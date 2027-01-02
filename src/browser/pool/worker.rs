@@ -2612,10 +2612,10 @@ pub(super) fn browser_thread(
                                         target_url,
                                         thread_url.is_some(),
                                     );
-                                let pre_reset_thread_id = thread_url
-                                    .is_none()
-                                    .then(|| navigation::thread_id_from_url(&page.url()))
-                                    .flatten();
+                                let pre_reset_thread_id = thread_url.is_none().then(|| {
+                                    navigation::thread_id_from_url(&page.url())
+                                        .or_else(|| page.last_conversation_id())
+                                }).flatten();
                                 setup.timing.fresh_chat = thread_url.is_none();
                                 setup.timing.pre_reset_conversation_id = pre_reset_thread_id.clone();
                                 if let Some(previous) = pre_reset_thread_id.as_deref() {
@@ -2634,19 +2634,27 @@ pub(super) fn browser_thread(
                                     )
                                     .await;
                                     setup.timing.reset_ms = elapsed_ms(reset_started);
+                                    if reset.is_ok() || reset.is_err() {
+                                        let request_tag = trace
+                                            .correlation
+                                            .map(|c| c.request_id.to_string())
+                                            .unwrap_or_else(|| "none".into());
+                                        crate::browser::raw_capture::capture_structure_snapshot(
+                                            &page,
+                                            provider,
+                                            &format!("after_new_chat:{request_tag}"),
+                                        );
+                                    }
                                     match reset {
                                         Ok(_) => {
-                                            // React can remount the home composer after the
-                                            // click. Re-query it before any prompt is typed.
-                                            providers::common::drive_page(
+                                            // Wait until the client route is home and the
+                                            // hydrated composer is visible again.
+                                            let rebound = navigation::wait_for_home_composer(
                                                 &mut page,
-                                                Duration::from_millis(150),
+                                                adapter.as_ref(),
+                                                Duration::from_millis(warm_pages.new_chat_timeout_ms),
                                             )
                                             .await;
-                                            let rebound = providers::common::visible_composer_exists(
-                                                &page,
-                                                &adapter.effective_selectors().input_refs(),
-                                            );
                                             if rebound {
                                                 setup.timing.reset_method = Some("in_page_new_chat");
                                                 needs_navigation = false;
@@ -2912,6 +2920,15 @@ pub(super) fn browser_thread(
                                 // or generate a new saved provider session.
                                 if chunks.is_closed() { return; }
 
+                                let request_tag = trace
+                                    .correlation
+                                    .map(|c| c.request_id.to_string())
+                                    .unwrap_or_else(|| "none".into());
+                                crate::browser::raw_capture::capture_structure_snapshot(
+                                    &page,
+                                    provider,
+                                    &format!("before_submit:{request_tag}"),
+                                );
                                 let leftover_turns =
                                     navigation::leftover_turn_count(&page, provider.name());
                                 let (_, leftover_by_selector) =
@@ -2941,6 +2958,7 @@ pub(super) fn browser_thread(
                                 // the forwarder already consumed its terminal.
                                 let cancel_adapter = adapter.clone();
                                 let mut terminal_url = None;
+                                let mut observed_conversation_id = None;
                                 trace.record("send_select_entered", page_id);
                                 // ChatGPT can keep native SSE/WS resources alive after a
                                 // failed or cancelled send. Fence the exact leased Page
@@ -2986,6 +3004,7 @@ pub(super) fn browser_thread(
                                         },
                                         save_tx,
                                         &mut terminal_url,
+                                        &mut observed_conversation_id,
                                     ),
                                 )).await;
                                 if let Some(callback) = dispatch_callback {
@@ -3014,7 +3033,18 @@ pub(super) fn browser_thread(
                                     return;
                                 }
                                 trace.record("send_loop_returned", page_id);
-                                let post_submit_id = navigation::thread_id_from_url(&page.url());
+                                let post_submit_id = observed_conversation_id
+                                    .clone()
+                                    .or_else(|| navigation::thread_id_from_url(&page.url()))
+                                    .or_else(|| {
+                                        page.evaluate("location.pathname")
+                                            .as_str()
+                                            .and_then(|path| {
+                                                navigation::thread_id_from_url(&format!(
+                                                    "https://chatgpt.com{path}"
+                                                ))
+                                            })
+                                    });
                                 setup.timing.post_submit_conversation_id = post_submit_id.clone();
                                 let (user_turns, assistant_turns) =
                                     navigation::response_turn_counts(&page, provider.name());
