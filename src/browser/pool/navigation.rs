@@ -326,7 +326,7 @@ fn clear_composer_draft(page: &obscura_core::Page, selectors: &[&str]) {
 
 fn user_turn_selector(provider: &str) -> &'static str {
     match provider {
-        "gemini" => "main user-query, main [data-test-id=\"user-query\"], main .user-query-container",
+        "gemini" => "[data-test-id=\"chat-history-container\"] user-query",
         "lumo" => "div.user-msg-container",
         "metaai" => "[data-testid=\"user-message\"], [data-message-author-role=\"user\"]",
         _ => "[data-transcript-key^=\"user-message\"], [data-user-message-bubble], h4[data-conversation-role=\"user\"], [data-message-author-role=\"user\"], [data-testid=\"user-message\"]",
@@ -472,8 +472,8 @@ pub(crate) fn leftover_turn_counts(page: &obscura_core::Page, provider: &str) ->
 pub(crate) fn response_turn_counts(page: &obscura_core::Page, provider: &str) -> (u64, u64) {
     let (user, assistant) = match provider {
         "gemini" => (
-            "main user-query, main [data-test-id=\"user-query\"], main .user-query-container",
-            "main model-response, main section[data-test-id=\"model-response\"]",
+            "[data-test-id=\"chat-history-container\"] user-query",
+            "[data-test-id=\"chat-history-container\"] model-response",
         ),
         "lumo" => ("div.user-msg-container", "div.assistant-msg-container"),
         "metaai" => (
@@ -526,7 +526,7 @@ pub(crate) fn page_leak_detected(
 
 fn leftover_turn_selector(provider: &str) -> &'static str {
     match provider {
-        "gemini" => "main user-query, main model-response, main section[data-test-id=\"model-response\"], [data-test-id=\"conversation\"] user-query, [data-test-id=\"conversation\"] model-response",
+        "gemini" => "[data-test-id=\"chat-history-container\"] user-query, [data-test-id=\"chat-history-container\"] model-response",
         "lumo" => "div.user-msg-container, div.assistant-msg-container",
         "metaai" => "[data-testid=\"bot-message\"], [data-testid=\"user-message\"], div.prose, [data-message-author-role]",
         _ => "[data-turn-key], [data-transcript-key], [data-user-message-bubble], h4[data-conversation-role], [data-message-author-role], [data-turn], article[data-testid^=\"conversation-turn\"], [data-testid^=\"conversation-turn\"], [data-message-id]",
@@ -665,6 +665,24 @@ fn reset_report(
     }
 }
 
+fn gemini_dialog_open(page: &obscura_core::Page) -> bool {
+    page.query_selector("reset-chat-signed-out-dialog")
+        .is_some()
+}
+
+fn gemini_reset_complete(page: &obscura_core::Page) -> bool {
+    let path_ok = page.url().starts_with("data:")
+        || page
+            .url()
+            .parse::<axum::http::Uri>()
+            .ok()
+            .is_some_and(|uri| uri.path() == "/app");
+    path_ok
+        && !gemini_dialog_open(page)
+        && page.query_selector("modular-zero-state").is_some()
+        && leftover_turn_count(page, "gemini") == 0
+}
+
 fn client_conversation_cleared(page: &obscura_core::Page, provider: &str) -> bool {
     if provider != "chatgpt" || page.url().starts_with("data:") {
         return true;
@@ -711,6 +729,7 @@ pub(super) async fn try_in_page_new_chat(
         );
     }
     let mut action = "click";
+    let mut confirmed_dialog = false;
     let deadline = tokio::time::Instant::now() + timeout;
     let mut tried_shortcut = false;
     let mut tried_sidebar = false;
@@ -723,9 +742,20 @@ pub(super) async fn try_in_page_new_chat(
         // ChatGPT may keep stale transcript nodes. Gemini must leave the old
         // /app/<id> route and clear its turns before the reset counts.
         snapshot.allow_stale_dom = adapter.name() != "gemini";
-        let ready = fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)).is_ok()
-            && client_conversation_cleared(page, adapter.name())
-            && (adapter.name() != "gemini" || leftover_turn_count(page, "gemini") == 0);
+        if adapter.name() == "gemini" && gemini_dialog_open(page) && !confirmed_dialog {
+            confirmed_dialog = true;
+            let _ = providers::common::click_first(
+                page,
+                &["reset-chat-signed-out-dialog gem-button[data-test-id=\"confirm-button\"] > button"],
+            );
+            action = "click_confirm";
+        }
+        let ready = if adapter.name() == "gemini" {
+            gemini_reset_complete(page)
+        } else {
+            fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot)).is_ok()
+                && client_conversation_cleared(page, adapter.name())
+        };
         if ready {
             return Ok(reset_report(page, adapter.name(), "in_page_click", action));
         }
@@ -736,6 +766,10 @@ pub(super) async fn try_in_page_new_chat(
             return Err(fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot))
                 .err()
                 .unwrap_or("conversation_uncleared"));
+        }
+        if adapter.name() == "gemini" && gemini_dialog_open(page) {
+            providers::common::drive_page(page, std::time::Duration::from_millis(100)).await;
+            continue;
         }
         if !tried_shortcut {
             tried_shortcut = true;
@@ -986,7 +1020,7 @@ mod fresh_chat_reset_tests {
                 .new_chat
                 .first()
                 .copied(),
-            Some("side-nav-action-button[data-test-id=\"new-chat-button\"] button")
+            Some("a[href=\"/app\"][aria-label=\"New chat\"]")
         );
         assert!(!crate::providers::gemini::SELECTORS
             .new_chat
@@ -1142,8 +1176,10 @@ mod fresh_chat_reset_tests {
     async fn gemini_reset_requires_the_old_turns_to_clear() {
         let mut page = fixture_page(
             r##"<html><body>
-            <a data-test-id="new-chat-button" href="#">New chat</a>
-            <main><model-response>CANARY-LEAK</model-response></main>
+            <a href="/app" aria-label="New chat">New chat</a>
+            <main><infinite-scroller data-test-id="chat-history-container">
+            <model-response>CANARY-LEAK</model-response>
+            </infinite-scroller></main>
             <div contenteditable="true"></div>
             </body></html>"##,
         )
@@ -1193,26 +1229,74 @@ mod fresh_chat_reset_tests {
             crate::providers::Provider::Gemini,
             "https://gemini.google.com/app",
             r##"<html><body>
-            <a data-test-id="new-chat-button" href="#" onclick="
-                document.querySelectorAll('main model-response, main user-query').forEach(n => n.remove());
+            <a href="/app" aria-label="New chat" onclick="
+                document.querySelector('[data-test-id=chat-history-container]').innerHTML = '';
+                document.body.insertAdjacentHTML('beforeend', '<modular-zero-state></modular-zero-state>');
                 history.pushState({}, '', '/app');
                 return false;">New chat</a>
-            <nav><model-response>sidebar history</model-response></nav>
-            <main><user-query>old prompt</user-query>
-            <model-response>old answer</model-response></main>
+            <main><infinite-scroller data-test-id="chat-history-container">
+            <user-query>old prompt</user-query>
+            <model-response>old answer</model-response>
+            </infinite-scroller></main>
             <div contenteditable="true"></div>
             </body></html>"##,
-            "main model-response",
+            "[data-test-id=\"chat-history-container\"] model-response",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn gemini_new_chat_confirms_the_signed_out_dialog() {
+        let mut page = fixture_page(
+            r##"<html><body>
+            <a href="/app" aria-label="New chat" onclick="
+                document.body.insertAdjacentHTML('beforeend', `<reset-chat-signed-out-dialog>
+                  <gem-button data-test-id='confirm-button'><button onclick=&quot;
+                    document.querySelector('reset-chat-signed-out-dialog').remove();
+                    document.querySelector('[data-test-id=chat-history-container]').innerHTML = '';
+                    document.body.insertAdjacentHTML('beforeend', '<modular-zero-state></modular-zero-state>');
+                    history.pushState({}, '', '/app');
+                  &quot;>Confirm</button></gem-button>
+                </reset-chat-signed-out-dialog>`);
+                return false;">New chat</a>
+            <main chat-app-orchestrator>
+              <infinite-scroller data-test-id="chat-history-container">
+                <user-query>old prompt</user-query>
+                <model-response>old answer</model-response>
+              </infinite-scroller>
+            </main>
+            <rich-textarea aria-label="Enter a prompt"></rich-textarea>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = adapter_for("gemini", crate::providers::Provider::Gemini);
+        let outcome = try_in_page_new_chat(
+            &mut page,
+            adapter.as_ref(),
+            "https://gemini.google.com/app",
+            std::time::Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(
+            outcome.as_ref().map(|reset| reset.action),
+            Ok("click_confirm")
+        );
+        assert!(page
+            .query_selector("reset-chat-signed-out-dialog")
+            .is_none());
+        assert!(page
+            .query_selector("[data-test-id=\"chat-history-container\"] model-response")
+            .is_none());
     }
 
     #[tokio::test]
     async fn gemini_leaky_new_chat_fails_closed() {
         let mut page = fixture_page(
             r##"<html><body>
-            <a data-test-id="new-chat-button" href="#">New chat</a>
-            <main><model-response>CANARY-LEAK</model-response></main>
+            <a href="/app" aria-label="New chat">New chat</a>
+            <main><infinite-scroller data-test-id="chat-history-container">
+            <model-response>CANARY-LEAK</model-response>
+            </infinite-scroller></main>
             <div contenteditable="true"></div>
             </body></html>"##,
         )
