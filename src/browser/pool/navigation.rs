@@ -755,6 +755,17 @@ pub(super) async fn try_in_page_new_chat(
         if tokio::time::Instant::now() >= deadline {
             let (actual, snapshot) =
                 current_reset_snapshot(page, adapter, &previous_url, login_url);
+            if adapter.name() == "gemini" {
+                if leftover_turn_count(page, "gemini") > 0 {
+                    return Err("prior_turn");
+                }
+                if gemini_dialog_open(page) {
+                    return Err("dialog_open");
+                }
+                if page.query_selector("modular-zero-state").is_none() {
+                    return Err("empty_state_unknown");
+                }
+            }
             return Err(fresh_chat_reset_ready(snapshot_with_url(&actual, snapshot))
                 .err()
                 .unwrap_or("conversation_uncleared"));
@@ -1178,7 +1189,7 @@ mod fresh_chat_reset_tests {
             std::time::Duration::from_millis(250),
         )
         .await;
-        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(outcome, Err("prior_turn"));
     }
 
     async fn assert_provider_leak_fails_closed(

@@ -22,7 +22,8 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
                 "pre_reset_conversation_id": "old",
                 "post_submit_conversation_id": "new",
                 "pre_submit_leftover_turns": 0,
-                "post_response_user_turns": 2,
+                "post_response_user_turns": 1,
+                "post_response_assistant_turns": 1,
             },
             "token-a",
             "token-a",
@@ -38,6 +39,9 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
                 "request_new_conversation": True,
                 "pre_reset_conversation_id": "same",
                 "post_submit_conversation_id": "same",
+                "pre_submit_leftover_turns": 0,
+                "post_response_user_turns": 1,
+                "post_response_assistant_turns": 1,
             },
             "token-a",
             "token-a",
@@ -52,6 +56,9 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
                 "fresh_chat": True,
                 "reset_method": "in_page_new_chat",
                 "request_new_conversation": False,
+                "pre_submit_leftover_turns": 0,
+                "post_response_user_turns": 1,
+                "post_response_assistant_turns": 1,
                 "post_submit_conversation_id": "new",
             },
             "token-a",
@@ -66,6 +73,9 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
             {
                 "fresh_chat": True,
                 "reset_method": "navigation",
+                "pre_submit_leftover_turns": 0,
+                "post_response_user_turns": 1,
+                "post_response_assistant_turns": 1,
                 "post_submit_conversation_id": "new",
             },
             "other",
@@ -92,6 +102,8 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
                 "reset_method": "in_page_new_chat",
                 "request_new_conversation": True,
                 "pre_submit_leftover_turns": 2,
+                "post_response_user_turns": 1,
+                "post_response_assistant_turns": 1,
                 "post_submit_conversation_id": "new",
             },
             "token-a",
@@ -99,6 +111,23 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "leftover_turns")
+
+    def test_zero_turn_counts_after_a_reply_fail(self):
+        ok, reason = canary.judge(
+            200,
+            {
+                "fresh_chat": True,
+                "reset_method": "navigation",
+                "pre_submit_leftover_turns": 0,
+                "post_response_user_turns": 0,
+                "post_response_assistant_turns": 0,
+                "post_submit_conversation_id": "new",
+            },
+            "token-a",
+            "token-a",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "turn_probe_blind")
 
 
 if __name__ == "__main__":

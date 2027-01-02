@@ -2630,6 +2630,7 @@ pub(super) fn browser_thread(
                                 if thread_url.is_none()
                                     && !just_opened
                                     && warm_pages.in_page_new_chat_for(provider.name())
+                                    && !page.turn_probe_blind()
                                     && !reuse_capped
                                     && !page_heavy
                                 {
@@ -3152,6 +3153,7 @@ pub(super) fn browser_thread(
                                     navigation::response_turn_counts(&page, provider.name());
                                 setup.timing.post_response_user_turns = user_turns;
                                 setup.timing.post_response_assistant_turns = assistant_turns;
+                                page.note_turn_probe(user_turns, assistant_turns);
                                 let earlier = page.seen_conversation_ids().to_vec();
                                 let (blocked, saw_send, request_new, rewritten) =
                                     navigation::conversation_gate_result(&page);

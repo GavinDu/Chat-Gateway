@@ -309,7 +309,9 @@ impl Default for WarmPagesConfig {
 impl WarmPagesConfig {
     pub(crate) fn in_page_new_chat_for(&self, provider: &str) -> bool {
         // Qwen stays deferred until its challenge/WAF issues are resolved.
-        if provider == "qwen" {
+        // Meta AI turn selectors are unverified: live replies leave user/asst
+        // counts at 0, so leftover=0 cannot prove a clean page.
+        if matches!(provider, "qwen" | "metaai") {
             return false;
         }
         self.in_page_new_chat_enabled
@@ -1415,6 +1417,7 @@ mod browser_resource_limits_tests {
         assert!(all.obscura.warm_pages.in_page_new_chat_for("gemini"));
         assert!(all.obscura.warm_pages.in_page_new_chat_for("lumo"));
         assert!(!all.obscura.warm_pages.in_page_new_chat_for("qwen"));
+        assert!(!all.obscura.warm_pages.in_page_new_chat_for("metaai"));
         let disabled: AppConfig = serde_yaml::from_str(
             "obscura:\n  warm_pages:\n    in_page_new_chat_enabled: false\n    in_page_new_chat_providers: [chatgpt]\n",
         )
@@ -1426,5 +1429,11 @@ mod browser_resource_limits_tests {
         .unwrap();
         qwen.validate().unwrap();
         assert!(!qwen.obscura.warm_pages.in_page_new_chat_for("qwen"));
+        let metaai: AppConfig = serde_yaml::from_str(
+            "obscura:\n  warm_pages:\n    in_page_new_chat_enabled: true\n    in_page_new_chat_providers: [metaai]\n",
+        )
+        .unwrap();
+        metaai.validate().unwrap();
+        assert!(!metaai.obscura.warm_pages.in_page_new_chat_for("metaai"));
     }
 }
