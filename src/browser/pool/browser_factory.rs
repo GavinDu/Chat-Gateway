@@ -247,6 +247,7 @@ pub(super) async fn new_page(browser: &obscura_core::Browser) -> Result<obscura_
     let mut page = browser.new_page().await?;
     page.add_preload_script(include_str!("iframe_sandbox.js"));
     page.add_preload_script(include_str!("window_compat.js"));
+    page.add_preload_script(include_str!("conversation_gate.js"));
     Ok(page)
 }
 

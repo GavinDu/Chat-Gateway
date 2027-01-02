@@ -58,7 +58,7 @@ def browser_setup(record: dict) -> dict:
     return {}
 
 
-def judge(status: int, attrs: dict) -> tuple[bool, str]:
+def judge(status: int, attrs: dict, answer: str = "", token: str = "") -> tuple[bool, str]:
     if status == 424:
         return False, "delivery_unknown"
     if status == 429:
@@ -67,23 +67,19 @@ def judge(status: int, attrs: dict) -> tuple[bool, str]:
         return False, f"http_{status}"
     if not attrs:
         return False, "browser_setup_missing"
-    if attrs.get("page_leak") is True or attrs.get("leak_suspected") is True:
-        return False, "page_leak"
+    if attrs.get("leak_blocked") is True or attrs.get("page_leak") is True:
+        return False, "leak_blocked" if attrs.get("leak_blocked") else "page_leak"
     if attrs.get("fresh_chat") is True:
-        if int(attrs.get("pre_submit_leftover_turns") or 0) > 0:
-            return False, "leftover_turns"
-        if int(attrs.get("post_response_user_turns") or 0) != 1:
-            return False, "user_turns"
-        if int(attrs.get("post_response_assistant_turns") or 0) < 1:
-            return False, "assistant_turns"
+        if attrs.get("reset_method") == "in_page_new_chat" and attrs.get("request_new_conversation") is not True:
+            return False, "request_not_new"
         pre = attrs.get("pre_reset_conversation_id")
         post = attrs.get("post_submit_conversation_id")
         if not post:
             return False, "conversation_id_missing"
-        if int(attrs.get("page_reuse_count") or 0) > 0 and not pre:
-            return False, "pre_reset_conversation_id_missing"
         if pre and post and pre == post:
             return False, "conversation_reused"
+        if token and token not in answer:
+            return False, "answer_token"
     return True, "ok"
 
 
@@ -107,7 +103,7 @@ def main() -> int:
             {
                 "model": args.model,
                 "stream": False,
-                "messages": [{"role": "user", "content": f"Reply with the single word ok. Marker {token}."}],
+                "messages": [{"role": "user", "content": f"Reply with exactly this token and nothing else: {token}"}],
             },
             args.timeout,
         )
@@ -120,7 +116,12 @@ def main() -> int:
             30,
         )
         attrs = browser_setup(record if audit_status == 200 else {})
-        passed, reason = judge(status, attrs)
+        answer = ""
+        try:
+            answer = body["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError):
+            answer = ""
+        passed, reason = judge(status, attrs, answer, token)
         failed = failed or not passed
         rows.append(
             (

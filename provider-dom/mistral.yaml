@@ -12,6 +12,9 @@ selectors:
   send:
     - 'button[aria-label="Send"]'
     - 'button.submit'
+  new_chat:
+    - 'button[aria-label="New chat"]'
+    - 'a[aria-label="New chat"]'
   response:
     - 'div.markdown'
     - 'div.assistant-message'

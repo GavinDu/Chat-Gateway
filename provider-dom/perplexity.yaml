@@ -12,6 +12,10 @@ selectors:
   send:
     - 'button[aria-label="Submit"]'
     - 'button:has(svg.lucide-arrow-up)'
+  new_chat:
+    - 'button[aria-label="New thread"]'
+    - 'a[aria-label="New thread"]'
+    - 'button[aria-label="New chat"]'
   response:
     - 'div[data-testid="answer"]'
     - 'div.prose'
