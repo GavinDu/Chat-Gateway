@@ -2606,9 +2606,51 @@ pub(super) fn browser_thread(
                                         .await;
                                     return;
                                 }
-                                if (!just_opened || thread_url.is_some()) && pool_policy::provider_send_requires_navigation(
-                                    &page.url(), target_url, thread_url.is_some(),
-                                ) {
+                                let mut needs_navigation = (!just_opened || thread_url.is_some())
+                                    && pool_policy::provider_send_requires_navigation(
+                                        &page.url(),
+                                        target_url,
+                                        thread_url.is_some(),
+                                    );
+                                if thread_url.is_none()
+                                    && !just_opened
+                                    && provider == Provider::ChatGPT
+                                    && warm_pages.in_page_new_chat_for(provider.name())
+                                {
+                                    let reset_started = Instant::now();
+                                    let reset = navigation::try_in_page_new_chat(
+                                        &mut page,
+                                        adapter.as_ref(),
+                                        provider.login_url(),
+                                        Duration::from_millis(warm_pages.new_chat_timeout_ms),
+                                    )
+                                    .await;
+                                    setup.timing.reset_ms = elapsed_ms(reset_started);
+                                    match reset {
+                                        Ok(_) => {
+                                            setup.timing.reset_method = Some("in_page_new_chat");
+                                            needs_navigation = false;
+                                            trace.record("in_page_new_chat_returned", page_id);
+                                        }
+                                        Err(reason) => {
+                                            setup.timing.reset_method = Some("fallback");
+                                            setup.timing.reset_fallback_reason = Some(reason);
+                                            needs_navigation = true;
+                                            trace.record("in_page_new_chat_fallback", page_id);
+                                        }
+                                    }
+                                } else if thread_url.is_some()
+                                    && pool_policy::provider_thread_navigation_matches(
+                                        &page.url(),
+                                        target_url,
+                                    )
+                                {
+                                    setup.timing.reset_method = Some("none");
+                                }
+                                if needs_navigation {
+                                    if setup.timing.reset_method.is_none() {
+                                        setup.timing.reset_method = Some("navigation");
+                                    }
                                     observation::stage(Stage::Navigation);
                                     let _navigation_timer = Timer::start(Step::Navigation);
                                     let navigation_started = Instant::now();
@@ -2639,6 +2681,8 @@ pub(super) fn browser_thread(
                                         return;
                                     }
                                     trace.record("navigation_returned", page_id);
+                                } else if setup.timing.reset_method.is_none() {
+                                    setup.timing.reset_method = Some("none");
                                 }
                                 let settle_started = Instant::now();
                                 if let Err(error) = providers::common::check_session(provider.name(), &page) {
@@ -2658,10 +2702,19 @@ pub(super) fn browser_thread(
                                 if provider == Provider::ChatGPT {
                                     observation::stage(Stage::AccountReadiness);
                                     let account_started = Instant::now();
-                                    let Some(account) = send_unless_disconnected(&chunks,
-                                        providers::chatgpt::verify_credentials(&mut page)).await else {
-                                        trace.record("account_check_consumer_closed", page_id);
-                                        return;
+                                    let skip_account = !just_opened
+                                        && page.account_check_fresh(Duration::from_secs(
+                                            warm_pages.account_check_ttl_secs,
+                                        ));
+                                    let account = if skip_account {
+                                        Ok(())
+                                    } else {
+                                        let Some(account) = send_unless_disconnected(&chunks,
+                                            providers::chatgpt::verify_credentials(&mut page)).await else {
+                                            trace.record("account_check_consumer_closed", page_id);
+                                            return;
+                                        };
+                                        account
                                     };
                                     setup.timing.account_check_ms = elapsed_ms(account_started);
                                     if let Err(error) = account {
@@ -2682,7 +2735,9 @@ pub(super) fn browser_thread(
                                         let _ = chunks.send(Err(error)).await;
                                         return;
                                     }
-                                    page.note_account_check();
+                                    if !skip_account {
+                                        page.note_account_check();
+                                    }
                                     trace.record("account_check_returned", page_id);
                                 }
                                 // #1329: a signed-out Meta AI page is a typed session

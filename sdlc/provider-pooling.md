@@ -60,6 +60,10 @@ before changing anything in the chat path.
 | `obscura.warm_pages.max_reuses_per_page` | 50 | 0–10000 | Recycle a cached page after this many completed turns; `0` disables. |
 | `obscura.warm_pages.max_page_age_secs` | 21600 | 0–604800 | Recycle a cached page after this age; `0` disables. |
 | `obscura.warm_pages.idle_ttl_secs` | 3600 | 0–604800 | Recycle a cached page after this idle time; `0` disables. |
+| `obscura.warm_pages.in_page_new_chat_enabled` | false | bool | Master switch for in-page New chat. Keep off until a live canary. |
+| `obscura.warm_pages.in_page_new_chat_providers` | `[]` | provider names | Providers allowed to try in-page New chat when the switch is on. |
+| `obscura.warm_pages.new_chat_timeout_ms` | 3000 | 100–15000 | Give up the in-page reset and cold-navigate after this wait. |
+| `obscura.warm_pages.account_check_ttl_secs` | 300 | 0–3600 | Skip a recent warm ChatGPT account check; `0` always checks. |
 
 ## Modes
 

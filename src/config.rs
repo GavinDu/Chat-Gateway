@@ -245,8 +245,7 @@ pub struct ObscuraConfig {
     /// other enabled providers share one thread.
     #[serde(default = "default_dedicated_provider_threads")]
     pub dedicated_provider_threads: Vec<String>,
-    /// Cached-page reuse limits and idle recycle. Fresh chats still fully
-    /// navigate; these knobs only decide when a warm page is discarded.
+    /// Cached-page reuse limits, idle recycle, and optional in-page new chat.
     #[serde(default)]
     pub warm_pages: WarmPagesConfig,
 }
@@ -261,6 +260,19 @@ pub struct WarmPagesConfig {
     pub max_page_age_secs: u64,
     #[serde(default = "default_idle_ttl_secs")]
     pub idle_ttl_secs: u64,
+    /// Global switch for in-page "New chat". Default off until a live canary
+    /// confirms the ChatGPT selectors and the fail-closed fallback.
+    #[serde(default)]
+    pub in_page_new_chat_enabled: bool,
+    /// Providers allowed to try in-page new chat when the global switch is on.
+    #[serde(default)]
+    pub in_page_new_chat_providers: Vec<String>,
+    #[serde(default = "default_new_chat_timeout_ms")]
+    pub new_chat_timeout_ms: u64,
+    /// Skip a warm ChatGPT account check when the last success is newer than
+    /// this. `0` always re-checks. Cold pages always re-check.
+    #[serde(default = "default_account_check_ttl_secs")]
+    pub account_check_ttl_secs: u64,
 }
 
 impl Default for WarmPagesConfig {
@@ -269,7 +281,21 @@ impl Default for WarmPagesConfig {
             max_reuses_per_page: default_max_reuses_per_page(),
             max_page_age_secs: default_max_page_age_secs(),
             idle_ttl_secs: default_idle_ttl_secs(),
+            in_page_new_chat_enabled: false,
+            in_page_new_chat_providers: Vec::new(),
+            new_chat_timeout_ms: default_new_chat_timeout_ms(),
+            account_check_ttl_secs: default_account_check_ttl_secs(),
         }
+    }
+}
+
+impl WarmPagesConfig {
+    pub(crate) fn in_page_new_chat_for(&self, provider: &str) -> bool {
+        self.in_page_new_chat_enabled
+            && self
+                .in_page_new_chat_providers
+                .iter()
+                .any(|name| name == provider)
     }
 }
 
@@ -316,6 +342,14 @@ fn default_max_page_age_secs() -> u64 {
 
 fn default_idle_ttl_secs() -> u64 {
     3_600
+}
+
+fn default_new_chat_timeout_ms() -> u64 {
+    3_000
+}
+
+fn default_account_check_ttl_secs() -> u64 {
+    300
 }
 
 impl Default for ObscuraConfig {
@@ -453,6 +487,8 @@ pub struct ProviderSelectorOverrides {
     pub send: Option<Vec<String>>,
     #[serde(default)]
     pub response: Option<Vec<String>>,
+    #[serde(default)]
+    pub new_chat: Option<Vec<String>>,
 }
 
 impl ProviderConfig {
@@ -612,6 +648,21 @@ impl AppConfig {
                 "obscura.warm_pages.idle_ttl_secs must be 0 (disabled) or at most 604800"
             );
         }
+        if !(100..=15_000).contains(&self.obscura.warm_pages.new_chat_timeout_ms) {
+            anyhow::bail!("obscura.warm_pages.new_chat_timeout_ms must be between 100 and 15000");
+        }
+        if self.obscura.warm_pages.account_check_ttl_secs > 3_600 {
+            anyhow::bail!(
+                "obscura.warm_pages.account_check_ttl_secs must be 0 (always check) or at most 3600"
+            );
+        }
+        for name in &self.obscura.warm_pages.in_page_new_chat_providers {
+            if !PROVIDERS.contains(&name.as_str()) {
+                anyhow::bail!(
+                    "obscura.warm_pages.in_page_new_chat_providers contains unknown provider '{name}'"
+                );
+            }
+        }
         let mut auth_key_names = HashSet::new();
         for key in &self.auth.keys {
             if !auth_key_names.insert(key.name.trim().to_ascii_lowercase()) {
@@ -729,6 +780,7 @@ impl AppConfig {
                 ("input", &provider.selectors.input),
                 ("send", &provider.selectors.send),
                 ("response", &provider.selectors.response),
+                ("new_chat", &provider.selectors.new_chat),
             ] {
                 if let Some(selectors) = selectors {
                     if selectors.is_empty() || selectors.len() > 16 {
@@ -1236,6 +1288,10 @@ mod browser_resource_limits_tests {
         assert_eq!(cfg.obscura.warm_pages.max_reuses_per_page, 50);
         assert_eq!(cfg.obscura.warm_pages.max_page_age_secs, 21_600);
         assert_eq!(cfg.obscura.warm_pages.idle_ttl_secs, 3_600);
+        assert!(!cfg.obscura.warm_pages.in_page_new_chat_enabled);
+        assert!(cfg.obscura.warm_pages.in_page_new_chat_providers.is_empty());
+        assert_eq!(cfg.obscura.warm_pages.new_chat_timeout_ms, 3_000);
+        assert_eq!(cfg.obscura.warm_pages.account_check_ttl_secs, 300);
         assert!(!cfg.obscura.discover_models_on_startup);
         for capacity in [0, 10] {
             let cfg: AppConfig = serde_yaml::from_str(&format!(
@@ -1298,9 +1354,25 @@ mod browser_resource_limits_tests {
             "obscura:\n  warm_pages:\n    max_reuses_per_page: 10001\n",
             "obscura:\n  warm_pages:\n    max_page_age_secs: 604801\n",
             "obscura:\n  warm_pages:\n    idle_ttl_secs: 604801\n",
+            "obscura:\n  warm_pages:\n    new_chat_timeout_ms: 50\n",
+            "obscura:\n  warm_pages:\n    account_check_ttl_secs: 3601\n",
+            "obscura:\n  warm_pages:\n    in_page_new_chat_providers: [nope]\n",
         ] {
             let cfg: AppConfig = serde_yaml::from_str(yaml).unwrap();
             assert!(cfg.validate().is_err(), "{yaml}");
         }
+
+        let enabled: AppConfig = serde_yaml::from_str(
+            "obscura:\n  warm_pages:\n    in_page_new_chat_enabled: true\n    in_page_new_chat_providers: [chatgpt]\n",
+        )
+        .unwrap();
+        enabled.validate().unwrap();
+        assert!(enabled.obscura.warm_pages.in_page_new_chat_for("chatgpt"));
+        assert!(!enabled.obscura.warm_pages.in_page_new_chat_for("gemini"));
+        let disabled: AppConfig = serde_yaml::from_str(
+            "obscura:\n  warm_pages:\n    in_page_new_chat_enabled: false\n    in_page_new_chat_providers: [chatgpt]\n",
+        )
+        .unwrap();
+        assert!(!disabled.obscura.warm_pages.in_page_new_chat_for("chatgpt"));
     }
 }

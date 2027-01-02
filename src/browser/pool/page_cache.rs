@@ -418,6 +418,13 @@ impl PageLease {
         self.last_account_check_at = Some(Instant::now());
     }
 
+    pub(super) fn account_check_fresh(&self, ttl: std::time::Duration) -> bool {
+        ttl > std::time::Duration::ZERO
+            && self
+                .last_account_check_at
+                .is_some_and(|checked| checked.elapsed() < ttl)
+    }
+
     /// Alias the actual Browser owner selected for this lease. This identifies
     /// the owner object, not a provider account or a credential snapshot.
     pub(super) fn browser_observation_id(&self, shared: &Rc<Browser>) -> uuid::Uuid {
@@ -1185,6 +1192,7 @@ mod tests {
             max_reuses_per_page: max_reuses,
             max_page_age_secs: max_age_secs,
             idle_ttl_secs,
+            ..crate::config::WarmPagesConfig::default()
         }
     }
 

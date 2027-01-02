@@ -16,6 +16,13 @@ selectors:
     - 'button[data-testid="send-button"]'
     - 'button[aria-label="Send prompt"]'
     - 'form:has(textarea#mobile-composer-prompt[name="prompt"]) button[aria-label="Send message"]'
+  new_chat:
+    - 'a[data-testid="create-new-chat-button"]'
+    - 'button[data-testid="create-new-chat-button"]'
+    - 'a[aria-label="New chat"]'
+    - 'button[aria-label="New chat"]'
+    - 'nav a[href="/"]'
+    - 'a[href="/"]'
   response:
     - '[class*="DilResponseRoot-"]'
     - '[data-message-author-role="assistant"] div.markdown'
