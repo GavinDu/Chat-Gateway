@@ -2624,7 +2624,7 @@ pub(super) fn browser_thread(
                                 let transcript_turns =
                                     navigation::leftover_turn_count(&page, provider.name());
                                 let reuse_capped = warm_pages.in_page_reuse_cap > 0
-                                    && page.reuse_count() >= warm_pages.in_page_reuse_cap;
+                                    && page.in_page_reuses() >= warm_pages.in_page_reuse_cap;
                                 let page_heavy = warm_pages.max_transcript_turns > 0
                                     && transcript_turns > warm_pages.max_transcript_turns;
                                 if thread_url.is_none()
@@ -2667,6 +2667,7 @@ pub(super) fn browser_thread(
                                             .await;
                                             if rebound {
                                                 setup.timing.reset_method = Some("in_page_new_chat");
+                                                page.note_in_page_reuse();
                                                 needs_navigation = false;
                                                 trace.record("in_page_new_chat_returned", page_id);
                                             } else {
@@ -2700,6 +2701,7 @@ pub(super) fn browser_thread(
                                     let _navigation_timer = Timer::start(Step::Navigation);
                                     let navigation_started = Instant::now();
                                     setup.timing.navigated = true;
+                                    page.reset_in_page_reuses();
                                     page.clear_bootstrap_403_before_navigation();
                                     let mut navigation_observer = crate::metaai_timing::Navigation::new(&mut page, target_url);
                                     let Some(navigation) = send_unless_disconnected(&chunks,
@@ -3066,7 +3068,13 @@ pub(super) fn browser_thread(
                                             .as_str()
                                             .and_then(|path| {
                                                 navigation::thread_id_from_url(&format!(
-                                                    "https://chatgpt.com{path}"
+                                                    "https://{}{path}",
+                                                    match provider {
+                                                        Provider::Gemini => "gemini.google.com",
+                                                        Provider::MetaAI => "www.meta.ai",
+                                                        Provider::Lumo => "lumo.proton.me",
+                                                        _ => "chatgpt.com",
+                                                    }
                                                 ))
                                             })
                                     });

@@ -37,6 +37,7 @@ pub(super) struct CachedProviderPage {
     created_at: Instant,
     last_used_at: Instant,
     reuse_count: u64,
+    in_page_reuses: u64,
     last_account_check_at: Option<Instant>,
     seen_conversation_ids: Vec<String>,
 }
@@ -57,6 +58,7 @@ impl CachedProviderPage {
             created_at: now,
             last_used_at: now,
             reuse_count: 0,
+            in_page_reuses: 0,
             last_account_check_at: None,
             seen_conversation_ids: Vec::new(),
         }
@@ -317,6 +319,7 @@ pub(super) struct PageLease {
     snapshot_replay: Option<SnapshotReplayObservation>,
     created_at: Instant,
     reuse_count: u64,
+    in_page_reuses: u64,
     last_account_check_at: Option<Instant>,
     seen_conversation_ids: Vec<String>,
     return_to_cache: bool,
@@ -347,6 +350,7 @@ impl PageLease {
             created_at,
             last_used_at: _,
             reuse_count,
+            in_page_reuses,
             last_account_check_at,
             seen_conversation_ids,
         } = cached;
@@ -362,6 +366,7 @@ impl PageLease {
                 snapshot_replay,
                 created_at,
                 reuse_count,
+                in_page_reuses,
                 last_account_check_at,
                 seen_conversation_ids,
                 return_to_cache: true,
@@ -377,6 +382,7 @@ impl PageLease {
                         created_at,
                         last_used_at: Instant::now(),
                         reuse_count,
+                        in_page_reuses,
                         last_account_check_at,
                         seen_conversation_ids,
                     },
@@ -414,6 +420,18 @@ impl PageLease {
 
     pub(super) fn reuse_count(&self) -> u64 {
         self.reuse_count
+    }
+
+    pub(super) fn in_page_reuses(&self) -> u64 {
+        self.in_page_reuses
+    }
+
+    pub(super) fn note_in_page_reuse(&mut self) {
+        self.in_page_reuses = self.in_page_reuses.saturating_add(1);
+    }
+
+    pub(super) fn reset_in_page_reuses(&mut self) {
+        self.in_page_reuses = 0;
     }
 
     pub(super) fn page_age_ms(&self) -> u64 {
@@ -519,6 +537,7 @@ impl Drop for PageLease {
                         created_at: self.created_at,
                         last_used_at: Instant::now(),
                         reuse_count: self.reuse_count.saturating_add(1),
+                        in_page_reuses: self.in_page_reuses,
                         last_account_check_at: self.last_account_check_at,
                         seen_conversation_ids: self.seen_conversation_ids.clone(),
                     },
@@ -1299,6 +1318,34 @@ mod tests {
             Some("idle_ttl")
         );
         assert!(!pages.borrow().contains_key(&Provider::Gemini));
+    }
+
+    #[tokio::test]
+    async fn in_page_reuse_cap_resets_after_a_full_navigation() {
+        let browser = obscura_core::Browser::builder()
+            .stealth(false)
+            .build()
+            .unwrap();
+        let pages = Rc::new(RefCell::new(ProviderPageCache::new(1)));
+        let page = Rc::new(browser.new_page().await.unwrap());
+        pages.borrow_mut().insert(Provider::ChatGPT, page);
+        let cap = 3u64;
+        let mut pattern = Vec::new();
+        for _ in 0..7 {
+            let mut lease = PageLease::take(&pages, Provider::ChatGPT).unwrap();
+            if lease.in_page_reuses() >= cap {
+                lease.reset_in_page_reuses();
+                pattern.push("navigate");
+            } else {
+                lease.note_in_page_reuse();
+                pattern.push("in_page");
+            }
+            drop(lease);
+        }
+        assert_eq!(
+            pattern,
+            ["in_page", "in_page", "in_page", "navigate", "in_page", "in_page", "in_page"]
+        );
     }
 
     #[tokio::test]
