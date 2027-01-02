@@ -12,8 +12,14 @@ selectors:
     - 'textarea[data-id="root"]'
     - 'textarea#mobile-composer-prompt[name="prompt"]'
     - 'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"][role="textbox"]'
+    # 2026 home/new-chat shell: ProseMirror editor, often without #prompt-textarea.
+    - 'form[data-composer-placement="home"] [data-composer-markdown][contenteditable="true"]'
+    - '[data-composer-markdown][contenteditable="true"][role="textbox"]'
+    - 'div.ProseMirror[contenteditable="true"][role="textbox"]'
   send:
     - 'form[data-chatgpt-composer] button[aria-label="Send"]'
+    - 'form[data-chatgpt-composer] button[type="submit"]'
+    - 'button[data-composer-submit]'
     - 'button[data-testid="send-button"]'
     - 'button[aria-label="Send prompt"]'
     - 'form:has(textarea#mobile-composer-prompt[name="prompt"]) button[aria-label="Send message"]'

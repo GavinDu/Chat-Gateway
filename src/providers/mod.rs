@@ -1263,6 +1263,48 @@ fn conversation_id_from_url(url: &str) -> Option<String> {
     None
 }
 
+fn reset_submit_safe_to_retry(provider: &str, page: &Page, previous: Option<&str>) -> bool {
+    let (user_turns, _) = fresh_response_turn_counts(provider, page);
+    if user_turns > 0 {
+        return false;
+    }
+    match conversation_id_from_url(&page.url()) {
+        Some(current) if previous.is_some_and(|previous| previous != current) => false,
+        Some(current) if previous.is_none() && !current.is_empty() => false,
+        _ => true,
+    }
+}
+
+fn fresh_response_turn_counts(provider: &str, page: &Page) -> (u64, u64) {
+    let (user, assistant) = match provider {
+        "gemini" => (
+            "user-query, [data-test-id=\"user-query\"], .user-query-container",
+            "model-response, section[data-test-id=\"model-response\"]",
+        ),
+        "lumo" => ("div.user-msg-container", "div.assistant-msg-container"),
+        "metaai" => (
+            "[data-testid=\"user-message\"], [data-message-author-role=\"user\"], [data-turn=\"user\"]",
+            "[data-testid=\"bot-message\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
+        ),
+        _ => (
+            "[data-message-author-role=\"user\"], [data-testid=\"user-message\"], [data-turn=\"user\"]",
+            "[data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
+        ),
+    };
+    let user_json = serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into());
+    let assistant_json = serde_json::to_string(assistant).unwrap_or_else(|_| "\"\"".into());
+    let value = page.evaluate(&format!(
+        "(() => [document.querySelectorAll({user_json}).length, document.querySelectorAll({assistant_json}).length])()"
+    ));
+    let read = |index: usize| {
+        value
+            .get(index)
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
+            .unwrap_or(0)
+    };
+    (read(0), read(1))
+}
+
 fn post_submit_reused_previous_thread(previous: Option<&str>, url: &str) -> bool {
     previous.is_some_and(|previous| {
         conversation_id_from_url(url).is_some_and(|current| current == previous)
@@ -1332,6 +1374,9 @@ pub struct ProviderSendPolicy {
     /// Previous conversation id captured before an in-page new-chat reset.
     /// After submit, the first response URL must not reuse this id.
     pub pre_reset_thread_id: Option<String>,
+    /// When an in-page reset was used, an unconfirmed submit with no new
+    /// user turn may reload this landing URL and submit once more.
+    pub reset_landing_url: Option<String>,
 }
 
 /// After any adapter accepts Send, a later redirect to an unrelated
@@ -1522,6 +1567,7 @@ mod response_origin_guard_tests {
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
                 pre_reset_thread_id: None,
+                reset_landing_url: None,
             },
             sender,
         )
@@ -1720,6 +1766,7 @@ mod baseline_provenance_before_send_tests {
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
                 pre_reset_thread_id: None,
+                reset_landing_url: None,
             },
             sender,
         )
@@ -1914,6 +1961,7 @@ mod closed_consumer_before_dispatch_tests {
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
                 pre_reset_thread_id: None,
+                reset_landing_url: None,
             },
             sender,
         )
@@ -2184,6 +2232,7 @@ mod submission_timeout_cancellation_tests {
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
                 pre_reset_thread_id: None,
+                reset_landing_url: None,
             },
             sender,
         )
@@ -2658,6 +2707,7 @@ async fn run_send_loop(
         metrics,
         request_id: loop_request_id,
         pre_reset_thread_id,
+        reset_landing_url,
     } = policy;
     // A disconnected HTTP consumer must never cause a new provider Send.
     // The later polling-loop check cannot undo a prompt already dispatched.
@@ -2754,10 +2804,34 @@ async fn run_send_loop(
     // mutable-page future before using the page for guarded Stop cleanup.
     observation::stage(Stage::Submission);
     let submission_timer = Timer::start(Step::Submission);
-    let submission = tokio::select! {
+    let mut submission = tokio::select! {
         result = tokio::time::timeout(timeout, adapter.send_prompt(page, &prompt)) => Some(result),
         _ = chunks.closed() => None,
     };
+    // An in-page reset can leave a remounted composer unbound. If Send was
+    // not confirmed and the page still shows no new user turn and no new
+    // conversation id, reload the landing page and submit once more so the
+    // client does not receive delivery_unknown from the reset.
+    if let (Some(Ok(Err(error))), Some(landing)) =
+        (submission.as_ref(), reset_landing_url.as_deref())
+    {
+        if error.is::<common::ProviderSubmissionUnacknowledgedError>()
+            && reset_submit_safe_to_retry(adapter.name(), page, pre_reset_thread_id.as_deref())
+        {
+            tracing::warn!(
+                provider = adapter.name(),
+                "in-page reset submit was not confirmed; reloading and submitting once"
+            );
+            cancel_generation_if_trusted(adapter.as_ref(), page);
+            if page.goto(landing).await.is_ok() {
+                common::drive_page(page, Duration::from_millis(200)).await;
+                submission = tokio::select! {
+                    result = tokio::time::timeout(timeout, adapter.send_prompt(page, &prompt)) => Some(result),
+                    _ = chunks.closed() => None,
+                };
+            }
+        }
+    }
     drop(submission_timer);
     let Some(submission) = submission else {
         // The framework may have been typing an editor when the consumer
@@ -5122,6 +5196,7 @@ mod timeout_terminal_regression_tests {
                     metrics: metrics.clone(),
                     request_id: None,
                     pre_reset_thread_id: None,
+                    reset_landing_url: None,
                 },
                 tx,
             ),
@@ -5204,6 +5279,7 @@ mod timeout_terminal_regression_tests {
                     metrics: metrics.clone(),
                     request_id: None,
                     pre_reset_thread_id: None,
+                    reset_landing_url: None,
                 },
                 tx,
             ),
@@ -5278,6 +5354,7 @@ mod timeout_terminal_regression_tests {
                     metrics: crate::metrics::MetricsRegistry::default(),
                     request_id: None,
                     pre_reset_thread_id: None,
+                    reset_landing_url: None,
                 },
                 tx,
             ),
@@ -5372,6 +5449,7 @@ mod live_dom_send_tests {
                     metrics: crate::metrics::MetricsRegistry::default(),
                     request_id: None,
                     pre_reset_thread_id: None,
+                    reset_landing_url: None,
                 },
                 tx,
             ),
@@ -5511,6 +5589,7 @@ mod image_only_send_terminal_tests {
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
                 pre_reset_thread_id: None,
+                reset_landing_url: None,
             },
             sender,
         )
@@ -5746,6 +5825,7 @@ mod provider_refusal_send_terminal_tests {
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
                 pre_reset_thread_id: None,
+                reset_landing_url: None,
             },
             sender,
         )
@@ -5945,6 +6025,7 @@ mod chatgpt_reply_stream_loop_tests {
                 metrics: crate::metrics::MetricsRegistry::default(),
                 request_id: None,
                 pre_reset_thread_id: None,
+                reset_landing_url: None,
             },
             sender,
             &mut None,

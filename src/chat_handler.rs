@@ -98,6 +98,7 @@ struct StreamingAttempt {
         tokio::sync::mpsc::Receiver<Result<chat_backend::ChatEvent, chat_backend::GatewayError>>,
     thread_observation:
         Option<tokio::sync::oneshot::Receiver<chat_backend::RemoteThreadObservation>>,
+    browser_setup: Option<tokio::sync::oneshot::Receiver<chat_backend::BrowserSetupTiming>>,
     first_chunk: chat_backend::ChatEvent,
     diagnostics: chat_service::AttemptDiagnostics,
     diagnostic_epoch: Option<uuid::Uuid>,
@@ -1784,14 +1785,19 @@ pub(super) async fn run(
                     first_event_cap,
                 );
                 let first_event = first_event(&mut rx, first_chunk_timeout).await;
-                record_browser_setup(
-                    &state.audit,
-                    &request_id,
-                    &provider_name,
-                    Some(&diagnostics.attempt_id().to_string()),
-                    browser_setup.take(),
-                )
-                .await;
+                // Post-response leak evidence is filled when the send loop
+                // returns. A successful first chunk arrives before that, so
+                // the span is recorded after the stream finishes.
+                if !matches!(first_event, chat_service::FirstEvent::Chunk(_)) {
+                    record_browser_setup(
+                        &state.audit,
+                        &request_id,
+                        &provider_name,
+                        Some(&diagnostics.attempt_id().to_string()),
+                        browser_setup.take(),
+                    )
+                    .await;
+                }
                 let first_failure_reason = match &first_event {
                     chat_service::FirstEvent::Timeout => TIMEOUT_REASON,
                     chat_service::FirstEvent::Error(error) => safe_backend_reason(Some(error.kind)),
@@ -2009,6 +2015,7 @@ pub(super) async fn run(
                     permit,
                     receiver: rx,
                     thread_observation,
+                    browser_setup,
                     first_chunk: first_stream_chunk
                         .expect("streaming path prefetches its first chunk"),
                     diagnostics,

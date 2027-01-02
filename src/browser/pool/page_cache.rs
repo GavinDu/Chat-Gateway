@@ -38,6 +38,7 @@ pub(super) struct CachedProviderPage {
     last_used_at: Instant,
     reuse_count: u64,
     last_account_check_at: Option<Instant>,
+    seen_conversation_ids: Vec<String>,
 }
 
 impl CachedProviderPage {
@@ -57,6 +58,7 @@ impl CachedProviderPage {
             last_used_at: now,
             reuse_count: 0,
             last_account_check_at: None,
+            seen_conversation_ids: Vec::new(),
         }
     }
 
@@ -316,6 +318,7 @@ pub(super) struct PageLease {
     created_at: Instant,
     reuse_count: u64,
     last_account_check_at: Option<Instant>,
+    seen_conversation_ids: Vec<String>,
     return_to_cache: bool,
 }
 impl PageLease {
@@ -345,6 +348,7 @@ impl PageLease {
             last_used_at: _,
             reuse_count,
             last_account_check_at,
+            seen_conversation_ids,
         } = cached;
         match Rc::try_unwrap(page) {
             Ok(page) => Ok(Self {
@@ -359,6 +363,7 @@ impl PageLease {
                 created_at,
                 reuse_count,
                 last_account_check_at,
+                seen_conversation_ids,
                 return_to_cache: true,
             }),
             Err(page) => {
@@ -373,6 +378,7 @@ impl PageLease {
                         last_used_at: Instant::now(),
                         reuse_count,
                         last_account_check_at,
+                        seen_conversation_ids,
                     },
                     observed,
                 );
@@ -416,6 +422,20 @@ impl PageLease {
 
     pub(super) fn note_account_check(&mut self) {
         self.last_account_check_at = Some(Instant::now());
+    }
+
+    pub(super) fn seen_conversation_ids(&self) -> &[String] {
+        &self.seen_conversation_ids
+    }
+
+    pub(super) fn remember_conversation_id(&mut self, id: &str) {
+        if id.is_empty() || self.seen_conversation_ids.iter().any(|seen| seen == id) {
+            return;
+        }
+        self.seen_conversation_ids.push(id.to_owned());
+        if self.seen_conversation_ids.len() > 32 {
+            self.seen_conversation_ids.remove(0);
+        }
     }
 
     pub(super) fn account_check_fresh(&self, ttl: std::time::Duration) -> bool {
@@ -496,6 +516,7 @@ impl Drop for PageLease {
                         last_used_at: Instant::now(),
                         reuse_count: self.reuse_count.saturating_add(1),
                         last_account_check_at: self.last_account_check_at,
+                        seen_conversation_ids: self.seen_conversation_ids.clone(),
                     },
                     self.bootstrap_403.take(),
                 );

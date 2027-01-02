@@ -199,6 +199,19 @@ pub struct BrowserSetupTiming {
     pub reset_ms: u64,
     pub reset_fallback_reason: Option<&'static str>,
     pub leak_suspected: bool,
+    /// Conversation id on the page before a fresh-chat reset. Opaque id only.
+    pub pre_reset_conversation_id: Option<String>,
+    /// Path of the page after reset, without query or fragment.
+    pub post_reset_path: Option<String>,
+    /// Conversation id observed after submit.
+    pub post_submit_conversation_id: Option<String>,
+    pub pre_submit_leftover_turns: u64,
+    /// Compact `selector=count` list captured immediately before submit.
+    pub pre_submit_leftover_by_selector: Option<String>,
+    pub post_response_user_turns: u64,
+    pub post_response_assistant_turns: u64,
+    pub page_leak: bool,
+    pub fresh_chat: bool,
 }
 
 impl BrowserSetupTiming {
@@ -223,6 +236,15 @@ impl BrowserSetupTiming {
             "reset_ms": self.reset_ms,
             "reset_fallback_reason": self.reset_fallback_reason,
             "leak_suspected": self.leak_suspected,
+            "pre_reset_conversation_id": self.pre_reset_conversation_id,
+            "post_reset_path": self.post_reset_path,
+            "post_submit_conversation_id": self.post_submit_conversation_id,
+            "pre_submit_leftover_turns": self.pre_submit_leftover_turns,
+            "pre_submit_leftover_by_selector": self.pre_submit_leftover_by_selector,
+            "post_response_user_turns": self.post_response_user_turns,
+            "post_response_assistant_turns": self.post_response_assistant_turns,
+            "page_leak": self.page_leak,
+            "fresh_chat": self.fresh_chat,
         })
     }
 }
