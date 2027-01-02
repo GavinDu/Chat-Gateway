@@ -611,6 +611,12 @@ fn current_reset_snapshot<'a>(
         leftover_turn_count = chatgpt_leftover_count(page) as usize;
         empty_state_marker = chatgpt_empty_state(page);
     }
+    let (response_count, populated_count) = if adapter.name() == "gemini" {
+        let (users, assistants) = response_turn_counts(page, "gemini");
+        (assistants as usize, assistants as usize + users as usize)
+    } else {
+        (probe.count, probe.populated_count)
+    };
     let snapshot = FreshChatResetSnapshot {
         provider: adapter.name(),
         actual_url: "",
@@ -618,8 +624,8 @@ fn current_reset_snapshot<'a>(
         previous_url,
         composer_ready: providers::common::visible_composer_exists(page, &inputs),
         composer_empty: composer_is_empty(page, &inputs),
-        response_count: probe.count,
-        populated_count: probe.populated_count,
+        response_count,
+        populated_count,
         user_turn_count: user_turn_count(page, adapter.name()),
         leftover_turn_count,
         turn_probe_ok,
