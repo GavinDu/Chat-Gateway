@@ -158,8 +158,14 @@ together: encrypted session files cannot be recovered without the matching
 key volume. Do not remove the key volume while retaining session data.
 The published gateway port is host-loopback-only; never widen it.
 
-The embedded browser keeps up to two cached provider pages by default
-(`obscura.max_cached_provider_pages`, range 1–9). Other enabled providers open
+The embedded browser keeps up to six cached provider pages by default
+(`obscura.max_cached_provider_pages`, range 1–9), enough for each enabled
+provider to keep its page. ChatGPT, Meta AI, Gemini and Lumo each get their
+own browser thread by default (`obscura.dedicated_provider_threads`). Cached
+pages recycle after `obscura.warm_pages.max_reuses_per_page` (50),
+`max_page_age_secs` (21600) or `idle_ttl_secs` (3600); `0` disables that
+limit. A cheap health probe runs before reuse and falls back to a cold page
+open. Fresh chats still fully navigate. Other enabled providers open
 on demand; idle pages are evicted and restored from the encrypted session vault
 when needed. Browser-driving operations are serialized to bound transient heaps;
 chat admission waits use the configured provider queue timeout. The Docker

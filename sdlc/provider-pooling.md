@@ -7,7 +7,8 @@ before changing anything in the chat path.
 
 - **Browser threads.** Each browser thread runs one provider operation at
   a time (`worker.rs`, 30s queue deadline → `ProviderBusy`). ChatGPT has
-  its own thread by default (`obscura.dedicated_provider_threads`, #1912);
+  its own thread by default (`obscura.dedicated_provider_threads`, #1912;
+  default `chatgpt`, `metaai`, `gemini`, `lumo`);
   every other enabled provider shares one, so a long generation there
   blocks the others on that thread.
 - **One permit per provider.** Concurrent requests to the same provider
@@ -54,7 +55,11 @@ before changing anything in the chat path.
 | `server.busy_wait_seconds` | 300 | 0–900 | How long a request whose candidates are only *busy* queues for a slot (#1984). |
 | `server.refusal_wait_seconds` | 120 | 0–600 | How long a refused turn waits for a cooling alternative instead of failing after the availability budget (#1951). |
 | `server.refusal_memory_seconds` | 1800 | — | How long a refusal demotes that provider for the same conversation or prompt shape. |
-| `obscura.dedicated_provider_threads` | `[chatgpt]` | provider names | Providers that get their own browser thread. |
+| `obscura.dedicated_provider_threads` | `[chatgpt, metaai, gemini, lumo]` | provider names | Providers that get their own browser thread. |
+| `obscura.max_cached_provider_pages` | 6 | 1–9 | Per-thread LRU of cached provider pages. |
+| `obscura.warm_pages.max_reuses_per_page` | 50 | 0–10000 | Recycle a cached page after this many completed turns; `0` disables. |
+| `obscura.warm_pages.max_page_age_secs` | 21600 | 0–604800 | Recycle a cached page after this age; `0` disables. |
+| `obscura.warm_pages.idle_ttl_secs` | 3600 | 0–604800 | Recycle a cached page after this idle time; `0` disables. |
 
 ## Modes
 

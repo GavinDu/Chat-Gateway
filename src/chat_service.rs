@@ -163,6 +163,10 @@ impl AttemptDiagnostics {
         }
     }
 
+    pub(crate) fn attempt_id(&self) -> uuid::Uuid {
+        self.attempt_id
+    }
+
     /// Record every consumer boundary of this attempt as an audit span.
     pub(crate) fn with_audit(mut self, audit: crate::audit::SpanSink) -> Self {
         self.audit = audit;

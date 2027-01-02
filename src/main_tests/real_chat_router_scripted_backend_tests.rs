@@ -5807,6 +5807,28 @@ mod request_audit {
         let decision_text = decision["attrs"].to_string();
         assert!(!decision_text.contains(prompt), "{decision_text}");
 
+        let setups: Vec<_> = record["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|span| span["name"] == "browser_setup")
+            .collect();
+        assert!(
+            !setups.is_empty(),
+            "browser_setup span missing: {record:#?}"
+        );
+        for setup in &setups {
+            assert!(setup["attrs"]["pool_hit"].is_boolean());
+            assert!(setup["attrs"]["operation_gate_ms"].as_u64().is_some());
+            assert!(setup["attrs"]["page_ensure_ms"].as_u64().is_some());
+            assert!(setup["attrs"]["navigation_ms"].as_u64().is_some());
+            assert!(setup["attrs"]["settle_ms"].as_u64().is_some());
+            assert!(setup["attrs"]["composer_ready_ms"].as_u64().is_some());
+            assert!(setup["attrs"]["account_check_ms"].as_u64().is_some());
+            let setup_text = setup["attrs"].to_string();
+            assert!(!setup_text.contains(prompt), "{setup_text}");
+        }
+
         let timing = span_named(&record, "first_content_timing");
         assert_eq!(timing["provider"], "claude");
         assert_eq!(timing["attrs"]["transport"], "json");
@@ -5857,6 +5879,9 @@ mod request_audit {
         let record = state.audit.record_for_test(&id).unwrap();
         let timing = span_named(&record, "first_content_timing");
         assert_eq!(timing["attrs"]["transport"], "sse");
+        let setup = span_named(&record, "browser_setup");
+        assert_eq!(setup["attrs"]["pool_hit"], true);
+        assert!(setup["attrs"]["composer_ready_ms"].as_u64().is_some());
         assert_eq!(record["request"]["terminal"], "completed");
         std::fs::remove_dir_all(dir).unwrap();
     }

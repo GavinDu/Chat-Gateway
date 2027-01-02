@@ -64,6 +64,7 @@ impl ChatBackend for RoutedBackend {
                     events: oauth.send_stream(request).await?,
                     thread_observation: None,
                     worker_receipts: None,
+                    browser_setup: None,
                 });
             }
         }

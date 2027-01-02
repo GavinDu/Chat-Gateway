@@ -24,6 +24,7 @@ pub(super) async fn json_provider_response(
         prompt_tokens,
         receiver,
         thread_observation,
+        browser_setup,
         mut diagnostics,
         diagnostic_epoch,
         idle_timeout,
@@ -44,6 +45,14 @@ pub(super) async fn json_provider_response(
             &mut diagnostics,
         )
         .await;
+    super::record_browser_setup(
+        &state.audit,
+        request_id,
+        provider,
+        Some(&diagnostics.attempt_id().to_string()),
+        browser_setup,
+    )
+    .await;
     let mut full = collected.content;
     let mut failed = collected.error;
     // A provider failure notice is not an answer: fail over, and ask the

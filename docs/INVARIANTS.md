@@ -62,6 +62,6 @@ function names under `src/`.
 | Invariant | Test | Proves |
 |---|---|---|
 | observability | `every_accepted_audited_chat_request_has_a_terminal_outcome` | An accepted chat request closes with a derived terminal class. |
-| observability | `routing_decision_and_first_content_timing_are_content_free` | Routing and first-content evidence is on the request and holds no prompt text. |
+| observability | `routing_decision_and_first_content_timing_are_content_free` | Routing, first-content and browser-setup evidence is on the request and holds no prompt text. |
 | observability | `notice_failover_keeps_routing_timing_and_terminal_evidence` | A provider error notice fails over, and the request still records routing, first-content timing for the answering provider, and a terminal class. |
 | observability | `terminal_class_separates_timeouts_from_other_failures` | A timeout trail is classified `timed_out` without changing stored status. |
