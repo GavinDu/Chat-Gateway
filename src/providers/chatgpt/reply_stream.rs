@@ -54,6 +54,21 @@ pub(crate) struct ReplyStream {
     /// Qwen answered with its usage-limit notice (`update_member` with a
     /// `recovery_time`, #2217) instead of a reply.
     qwen_usage_limited: bool,
+    conversation_id: Option<String>,
+    rate_limited: bool,
+}
+
+fn sanitized_conversation_id(id: &str) -> Option<String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        None
+    } else {
+        Some(id.to_owned())
+    }
 }
 
 /// A provider tool name as a bounded, content-free label.
@@ -173,6 +188,24 @@ impl ReplyStream {
         self.started = self.started.saturating_add(1);
     }
 
+    pub(crate) fn note_http_status(&mut self, status: u16) {
+        if status == 429 {
+            self.rate_limited = true;
+        }
+    }
+
+    pub(crate) fn conversation_id(&self) -> Option<&str> {
+        self.conversation_id.as_deref()
+    }
+
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.rate_limited
+    }
+
+    pub(crate) fn stream_started(&self) -> bool {
+        self.started > 0
+    }
+
     /// Feed one finished response body (the stream or a resume of it).
     pub(crate) fn response_finished(&mut self, body: &[u8]) {
         self.finished = self.finished.saturating_add(1);
@@ -271,6 +304,15 @@ impl ReplyStream {
         if self.error_code.is_none() {
             if let Some(code) = object.get("error_code").and_then(Value::as_str) {
                 self.error_code = Some(tool_label(code));
+            }
+        }
+        if self.conversation_id.is_none() {
+            if let Some(id) = object
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .and_then(sanitized_conversation_id)
+            {
+                self.conversation_id = Some(id);
             }
         }
         if object
@@ -580,6 +622,17 @@ mod qwen_reply_stream_tests {
         );
         assert!(!normal.usage_limited());
         assert!(normal.final_reply().is_some());
+    }
+
+    #[test]
+    fn conversation_id_is_taken_from_the_reply_stream() {
+        let mut stream = ReplyStream::default();
+        stream.response_finished(
+            b"data: {\"conversation_id\": \"server-thread-9\", \"message\": null}\n\ndata: [DONE]\n\n",
+        );
+        assert_eq!(stream.conversation_id(), Some("server-thread-9"));
+        stream.note_http_status(429);
+        assert!(stream.rate_limited());
     }
 
     #[test]

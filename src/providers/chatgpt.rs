@@ -71,8 +71,13 @@ fn require_unambiguous_form_composer(page: &Page) -> Result<()> {
                         !el.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [aria-readonly="true"]');
                 } catch (_) { return false; }
             });
-            return candidates.length === 0 || (candidates.length === 1 &&
-                !candidates[0].closest('dialog, [role="dialog"], [role="search"]'));
+            // A hydrated page can keep a second composer form mounted. Use
+            // any visible first-party editor; typing already picks the visible one.
+            return candidates.length === 0 || candidates.every(el => {
+                const form = el.closest('form');
+                return !el.closest('dialog, [role="dialog"], [role="search"]')
+                    && !(form && form.getAttribute('role') === 'dialog');
+            });
         })()"#
             .replace("__FORM_COMPOSER__", &common::js_string(dom::FORM_COMPOSER)),
     );
@@ -573,7 +578,7 @@ mod current_chatgpt_dom_tests {
     }
 
     #[tokio::test]
-    async fn form_composer_rejects_multiple_visible_candidates_and_dialogs() {
+    async fn form_composer_accepts_a_visible_editor_and_rejects_dialogs() {
         let browser = obscura_core::Browser::builder()
             .stealth(false)
             .build()
@@ -582,15 +587,15 @@ mod current_chatgpt_dom_tests {
         let html = r#"<html><body>
             <input type="search" value="unrelated">
             <form data-chatgpt-composer>
-              <div class="ProseMirror" contenteditable="true" role="textbox"></div>
+              <div class="ProseMirror" contenteditable="true" role="textbox" data-composer-markdown></div>
               <button aria-label="Send">Send</button>
             </form></body></html>"#;
         page.goto(&page_url(html)).await.unwrap();
         assert!(require_unambiguous_form_composer(&page).is_ok());
         assert!(common::visible_composer_exists(&page, SELECTORS.input));
         page.evaluate("document.body.insertAdjacentHTML('beforeend', document.querySelector('form').outerHTML)");
-        assert!(require_unambiguous_form_composer(&page).is_err());
-        page.evaluate("document.querySelectorAll('form')[1].remove(); document.querySelector('form').setAttribute('role', 'dialog')");
+        assert!(require_unambiguous_form_composer(&page).is_ok());
+        page.evaluate("(() => { const forms = Array.from(document.querySelectorAll('form[data-chatgpt-composer]')); forms.slice(1).forEach(form => form.remove()); forms[0].setAttribute('role', 'dialog'); })()");
         assert!(require_unambiguous_form_composer(&page).is_err());
     }
 }

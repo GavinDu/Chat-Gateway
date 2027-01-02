@@ -428,6 +428,10 @@ impl PageLease {
         &self.seen_conversation_ids
     }
 
+    pub(super) fn last_conversation_id(&self) -> Option<String> {
+        self.seen_conversation_ids.last().cloned()
+    }
+
     pub(super) fn remember_conversation_id(&mut self, id: &str) {
         if id.is_empty() || self.seen_conversation_ids.iter().any(|seen| seen == id) {
             return;

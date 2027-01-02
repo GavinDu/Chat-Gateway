@@ -218,6 +218,16 @@ pub(super) fn fresh_chat_reset_ready(
     if previous_thread_still_visible(snapshot.previous_url, snapshot.actual_url) {
         return Err("thread_unchanged");
     }
+    if snapshot.provider == "chatgpt"
+        && !snapshot.actual_url.starts_with("data:")
+        && snapshot
+            .actual_url
+            .parse::<axum::http::Uri>()
+            .ok()
+            .is_none_or(|uri| uri.path() != "/")
+    {
+        return Err("route");
+    }
     if snapshot.actual_url.starts_with("data:") {
         return Ok(());
     }
@@ -306,16 +316,62 @@ fn user_turn_selector(provider: &str) -> &'static str {
         "gemini" => "user-query, [data-test-id=\"user-query\"], .user-query-container",
         "lumo" => "div.user-msg-container",
         "metaai" => "[data-testid=\"user-message\"], [data-message-author-role=\"user\"]",
-        _ => "[data-message-author-role=\"user\"], [data-testid=\"user-message\"]",
+        _ => "[data-transcript-key^=\"user-message\"], [data-user-message-bubble], h4[data-conversation-role=\"user\"], [data-message-author-role=\"user\"], [data-testid=\"user-message\"]",
     }
 }
 
 fn user_turn_count(page: &obscura_core::Page, provider: &str) -> usize {
+    if provider == "chatgpt" {
+        return chatgpt_role_count(page, "user") as usize;
+    }
     let selector =
         serde_json::to_string(user_turn_selector(provider)).unwrap_or_else(|_| "\"\"".into());
     page.evaluate(&format!("document.querySelectorAll({selector}).length"))
         .as_u64()
         .unwrap_or(0) as usize
+}
+
+/// One live ChatGPT turn can match a transcript key, a bubble, and a heading.
+/// Count the turn roots, not every matching node.
+fn chatgpt_role_count(page: &obscura_core::Page, role: &str) -> u64 {
+    let role_json = serde_json::to_string(role).unwrap_or_else(|_| "\"\"".into());
+    let value = page.evaluate(&format!(
+        r#"(() => {{
+            const role = {role_json};
+            const roots = new Set();
+            const selectors = role === 'user'
+                ? ['[data-transcript-key^="user-message"]', '[data-user-message-bubble]', 'h4[data-conversation-role="user"]', '[data-message-author-role="user"]']
+                : ['[data-transcript-key^="assistant-message"]', 'h4[data-conversation-role="assistant"]', '[data-message-author-role="assistant"]'];
+            for (const selector of selectors) {{
+                for (const node of document.querySelectorAll(selector)) {{
+                    roots.add(node.closest('[data-turn-key], [data-transcript-key], [data-user-message-bubble], [data-request-input-activity-root]') || node);
+                }}
+            }}
+            return roots.size;
+        }})()"#
+    ));
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|n| n as u64))
+        .unwrap_or(0)
+}
+
+fn chatgpt_leftover_count(page: &obscura_core::Page) -> u64 {
+    let value = page.evaluate(
+        r#"(() => {
+            const roots = new Set();
+            for (const selector of ['[data-turn-key]', '[data-transcript-key]', '[data-user-message-bubble]', 'h4[data-conversation-role]', '[data-message-author-role]', '[data-turn]', '[data-message-id]']) {
+                for (const node of document.querySelectorAll(selector)) {
+                    roots.add(node.closest('[data-turn-key], [data-transcript-key], [data-user-message-bubble], [data-request-input-activity-root]') || node);
+                }
+            }
+            return roots.size;
+        })()"#,
+    );
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|n| n as u64))
+        .unwrap_or(0)
 }
 
 /// Path only. Query strings and fragments stay out of audit spans.
@@ -330,6 +386,9 @@ pub(crate) fn audit_path(url: &str) -> Option<String> {
 }
 
 pub(crate) fn leftover_turn_count(page: &obscura_core::Page, provider: &str) -> u64 {
+    if provider == "chatgpt" {
+        return chatgpt_leftover_count(page);
+    }
     let selector =
         serde_json::to_string(leftover_turn_selector(provider)).unwrap_or_else(|_| "\"\"".into());
     page.evaluate(&format!("document.querySelectorAll({selector}).length"))
@@ -359,10 +418,13 @@ pub(crate) fn leftover_turn_counts(page: &obscura_core::Page, provider: &str) ->
             "[data-message-author-role]",
         ],
         _ => &[
+            "[data-turn-key]",
+            "[data-transcript-key]",
+            "[data-user-message-bubble]",
+            "h4[data-conversation-role]",
             "[data-message-author-role]",
             "[data-turn]",
             "article[data-testid^=\"conversation-turn\"]",
-            "[data-testid^=\"conversation-turn\"]",
             "[data-message-id]",
         ],
     };
@@ -404,8 +466,8 @@ pub(crate) fn response_turn_counts(page: &obscura_core::Page, provider: &str) ->
             "[data-testid=\"bot-message\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
         ),
         _ => (
-            "[data-message-author-role=\"user\"], [data-testid=\"user-message\"], [data-turn=\"user\"], article[data-testid^=\"conversation-turn\"][data-turn=\"user\"]",
-            "[data-message-author-role=\"assistant\"], [data-turn=\"assistant\"], article[data-testid^=\"conversation-turn\"][data-turn=\"assistant\"]",
+            "[data-transcript-key^=\"user-message\"], [data-user-message-bubble], h4[data-conversation-role=\"user\"], [data-message-author-role=\"user\"], [data-turn=\"user\"]",
+            "[data-transcript-key^=\"assistant-message\"], h4[data-conversation-role=\"assistant\"], [data-message-author-role=\"assistant\"], [data-turn=\"assistant\"]",
         ),
     };
     let user_json = serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into());
@@ -413,6 +475,12 @@ pub(crate) fn response_turn_counts(page: &obscura_core::Page, provider: &str) ->
     let value = page.evaluate(&format!(
         "(() => [document.querySelectorAll({user_json}).length, document.querySelectorAll({assistant_json}).length])()"
     ));
+    if provider == "chatgpt" {
+        return (
+            chatgpt_role_count(page, "user"),
+            chatgpt_role_count(page, "assistant"),
+        );
+    }
     let user_count = value
         .get(0)
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
@@ -446,7 +514,7 @@ fn leftover_turn_selector(provider: &str) -> &'static str {
         "gemini" => "user-query, model-response, section[data-test-id=\"model-response\"], [data-test-id=\"user-query\"], .user-query-container",
         "lumo" => "div.user-msg-container, div.assistant-msg-container",
         "metaai" => "[data-testid=\"bot-message\"], [data-testid=\"user-message\"], div.prose, [data-message-author-role]",
-        _ => "[data-message-author-role], [data-turn], article[data-testid^=\"conversation-turn\"], [data-testid^=\"conversation-turn\"], [data-testid=\"conversation-turn\"], [data-message-id]",
+        _ => "[data-turn-key], [data-transcript-key], [data-user-message-bubble], h4[data-conversation-role], [data-message-author-role], [data-turn], article[data-testid^=\"conversation-turn\"], [data-testid^=\"conversation-turn\"], [data-message-id]",
     }
 }
 
@@ -457,11 +525,30 @@ fn empty_state_selector(provider: &str) -> &'static str {
         }
         "lumo" => "textarea.composer",
         "metaai" => "div[contenteditable=\"true\"][role=\"textbox\"]",
-        // Current ChatGPT home/new-chat markup dropped #prompt-textarea.
-        // A visible home composer or ProseMirror editor is the positive
-        // empty-state marker; a missing match still fails closed.
-        _ => "#prompt-textarea, [data-testid=\"prompt-textarea\"], form[data-chatgpt-composer], form[data-composer-placement=\"home\"], [data-composer-markdown], div.ProseMirror[contenteditable=\"true\"][role=\"textbox\"]",
+        // Live empty state is the hydrated home composer. Legacy fixtures
+        // may still expose #prompt-textarea. The unhydrated shell is not enough.
+        _ => "form[data-chatgpt-composer][data-composer-placement=\"home\"] div.ProseMirror[data-composer-markdown], #prompt-textarea, [data-testid=\"prompt-textarea\"]",
     }
+}
+
+fn chatgpt_empty_state(page: &obscura_core::Page) -> bool {
+    page.evaluate(
+        r#"(() => {
+            const visible = el => {
+                try { return !!el && el.getClientRects().length > 0; } catch (_) { return false; }
+            };
+            const home = Array.from(document.querySelectorAll('form[data-chatgpt-composer][data-composer-placement="home"]'))
+                .find(form => visible(form) && visible(form.querySelector('div.ProseMirror[contenteditable="true"][data-composer-markdown], div.ProseMirror[contenteditable="true"]')));
+            const legacy = visible(document.querySelector('#prompt-textarea, [data-testid="prompt-textarea"]'));
+            if (!home && !legacy) return false;
+            if (document.querySelector('[data-turn-key], [data-transcript-key], [data-user-message-bubble]')) return false;
+            const path = location.pathname || '/';
+            if (home && path !== '/' && !String(location.href || '').startsWith('data:')) return false;
+            return true;
+        })()"#,
+    )
+    .as_bool()
+        == Some(true)
 }
 
 fn leftover_turn_probe(page: &obscura_core::Page, provider: &str) -> (bool, usize, bool) {
@@ -501,8 +588,12 @@ fn current_reset_snapshot<'a>(
     let inputs = selectors.input_refs();
     let responses = selectors.response_refs();
     let probe = providers::common::response_probe(page, &responses, false);
-    let (turn_probe_ok, leftover_turn_count, empty_state_marker) =
+    let (turn_probe_ok, mut leftover_turn_count, mut empty_state_marker) =
         leftover_turn_probe(page, adapter.name());
+    if adapter.name() == "chatgpt" {
+        leftover_turn_count = chatgpt_leftover_count(page) as usize;
+        empty_state_marker = chatgpt_empty_state(page);
+    }
     let snapshot = FreshChatResetSnapshot {
         provider: adapter.name(),
         actual_url: "",
@@ -569,6 +660,33 @@ pub(super) async fn try_in_page_new_chat(
                 providers::common::drive_page(page, std::time::Duration::from_millis(50)).await;
             }
         }
+    }
+}
+
+/// After New chat, drive layout until the hydrated home composer is visible.
+pub(super) async fn wait_for_home_composer(
+    page: &mut obscura_core::Page,
+    adapter: &dyn providers::SiteAdapter,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let effective = adapter.effective_selectors();
+    let inputs = effective.input_refs();
+    loop {
+        let path_ok = adapter.name() != "chatgpt"
+            || page.url().starts_with("data:")
+            || page
+                .url()
+                .parse::<axum::http::Uri>()
+                .ok()
+                .is_some_and(|uri| uri.path() == "/");
+        if path_ok && providers::common::visible_composer_exists(page, &inputs) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        providers::common::drive_page(page, std::time::Duration::from_millis(50)).await;
     }
 }
 
@@ -1072,6 +1190,63 @@ mod fresh_chat_reset_tests {
             Some("old"),
             4
         ));
+    }
+
+    #[tokio::test]
+    async fn live_chatgpt_turns_count_once_and_unhydrated_shell_is_not_ready() {
+        let page = fixture_page(
+            r##"<html><body>
+            <div data-turn-key="u1" data-transcript-key="user-message-1">
+              <h4 data-conversation-role="user">You</h4>
+            </div>
+            <div data-turn-key="a1" data-transcript-key="assistant-message-1">
+              <h4 data-conversation-role="assistant">ChatGPT</h4>
+            </div>
+            <form data-chatgpt-composer data-composer-placement="thread">
+              <div data-composer-input>
+                <div class="ProseMirror" contenteditable="true" role="textbox" data-composer-markdown></div>
+              </div>
+            </form>
+            </body></html>"##,
+        )
+        .await;
+        assert_eq!(super::response_turn_counts(&page, "chatgpt"), (1, 1));
+        assert_eq!(super::leftover_turn_count(&page, "chatgpt"), 2);
+
+        let mut shell = fixture_page(
+            r##"<html><body>
+            <script id="pending-home-send"></script>
+            <textarea data-pending-input-initialized></textarea>
+            <div data-home-feed-composer></div>
+            <button data-initial-home-action="new-chat">New chat</button>
+            </body></html>"##,
+        )
+        .await;
+        let adapter = chatgpt_adapter();
+        let outcome = try_in_page_new_chat(
+            &mut shell,
+            adapter.as_ref(),
+            "https://chatgpt.com/",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(outcome, Err("empty_state_unknown"));
+    }
+
+    #[tokio::test]
+    async fn in_flight_user_bubble_counts_as_a_leftover_turn() {
+        let page = fixture_page(
+            r##"<html><body>
+            <div data-request-input-activity-root>
+              <div data-user-message-bubble>
+                <h4 data-conversation-role="user">You</h4>
+              </div>
+            </div>
+            </body></html>"##,
+        )
+        .await;
+        assert_eq!(super::leftover_turn_count(&page, "chatgpt"), 1);
+        assert_eq!(super::response_turn_counts(&page, "chatgpt").0, 1);
     }
 
     #[tokio::test]

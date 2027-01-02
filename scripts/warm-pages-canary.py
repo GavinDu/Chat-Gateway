@@ -61,6 +61,8 @@ def browser_setup(record: dict) -> dict:
 def judge(status: int, attrs: dict) -> tuple[bool, str]:
     if status == 424:
         return False, "delivery_unknown"
+    if status == 429:
+        return False, "rate_limit"
     if status < 200 or status >= 300:
         return False, f"http_{status}"
     if not attrs:
@@ -76,6 +78,10 @@ def judge(status: int, attrs: dict) -> tuple[bool, str]:
             return False, "assistant_turns"
         pre = attrs.get("pre_reset_conversation_id")
         post = attrs.get("post_submit_conversation_id")
+        if not post:
+            return False, "conversation_id_missing"
+        if int(attrs.get("page_reuse_count") or 0) > 0 and not pre:
+            return False, "pre_reset_conversation_id_missing"
         if pre and post and pre == post:
             return False, "conversation_reused"
     return True, "ok"

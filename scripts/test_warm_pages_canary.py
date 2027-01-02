@@ -20,6 +20,7 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
                 "pre_submit_leftover_turns": 0,
                 "post_response_user_turns": 1,
                 "post_response_assistant_turns": 1,
+                "page_reuse_count": 1,
                 "pre_reset_conversation_id": "old",
                 "post_submit_conversation_id": "new",
             },
@@ -42,6 +43,26 @@ class WarmPagesCanaryJudgeTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "conversation_reused")
+
+    def test_missing_post_submit_conversation_id_fails(self):
+        ok, reason = canary.judge(
+            200,
+            {
+                "fresh_chat": True,
+                "page_leak": False,
+                "pre_submit_leftover_turns": 0,
+                "post_response_user_turns": 1,
+                "post_response_assistant_turns": 1,
+                "post_submit_conversation_id": None,
+            },
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "conversation_id_missing")
+
+    def test_rate_limit_is_not_scored_as_a_reset_failure(self):
+        ok, reason = canary.judge(429, {"reset_method": "in_page_new_chat"})
+        self.assertFalse(ok)
+        self.assertEqual(reason, "rate_limit")
 
     def test_delivery_unknown_fails(self):
         ok, reason = canary.judge(424, {"page_leak": False})

@@ -7751,7 +7751,10 @@ fn submission_snapshot(
                 '[data-message-author-role="user"]',
                 '[data-testid="user-message"]',
                 '[data-testid="message-user"]',
-                '[data-turn="user"]'
+                '[data-turn="user"]',
+                '[data-transcript-key^="user-message"]',
+                '[data-user-message-bubble]',
+                'h4[data-conversation-role="user"]'
             ]) {{
                 try {{ document.querySelectorAll(selector).forEach(node => {{
                     if (visible(node)) userTurns.add(node);
@@ -7976,7 +7979,7 @@ fn submission_observed_for_prompt(
             const canonical = text => (text || '').replace(/\r\n?/g, '\n');
             if (!expected || !expected.trim()) return false;
             const turns = Array.from(document.querySelectorAll(
-                '[data-message-author-role="user"], [data-testid="user-message"], [data-testid="message-user"], [data-turn="user"]'
+                '[data-message-author-role="user"], [data-testid="user-message"], [data-testid="message-user"], [data-turn="user"], [data-transcript-key^="user-message"], [data-user-message-bubble], h4[data-conversation-role="user"]'
             )).filter(node => {{
                 try {{
                     return node.getClientRects().length > 0 &&

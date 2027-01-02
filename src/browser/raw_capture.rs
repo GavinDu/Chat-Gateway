@@ -453,6 +453,51 @@ fn http_record(
 /// stylesheet rules readable from it, so a provider page that hung in layout
 /// (#1864) can be replayed offline. Same opt-in, owner-only files and size
 /// caps as all raw capture; never enabled by default and never committed.
+/// Structure-only snapshot: tags and attributes, with text nodes removed.
+/// Written only when raw capture is enabled.
+pub(crate) fn capture_structure_snapshot(
+    page: &obscura_core::Page,
+    provider: Provider,
+    reason: &str,
+) {
+    if capture_dir().is_none() {
+        return;
+    }
+    let Some(sink) = RawCaptureSink::open(provider.name(), "dom") else {
+        return;
+    };
+    let structure = page.evaluate(
+        r#"(() => {
+            const walk = (node, depth) => {
+                if (!node || depth > 40) return null;
+                if (node.nodeType === 3) return null;
+                if (node.nodeType !== 1) return null;
+                const attrs = {};
+                for (const attr of Array.from(node.attributes || [])) {
+                    if (/^(value|placeholder|aria-label|title|alt)$/i.test(attr.name) && attr.name !== 'aria-label') continue;
+                    attrs[attr.name] = String(attr.value || '').slice(0, 180);
+                }
+                const children = [];
+                for (const child of Array.from(node.children || [])) {
+                    const next = walk(child, depth + 1);
+                    if (next) children.push(next);
+                    if (children.length > 400) break;
+                }
+                return { tag: node.tagName, attrs, children };
+            };
+            try {
+                return { path: location.pathname, tree: walk(document.documentElement, 0) };
+            } catch (e) {
+                return { error: String(e) };
+            }
+        })()"#,
+    );
+    sink.record_dom_snapshot(
+        reason,
+        &serde_json::json!({ "part": "structure", "value": structure }),
+    );
+}
+
 pub(crate) fn capture_dom_snapshot(page: &obscura_core::Page, provider: Provider, reason: &str) {
     if capture_dir().is_none() {
         return;
